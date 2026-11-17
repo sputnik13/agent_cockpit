@@ -170,6 +170,27 @@ describe('RemoteMuxLauncher', () => {
     expect(result.channel).toBe(fake.channel);
   });
 
+  it('starts the daemon through the injected cap wrapper (re-evaluated per launch)', async () => {
+    const session: ProvisionSession = {
+      exists: vi.fn(async () => false),
+      mkdirp: vi.fn(async () => {}),
+      uploadExecutable: vi.fn(async () => {}),
+      replaceExecutable: vi.fn(async () => {}),
+      end: vi.fn(),
+    };
+    const fake = transport(session);
+    const artifacts = await artifactDir();
+    await new RemoteMuxLauncher(fake as unknown as RemoteTransport, artifacts, (c) => `CAPWRAP ${c}`).launch(
+      '/tmp/s',
+    );
+    expect(fake.exec).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /nohup CAPWRAP "\$HOME\/\.agent-cockpit\/cockpit-mux-0\.1\.0-linux-amd64" --home "\$HOME\/\.agent-cockpit\/mux" > /,
+      ),
+      { timeoutMs: 2_000 },
+    );
+  });
+
   it('rejects a manifest filename that could escape the remote mux directory', async () => {
     const session: ProvisionSession = {
       exists: vi.fn(async () => false),

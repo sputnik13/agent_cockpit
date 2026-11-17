@@ -14,8 +14,17 @@
 import type { RemoteTransport } from './transportTypes';
 import type { DevEnvConfig } from '@shared/settings';
 import { logger } from '../../logger';
+import {
+  backendProbeCommand,
+  killBackendCommand,
+  parseBackendProbe,
+  planBackendSwitch,
+  type BackendSwitchInfo,
+  type HostBackend,
+} from './hostBackend';
 
-/** Stable systemd scope unit for the per-host shared cockpit tmux server. */
+/** Stable systemd scope unit for the per-host active backend (the shared cockpit
+ *  tmux server OR the cockpit-mux daemon — only one backend runs at a time). */
 export const DEV_ENV_SCOPE_UNIT = 'cockpit-devenv';
 
 const TASKS_MAX = 512;
@@ -26,11 +35,14 @@ export interface EnvLauncher {
   /** Wrap a per-invocation host command (identity for the shipped modes; the
    *  reserved devcontainer mode would inject `docker exec …`). */
   wrapExec(command: string): string;
+  /** Wrap the bare cockpit-mux DAEMON start command so it runs inside the cap
+   *  scope (identity when uncapped). Called at every daemon launch. */
+  wrapDaemonStart(command: string): string;
 }
 
 export class EnvLauncherError extends Error {
-  readonly phase: 'not-implemented' | 'unsupported-host';
-  constructor(message: string, phase: 'not-implemented' | 'unsupported-host') {
+  readonly phase: 'not-implemented' | 'unsupported-host' | 'backend-switch-declined';
+  constructor(message: string, phase: 'not-implemented' | 'unsupported-host' | 'backend-switch-declined') {
     super(message);
     this.name = 'EnvLauncherError';
     this.phase = phase;
@@ -46,14 +58,22 @@ export interface EnvLauncherContext {
   /** The bare `tmux -L <socket> start-server \; set …` command (NO shell env
    *  prefix — systemd-run execs it directly; env is passed via --setenv). */
   serverStartCmd: string;
+  /** Which payload the selected terminal backend runs on the host. */
+  backend: HostBackend;
+  /** tmux socket of the cockpit server (for probing / kill-server). */
+  tmuxSocket: string;
+  /** Asked before the OTHER backend is killed (ends every pane on the host).
+   *  Absent or false ⇒ ensure() throws `backend-switch-declined`, nothing killed. */
+  confirmBackendSwitch?: (info: BackendSwitchInfo) => Promise<boolean>;
 }
 
 /** Pure builder for the systemd-run scope wrapper around the server-start cmd.
  *  Unit-testable without a host. */
 export function systemdScopeWrap(
-  opts: { scopeUnit: string; memoryMaxMb: number; tasksMax?: number },
+  opts: { scopeUnit: string; memoryMaxMb: number; tasksMax?: number; denyBus?: boolean },
   serverStartCmd: string,
 ): string {
+  const denyBus = opts.denyBus ?? true;
   const tasks = opts.tasksMax ?? TASKS_MAX;
   return (
     `systemd-run --user --scope --unit=${opts.scopeUnit} ` +
@@ -65,12 +85,16 @@ export function systemdScopeWrap(
     // the whole server down — every session/pane on the host dies, not just the
     // runaway. Validated on a systemd-enabled Linux host (oom_kill>0, oom_group_kill=0, scope active).
     `-p OOMPolicy=continue ` +
+    // denyBus=false is the cockpit-mux DAEMON payload: it spawns panes itself
+    // (never via systemd), so there is no scope-escape to gate, and denying the bus
+    // would only strip DBUS_SESSION_BUS_ADDRESS/XDG_RUNTIME_DIR from every user
+    // pane's environment for no benefit.
     // `env -u …` denies the tmux SERVER the systemd user bus so a systemd-enabled
     // tmux cannot move each new pane into its own uncapped `tmux-spawn-*.scope`
     // (which escapes this cap, leaving only the idle server inside it). Panes then
     // inherit the server's cgroup = the cap. BYOBU_DISABLE stays. The `-CC`
     // opener client may keep its bus — only the server gates scope creation.
-    `env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR BYOBU_DISABLE=1 ${serverStartCmd}`
+    `${denyBus ? 'env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR BYOBU_DISABLE=1 ' : ''}${serverStartCmd}`
   );
 }
 
@@ -98,6 +122,9 @@ class TmuxLauncher implements EnvLauncher {
   wrapExec(command: string): string {
     return command;
   }
+  wrapDaemonStart(command: string): string {
+    return command;
+  }
 }
 
 /**
@@ -107,6 +134,9 @@ class TmuxLauncher implements EnvLauncher {
  * cap is on the server, so every `-CC` attach and pane inherits it.
  */
 class SystemdScopeLauncher implements EnvLauncher {
+  /** Set by ensure() once preflight passed: the daemon start may enter the scope. */
+  private capActive = false;
+
   constructor(
     private readonly ctx: EnvLauncherContext,
     private readonly memoryMaxMb: number,
@@ -116,13 +146,85 @@ class SystemdScopeLauncher implements EnvLauncher {
     return command;
   }
 
+  /** The scope holds the daemon only when preflight passed. No `is-active` guard:
+   *  the daemon is only started when its socket is absent (no live daemon), and a
+   *  scope with no processes is garbage-collected by systemd. */
+  wrapDaemonStart(command: string): string {
+    if (!this.capActive) return command;
+    return systemdScopeWrap(
+      { scopeUnit: this.ctx.scopeUnit, memoryMaxMb: this.memoryMaxMb, denyBus: false },
+      command,
+    );
+  }
+
+  /**
+   * One scope, payload = the selected backend. If the OTHER backend's process is
+   * running on the host (capped or a pre-cap leftover), stop it first (after the
+   * user confirms: it ends every pane on the host) so the new backend starts
+   * inside the scope. An uncapped process of the SAME backend is left alone.
+   */
+  private async reconcileBackend(): Promise<void> {
+    const { transport, scopeUnit, hostLabel, backend, tmuxSocket } = this.ctx;
+    const probe = await transport
+      .exec(backendProbeCommand({ tmuxSocket, scopeUnit }), { timeoutMs: 5_000 })
+      .catch(() => null);
+    const state = probe ? parseBackendProbe(probe.stdout) : null;
+    if (!state) {
+      logger.warn(`dev-env: could not probe running backend on ${hostLabel}; not switching`, 'dev-env');
+      return;
+    }
+    const plan = planBackendSwitch(state, backend);
+    if (plan.kill) {
+      const ok = this.ctx.confirmBackendSwitch
+        ? await this.ctx.confirmBackendSwitch({ host: hostLabel, from: plan.kill, to: backend })
+        : false;
+      if (!ok) {
+        throw new EnvLauncherError(
+          `backend switch on ${hostLabel} declined: ${plan.kill} left running`,
+          'backend-switch-declined',
+        );
+      }
+      logger.warn(`dev-env: stopping ${plan.kill} on ${hostLabel} to switch to ${backend}`, 'dev-env');
+      const killed = await transport
+        .exec(killBackendCommand(plan.kill, tmuxSocket), { timeoutMs: 10_000 })
+        .catch(() => null);
+      if (!killed || (killed.code !== 0 && killed.code !== null)) {
+        logger.warn(`dev-env: stopping ${plan.kill} on ${hostLabel} failed; continuing`, 'dev-env');
+      }
+      // The scope held the old payload (the wanted one was absent): release it so
+      // the new payload can claim the unit name.
+      if (state.scope && !state[backend]) {
+        await transport
+          .exec(`systemctl --user stop ${scopeUnit}.scope 2>/dev/null; true`, { timeoutMs: 10_000 })
+          .catch(() => null);
+      }
+    } else if (plan.sameBackendUncapped) {
+      logger.warn(
+        `dev-env: ${backend} already running on ${hostLabel} outside ${scopeUnit}.scope ` +
+          `(started before the cap); it stays uncapped until it is restarted`,
+        'dev-env',
+      );
+    }
+  }
+
   async ensure(): Promise<void> {
-    const { transport, scopeUnit, hostLabel, serverStartCmd } = this.ctx;
+    const { transport, scopeUnit, hostLabel, serverStartCmd, backend } = this.ctx;
     const probe = await transport.exec(PREFLIGHT_PROBE, { timeoutMs: 5_000 }).catch(() => null);
     const reason = probe ? preflightReason(probe.stdout) : 'preflight probe failed';
     if (reason) {
       logger.warn(`dev-env uncapped on ${hostLabel}: ${reason}`, 'dev-env');
-      return; // graceful fallback — the opener starts an uncapped server.
+      return; // graceful fallback — the opener / daemon launcher starts uncapped.
+    }
+    await this.reconcileBackend();
+    if (backend === 'mux') {
+      // The daemon is started lazily by RemoteMuxLauncher (through
+      // wrapDaemonStart); NO tmux server is started under the mux backend.
+      this.capActive = true;
+      logger.info(
+        `dev-env capped on ${hostLabel}: cockpit-mux daemon will start in ${scopeUnit}.scope MemoryMax=${this.memoryMaxMb}M`,
+        'dev-env',
+      );
+      return;
     }
     // Idempotent: only create the capped server if the scope isn't already up.
     // (If a server is already running OUTSIDE a scope — e.g. started uncapped by
@@ -156,6 +258,9 @@ class DevcontainerLauncher implements EnvLauncher {
     this.fail();
   }
   wrapExec(): string {
+    return this.fail();
+  }
+  wrapDaemonStart(): string {
     return this.fail();
   }
 }

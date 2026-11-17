@@ -233,3 +233,158 @@ describe('ContentPanelHost (store -> panel reactivity)', () => {
     expect(fileTabs()[0]).toHaveTextContent('a.ts');
   });
 });
+
+describe('content tab context menu (bulk close)', () => {
+  const names = (): string[] => fileTabs().map((t) => t.textContent ?? '');
+  const open = (i: number): void => {
+    act(() => {
+      fireEvent.contextMenu(fileTabs()[i]!);
+    });
+  };
+  const choose = (label: string): void => {
+    act(() => {
+      fireEvent.click(screen.getByRole('menuitem', { name: label }));
+    });
+  };
+  async function fourTabs(): Promise<void> {
+    setActive('p1');
+    render(<ContentPanelHost />);
+    for (const f of ['a.ts', 'b.ts', 'c.ts', 'd.ts']) select('p1', f, 'file');
+    await waitFor(() => expect(fileTabs()).toHaveLength(4));
+  }
+
+  it('right-click shows the five items', async () => {
+    await fourTabs();
+    open(1);
+    for (const l of [
+      'Close',
+      'Close others',
+      'Close tabs to the right',
+      'Close tabs to the left',
+      'Close all',
+    ]) {
+      expect(await screen.findByRole('menuitem', { name: l })).toBeInTheDocument();
+    }
+  });
+
+  it('disables items that would close nothing, with a title saying why', async () => {
+    await fourTabs();
+    open(0);
+    const left = await screen.findByRole('menuitem', { name: 'Close tabs to the left' });
+    expect(left).toHaveAttribute('data-disabled');
+    expect(left).toHaveAttribute('title', 'No tabs to the left');
+    expect(screen.getByRole('menuitem', { name: 'Close tabs to the right' })).not.toHaveAttribute(
+      'data-disabled',
+    );
+    act(() => {
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+    });
+    await waitFor(() => expect(screen.queryByRole('menuitem')).toBeNull());
+    open(3);
+    const right = await screen.findByRole('menuitem', { name: 'Close tabs to the right' });
+    expect(right).toHaveAttribute('data-disabled');
+    expect(right).toHaveAttribute('title', 'No tabs to the right');
+  });
+
+  it('disables Close others with a single tab', async () => {
+    setActive('p1');
+    render(<ContentPanelHost />);
+    select('p1', 'a.ts', 'file');
+    await waitFor(() => expect(fileTabs()).toHaveLength(1));
+    open(0);
+    const others = await screen.findByRole('menuitem', { name: 'Close others' });
+    expect(others).toHaveAttribute('data-disabled');
+    expect(others).toHaveAttribute('title', 'No other tabs are open');
+  });
+
+  it('Close others keeps the right-clicked tab and makes it active', async () => {
+    await fourTabs(); // d.ts active
+    open(1);
+    await screen.findByRole('menuitem', { name: 'Close others' });
+    choose('Close others');
+    expect(names()).toEqual(['b.ts']);
+    expect(fileTabs()[0]).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('Close tabs to the right / left are relative to the right-clicked tab', async () => {
+    await fourTabs();
+    open(1);
+    await screen.findByRole('menuitem', { name: 'Close tabs to the right' });
+    choose('Close tabs to the right');
+    expect(names()).toEqual(['a.ts', 'b.ts']);
+    expect(fileTabs()[1]).toHaveAttribute('aria-selected', 'true');
+    open(1);
+    await screen.findByRole('menuitem', { name: 'Close tabs to the left' });
+    choose('Close tabs to the left');
+    expect(names()).toEqual(['b.ts']);
+  });
+
+  const KEY_P1 = 'agent-cockpit:content-tabs:v1:p1';
+  /** In-memory localStorage that records every write to a key (set or remove). */
+  function stubStorage(): { mem: Map<string, string>; writes: string[] } {
+    const mem = new Map<string, string>();
+    const writes: string[] = [];
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        writes.push(k);
+        mem.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        writes.push(k);
+        mem.delete(k);
+      },
+      key: (i: number) => [...mem.keys()][i] ?? null,
+      get length() {
+        return mem.size;
+      },
+    });
+    return { mem, writes };
+  }
+
+  it('Close all shows the empty state and persists the empty slice (key removed)', async () => {
+    const { mem } = stubStorage();
+    await fourTabs();
+    expect(mem.has(KEY_P1)).toBe(true);
+    open(2);
+    await screen.findByRole('menuitem', { name: 'Close all' });
+    choose('Close all');
+    expect(screen.getByText('No file selected')).toBeInTheDocument();
+    expect(mem.has(KEY_P1)).toBe(false);
+    vi.unstubAllGlobals();
+  });
+
+  it('a bulk close performs exactly one store update / persist, not one per tab', async () => {
+    const { writes } = stubStorage();
+    await fourTabs();
+    writes.length = 0;
+    open(1);
+    await screen.findByRole('menuitem', { name: 'Close others' });
+    choose('Close others'); // closes 3 tabs
+    expect(writes.filter((k) => k === KEY_P1)).toHaveLength(1);
+    vi.unstubAllGlobals();
+  });
+
+  it('persists the remaining tabs and leaves other projects untouched', async () => {
+    const { mem } = stubStorage();
+    select('p2', 'other.ts', 'file');
+    await fourTabs();
+    open(1);
+    await screen.findByRole('menuitem', { name: 'Close others' });
+    choose('Close others');
+    const stored = JSON.parse(mem.get(KEY_P1) ?? '{}');
+    expect(stored.tabs.map((t: { id: string }) => t.id)).toEqual(['/repo/p1/b.ts']);
+    expect(stored.activeId).toBe('/repo/p1/b.ts');
+    setActive('p2');
+    await waitFor(() => expect(names()).toEqual(['other.ts']));
+    vi.unstubAllGlobals();
+  });
+
+  it('plain Close from the menu closes only that tab', async () => {
+    await fourTabs();
+    open(0);
+    await screen.findByRole('menuitem', { name: 'Close' });
+    choose('Close');
+    expect(names()).toEqual(['b.ts', 'c.ts', 'd.ts']);
+  });
+});

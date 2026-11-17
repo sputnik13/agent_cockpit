@@ -74,7 +74,13 @@ import {
 import { RemoteMuxLauncher } from './mux';
 import { RemoteMuxConnectionManager } from './muxConnection';
 import { RemoteMuxTerminalManager } from './muxTerminal';
-import { createEnvLauncher, DEV_ENV_SCOPE_UNIT, type EnvLauncher } from './envLauncher';
+import {
+  createEnvLauncher,
+  DEV_ENV_SCOPE_UNIT,
+  EnvLauncherError,
+  type EnvLauncher,
+} from './envLauncher';
+import { backendForSetting, type BackendSwitchInfo } from './hostBackend';
 import { sessionNameToken } from '../sessionKey';
 import { loadSettings } from '../../config';
 import { logger } from '../../logger';
@@ -380,6 +386,12 @@ export interface RemoteProviderDeps {
    */
   handleCallback?: (request: unknown) => CallbackReply;
   /**
+   * Asked before a connect kills the OTHER terminal backend running on the host
+   * (ends every pane there). Absent ⇒ a needed switch is declined and the connect
+   * fails with nothing killed.
+   */
+  confirmBackendSwitch?: (info: BackendSwitchInfo) => Promise<boolean>;
+  /**
    * Override for this project's callback environment on its host (tests). By
    * default it is derived from the helper handshake, evaluated at every
    * control-channel attach and every mux spawn.
@@ -405,6 +417,7 @@ export class RemoteProvider implements WorkspaceProvider {
   private readonly sharedSessionNames: boolean;
   private readonly callbackEnvironment: CallbackEnvironmentSource | undefined;
   private readonly handleCallback: ((request: unknown) => CallbackReply) | undefined;
+  private readonly confirmBackendSwitch: RemoteProviderDeps['confirmBackendSwitch'];
   /** Stops answering the helper's forwarded callback requests (set while connected). */
   private stopCallbackBridge: (() => void) | null = null;
   private helper: LaunchedHelper | null = null;
@@ -423,6 +436,7 @@ export class RemoteProvider implements WorkspaceProvider {
     // injection may write to them.
     this.sharedSessionNames = loadSettings().deterministicSessionNames;
     this.handleCallback = deps.handleCallback;
+    this.confirmBackendSwitch = deps.confirmBackendSwitch;
     // The feature is on for this project iff something can answer its callback
     // requests (or a source was injected). Its values then come from the helper
     // handshake, only while that helper's stream is alive: a dead helper serves
@@ -584,7 +598,9 @@ export class RemoteProvider implements WorkspaceProvider {
    */
   muxConnection(): RemoteMuxConnectionManager {
     if (!this.muxMgr) {
-      const launcher = new RemoteMuxLauncher(this.transport);
+      const launcher = new RemoteMuxLauncher(this.transport, undefined, (cmd) =>
+        this.envLauncher?.wrapDaemonStart(cmd) ?? cmd,
+      );
       this.muxMgr = new RemoteMuxConnectionManager(
         async () => (await launcher.launch()).channel,
         this.projectId,
@@ -699,10 +715,22 @@ export class RemoteProvider implements WorkspaceProvider {
       scopeUnit: DEV_ENV_SCOPE_UNIT,
       hostLabel: `${this.spec.user}@${this.spec.host}`,
       serverStartCmd,
+      backend: backendForSetting(loadSettings().terminalBackend),
+      tmuxSocket: CONTROL_SOCKET,
+      confirmBackendSwitch: this.confirmBackendSwitch,
     });
     try {
       await this.envLauncher.ensure();
     } catch (err) {
+      if (err instanceof EnvLauncherError && err.phase === 'backend-switch-declined') {
+        // The user declined ending the other backend's panes: do not connect,
+        // nothing was killed.
+        this.envLauncher = null;
+        this.stopCallbackBridge?.();
+        this.stopCallbackBridge = null;
+        this.machine.toFailed(err.message);
+        throw err;
+      }
       // Shipped modes never throw from ensure() (systemd self-degrades). A throw
       // here is the reserved devcontainer / unexpected mode: log and run uncapped
       // rather than blocking the connection.

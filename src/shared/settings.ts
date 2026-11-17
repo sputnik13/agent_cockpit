@@ -30,6 +30,10 @@ export type TerminalRenderer = 'dom' | 'webgl' | 'wterm';
 export const MUX_SCROLLBACK_LINES_MIN = 1;
 export const MUX_SCROLLBACK_LINES_MAX = 1_000_000;
 
+/** Inline diagram (Mermaid/Graphviz) width: `natural` sizes the frame to the
+ *  rendered diagram (capped at the column); `fit` fills the column. */
+export type DiagramWidth = 'natural' | 'fit';
+
 /**
  * How a project's dev environment (its control-mode tmux server and therefore
  * every pane / process beneath it) is launched on the host. `systemd-scope`
@@ -185,6 +189,12 @@ export interface AppSettings {
    * (`effectiveMode` in ContentViewer.tsx), which corrects display only.
    */
   contentMode: ContentMode | null;
+  /**
+   * Default width of inline diagrams in the Content panel (see `DiagramWidth`).
+   * Each diagram's toolbar can override it for that instance only. Default
+   * `natural`; any unrecognized persisted value normalizes to `natural`.
+   */
+  diagramWidth: DiagramWidth;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -209,6 +219,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   renderedDiffHighlighting: true,
   structuredFoldMaxMb: 10,
   contentMode: null,
+  diagramWidth: 'natural',
 };
 
 /** Upper sanity bound for the idle timeout (minutes) — one day. */
@@ -308,6 +319,11 @@ export const TERMINAL_RENDERER_OPTIONS: SelectOptionDef[] = [
   { value: 'wterm', label: 'wterm — DOM + libghostty (experimental)' },
 ];
 
+export const DIAGRAM_WIDTH_OPTIONS: SelectOptionDef[] = [
+  { value: 'natural', label: 'Natural size' },
+  { value: 'fit', label: 'Fit panel' },
+];
+
 export const DEV_ENV_MODE_OPTIONS: SelectOptionDef[] = [
   { value: 'systemd-scope', label: 'systemd scope (memory-capped)' },
   { value: 'tmux', label: 'Straight tmux (no cap)' },
@@ -392,6 +408,7 @@ export function normalizeSettings(
     o.contentMode === 'diff' || o.contentMode === 'rendered' || o.contentMode === 'raw'
       ? o.contentMode
       : null;
+  const diagramWidth: DiagramWidth = o.diagramWidth === 'fit' ? 'fit' : 'natural';
   // Idle timeout: 0 = disabled; reject negatives/non-numbers -> default; clamp
   // to an upper sanity bound. Mirrors the fontSize precedent (validate then
   // fall back to the default on invalid input).
@@ -452,5 +469,6 @@ export function normalizeSettings(
     renderedDiffHighlighting,
     structuredFoldMaxMb,
     contentMode,
+    diagramWidth,
   };
 }

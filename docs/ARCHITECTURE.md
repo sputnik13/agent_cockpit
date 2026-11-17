@@ -823,6 +823,32 @@ list-comments}`) carry these; the renderer store reloads the graph on a
   leaves the server + other panes running (default policy fails the scope and tears down
   the whole server). The cap only applies to a freshly-created server (an already-running
   uncapped server must be `kill-server`'d to re-cap).
+  **The cap covers the ACTIVE terminal backend, in ONE scope.** Only one backend runs per
+  host at a time (`terminalBackend`: `session-per-tab`/`control-mode` run the tmux server,
+  `cockpit-mux` runs the mux daemon), so there is one scope unit (`cockpit-devenv`), one
+  `MemoryMax` (`devEnv.memoryMaxMb`), and its payload is the selected backend's process:
+  the tmux server as above, or — under `cockpit-mux` — the daemon, started lazily by
+  `RemoteMuxLauncher` through `EnvLauncher.wrapDaemonStart` (re-evaluated on every launch,
+  so a reconnect re-enters the scope; a live-handoff child inherits the scope's cgroup).
+  Under `cockpit-mux` **no tmux server is started**. The daemon wrap keeps `OOMPolicy=continue`
+  but NOT the bus denial: the daemon spawns panes itself (never via systemd), so there is no
+  scope-escape to gate and denying the bus would only strip `DBUS_SESSION_BUS_ADDRESS`/
+  `XDG_RUNTIME_DIR` from every user pane. Preflight failure keeps the uncapped WARN fallback.
+  **Backend change kills the old backend.** After preflight, `ensure()` probes the host
+  ([hostBackend.ts](../electron/main/providers/remote/hostBackend.ts): tmux server on the
+  cockpit socket, mux daemon by command line (never `… bridge` clients), scope active). If the
+  OTHER backend's process is running (capped, or an uncapped leftover from before the cap),
+  it is stopped so the new one starts inside the scope: `tmux -L <sock> kill-server`, or
+  TERM→KILL of the daemon plus removal of its stale socket (`mux.shutdown` refuses while
+  panes are live and there is no pidfile), then `systemctl --user stop` of the scope if it
+  held the old payload. Because this ends every pane on the host (all projects, other
+  Cockpit installs), it is gated behind a native confirmation (`confirmBackendSwitch`,
+  main-process `dialog.showMessageBox` wired in `providers/index.ts`) naming the host;
+  **cancel (or no confirm wired) throws `backend-switch-declined`: the connect fails and
+  nothing is killed.** An uncapped process of the SAME backend (pre-cap leftover) is never
+  killed silently: it is logged and stays uncapped until restarted. The switch only applies
+  when the cap is applicable (systemd-scope mode and preflight passed); an unparseable probe
+  skips switching.
 - **Remote helper protocol** is a pinned `PROTOCOL_VERSION = 2`,
   length-prefixed JSON RPC (request/response + server-push `watch` and `callback`
   events) over the SSH exec channel; a mismatch re-provisions once, else

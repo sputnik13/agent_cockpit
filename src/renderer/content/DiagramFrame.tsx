@@ -1,4 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { cn } from '../ui';
+import type { DiagramWidth } from '@shared/settings';
+import { useSettingsStore } from '../settings';
 
 /**
  * Shared chrome for inline diagram renderers (mermaid, graphviz). It owns the
@@ -68,6 +71,11 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
   // corrects it (before paint, so there's no visible flash).
   const heightOverrideRef = useRef<number | null>(readHeightOverride());
   const [height, setHeight] = useState<number>(() => heightOverrideRef.current ?? DEFAULT_HEIGHT);
+  // Width: per-instance override (not persisted) over the app setting.
+  const settingWidth = useSettingsStore((s) => s.settings.diagramWidth);
+  const [widthOverride, setWidthOverride] = useState<DiagramWidth | null>(null);
+  const widthMode: DiagramWidth = widthOverride ?? settingWidth ?? 'natural';
+  const [naturalWidth, setNaturalWidth] = useState<number | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ sx: number; sy: number; x: number; y: number } | null>(null);
@@ -94,11 +102,15 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
     };
   }, [renderKey]);
 
-  // Non-passive wheel listener so we can preventDefault and zoom toward cursor.
+  // Non-passive wheel listener: only a Ctrl/Cmd+wheel (which also carries
+  // trackpad pinch, delivered as ctrlKey wheel events) zooms toward the cursor
+  // and is preventDefault-ed. A plain wheel is never intercepted, so scrolling
+  // the surrounding document keeps working over a diagram.
   useEffect(() => {
     const el = viewportRef.current;
     if (!el || state.kind !== 'ok') return;
     const onWheel = (e: WheelEvent): void => {
+      if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       const rect = el.getBoundingClientRect();
       const cx = e.clientX - rect.left;
@@ -140,6 +152,14 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
     }
   }, [state]);
 
+  // Natural width: the SVG wrapper is `w-max`, so its own width is the diagram's
+  // rendered width regardless of the (possibly still-narrow) frame.
+  useLayoutEffect(() => {
+    if (state.kind !== 'ok') return;
+    const w = contentRef.current?.getBoundingClientRect().width;
+    if (w && w > 0) setNaturalWidth(Math.ceil(w));
+  }, [state]);
+
   const onResizeDown = (e: React.PointerEvent): void => {
     e.preventDefault();
     (e.target as Element).setPointerCapture?.(e.pointerId);
@@ -179,17 +199,30 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
   };
 
   return (
-    <div className="overflow-hidden rounded border border-edge bg-panel">
+    <div
+      className={cn(
+        'overflow-hidden rounded border border-edge bg-panel',
+        widthMode === 'natural' && 'w-fit max-w-full',
+      )}
+    >
       <div className="flex items-center justify-between border-b border-edge bg-bg px-2 py-1 text-[11px] text-dim">
         <span>{label}</span>
         <div className="flex items-center gap-1">
           {state.kind === 'ok' && (
             <>
-              <button className="px-1 hover:text-fg" title="Zoom out" onClick={() => zoomBy(1 / 1.2)}>
+              <button
+                className="px-1 hover:text-fg"
+                title="Zoom out (Ctrl/Cmd + wheel)"
+                onClick={() => zoomBy(1 / 1.2)}
+              >
                 −
               </button>
               <span className="tabular-nums">{Math.round(view.scale * 100)}%</span>
-              <button className="px-1 hover:text-fg" title="Zoom in" onClick={() => zoomBy(1.2)}>
+              <button
+                className="px-1 hover:text-fg"
+                title="Zoom in (Ctrl/Cmd + wheel)"
+                onClick={() => zoomBy(1.2)}
+              >
                 +
               </button>
               <button
@@ -200,6 +233,19 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
                 ⤢
               </button>
             </>
+          )}
+          {state.kind === 'ok' && (
+            <button
+              className="px-1 hover:text-fg"
+              title={
+                widthMode === 'natural'
+                  ? 'Fill the panel width (this diagram only)'
+                  : 'Use the natural diagram width (this diagram only)'
+              }
+              onClick={() => setWidthOverride(widthMode === 'natural' ? 'fit' : 'natural')}
+            >
+              {widthMode === 'natural' ? 'Fit width' : 'Natural size'}
+            </button>
           )}
           <button className="px-1 hover:text-fg" onClick={() => setShowSource((s) => !s)}>
             {showSource ? 'Hide source' : 'Source'}
@@ -221,7 +267,12 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
           <div
             ref={viewportRef}
             className="relative cursor-grab overflow-hidden active:cursor-grabbing"
-            style={{ height: `${height}px` }}
+            style={{
+              height: `${height}px`,
+              ...(widthMode === 'natural' && naturalWidth !== null
+                ? { width: `${naturalWidth}px`, minWidth: '100%', maxWidth: '100%' }
+                : {}),
+            }}
             onPointerDown={onPointerDown}
             onPointerMove={onPointerMove}
             onPointerUp={endDrag}
@@ -229,7 +280,7 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
           >
             <div
               ref={contentRef}
-              className="absolute left-0 top-0 origin-top-left p-2 [&_svg]:max-w-none"
+              className="absolute left-0 top-0 w-max origin-top-left p-2 [&_svg]:max-w-none"
               style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
               // SVG is renderer-generated and DOMPurify-sanitized by the caller's `render`.
               dangerouslySetInnerHTML={{ __html: state.svg }}

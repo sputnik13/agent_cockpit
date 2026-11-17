@@ -72,6 +72,18 @@ with BOTH of these, or the cap silently fails to do its job:
   (`MemoryOOMGroup` defaults to no → per-process) and keeps the server + other panes
   alive.
 
+**One scope, active backend as payload (local_repo_explorer-ouok):** the cap covers whichever
+backend `terminalBackend` selects — the tmux server (above) for `control-mode`/`session-per-tab`,
+or the cockpit-mux daemon for `cockpit-mux` (`EnvLauncher.wrapDaemonStart`, used by
+`RemoteMuxLauncher.ensureDaemon`) — in the SAME `cockpit-devenv` scope with ONE `MemoryMax`.
+Never run both payloads / two scopes; under mux do NOT start a tmux server. The daemon wrap keeps
+`OOMPolicy=continue` but deliberately omits the `env -u …` bus denial (the daemon spawns panes
+itself; denying the bus only strips pane env). **A backend change kills the other backend** on
+that host (`hostBackend.ts` probe/plan/kill; ends every project's panes), gated by the
+`confirmBackendSwitch` dialog: declined ⇒ `backend-switch-declined`, connect fails, nothing killed.
+Same-backend uncapped leftovers are logged, never killed. Do not drop the confirm or make the
+kill silent.
+
 **Granularity:** the cap is **per-host** (the `-L agent-cockpit` socket is one server
 per host, one session per project), so 16 GB is a shared ceiling across all projects
 on the host, not per-project. True per-project caps need a per-project socket (deferred).

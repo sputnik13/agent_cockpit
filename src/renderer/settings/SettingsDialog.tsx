@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   DEV_ENV_MODE_OPTIONS,
+  DIAGRAM_WIDTH_OPTIONS,
   FONT_FAMILY_OPTIONS,
   FONT_SIZE_OPTIONS,
   MUX_SCROLLBACK_LINES_MAX,
@@ -11,6 +12,7 @@ import {
   TERMINAL_RENDERER_OPTIONS,
   THEME_OPTIONS,
   type DevEnvMode,
+  type DiagramWidth,
   type SelectOptionDef,
   type TerminalBackend,
   type TerminalRenderer,
@@ -292,6 +294,17 @@ export function SettingsDialog(): JSX.Element {
             onChange={(e) =>
               void set({ devEnv: { ...settings.devEnv, memoryMaxMb: Number(e.target.value) } })
             }
+          />
+        </Field>
+        <Field
+          label="Diagram width"
+          help="Default width of inline Mermaid/Graphviz diagrams in the Content panel. Natural size fits the diagram (never wider than the panel); Fit panel fills the panel. Each diagram's toolbar can override this for that diagram."
+        >
+          <Select
+            aria-label="Diagram width"
+            value={settings.diagramWidth ?? 'natural'}
+            onValueChange={(v) => void set({ diagramWidth: v as DiagramWidth })}
+            options={DIAGRAM_WIDTH_OPTIONS}
           />
         </Field>
         <Field

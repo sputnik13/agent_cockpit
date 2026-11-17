@@ -6,6 +6,7 @@ import {
   activeSelection,
   clearAllPersistedTabs,
   closeTab,
+  closeTabs,
   loadTabs,
   openTab,
   saveTabs,
@@ -39,6 +40,8 @@ interface ContentSelectionState {
   select: (projectId: string, selection: ContentSelection) => void;
   activate: (projectId: string, tabId: string) => void;
   close: (projectId: string, tabId: string) => void;
+  /** Close several tabs in one update (one persist); see `closeTabs`. */
+  closeMany: (projectId: string, ids: ReadonlySet<string>, keepActive?: string) => void;
   /** Close every tab for the project. */
   clear: (projectId: string) => void;
   /** The active tab's selection (what the viewer renders), or null. */
@@ -89,6 +92,8 @@ export const useContentSelection = create<ContentSelectionState>((set, get) => {
     },
     activate: (projectId, tabId) => update(projectId, (s) => activateTab(s, tabId)),
     close: (projectId, tabId) => update(projectId, (s) => closeTab(s, tabId)),
+    closeMany: (projectId, ids, keepActive) =>
+      update(projectId, (s) => closeTabs(s, ids, keepActive)),
     clear: (projectId) => update(projectId, (s) => (s.tabs.length === 0 ? s : EMPTY_TABS)),
     selectionFor: (projectId) => activeSelection(sliceFor(get().slices, projectId)),
     resetAll: () => {

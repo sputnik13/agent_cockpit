@@ -3,7 +3,7 @@
  * factories and a SessionManager backed by the SQLite project store. main
  * imports `sessionManager` to drive project activation and IPC routing.
  */
-import { app } from 'electron';
+import { app, BrowserWindow, dialog } from 'electron';
 import type { CallbackEnvironmentSource } from '@shared/callback/env';
 import { getProject, setActiveProjectId } from '../store/projects';
 import { CallbackBroker } from '../callback/broker';
@@ -12,9 +12,26 @@ import { localCallbackEnvironmentSource } from '../callback/localEnvironment';
 import { LocalProvider } from './local';
 import { RemoteProvider } from './remote';
 import { helperDistDir } from './remote/helper';
+import { backendSwitchPrompt, type BackendSwitchInfo } from './remote/hostBackend';
 import { ProviderRegistry } from './registry';
 import { SessionManager } from './sessionManager';
 import type { ConnectionSpec } from './types';
+
+/** Native confirmation before a connect ends the other backend's panes on a host. */
+async function confirmBackendSwitch(info: BackendSwitchInfo): Promise<boolean> {
+  const { message, detail } = backendSwitchPrompt(info);
+  const options = {
+    type: 'warning' as const,
+    buttons: ['Cancel', 'Stop and switch'],
+    defaultId: 0,
+    cancelId: 0,
+    message,
+    detail,
+  };
+  const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+  const res = win ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
+  return res.response === 1;
+}
 
 function buildRegistry(): ProviderRegistry {
   const registry = new ProviderRegistry();
@@ -31,6 +48,7 @@ function buildRegistry(): ProviderRegistry {
       // here; the SAME decision function as the local listener, bound to THIS
       // project (never the ambiently active one).
       handleCallback: (request) => callbackBroker.handle(projectId, request),
+      confirmBackendSwitch: confirmBackendSwitch,
     });
   });
   return registry;

@@ -8,11 +8,12 @@ import {
   verifyMuxArtifact,
   type MuxArtifactManifest,
 } from '../muxArtifacts';
+import { MUX_REMOTE_HOME, MUX_REMOTE_SOCKET } from './hostBackend';
 import { MuxClient, MuxClientError } from './muxClient';
 import type { DuplexChannel, ProvisionSession, RemoteTransport } from './transportTypes';
 
-const REMOTE_HOME = '.agent-cockpit/mux';
-const REMOTE_SOCKET = `${REMOTE_HOME}/mux.sock`;
+const REMOTE_HOME = MUX_REMOTE_HOME;
+const REMOTE_SOCKET = MUX_REMOTE_SOCKET;
 const UPGRADE_TIMEOUT_MS = 12_000;
 const IDLE_HANDOFF_ERROR = 'mux handoff requires at least one live pane';
 
@@ -62,6 +63,9 @@ export class RemoteMuxLauncher {
   constructor(
     private readonly transport: RemoteTransport,
     private readonly artifacts?: string,
+    /** Wraps the bare daemon start command (identity when uncapped); evaluated
+     *  on every launch so a reconnect re-enters the dev-env cap scope. */
+    private readonly wrapDaemonStart: (command: string) => string = (c) => c,
   ) {}
 
   async launch(socketPath?: string): Promise<{ channel: DuplexChannel; remotePath: string }> {
@@ -283,7 +287,7 @@ export class RemoteMuxLauncher {
       'fi',
       `mkdir -p ${parent} ${home}`,
       `chmod 700 ${parent} ${home}`,
-      `nohup ${executable} --home ${home} > ${home}/mux.log 2>&1 < /dev/null &`,
+      `nohup ${this.wrapDaemonStart(`${executable} --home ${home}`)} > ${home}/mux.log 2>&1 < /dev/null &`,
       'for attempt in 1 2 3 4 5 6 7 8 9 10; do',
       `  if test -S ${socket}; then exit 0; fi`,
       '  sleep 0.1',

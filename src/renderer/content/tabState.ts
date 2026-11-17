@@ -51,6 +51,49 @@ export function closeTab(slice: ContentTabsSlice, id: string): ContentTabsSlice 
   return { tabs, activeId: next?.id ?? null };
 }
 
+/** Close every tab whose id is in `ids` in one step (unknown ids ignored). If
+ *  the active tab survives it stays active; otherwise `keepActive` (when it
+ *  survives), else the nearest surviving tab to the old active one (right
+ *  neighbour, then left, mirroring `closeTab`), else none. */
+export function closeTabs(
+  slice: ContentTabsSlice,
+  ids: ReadonlySet<string>,
+  keepActive?: string,
+): ContentTabsSlice {
+  if (!slice.tabs.some((t) => ids.has(t.id))) return slice;
+  const tabs = slice.tabs.filter((t) => !ids.has(t.id));
+  if (slice.activeId !== null && !ids.has(slice.activeId)) {
+    return { tabs, activeId: slice.activeId };
+  }
+  const kept = keepActive !== undefined ? tabs.find((t) => t.id === keepActive) : undefined;
+  if (kept) return { tabs, activeId: kept.id };
+  const from = slice.tabs.findIndex((t) => t.id === slice.activeId);
+  const after = slice.tabs.slice(from + 1).find((t) => !ids.has(t.id));
+  const before = slice.tabs
+    .slice(0, Math.max(from, 0))
+    .reverse()
+    .find((t) => !ids.has(t.id));
+  return { tabs, activeId: (after ?? before)?.id ?? null };
+}
+
+export type BulkCloseKind = 'others' | 'right' | 'left' | 'all';
+
+/** Ids a bulk-close action removes, relative to `pivotId` (the right-clicked
+ *  tab, not the active one). Unknown pivot => nothing (except 'all'). */
+export function bulkCloseIds(
+  slice: ContentTabsSlice,
+  pivotId: string,
+  kind: BulkCloseKind,
+): Set<string> {
+  const index = slice.tabs.findIndex((t) => t.id === pivotId);
+  if (kind === 'all') return new Set(slice.tabs.map((t) => t.id));
+  if (index < 0) return new Set();
+  const pick = slice.tabs.filter((_, i) =>
+    kind === 'others' ? i !== index : kind === 'right' ? i > index : i < index,
+  );
+  return new Set(pick.map((t) => t.id));
+}
+
 /** Select an existing tab; unknown ids are ignored. */
 export function activateTab(slice: ContentTabsSlice, id: string): ContentTabsSlice {
   if (slice.activeId === id || !slice.tabs.some((t) => t.id === id)) return slice;

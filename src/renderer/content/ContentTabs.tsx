@@ -1,7 +1,8 @@
 import { useEffect, useRef, type KeyboardEvent } from 'react';
-import { cn, EmptyState, IconButton } from '../ui';
+import { cn, ContextMenu, EmptyState, IconButton, type MenuItemDef } from '../ui';
 import { ContentViewer } from './ContentViewer';
 import { selectTabs, useContentSelection } from './selectionStore';
+import { bulkCloseIds, type BulkCloseKind } from './tabState';
 
 function basename(path: string): string {
   const trimmed = path.replace(/\/+$/, '');
@@ -19,6 +20,7 @@ export function ContentTabs({ projectId }: { projectId: string }): JSX.Element {
   const { tabs, activeId } = useContentSelection(selectTabs(projectId));
   const activate = useContentSelection((s) => s.activate);
   const close = useContentSelection((s) => s.close);
+  const closeMany = useContentSelection((s) => s.closeMany);
   const stripRef = useRef<HTMLDivElement>(null);
 
   let visited = visitedByProject.get(projectId);
@@ -67,6 +69,34 @@ export function ContentTabs({ projectId }: { projectId: string }): JSX.Element {
     }
   };
 
+  const menuItemsFor = (tabId: string, index: number): MenuItemDef[] => {
+    const run = (kind: BulkCloseKind): void =>
+      closeMany(projectId, bulkCloseIds({ tabs, activeId }, tabId, kind), tabId);
+    const last = tabs.length - 1;
+    return [
+      { label: 'Close', onSelect: () => close(projectId, tabId) },
+      {
+        label: 'Close others',
+        onSelect: () => run('others'),
+        disabled: tabs.length <= 1,
+        title: tabs.length <= 1 ? 'No other tabs are open' : undefined,
+      },
+      {
+        label: 'Close tabs to the right',
+        onSelect: () => run('right'),
+        disabled: index >= last,
+        title: index >= last ? 'No tabs to the right' : undefined,
+      },
+      {
+        label: 'Close tabs to the left',
+        onSelect: () => run('left'),
+        disabled: index <= 0,
+        title: index <= 0 ? 'No tabs to the left' : undefined,
+      },
+      { label: 'Close all', onSelect: () => run('all') },
+    ];
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div
@@ -79,46 +109,47 @@ export function ContentTabs({ projectId }: { projectId: string }): JSX.Element {
           const active = tab.id === activeId;
           const name = basename(tab.selection.path);
           return (
-            <div
-              key={tab.id}
-              className={cn(
-                'group flex shrink-0 items-center border-r border-edge',
-                active ? 'bg-panel text-fg' : 'text-dim hover:text-fg',
-              )}
-            >
-              <button
-                type="button"
-                title={tab.id}
-                role="tab"
-                id={`content-tab-${index}`}
-                aria-selected={active}
-                aria-controls={`content-tabpanel-${tab.id}`}
-                tabIndex={active ? 0 : -1}
-                onClick={() => activate(projectId, tab.id)}
-                onKeyDown={(e) => onKeyDown(e, index)}
-                onAuxClick={(e) => {
-                  if (e.button === 1) {
-                    e.preventDefault();
-                    close(projectId, tab.id);
-                  }
-                }}
+            <ContextMenu key={tab.id} items={menuItemsFor(tab.id, index)}>
+              <div
                 className={cn(
-                  'max-w-[16rem] truncate border-b-2 px-2 py-1.5 text-[13px] outline-none',
-                  'focus-visible:text-fg',
-                  active ? 'border-accent' : 'border-transparent',
+                  'group flex shrink-0 items-center border-r border-edge',
+                  active ? 'bg-panel text-fg' : 'text-dim hover:text-fg',
                 )}
               >
-                {name}
-              </button>
-              <IconButton
-                size="sm"
-                label={`Close ${name}`}
-                onClick={() => close(projectId, tab.id)}
-                className={cn('mr-1', !active && 'opacity-60 group-hover:opacity-100')}
-              >
-                ×
-              </IconButton>
-            </div>
+                <button
+                  type="button"
+                  title={tab.id}
+                  role="tab"
+                  id={`content-tab-${index}`}
+                  aria-selected={active}
+                  aria-controls={`content-tabpanel-${tab.id}`}
+                  tabIndex={active ? 0 : -1}
+                  onClick={() => activate(projectId, tab.id)}
+                  onKeyDown={(e) => onKeyDown(e, index)}
+                  onAuxClick={(e) => {
+                    if (e.button === 1) {
+                      e.preventDefault();
+                      close(projectId, tab.id);
+                    }
+                  }}
+                  className={cn(
+                    'max-w-[16rem] truncate border-b-2 px-2 py-1.5 text-[13px] outline-none',
+                    'focus-visible:text-fg',
+                    active ? 'border-accent' : 'border-transparent',
+                  )}
+                >
+                  {name}
+                </button>
+                <IconButton
+                  size="sm"
+                  label={`Close ${name}`}
+                  onClick={() => close(projectId, tab.id)}
+                  className={cn('mr-1', !active && 'opacity-60 group-hover:opacity-100')}
+                >
+                  ×
+                </IconButton>
+              </div>
+            </ContextMenu>
           );
         })}
       </div>

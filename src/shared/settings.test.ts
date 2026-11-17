@@ -166,6 +166,22 @@ describe('normalizeSettings — wrapLines', () => {
   });
 });
 
+describe('normalizeSettings — diagramWidth', () => {
+  it('defaults to natural', () => {
+    expect(normalizeSettings({}).diagramWidth).toBe('natural');
+    expect(DEFAULT_SETTINGS.diagramWidth).toBe('natural');
+  });
+  it('accepts fit and natural; coerces anything else to natural', () => {
+    expect(normalizeSettings({ diagramWidth: 'fit' }).diagramWidth).toBe('fit');
+    expect(normalizeSettings({ diagramWidth: 'natural' }).diagramWidth).toBe('natural');
+    for (const bad of ['wide', '', 1, null, true, {}]) {
+      expect(normalizeSettings({ diagramWidth: bad as unknown as 'fit' }).diagramWidth).toBe(
+        'natural',
+      );
+    }
+  });
+});
+
 describe('normalizeSettings — renderedDiffHighlighting', () => {
   it('defaults to true (unlike the other opt-in booleans, so upgrading preserves always-on diff highlighting)', () => {
     expect(normalizeSettings({}).renderedDiffHighlighting).toBe(true);

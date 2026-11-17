@@ -27,8 +27,39 @@ type RenderState =
   | { kind: 'ok'; svg: string }
   | { kind: 'error'; message: string };
 
-const MIN_SCALE = 0.25;
-const MAX_SCALE = 8;
+// Zoom model (rebased). The user found renders illegible until max zoom, so
+// the OLD 400% is now the NEW 100%:
+//   displayed % = round(trueMagnification * 100 / ZOOM_REBASE)
+// where trueMagnification is relative to the diagram's natural rendered size.
+// - natural / fit: the SVG is not width-fitted, so view.scale IS the true
+//   magnification. Default/Reset is view.scale = ZOOM_REBASE (4) => "100%".
+//   The old true limits (25%..800%) are kept: scale 0.25..32 (=> 6%..800%
+//   displayed). 1.1 per wheel notch / 1.2 per button click => ~51 wheel notches
+//   (or ~27 clicks) span the whole range, which feels sensible.
+// - centered: the content is first scaled by a width-fit factor (frame width /
+//   natural width), so true = fit * view.scale and view.scale is relative to
+//   the fitted baseline (Reset = 1, label may be above or below 100%). The same
+//   true limits apply (view.scale clamps to MIN/MAX_TRUE / fit, always
+//   containing the baseline 1).
+const ZOOM_REBASE = 4;
+const MIN_TRUE_SCALE = 0.25;
+const MAX_TRUE_SCALE = 32;
+const WIDTH_CYCLE: DiagramWidth[] = ['centered', 'natural', 'fit'];
+const NEXT_WIDTH_LABEL: Record<DiagramWidth, string> = {
+  centered: 'Centered (80%)',
+  natural: 'Natural size',
+  fit: 'Fit width',
+};
+const NEXT_WIDTH_TITLE: Record<DiagramWidth, string> = {
+  centered: 'Center at 80% width, full height (this diagram only)',
+  natural: 'Use the natural diagram width (this diagram only)',
+  fit: 'Fill the panel width (this diagram only)',
+};
+const defaultView = (mode: DiagramWidth): { scale: number; x: number; y: number } => ({
+  scale: mode === 'centered' ? 1 : ZOOM_REBASE,
+  x: 0,
+  y: 0,
+});
 const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n));
 
 // By default the viewport auto-sizes to the diagram's own natural rendered
@@ -61,10 +92,52 @@ function readHeightOverride(): number | null {
   }
 }
 
+const isPx = (v: string | null): boolean => v !== null && /^\s*[\d.]+(px|pt)?\s*$/.test(v);
+
+/** Give an SVG explicit pixel width/height; see the layout effect that calls it. */
+export function normalizeSvgSize(svg: SVGSVGElement): void {
+  if (isPx(svg.getAttribute('width')) && isPx(svg.getAttribute('height'))) return;
+  let w: number | null = null;
+  let h: number | null = null;
+  const vb = svg
+    .getAttribute('viewBox')
+    ?.trim()
+    .split(/[\s,]+/)
+    .map(Number);
+  if (vb && vb.length === 4 && vb[2]! > 0 && vb[3]! > 0) {
+    w = vb[2]!;
+    h = vb[3]!;
+  } else {
+    const mw = /max-width:\s*([\d.]+)px/.exec(svg.getAttribute('style') ?? '');
+    if (mw) w = Number(mw[1]);
+    else if (isPx(svg.getAttribute('width')))
+      w =
+        parseFloat(svg.getAttribute('width')!) *
+        (svg.getAttribute('width')!.includes('pt') ? 4 / 3 : 1);
+    if (isPx(svg.getAttribute('height'))) h = parseFloat(svg.getAttribute('height')!);
+    else {
+      try {
+        const bb = svg.getBBox();
+        if (bb.width > 0 && bb.height > 0) {
+          h = w ? (bb.height * w) / bb.width : bb.height;
+          w = w ?? bb.width;
+        }
+      } catch {
+        /* no layout (jsdom) */
+      }
+    }
+  }
+  if (!w) return;
+  svg.setAttribute('width', String(w));
+  if (h) svg.setAttribute('height', String(h));
+  else svg.removeAttribute('height');
+  svg.style.maxWidth = '';
+  if (svg.style.width.endsWith('%')) svg.style.width = '';
+}
+
 export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameProps): JSX.Element {
   const [state, setState] = useState<RenderState>({ kind: 'loading' });
   const [showSource, setShowSource] = useState(false);
-  const [view, setView] = useState({ scale: 1, x: 0, y: 0 });
   // Read once per mount: a manual override (if any) is the fixed starting
   // height; otherwise start at DEFAULT_HEIGHT as a placeholder until the
   // layout effect below measures the diagram's own natural height and
@@ -74,8 +147,28 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
   // Width: per-instance override (not persisted) over the app setting.
   const settingWidth = useSettingsStore((s) => s.settings.diagramWidth);
   const [widthOverride, setWidthOverride] = useState<DiagramWidth | null>(null);
-  const widthMode: DiagramWidth = widthOverride ?? settingWidth ?? 'natural';
+  const widthMode: DiagramWidth = widthOverride ?? settingWidth ?? 'centered';
+  const centered = widthMode === 'centered';
+  const widthModeRef = useRef(widthMode);
+  widthModeRef.current = widthMode;
+  const [view, setView] = useState(() => defaultView(widthMode));
+  // Unscaled (scale 1) layout size of the diagram, and the viewport's width.
   const [naturalWidth, setNaturalWidth] = useState<number | null>(null);
+  const [naturalHeight, setNaturalHeight] = useState<number | null>(null);
+  const [frameWidth, setFrameWidth] = useState<number | null>(null);
+  // Width-fit factor (centered only): scale the diagram to fill the frame.
+  const fit = centered && naturalWidth && frameWidth ? frameWidth / naturalWidth : 1;
+  const totalScale = fit * view.scale;
+  // Transform scale currently applied to the content, so a measured
+  // getBoundingClientRect (which includes the transform) can be un-scaled.
+  const appliedScaleRef = useRef(totalScale);
+  appliedScaleRef.current = totalScale;
+  const trueMin = MIN_TRUE_SCALE / fit;
+  const trueMax = MAX_TRUE_SCALE / fit;
+  const minScale = centered ? Math.min(trueMin, 1) : MIN_TRUE_SCALE;
+  const maxScale = centered ? Math.max(trueMax, 1) : MAX_TRUE_SCALE;
+  const zoomLimits = useRef({ minScale, maxScale });
+  zoomLimits.current = { minScale, maxScale };
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ sx: number; sy: number; x: number; y: number } | null>(null);
@@ -88,13 +181,14 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
   useEffect(() => {
     let active = true;
     setState({ kind: 'loading' });
-    setView({ scale: 1, x: 0, y: 0 });
+    setView(defaultView(widthModeRef.current));
     void (async () => {
       try {
         const svg = await renderRef.current();
         if (active) setState({ kind: 'ok', svg });
       } catch (err) {
-        if (active) setState({ kind: 'error', message: err instanceof Error ? err.message : String(err) });
+        if (active)
+          setState({ kind: 'error', message: err instanceof Error ? err.message : String(err) });
       }
     })();
     return () => {
@@ -116,7 +210,8 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
       const cx = e.clientX - rect.left;
       const cy = e.clientY - rect.top;
       setView((v) => {
-        const next = clamp(v.scale * (e.deltaY < 0 ? 1.1 : 1 / 1.1), MIN_SCALE, MAX_SCALE);
+        const { minScale: lo, maxScale: hi } = zoomLimits.current;
+        const next = clamp(v.scale * (e.deltaY < 0 ? 1.1 : 1 / 1.1), lo, hi);
         const k = next / v.scale;
         return { scale: next, x: cx - (cx - v.x) * k, y: cy - (cy - v.y) * k };
       });
@@ -130,10 +225,24 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
       const el = viewportRef.current;
       const cx = el ? el.clientWidth / 2 : 0;
       const cy = el ? el.clientHeight / 2 : 0;
-      const next = clamp(v.scale * factor, MIN_SCALE, MAX_SCALE);
+      const { minScale: lo, maxScale: hi } = zoomLimits.current;
+      const next = clamp(v.scale * factor, lo, hi);
       const k = next / v.scale;
       return { scale: next, x: cx - (cx - v.x) * k, y: cy - (cy - v.y) * k };
     });
+
+  // Normalize the rendered SVG's intrinsic size BEFORE any measuring below.
+  // Mermaid emits `width="100%" style="max-width: Npx" viewBox=...`; inside the
+  // shrink-to-fit `w-max` wrapper a percentage width collapses to the 300px
+  // replaced-element default, so natural size would be measured ~300px wide.
+  // Give it explicit pixel width/height (viewBox, else inline max-width, else
+  // getBBox) and drop the max-width/percent-width styles. An svg that already
+  // has pixel width and height (Graphviz) is left untouched.
+  useLayoutEffect(() => {
+    if (state.kind !== 'ok') return;
+    const svg = contentRef.current?.querySelector('svg');
+    if (svg) normalizeSvgSize(svg);
+  }, [state]);
 
   // Auto-size to the diagram's own natural rendered height, unless a manual
   // override is already in effect. Runs as a layout effect (synchronously
@@ -145,10 +254,14 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
   // (e.g. a source/theme change), so auto-sized diagrams keep tracking their
   // own content.
   useLayoutEffect(() => {
-    if (state.kind !== 'ok' || heightOverrideRef.current !== null) return;
-    const natural = contentRef.current?.getBoundingClientRect().height;
-    if (natural && natural > 0) {
-      setHeight(Math.round(clamp(natural, MIN_HEIGHT, AUTO_MAX_HEIGHT)));
+    if (state.kind !== 'ok') return;
+    const h = contentRef.current?.getBoundingClientRect().height;
+    const natural = h ? h / appliedScaleRef.current : 0;
+    if (natural > 0) {
+      setNaturalHeight(natural);
+      if (heightOverrideRef.current === null) {
+        setHeight(Math.round(clamp(natural, MIN_HEIGHT, AUTO_MAX_HEIGHT)));
+      }
     }
   }, [state]);
 
@@ -157,8 +270,32 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
   useLayoutEffect(() => {
     if (state.kind !== 'ok') return;
     const w = contentRef.current?.getBoundingClientRect().width;
-    if (w && w > 0) setNaturalWidth(Math.ceil(w));
+    // The wrapper's rect includes its transform; un-scale to the natural size.
+    if (w && w > 0) setNaturalWidth(Math.ceil(w / appliedScaleRef.current));
   }, [state]);
+
+  // Viewport width, for the centered width-fit factor; tracks column resizes.
+  useLayoutEffect(() => {
+    const el = viewportRef.current;
+    if (state.kind !== 'ok' || !el) return;
+    const measure = (): void => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setFrameWidth(w);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [state.kind]);
+
+  // A width-mode change (setting or toolbar) restarts from that mode's baseline.
+  const prevModeRef = useRef(widthMode);
+  useLayoutEffect(() => {
+    if (prevModeRef.current === widthMode) return;
+    prevModeRef.current = widthMode;
+    setView(defaultView(widthMode));
+  }, [widthMode]);
 
   const onResizeDown = (e: React.PointerEvent): void => {
     e.preventDefault();
@@ -198,11 +335,16 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
     dragRef.current = null;
   };
 
+  const nextWidth = WIDTH_CYCLE[(WIDTH_CYCLE.indexOf(widthMode) + 1) % WIDTH_CYCLE.length]!;
+  // Centered shows the FULL scaled render (no cap, no inner vertical scroll).
+  const viewportHeight = centered && naturalHeight ? Math.ceil(naturalHeight * fit) : height;
+
   return (
     <div
       className={cn(
         'overflow-hidden rounded border border-edge bg-panel',
         widthMode === 'natural' && 'w-fit max-w-full',
+        centered && 'mx-auto w-4/5 max-w-full',
       )}
     >
       <div className="flex items-center justify-between border-b border-edge bg-bg px-2 py-1 text-[11px] text-dim">
@@ -217,7 +359,7 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
               >
                 −
               </button>
-              <span className="tabular-nums">{Math.round(view.scale * 100)}%</span>
+              <span className="tabular-nums">{Math.round((totalScale * 100) / ZOOM_REBASE)}%</span>
               <button
                 className="px-1 hover:text-fg"
                 title="Zoom in (Ctrl/Cmd + wheel)"
@@ -228,7 +370,7 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
               <button
                 className="px-1 hover:text-fg"
                 title="Reset zoom"
-                onClick={() => setView({ scale: 1, x: 0, y: 0 })}
+                onClick={() => setView(defaultView(widthMode))}
               >
                 ⤢
               </button>
@@ -237,14 +379,10 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
           {state.kind === 'ok' && (
             <button
               className="px-1 hover:text-fg"
-              title={
-                widthMode === 'natural'
-                  ? 'Fill the panel width (this diagram only)'
-                  : 'Use the natural diagram width (this diagram only)'
-              }
-              onClick={() => setWidthOverride(widthMode === 'natural' ? 'fit' : 'natural')}
+              title={NEXT_WIDTH_TITLE[nextWidth]}
+              onClick={() => setWidthOverride(nextWidth)}
             >
-              {widthMode === 'natural' ? 'Fit width' : 'Natural size'}
+              {NEXT_WIDTH_LABEL[nextWidth]}
             </button>
           )}
           <button className="px-1 hover:text-fg" onClick={() => setShowSource((s) => !s)}>
@@ -268,7 +406,7 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
             ref={viewportRef}
             className="relative cursor-grab overflow-hidden active:cursor-grabbing"
             style={{
-              height: `${height}px`,
+              height: `${viewportHeight}px`,
               ...(widthMode === 'natural' && naturalWidth !== null
                 ? { width: `${naturalWidth}px`, minWidth: '100%', maxWidth: '100%' }
                 : {}),
@@ -281,22 +419,24 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
             <div
               ref={contentRef}
               className="absolute left-0 top-0 w-max origin-top-left p-2 [&_svg]:max-w-none"
-              style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
+              style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${totalScale})` }}
               // SVG is renderer-generated and DOMPurify-sanitized by the caller's `render`.
               dangerouslySetInnerHTML={{ __html: state.svg }}
             />
           </div>
           {/* Drag to resize the viewport height (persisted across diagrams). */}
-          <div
-            className="flex h-2 cursor-row-resize items-center justify-center border-t border-edge bg-bg hover:bg-panel-2"
-            title="Drag to resize"
-            onPointerDown={onResizeDown}
-            onPointerMove={onResizeMove}
-            onPointerUp={endResize}
-            onPointerLeave={endResize}
-          >
-            <span className="h-0.5 w-8 rounded bg-dim" />
-          </div>
+          {!centered && (
+            <div
+              className="flex h-2 cursor-row-resize items-center justify-center border-t border-edge bg-bg hover:bg-panel-2"
+              title="Drag to resize"
+              onPointerDown={onResizeDown}
+              onPointerMove={onResizeMove}
+              onPointerUp={endResize}
+              onPointerLeave={endResize}
+            >
+              <span className="h-0.5 w-8 rounded bg-dim" />
+            </div>
+          )}
         </>
       )}
     </div>

@@ -17,6 +17,15 @@ const HEIGHT_KEY = 'ac:diagramHeight';
  *  paths run in these tests. */
 let stubHeight = 0;
 let stubWidth = 0;
+/** Width the (transform-free) viewport reports, for the centered width-fit. */
+let stubViewportWidth = 0;
+
+/** getBoundingClientRect of the SVG wrapper includes its CSS transform, so the
+ *  stub scales the natural size by the element's own `scale(...)`. */
+const appliedScale = (el: Element): number => {
+  const m = /scale\(([-\d.e]+)\)/.exec((el as HTMLElement).style.transform);
+  return m ? Number(m[1]) : 1;
+};
 
 beforeEach(() => {
   // This runner's jsdom lacks a working localStorage; provide a fresh
@@ -35,25 +44,28 @@ beforeEach(() => {
   });
   stubHeight = 0;
   stubWidth = 0;
-  useSettingsStore.setState({ settings: DEFAULT_SETTINGS });
-  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(
-    function (this: Element) {
-      // Only the `w-max` SVG wrapper has a natural width; any other element
-      // (viewport, frame) reports 0, so measuring the wrong element fails.
-      const width = this.className.toString().includes('w-max') ? stubWidth : 0;
-      return {
-        height: stubHeight,
-        width,
-        top: 0,
-        left: 0,
-        right: 0,
-        bottom: 0,
-        x: 0,
-        y: 0,
-        toJSON: () => ({}),
-      } as DOMRect;
-    },
-  );
+  stubViewportWidth = 0;
+  // Most suites exercise the pre-centered (natural) geometry.
+  useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS, diagramWidth: 'natural' } });
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    // Only the `w-max` SVG wrapper has a natural width; any other element
+    // (viewport, frame) reports 0, so measuring the wrong element fails.
+    const isContent = this.className.toString().includes('w-max');
+    const k = isContent ? appliedScale(this) : 1;
+    const isViewport = this.className.toString().includes('cursor-grab');
+    const width = isContent ? stubWidth * k : isViewport ? stubViewportWidth : 0;
+    return {
+      height: isContent ? stubHeight * k : stubHeight,
+      width,
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect;
+  });
 });
 
 afterEach(() => {
@@ -64,7 +76,9 @@ afterEach(() => {
 
 function frame(label = 'Mermaid', renderKey = 'k') {
   const doRender = async () => '<svg><text>node</text></svg>';
-  return render(<DiagramFrame label={label} source="a --> b" render={doRender} renderKey={renderKey} />);
+  return render(
+    <DiagramFrame label={label} source="a --> b" render={doRender} renderKey={renderKey} />,
+  );
 }
 
 /** The viewport div is the one with the inline `height` style (its sibling,
@@ -133,13 +147,16 @@ describe('DiagramFrame — content-based auto-sizing', () => {
 
     stubHeight = 300;
     const doRender = async () => '<svg><text>bigger</text></svg>';
-    rerender(<DiagramFrame label="Mermaid" source="a --> b --> c" render={doRender} renderKey="k2" />);
+    rerender(
+      <DiagramFrame label="Mermaid" source="a --> b --> c" render={doRender} renderKey="k2" />,
+    );
     await waitFor(() => expect(viewportHeight(container)).toBe(300));
   });
 });
 
 const zoomLabel = (c: HTMLElement): string =>
   c.querySelector('span.tabular-nums')?.textContent ?? '';
+const contentEl = (c: HTMLElement): HTMLElement => c.querySelector('div.w-max') as HTMLElement;
 const viewportEl = (c: HTMLElement): HTMLElement =>
   c.querySelector('div[style*="height"]') as HTMLElement;
 
@@ -163,6 +180,7 @@ describe('DiagramFrame — wheel zoom needs Ctrl/Cmd (TP3)', () => {
     const e = wheel(viewportEl(container), { deltaY: -100 });
     expect(e.defaultPrevented).toBe(false);
     expect(zoomLabel(container)).toBe('100%');
+    expect(contentEl(container).style.transform).toContain('scale(4)');
   });
 
   it('ctrl+wheel zooms and prevents default', async () => {
@@ -179,12 +197,23 @@ describe('DiagramFrame — wheel zoom needs Ctrl/Cmd (TP3)', () => {
     expect(zoomLabel(container)).toBe('91%');
   });
 
-  it('keeps the 25%..800% clamps', async () => {
+  it('keeps the old true limits (25%..800% true = 6%..800% displayed after the /4 rebase)', async () => {
     const { container } = await ready();
-    for (let i = 0; i < 60; i++) wheel(viewportEl(container), { deltaY: -100, ctrlKey: true });
+    for (let i = 0; i < 80; i++) wheel(viewportEl(container), { deltaY: -100, ctrlKey: true });
     expect(zoomLabel(container)).toBe('800%');
-    for (let i = 0; i < 120; i++) wheel(viewportEl(container), { deltaY: 100, ctrlKey: true });
-    expect(zoomLabel(container)).toBe('25%');
+    expect(contentEl(container).style.transform).toContain('scale(32)');
+    for (let i = 0; i < 160; i++) wheel(viewportEl(container), { deltaY: 100, ctrlKey: true });
+    expect(zoomLabel(container)).toBe('6%'); // 0.25 true => 6.25 displayed
+    expect(contentEl(container).style.transform).toContain('scale(0.25)');
+  });
+
+  it('zoom buttons step 1.2x from the rebased 100% and Reset returns to it', async () => {
+    const { container } = await ready();
+    fireEvent.click(container.querySelector('[title^="Zoom in"]') as HTMLElement);
+    expect(zoomLabel(container)).toBe('120%');
+    fireEvent.click(container.querySelector('[title="Reset zoom"]') as HTMLElement);
+    expect(zoomLabel(container)).toBe('100%');
+    expect(contentEl(container).style.transform).toContain('scale(4)');
   });
 
   it('zoom button tooltips state the modifier', async () => {
@@ -224,6 +253,7 @@ describe('DiagramFrame — width mode (TP4)', () => {
   it('follows the diagramWidth setting (fit fills the column)', async () => {
     useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS, diagramWidth: 'fit' } });
     const { container } = await ready();
+    expect(outer(container).className).not.toContain('w-4/5');
     expect(isNatural(container)).toBe(false);
     expect(viewportEl(container).style.width).toBe('');
     expect(viewportEl(container).style.minWidth).toBe('');
@@ -238,7 +268,7 @@ describe('DiagramFrame — width mode (TP4)', () => {
     fireEvent.click(within(a.container).getByText('Fit width'));
     expect(isNatural(a.container)).toBe(false);
     expect(isNatural(b.container)).toBe(true); // other instance untouched
-    expect(within(a.container).getByText('Natural size')).toBeInTheDocument();
+    expect(within(a.container).getByText('Centered (80%)')).toBeInTheDocument();
 
     a.unmount();
     const again = await ready('k1');
@@ -252,5 +282,123 @@ describe('DiagramFrame — width mode (TP4)', () => {
       useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS, diagramWidth: 'natural' } });
     });
     expect(isNatural(container)).toBe(false);
+  });
+});
+
+describe('DiagramFrame — centered width mode', () => {
+  const outer = (c: HTMLElement): HTMLElement => c.firstElementChild as HTMLElement;
+
+  async function ready(opts: { h?: number; w?: number; vw?: number } = {}) {
+    useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS, diagramWidth: 'centered' } });
+    stubHeight = opts.h ?? 300;
+    stubWidth = opts.w ?? 400;
+    stubViewportWidth = opts.vw ?? 800;
+    const r = frame();
+    await waitFor(() => expect(r.container.querySelector('svg')).not.toBeNull());
+    return r;
+  }
+
+  it('is the default setting: centered 80%-wide frame, no natural-width styling', async () => {
+    useSettingsStore.setState({ settings: DEFAULT_SETTINGS });
+    stubHeight = 300;
+    stubWidth = 400;
+    stubViewportWidth = 800;
+    const { container } = frame();
+    await waitFor(() => expect(container.querySelector('svg')).not.toBeNull());
+    const cls = outer(container).className;
+    expect(cls).toContain('mx-auto');
+    expect(cls).toContain('w-4/5');
+    expect(cls).toContain('max-w-full');
+    expect(cls).not.toContain('w-fit');
+    expect(viewportEl(container).style.width).toBe('');
+  });
+
+  it('scales the SVG to the frame width and shows the full scaled height (no cap, no resize handle)', async () => {
+    // natural 400x300, frame 800 => fit 2 => full height 600... use a tall one.
+    const { container } = await ready({ w: 400, h: 3000, vw: 800 });
+    await waitFor(() => expect(contentEl(container).style.transform).toContain('scale(2)'));
+    expect(viewportHeight(container)).toBe(6000); // 3000 * 2: above AUTO_MAX_HEIGHT and MAX_HEIGHT
+    expect(container.querySelector('[title="Drag to resize"]')).toBeNull();
+  });
+
+  it('is not floored at MIN_HEIGHT either (height equals the scaled render)', async () => {
+    const { container } = await ready({ w: 400, h: 40, vw: 400 });
+    await waitFor(() => expect(viewportHeight(container)).toBe(40));
+  });
+
+  it('label shows the rebased fitted baseline; Reset returns to it; zoom steps from it', async () => {
+    const { container } = await ready({ w: 400, h: 300, vw: 800 }); // fit 2 => 200% true => 50%
+    await waitFor(() => expect(zoomLabel(container)).toBe('50%'));
+    fireEvent.click(container.querySelector('[title^="Zoom in"]') as HTMLElement);
+    expect(zoomLabel(container)).toBe('60%');
+    fireEvent.click(container.querySelector('[title="Reset zoom"]') as HTMLElement);
+    expect(zoomLabel(container)).toBe('50%');
+  });
+
+  it('a wide diagram fits down (fit < 1) and its baseline can be below 100% rebased', async () => {
+    const { container } = await ready({ w: 1600, h: 800, vw: 800 }); // fit 0.5 => 12.5% => 13%
+    await waitFor(() => expect(zoomLabel(container)).toBe('13%'));
+    expect(viewportHeight(container)).toBe(400);
+  });
+
+  it('ctrl+wheel still zooms and plain wheel does not', async () => {
+    const { container } = await ready({ w: 400, h: 300, vw: 800 });
+    await waitFor(() => expect(zoomLabel(container)).toBe('50%'));
+    expect(wheel(viewportEl(container), { deltaY: -100 }).defaultPrevented).toBe(false);
+    expect(zoomLabel(container)).toBe('50%');
+    expect(wheel(viewportEl(container), { deltaY: -100, ctrlKey: true }).defaultPrevented).toBe(
+      true,
+    );
+    expect(zoomLabel(container)).toBe('55%');
+  });
+
+  it('toolbar cycles Centered -> Natural -> Fit -> Centered per instance, resetting the view', async () => {
+    const { container } = await ready({ w: 400, h: 300, vw: 800 });
+    // next from centered is Natural
+    fireEvent.click(within(container).getByText('Natural size'));
+    expect(outer(container).className).toContain('w-fit');
+    expect(zoomLabel(container)).toBe('100%'); // natural baseline = old 400%
+    fireEvent.click(within(container).getByText('Fit width'));
+    expect(outer(container).className).not.toContain('w-fit');
+    expect(outer(container).className).not.toContain('w-4/5');
+    fireEvent.click(within(container).getByText('Centered (80%)'));
+    expect(outer(container).className).toContain('w-4/5');
+    expect(container.querySelector('[title="Drag to resize"]')).toBeNull();
+  });
+});
+
+describe('DiagramFrame — SVG intrinsic size normalization', () => {
+  async function svgOf(markup: string): Promise<SVGSVGElement> {
+    const r = render(
+      <DiagramFrame label="Mermaid" source="s" render={async () => markup} renderKey="n" />,
+    );
+    await waitFor(() => expect(r.container.querySelector('svg')).not.toBeNull());
+    return r.container.querySelector('svg') as SVGSVGElement;
+  }
+
+  it('width=100% + inline max-width + viewBox => viewBox pixel size, max-width cleared', async () => {
+    const svg = await svgOf(
+      '<svg width="100%" style="max-width: 3465px" viewBox="0 0 3465.5 800"><g/></svg>',
+    );
+    expect(svg.getAttribute('width')).toBe('3465.5');
+    expect(svg.getAttribute('height')).toBe('800');
+    expect(svg.style.maxWidth).toBe('');
+  });
+
+  it('no viewBox: falls back to the inline max-width', async () => {
+    const svg = await svgOf('<svg width="100%" style="max-width: 1200px"><g/></svg>');
+    expect(svg.getAttribute('width')).toBe('1200');
+    expect(svg.style.maxWidth).toBe('');
+  });
+
+  it('already-absolute width/height (Graphviz px or pt) is left untouched', async () => {
+    const pt = await svgOf(
+      '<svg width="320pt" height="200pt" viewBox="0 0 9999 9999" style="max-width: 50px"><g/></svg>',
+    );
+    expect(pt.getAttribute('width')).toBe('320pt');
+    expect(pt.getAttribute('height')).toBe('200pt');
+    const px = await svgOf('<svg width="320" height="200" viewBox="0 0 9 9"><g/></svg>');
+    expect(px.getAttribute('width')).toBe('320');
+    expect(px.getAttribute('height')).toBe('200');
   });
 });

@@ -30,9 +30,11 @@ export type TerminalRenderer = 'dom' | 'webgl' | 'wterm';
 export const MUX_SCROLLBACK_LINES_MIN = 1;
 export const MUX_SCROLLBACK_LINES_MAX = 1_000_000;
 
-/** Inline diagram (Mermaid/Graphviz) width: `natural` sizes the frame to the
- *  rendered diagram (capped at the column); `fit` fills the column. */
-export type DiagramWidth = 'natural' | 'fit';
+/** Inline diagram (Mermaid/Graphviz) width: `centered` is an 80%-of-column,
+ *  horizontally centered frame with the diagram scaled to fill it (full
+ *  height, no inner scroll); `natural` sizes the frame to the rendered
+ *  diagram (capped at the column); `fit` fills the column. */
+export type DiagramWidth = 'centered' | 'natural' | 'fit';
 
 /**
  * How a project's dev environment (its control-mode tmux server and therefore
@@ -219,7 +221,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   renderedDiffHighlighting: true,
   structuredFoldMaxMb: 10,
   contentMode: null,
-  diagramWidth: 'natural',
+  diagramWidth: 'centered',
 };
 
 /** Upper sanity bound for the idle timeout (minutes) — one day. */
@@ -320,6 +322,7 @@ export const TERMINAL_RENDERER_OPTIONS: SelectOptionDef[] = [
 ];
 
 export const DIAGRAM_WIDTH_OPTIONS: SelectOptionDef[] = [
+  { value: 'centered', label: 'Centered (80%)' },
   { value: 'natural', label: 'Natural size' },
   { value: 'fit', label: 'Fit panel' },
 ];
@@ -408,7 +411,8 @@ export function normalizeSettings(
     o.contentMode === 'diff' || o.contentMode === 'rendered' || o.contentMode === 'raw'
       ? o.contentMode
       : null;
-  const diagramWidth: DiagramWidth = o.diagramWidth === 'fit' ? 'fit' : 'natural';
+  const diagramWidth: DiagramWidth =
+    o.diagramWidth === 'fit' || o.diagramWidth === 'natural' ? o.diagramWidth : 'centered';
   // Idle timeout: 0 = disabled; reject negatives/non-numbers -> default; clamp
   // to an upper sanity bound. Mirrors the fontSize precedent (validate then
   // fall back to the default on invalid input).

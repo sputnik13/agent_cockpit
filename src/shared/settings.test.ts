@@ -167,16 +167,17 @@ describe('normalizeSettings — wrapLines', () => {
 });
 
 describe('normalizeSettings — diagramWidth', () => {
-  it('defaults to natural', () => {
-    expect(normalizeSettings({}).diagramWidth).toBe('natural');
-    expect(DEFAULT_SETTINGS.diagramWidth).toBe('natural');
+  it('defaults to centered', () => {
+    expect(normalizeSettings({}).diagramWidth).toBe('centered');
+    expect(DEFAULT_SETTINGS.diagramWidth).toBe('centered');
   });
-  it('accepts fit and natural; coerces anything else to natural', () => {
+  it('accepts centered, fit and natural; coerces anything else to centered', () => {
+    expect(normalizeSettings({ diagramWidth: 'centered' }).diagramWidth).toBe('centered');
     expect(normalizeSettings({ diagramWidth: 'fit' }).diagramWidth).toBe('fit');
     expect(normalizeSettings({ diagramWidth: 'natural' }).diagramWidth).toBe('natural');
     for (const bad of ['wide', '', 1, null, true, {}]) {
       expect(normalizeSettings({ diagramWidth: bad as unknown as 'fit' }).diagramWidth).toBe(
-        'natural',
+        'centered',
       );
     }
   });

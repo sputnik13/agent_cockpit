@@ -298,11 +298,11 @@ export function SettingsDialog(): JSX.Element {
         </Field>
         <Field
           label="Diagram width"
-          help="Default width of inline Mermaid/Graphviz diagrams in the Content panel. Natural size fits the diagram (never wider than the panel); Fit panel fills the panel. Each diagram's toolbar can override this for that diagram."
+          help="Default width of inline Mermaid/Graphviz diagrams in the Content panel. Centered (80%) centers the diagram at 80% of the panel width at full height; Natural size fits the diagram (never wider than the panel); Fit panel fills the panel. Each diagram's toolbar can override this for that diagram."
         >
           <Select
             aria-label="Diagram width"
-            value={settings.diagramWidth ?? 'natural'}
+            value={settings.diagramWidth ?? 'centered'}
             onValueChange={(v) => void set({ diagramWidth: v as DiagramWidth })}
             options={DIAGRAM_WIDTH_OPTIONS}
           />

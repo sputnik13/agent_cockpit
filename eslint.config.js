@@ -80,6 +80,26 @@ export default [
     },
   },
   {
+    // Explicit addressing: every call names its project, scope or location, and
+    // main never resolves one through the ambient active project. The one
+    // ambient resolution, `activeProvider()`, lives in electron/main/ipc/index.ts
+    // (its only caller is the on-screen tmux command seam). Ban the name
+    // everywhere else, so no other file defines, imports or calls one.
+    // Checked by electron/main/ipc/addressing.static.test.ts.
+    files: ['**/*.{ts,tsx}'],
+    ignores: ['electron/main/ipc/index.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: "Identifier[name='activeProvider']",
+          message:
+            'No call resolves through the ambient active project: name the project, scope or location. activeProvider() exists only in electron/main/ipc/index.ts (the on-screen tmux command seam).',
+        },
+      ],
+    },
+  },
+  {
     // Plain JS/MJS/CJS (build scripts, screenshot tooling). `.mjs` must be
     // listed explicitly — it is matched by neither the `{ts,tsx}` block nor a
     // bare `**/*.js` glob, so without this it falls through to js.recommended

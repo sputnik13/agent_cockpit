@@ -24,7 +24,8 @@ const h = vi.hoisted(() => {
   }
   const instances: { term: FakeWTerm; opts: Record<string, unknown> }[] = [];
   const responses: string[] = [];
-  return { FakeWTerm, instances, responses };
+  const bracketed = { value: false };
+  return { FakeWTerm, instances, responses, bracketed };
 });
 const instances = h.instances;
 
@@ -41,24 +42,13 @@ vi.mock('@wterm/ghostty', () => ({
       }),
       getResponse: () => h.responses.shift() ?? null,
       mouseTracking: () => 0,
+      bracketedPaste: () => h.bracketed.value,
     })),
   },
 }));
-vi.mock('../../terminal/xtermThemes', () => ({
-  XTERM_THEMES: {
-    'solarized-dark': {
-      foreground: '#93a1a1',
-      background: '#002b36',
-      cursor: '#fff',
-      black: '#073642',
-      red: '#dc322f',
-    },
-    'solarized-light': {},
-  },
-}));
-
 import { WtermPaneRenderer } from './wtermAdapter';
 import { DEFAULT_SETTINGS } from '@shared/settings';
+import { SCHEMES } from '@shared/schemes';
 import { TERMINAL_SCROLLBACK } from '@shared/tmux';
 
 function make(): WtermPaneRenderer {
@@ -69,16 +59,23 @@ const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
 afterEach(() => {
   instances.length = 0;
   h.responses.length = 0;
+  h.bracketed.value = false;
 });
 
 describe('WtermPaneRenderer', () => {
-  it('maps the xterm theme onto wterm CSS custom properties on the container', () => {
+  it("maps the scheme's terminal palette onto wterm CSS custom properties on the container", () => {
     const r = make(); // applyThemeVars runs synchronously in the constructor
-    expect(r.container.style.getPropertyValue('--term-fg')).toBe('#93a1a1');
-    expect(r.container.style.getPropertyValue('--term-bg')).toBe('#002b36');
-    expect(r.container.style.getPropertyValue('--term-cursor')).toBe('#fff');
-    expect(r.container.style.getPropertyValue('--term-color-0')).toBe('#073642');
-    expect(r.container.style.getPropertyValue('--term-color-1')).toBe('#dc322f');
+    const t = SCHEMES['solarized-dark'].terminal;
+    expect(r.container.style.getPropertyValue('--term-fg')).toBe(t.fg);
+    expect(r.container.style.getPropertyValue('--term-bg')).toBe(t.bg);
+    expect(r.container.style.getPropertyValue('--term-cursor')).toBe(t.cursor);
+    expect(r.container.style.getPropertyValue('--term-color-0')).toBe(t.ansi[0]);
+    expect(r.container.style.getPropertyValue('--term-color-15')).toBe(t.ansi[15]);
+    // A scheme change reaches the live terminal.
+    r.applyAppearance({ ...DEFAULT_SETTINGS, colorScheme: 'gruvbox-dark' });
+    const g = SCHEMES['gruvbox-dark'].terminal;
+    expect(r.container.style.getPropertyValue('--term-bg')).toBe(g.bg);
+    expect(r.container.style.getPropertyValue('--term-color-1')).toBe(g.ansi[1]);
   });
 
   it('boots WTerm with a libghostty core and Cockpit-owned resize lifecycle', async () => {
@@ -119,6 +116,45 @@ describe('WtermPaneRenderer', () => {
     await flush();
     expect(r.scrollbackLines(0, 1)).toEqual(['AB']);
     expect(r.scrollbackLines(1, 2)).toEqual(['CD']);
+  });
+
+  it('paste() wraps in bracketed-paste markers only while the application enabled mode 2004', async () => {
+    const r = make();
+    const handler = vi.fn();
+    r.onData(handler);
+    await flush();
+    r.paste('ls -l');
+    expect(handler).toHaveBeenLastCalledWith('ls -l');
+    h.bracketed.value = true;
+    r.paste('ls -l');
+    expect(handler).toHaveBeenLastCalledWith('\x1b[200~ls -l\x1b[201~');
+    // An ESC in the payload cannot end the bracket early.
+    r.paste('a\x1b[201~b');
+    expect(handler).toHaveBeenLastCalledWith('\x1b[200~a[201~b\x1b[201~');
+  });
+
+  it('getSelection() reports only a selection inside this terminal', async () => {
+    const r = make();
+    await flush();
+    document.body.append(r.container);
+    const inside = document.createElement('span');
+    inside.textContent = 'inside text';
+    r.container.append(inside);
+    const outside = document.createElement('p');
+    outside.textContent = 'outside';
+    document.body.append(outside);
+    const select = (node: Node): void => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const sel = document.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+    };
+    expect(r.getSelection()).toBe('');
+    select(inside);
+    expect(r.getSelection()).toBe('inside text');
+    select(outside);
+    expect(r.getSelection()).toBe('');
   });
 
   it('wires an onData handler registered before boot', async () => {
@@ -316,6 +352,38 @@ describe('WtermPaneRenderer', () => {
     r.focus();
     await flush();
     expect(instances[0]!.term.focus).toHaveBeenCalled();
+  });
+
+  it('a focus asked for before boot is not taken late from the All projects area', async () => {
+    const aside = document.createElement('aside');
+    aside.setAttribute('data-global-area', '');
+    const row = document.createElement('button');
+    aside.appendChild(row);
+    document.body.appendChild(aside);
+    try {
+      const r = make();
+      r.focus();
+      row.focus();
+      await flush();
+      expect(instances[0]!.term.focus).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(row);
+    } finally {
+      aside.remove();
+    }
+  });
+
+  it('focus() does not take focus from a tab-strip rename input', async () => {
+    const r = make();
+    await flush();
+    const scroller = document.createElement('div');
+    scroller.setAttribute('data-strip-scroller', '');
+    const input = document.createElement('input');
+    scroller.appendChild(input);
+    document.body.appendChild(scroller);
+    input.focus();
+    r.focus();
+    expect(instances[0]!.term.focus).not.toHaveBeenCalled();
+    scroller.remove();
   });
 
   it('requests a public render without reconstructing the grid', async () => {

@@ -1,8 +1,10 @@
 /**
  * The remote reply path on main's side (scenario 13, TS side): a `callback` event
- * from a project's helper is answered with the SAME decision function as the local
- * listener (real CallbackBroker here), gated on THAT project's status, replying
- * `dispatched` before the path is classified asynchronously.
+ * from a host's helper is routed to the project it names and answered with the SAME
+ * decision function as the local listener (real CallbackBroker here), gated on THAT
+ * project's status, replying `dispatched` before the path is classified
+ * asynchronously. One demultiplexer per helper client: a project not registered on
+ * it is refused, never answered through another project.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WorktreeRecord } from '@shared/ipc/channels';
@@ -10,7 +12,7 @@ import type { ConnectionState } from '@shared/providers/types';
 import { errorReply, okReply, type CallbackReply } from '@shared/callback/protocol';
 import { logger } from '../logger';
 import { CallbackBroker, type CallbackOpenEvent } from './broker';
-import { bridgeRemoteCallbacks, type RemoteCallbackClient } from './remoteBridge';
+import { demuxRemoteCallbacks, type RemoteCallbackClient, type RemoteCallbackHandler } from './remoteBridge';
 import { openRequest } from './testClient';
 
 const worktree = (path: string): WorktreeRecord => ({
@@ -56,6 +58,20 @@ function fakeClient(): {
     failReplies: (error) => {
       failure = error;
     },
+  };
+}
+
+/** One project registered on a fresh demultiplexer of `client`; returns the stop of both. */
+function bridgeRemoteCallbacks(options: {
+  client: RemoteCallbackClient;
+  projectId: string;
+  handle: RemoteCallbackHandler;
+}): () => void {
+  const demux = demuxRemoteCallbacks(options.client);
+  const unregister = demux.register(options.projectId, options.handle);
+  return () => {
+    unregister();
+    demux.stop();
   };
 }
 
@@ -106,7 +122,7 @@ describe('remote callback bridge', () => {
       projectId: 'A',
       handle: (request) => w.broker.handle('A', request),
     });
-    c.emit({ connId: 41, request: openRequest('/srv/repo/src/a.ts', { id: 9 }) });
+    c.emit({ connId: 41, projectId: 'A', request: openRequest('/srv/repo/src/a.ts', { id: 9 }) });
 
     expect(c.replies).toEqual([{ connId: 41, reply: okReply(9, { status: 'dispatched' }) }]);
     await vi.waitFor(() => expect(w.opens).toHaveLength(1));
@@ -128,7 +144,7 @@ describe('remote callback bridge', () => {
       projectId: 'A',
       handle: (r) => w.broker.handle('A', r),
     });
-    c.emit({ connId: 1, request: openRequest('/srv/repo/a.ts') });
+    c.emit({ connId: 1, projectId: 'A', request: openRequest('/srv/repo/a.ts') });
     await flush();
     expect(c.replies).toHaveLength(1); // answered already
     expect(c.replies[0]!.reply).toMatchObject({ ok: true, result: { status: 'dispatched' } });
@@ -156,12 +172,12 @@ describe('remote callback bridge', () => {
     // request on B's stream must be refused — whatever the other project's state.
     w.status.set('B', 'disconnected');
     w.statusReads.length = 0;
-    a.emit({ connId: 1, request: openRequest('/srv/repo/a.ts') });
+    a.emit({ connId: 1, projectId: 'A', request: openRequest('/srv/repo/a.ts') });
     expect(w.statusReads).toEqual(['A']);
     expect(a.replies[0]!.reply).toMatchObject({ ok: true });
 
     w.statusReads.length = 0;
-    b.emit({ connId: 1, request: openRequest('/srv/repo/b.ts') });
+    b.emit({ connId: 1, projectId: 'B', request: openRequest('/srv/repo/b.ts') });
     expect(w.statusReads).toEqual(['B']);
     expect(b.replies[0]!.reply).toMatchObject({
       ok: false,
@@ -180,7 +196,7 @@ describe('remote callback bridge', () => {
       projectId: 'A',
       handle: (r) => w.broker.handle('A', r),
     });
-    c.emit({ connId: 3, request: openRequest('/srv/repo/a.ts', { id: 5 }) });
+    c.emit({ connId: 3, projectId: 'A', request: openRequest('/srv/repo/a.ts', { id: 5 }) });
     expect(c.replies).toEqual([
       { connId: 3, reply: errorReply(5, 'not-connected', 'project is not connected') },
     ]);
@@ -196,13 +212,13 @@ describe('remote callback bridge', () => {
       projectId: 'A',
       handle: (r) => w.broker.handle('A', r),
     });
-    c.emit({ connId: 1, request: { ...openRequest('/srv/repo/a.ts'), op: 'delete' } });
-    c.emit({ connId: 2, request: openRequest('relative/path.ts') });
+    c.emit({ connId: 1, projectId: 'A', request: { ...openRequest('/srv/repo/a.ts'), op: 'delete' } });
+    c.emit({ connId: 2, projectId: 'A', request: openRequest('relative/path.ts') });
     expect(c.replies[0]!.reply).toMatchObject({ error: { code: 'unsupported-op' } });
     expect(c.replies[1]!.reply).toMatchObject({ error: { code: 'bad-request' } });
     // The limiter is per project and burst-limited (10): the 11th rapid open is refused.
     for (let i = 0; i < 10; i += 1) {
-      c.emit({ connId: 10 + i, request: openRequest('/srv/repo/a.ts', { id: 20 + i }) });
+      c.emit({ connId: 10 + i, projectId: 'A', request: openRequest('/srv/repo/a.ts', { id: 20 + i }) });
     }
     const last = c.replies[c.replies.length - 1]!;
     expect(last.reply).toMatchObject({ error: { code: 'rate-limited' } });
@@ -238,7 +254,7 @@ describe('remote callback bridge', () => {
         throw new Error('boom');
       },
     });
-    c.emit({ connId: 2, request: {} });
+    c.emit({ connId: 2, projectId: 'A', request: {} });
     expect(c.replies).toEqual([{ connId: 2, reply: errorReply(0, 'internal', 'internal error') }]);
   });
 
@@ -252,7 +268,7 @@ describe('remote callback bridge', () => {
       projectId: 'A',
       handle: (r) => w.broker.handle('A', r),
     });
-    c.emit({ connId: 1, request: openRequest('/srv/repo/a.ts') });
+    c.emit({ connId: 1, projectId: 'A', request: openRequest('/srv/repo/a.ts') });
     await flush();
     expect(warn).toHaveBeenCalledWith(
       expect.stringContaining('callback reply not delivered project=A connId=1'),
@@ -272,7 +288,81 @@ describe('remote callback bridge', () => {
     stop();
     stop();
     expect(c.subscribers()).toBe(0);
-    c.emit({ connId: 1, request: openRequest('/srv/repo/a.ts') });
+    c.emit({ connId: 1, projectId: 'A', request: openRequest('/srv/repo/a.ts') });
+    expect(c.replies).toEqual([]);
+  });
+});
+
+describe('one demultiplexer per host helper', () => {
+  it('routes each event to the project it names; two projects on one helper never cross', async () => {
+    const w = world();
+    const c = fakeClient();
+    const demux = demuxRemoteCallbacks(c.client);
+    const handledBy: string[] = [];
+    demux.register('A', (r) => {
+      handledBy.push('A');
+      return w.broker.handle('A', r);
+    });
+    demux.register('B', (r) => {
+      handledBy.push('B');
+      return w.broker.handle('B', r);
+    });
+    expect(c.subscribers()).toBe(1); // one event handler for the whole helper
+    c.emit({ connId: 1, projectId: 'B', request: openRequest('/srv/repo/b.ts', { id: 1 }) });
+    c.emit({ connId: 2, projectId: 'A', request: openRequest('/srv/repo/a.ts', { id: 2 }) });
+    expect(handledBy).toEqual(['B', 'A']);
+    expect(c.replies.map((r) => r.connId)).toEqual([1, 2]);
+    await vi.waitFor(() => expect(w.opens.map((e) => e.projectId).sort()).toEqual(['A', 'B']));
+  });
+
+  it('refuses a project that is not registered (not bound by this app on this helper) with not-connected', () => {
+    const c = fakeClient();
+    const demux = demuxRemoteCallbacks(c.client);
+    const handleA = vi.fn((): CallbackReply => okReply(1, { status: 'dispatched' }));
+    demux.register('A', handleA);
+    c.emit({ connId: 4, projectId: 'C', request: openRequest('/srv/repo/a.ts', { id: 8 }) });
+    c.emit({ connId: 5, request: openRequest('/srv/repo/a.ts', { id: 9 }) }); // names no project
+    expect(handleA).not.toHaveBeenCalled();
+    expect(c.replies).toEqual([
+      { connId: 4, reply: errorReply(8, 'not-connected', 'project is not connected') },
+      { connId: 5, reply: errorReply(9, 'not-connected', 'project is not connected') },
+    ]);
+  });
+
+  it('unregistering one project stops only its requests; a stale unregister never removes a newer registration', () => {
+    const c = fakeClient();
+    const demux = demuxRemoteCallbacks(c.client);
+    const first = vi.fn((): CallbackReply => okReply(1, { status: 'dispatched' }));
+    const second = vi.fn((): CallbackReply => okReply(1, { status: 'dispatched' }));
+    const other = vi.fn((): CallbackReply => okReply(1, { status: 'dispatched' }));
+    const offFirst = demux.register('A', first);
+    demux.register('B', other);
+    const offSecond = demux.register('A', second); // a re-bind replaces
+    offFirst(); // the old registration's stop
+    c.emit({ connId: 1, projectId: 'A', request: {} });
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledTimes(1);
+    offSecond();
+    expect(demux.has('A')).toBe(false);
+    expect(demux.has('B')).toBe(true);
+    c.emit({ connId: 2, projectId: 'A', request: {} });
+    c.emit({ connId: 3, projectId: 'B', request: {} });
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(other).toHaveBeenCalledTimes(1);
+    expect(c.replies[1]!.reply).toMatchObject({ ok: false, error: { code: 'not-connected' } });
+  });
+
+  it('stop() (the helper is retired) answers nothing more and detaches from the client', () => {
+    const c = fakeClient();
+    const demux = demuxRemoteCallbacks(c.client);
+    const handle = vi.fn((): CallbackReply => okReply(1, { status: 'dispatched' }));
+    demux.register('A', handle);
+    demux.stop();
+    demux.stop();
+    expect(c.subscribers()).toBe(0);
+    expect(demux.has('A')).toBe(false);
+    c.emit({ connId: 1, projectId: 'A', request: {} });
+    expect(handle).not.toHaveBeenCalled();
     expect(c.replies).toEqual([]);
   });
 });

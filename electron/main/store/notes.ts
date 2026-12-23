@@ -19,6 +19,8 @@ interface NoteRow {
   line: number | null;
   /** Snapshot of the anchored line's text at capture (null otherwise). */
   anchor_text: string | null;
+  /** When the note was resolved (null while open). Absent on a database before migration 0013. */
+  resolved_at?: string | null;
 }
 
 function toRecord(r: NoteRow): NoteRecord {
@@ -32,6 +34,7 @@ function toRecord(r: NoteRow): NoteRecord {
     updatedAt: r.updated_at,
     line: r.line,
     anchorText: r.anchor_text,
+    resolvedAt: r.resolved_at ?? null,
   };
 }
 
@@ -81,6 +84,18 @@ export function updateNoteOn(db: Database.Database, id: number, body: string): N
   return getNoteOn(db, id);
 }
 
+/**
+ * Mark a note resolved (now) or open again. The body and `updated_at` are left as they are: resolving is a
+ * review state, not an edit.
+ */
+export function setNoteResolvedOn(db: Database.Database, id: number, resolved: boolean): NoteRecord | null {
+  db.prepare(`UPDATE agent_cockpit_notes SET resolved_at = ? WHERE id = ?`).run(
+    resolved ? new Date().toISOString() : null,
+    id,
+  );
+  return getNoteOn(db, id);
+}
+
 export function deleteNoteOn(db: Database.Database, id: number): void {
   db.prepare(`DELETE FROM agent_cockpit_notes WHERE id = ?`).run(id);
 }
@@ -113,7 +128,16 @@ export function exportNotesMarkdown(notes: NoteRecord[]): string {
     // Line notes get a `path:line` heading so the handoff Markdown points at the
     // exact spot; project/file-level notes (no line) keep the bare target.
     const target = n.line != null ? `${n.targetId}:${n.line}` : n.targetId;
-    lines.push(`## ${n.targetKind}: ${target}`, '', n.body, '', `_— ${n.updatedAt}_`, '');
+    // A note taken at a location away from its project's home (P4.3) names that directory: the same path in two
+    // directories is two different files.
+    const where = n.location
+      ? n.location.hostId === 'local'
+        ? ` (in ${n.location.root})`
+        : ` (in ${n.location.root} on ${n.location.hostId})`
+      : '';
+    // A resolved note stays in the export (it is part of the review record) but says so in its heading.
+    const state = n.resolvedAt ? ' (resolved)' : '';
+    lines.push(`## ${n.targetKind}: ${target}${where}${state}`, '', n.body, '', `_— ${n.updatedAt}_`, '');
   }
   return lines.join('\n');
 }
@@ -122,6 +146,8 @@ export function exportNotesMarkdown(notes: NoteRecord[]): string {
 export const createNote = (i: CreateNoteInput): NoteRecord => createNoteOn(getDb(), i);
 export const updateNote = (id: number, body: string): NoteRecord | null =>
   updateNoteOn(getDb(), id, body);
+export const setNoteResolved = (id: number, resolved: boolean): NoteRecord | null =>
+  setNoteResolvedOn(getDb(), id, resolved);
 export const deleteNote = (id: number): void => deleteNoteOn(getDb(), id);
 export const listNotes = (
   projectId: string,

@@ -35,6 +35,9 @@ import {
  * Version 2 adds the terminal callback socket: the handshake carries the project
  * id and returns the project's `callbackSock`/`cliPath`, the helper pushes
  * `callback` events and main answers each with the `callback.reply` RPC.
+ * Additive within version 2 (no bump): `callback.bind`/`callback.unbind` bind one
+ * project's socket at a time on a helper shared by every project of its host, and
+ * each `callback` event names its `projectId`.
  */
 export const PROTOCOL_VERSION = 2;
 
@@ -67,6 +70,13 @@ export interface HandshakeResult {
    *  bind failure); terminals then carry no callback variables. */
   callbackSock?: string;
   /** The absolute path of the `cockpit` CLI link on the host; absent with `callbackSock`. */
+  cliPath?: string;
+}
+
+/** What `callback.bind` reports for one project: its socket on the host and the
+ *  `cockpit` CLI link, both absent when the helper cannot serve one for it. */
+export interface CallbackBindResult {
+  callbackSock?: string;
   cliPath?: string;
 }
 
@@ -120,6 +130,9 @@ export interface StatResult {
 export interface GitStatusEntry {
   path: string;
   status: string;
+  /** Lines added and removed against the baseline; absent for an untracked or binary file and from an older helper. */
+  added?: number;
+  removed?: number;
 }
 
 export interface GitDiffResult {
@@ -244,6 +257,7 @@ export class HelperRpcClient {
   private readonly eventHandlers = new Map<string, Set<HelperEventHandler>>();
   private nextId = 1;
   private closed = false;
+  private readonly closeHandlers = new Set<() => void>();
 
   constructor(stream: RpcStream) {
     this.stdin = stream.stdin;
@@ -334,6 +348,19 @@ export class HelperRpcClient {
     return this.closed;
   }
 
+  /**
+   * Called once when the helper stream ends or fails (after every pending call was
+   * rejected); at once if it already has. Returns an unsubscribe function.
+   */
+  onClosed(handler: () => void): () => void {
+    if (this.closed) {
+      handler();
+      return () => undefined;
+    }
+    this.closeHandlers.add(handler);
+    return () => this.closeHandlers.delete(handler);
+  }
+
   private failAll(reason: string): void {
     if (this.closed) return;
     this.closed = true;
@@ -341,6 +368,15 @@ export class HelperRpcClient {
       call.reject(new HelperRpcError(reason, call.method));
     }
     this.pending.clear();
+    const handlers = [...this.closeHandlers];
+    this.closeHandlers.clear();
+    for (const handler of handlers) {
+      try {
+        handler();
+      } catch {
+        /* a handler owns its own error reporting */
+      }
+    }
   }
 
   /** Send one request and resolve with its typed result. */
@@ -387,6 +423,21 @@ export class HelperRpcClient {
    */
   callbackReply(connId: number, reply: CallbackReply): Promise<{ delivered: boolean }> {
     return this.call<{ delivered: boolean }>('callback.reply', { connId, reply });
+  }
+
+  /**
+   * Bind (or re-bind) one project's callback socket on this helper, leaving every
+   * other bound project as it is (one helper serves every project of its host).
+   * The helper starts serving the socket before it answers, so the caller registers
+   * the project's handler first.
+   */
+  callbackBind(projectId: string): Promise<CallbackBindResult> {
+    return this.call<CallbackBindResult>('callback.bind', { projectId });
+  }
+
+  /** Retire one project's callback socket (only its own inode is unlinked). */
+  callbackUnbind(projectId: string): Promise<{ unbound: boolean }> {
+    return this.call<{ unbound: boolean }>('callback.unbind', { projectId });
   }
 
   readFile(

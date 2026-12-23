@@ -9,7 +9,8 @@ macOS and Linux.
 
 ## Prerequisites
 
-- **Node.js ≥ 20** (see [`.nvmrc`](../.nvmrc), matching Electron 33).
+- **Node.js ≥ 20** (see [`.nvmrc`](../.nvmrc), the tested version). The app runs on
+  Electron 42 (`electron` in `package.json`).
 - **Go ≥ 1.21** — required to build the remote-helper binaries. They are
   cross-compiled from source (CGO disabled) for `linux/amd64`, `linux/arm64`, and
   `darwin/arm64` by [`remote-helper/build.sh`](../remote-helper/build.sh), which
@@ -30,18 +31,35 @@ npm run dev
 
 On a fresh clone run `bin/setup` first (or let `bin/run` call it). Beyond
 `npm install` it does two repairs a plain install leaves broken: it ensures the
-**Electron binary** is fully extracted (Electron 33's postinstall can leave a
+**Electron binary** is fully extracted (Electron's postinstall can leave a
 partial `dist/` with no `path.txt` under newer Node — the "Electron failed to
 install" error), and it rebuilds the native modules (`better-sqlite3`,
 `node-pty`) against **Electron's ABI** (node-gyp builds them
 against the system Node, a different `NODE_MODULE_VERSION`). Use the Node version
-in [`.nvmrc`](../.nvmrc) (Node 20, matching Electron 33); `bin/setup` repairs the
-Electron install under newer Node too, so another Node still works.
+in [`.nvmrc`](../.nvmrc) (Node 20); `bin/setup` repairs the Electron install under
+newer Node too, so another Node still works.
+
+`npm install`'s `postinstall` runs two scripts:
+[`scripts/strip-cpu-features.mjs`](../scripts/strip-cpu-features.mjs) deletes
+`node_modules/cpu-features` (see "Standalone packages" below), and
+[`scripts/sign-dev-electron.mjs`](../scripts/sign-dev-electron.mjs) re-signs the dev
+`Electron.app` on macOS with the local code-signing identity `Agent Cockpit Dev
+Signing`, so a Full Disk Access grant survives reinstalls. The second is
+best-effort: a no-op off macOS, before Electron is installed, or when that identity
+is not in the keychain (its header comment has the one-time setup).
 
 This launches the app with hot-reload against the source tree. Nothing is
 installed system-wide. DevTools does **not** auto-open — the app starts like a
 normal app; open it manually with View → Toggle Developer Tools (⌥⌘I), or launch
 with `AC_OPEN_DEVTOOLS=1` to have it open automatically.
+
+`npm run dev` also opens Chromium's remote-debugging port (CDP) on the loopback address, port
+9222, so the live renderer and main process can be inspected (`http://127.0.0.1:9222/json` lists
+the targets; Playwright's `chromium.connectOverCDP` attaches). Anything that can reach the port has
+full control of the app and its real sessions, so it is bound to loopback only and never forwarded.
+`AC_DEV_DEBUG_PORT=<port>` picks another port and `AC_DEV_DEBUG_PORT=off` opens none. A second
+normal dev instance on the same port runs without it. `npm run dev:isolated` opens no port unless
+`AC_DEV_DEBUG_PORT` is set.
 
 `npm run dev` uses the historical Electron profile derived from the root
 package name, `agent-cockpit`, and the default persistent terminal resources.
@@ -52,6 +70,17 @@ remove a temporary profile, change the saved terminal backend, or stop
 persistent sessions when the dev app exits. To launch a disposable second
 instance, use `npm run dev:isolated`; that command gives the run its own
 temporary profile, tmux socket, and mux home and cleans only those resources.
+
+To keep an isolated instance across quit and relaunch (agent sessions that
+outlive the app), use `npm run dev:isolated -- --persist <dir>`. Its profile,
+tmux socket and mux home live under `<dir>` and are not stopped on quit. Use a
+short path in your home directory, such as `~/.ac-dev`: agent sockets are limited
+to 103 bytes, and under `/tmp` or `$TMPDIR` an agent's sandbox could write them
+(the pane warns). End its sessions and remove
+the directory with `npm run dev:isolated -- --cleanup <dir>`.
+
+The dev launcher refuses any argument it does not know, and a `--persist`,
+`--cleanup` or `--isolated` that npm took for itself because `--` was left out.
 
 ## Standalone packages
 
@@ -86,6 +115,12 @@ tag the release flow puts on the public commit is found even when packaging from
 `main`), falling back to `package.json` when no release tag exists. Release tags
 are created per public/GitHub release by the publish flow (semver, patch
 auto-bumped); see the publish-to-github workflow.
+
+Because the app directory is the repository root, electron-builder writes the
+effective production `package.json` (that version injected, `scripts` and
+`devDependencies` stripped) back over the source file. After any `package*` run,
+restore it with `git checkout -- package.json` and stage paths explicitly; the
+version belongs only in the built artifact.
 
 Output:
 
@@ -195,6 +230,7 @@ resources that overlap between instances:
 | ------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | App user-data (`config.json`, SQLite store, projects, layout) | `--user-data-dir=<path>`                          | Redirects `app.getPath('userData')`; the instance starts empty and never sees the main app's projects. |
 | tmux server/socket                                            | `--tmux-socket=<name>` or `AC_TMUX_SOCKET=<name>` | Runs `tmux -L <name>` on a separate server, so sessions never collide with the main app's.             |
+| Cockpit mux home (daemon, socket, `state.db`)                 | `COCKPIT_MUX_HOME=<dir>`                          | Defaults to `<userData>/mux`, so a separate `--user-data-dir` already gives a separate local daemon.  |
 
 With no override set, both default to the normal app (`userData` and the
 `agent-cockpit` socket). Example:
@@ -227,8 +263,10 @@ npm run build && node scripts/screenshots/verify-content-modes.mjs
 npm run verify:content-modes
 ```
 
-Requires `@playwright/test` >= 1.61.1 (see CLAUDE.md "Native modules on
-Electron 42" — earlier versions cannot drive Electron 42's renderer at all).
+Requires `@playwright/test` >= 1.61.1: earlier versions reach `firstWindow` on
+Electron 42 and then time out, so they cannot drive the renderer at all. Dockview
+tabs are `.dv-tab` elements with no ARIA role; target them by text
+(`locator('.dv-tab', { hasText: '<Title>' })`).
 
 For standalone privacy-sensitive runs, start the mux daemon with
 `--persist-scrollback=false`. It retains session structure but writes no terminal

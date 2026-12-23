@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { DevEnvConfig } from '@shared/settings';
 import {
+  effectiveMemoryMaxMb,
+  parseHostMemKb,
   createEnvLauncher,
   systemdScopeWrap,
   preflightReason,
@@ -32,7 +34,7 @@ describe('systemdScopeWrap', () => {
     expect(s).toContain('systemd-run --user --scope --unit=cockpit-devenv');
     expect(s).toContain('-p MemoryMax=16384M');
     expect(s).toContain('-p MemorySwapMax=0');
-    expect(s).toContain('-p TasksMax=512');
+    expect(s).toContain('-p TasksMax=4096');
     // surgical OOM: kill the runaway, keep the server alive
     expect(s).toContain('-p OOMPolicy=continue');
     // deny tmux the systemd bus so panes can't escape into tmux-spawn-*.scope
@@ -72,12 +74,13 @@ describe('createEnvLauncher', () => {
     const { ctx, calls } = fakeCtx(CAPABLE);
     const l = createEnvLauncher(dev('systemd-scope', 16384), ctx);
     await l.ensure();
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(4);
     expect(calls[0]).toContain('stat -fc'); // preflight probe
     expect(calls[1]).toContain('show-options -g'); // running-backend probe
-    expect(calls[2]).toContain('is-active cockpit-devenv.scope');
-    expect(calls[2]).toContain('systemd-run --user --scope --unit=cockpit-devenv');
-    expect(calls[2]).toContain('-p MemoryMax=16384M');
+    expect(calls[2]).toContain('set-property --runtime cockpit-devenv.scope MemoryMax=16384M TasksMax=4096');
+    expect(calls[3]).toContain('is-active cockpit-devenv.scope');
+    expect(calls[3]).toContain('systemd-run --user --scope --unit=cockpit-devenv');
+    expect(calls[3]).toContain('-p MemoryMax=16384M');
     expect(l.wrapExec('X')).toBe('X'); // identity (cap is on the server)
   });
 
@@ -153,7 +156,9 @@ describe('single-scope backend payload + backend switch', () => {
     });
     await l.ensure();
     expect(l.wrapDaemonStart('D')).toBe('D');
-    expect(calls).toHaveLength(1);
+    // The preflight, then the read-only backend probe for the leftover-tmux WARN; nothing started or killed.
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toContain('show-options -g');
   });
 
   it('tmux backend over a running mux daemon: confirms, kills the daemon, stops the scope, then starts capped tmux', async () => {
@@ -215,5 +220,108 @@ describe('single-scope backend payload + backend switch', () => {
     await l.ensure();
     expect(confirm).not.toHaveBeenCalled();
     expect(calls.some((c) => c.includes('pkill') || c.includes('kill-server'))).toBe(false);
+  });
+});
+
+describe('effectiveMemoryMaxMb', () => {
+  const gb = (n: number) => n * 1024 * 1024; // KiB
+  it('caps the 32 GB default at 50% of host RAM', () => {
+    expect(effectiveMemoryMaxMb(32768, gb(16))).toBe(8192);
+    expect(effectiveMemoryMaxMb(32768, gb(32))).toBe(16384);
+    expect(effectiveMemoryMaxMb(32768, gb(64))).toBe(32768);
+    expect(effectiveMemoryMaxMb(32768, gb(128))).toBe(32768);
+  });
+  it('uses an explicit user value verbatim', () => {
+    expect(effectiveMemoryMaxMb(60000, gb(32))).toBe(60000);
+    expect(effectiveMemoryMaxMb(4096, gb(128))).toBe(4096);
+  });
+  it('falls back to 16 GB when host RAM is unknown', () => {
+    expect(effectiveMemoryMaxMb(32768, null)).toBe(16384);
+    expect(parseHostMemKb('memkb=\n')).toBeNull();
+    expect(parseHostMemKb('cg=x\nmemkb=33554432\n')).toBe(33554432);
+  });
+});
+
+describe('configurable TasksMax', () => {
+  it('threads devEnv.tasksMax into the scope wrap', () => {
+    expect(systemdScopeWrap({ scopeUnit: 'u', memoryMaxMb: 1024, tasksMax: 9000 }, 'x')).toContain('-p TasksMax=9000');
+  });
+});
+
+describe('running-scope limit update', () => {
+  const dev = { mode: 'systemd-scope', memoryMaxMb: 4096, tasksMax: 9000 } as DevEnvConfig;
+  it('a failed set-property does not fail ensure() and the capped start still runs', async () => {
+    const { ctx, calls } = fakeCtx(CAPABLE);
+    const base = ctx.transport.exec as unknown as (c: string) => Promise<unknown>;
+    (ctx.transport as { exec: unknown }).exec = vi.fn(async (c: string) =>
+      c.includes('set-property') ? { stdout: 'failed\n', stderr: '', code: 0 } : base(c),
+    );
+    await expect(createEnvLauncher(dev, ctx).ensure()).resolves.toBeUndefined();
+    expect(calls.some((c) => c.includes('systemd-run --user --scope'))).toBe(true);
+  });
+  it('uses the configured values', async () => {
+    const { ctx, calls } = fakeCtx(CAPABLE);
+    await createEnvLauncher(dev, ctx).ensure();
+    expect(calls.find((c) => c.includes('set-property'))).toContain('MemoryMax=4096M TasksMax=9000');
+  });
+});
+
+/**
+ * A connect under Cockpit mux that cannot end a leftover tmux server (straight-tmux dev environment, or a host that
+ * cannot run the scope) says so in a WARN and kills nothing: ending the other backend stays behind the confirm.
+ */
+describe('tmux left running under Cockpit mux', () => {
+  function build(mode: 'tmux' | 'systemd-scope', backend: 'tmux' | 'mux', backendProbe: string, preflight = CAPABLE) {
+    const calls: string[] = [];
+    const exec = vi.fn(async (cmd: string) => {
+      calls.push(cmd);
+      if (cmd.includes('stat -fc')) return { stdout: preflight, stderr: '', code: 0 };
+      if (cmd.includes('show-options -g')) return { stdout: backendProbe, stderr: '', code: 0 };
+      return { stdout: '', stderr: '', code: 0 };
+    });
+    const confirm = vi.fn(async () => true);
+    const l = createEnvLauncher({ mode, memoryMaxMb: 8192 } as DevEnvConfig, {
+      transport: { exec },
+      scopeUnit: DEV_ENV_SCOPE_UNIT,
+      hostLabel: 'me@host',
+      serverStartCmd: SERVER_CMD,
+      backend,
+      tmuxSocket: 'agent-cockpit',
+      confirmBackendSwitch: confirm,
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    return { l, calls, confirm, warn };
+  }
+  const warned = (warn: ReturnType<typeof vi.spyOn>): boolean =>
+    warn.mock.calls.some((c) => String(c[0]).includes('still running on me@host'));
+  const killed = (calls: string[]): boolean => calls.some((c) => c.includes('kill-server') || c.includes('pkill'));
+
+  it('straight-tmux dev environment: warns about the leftover server, kills nothing, asks nothing', async () => {
+    const { l, calls, confirm, warn } = build('tmux', 'mux', 'tmux=1\nmux=1\nscope=0\n');
+    await l.ensure();
+    expect(warned(warn)).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(killed(calls)).toBe(false);
+    warn.mockRestore();
+  });
+
+  it('a host that cannot run the scope: warns about the leftover server, kills nothing', async () => {
+    const { l, calls, confirm, warn } = build('systemd-scope', 'mux', 'tmux=1\nmux=0\nscope=0\n', 'cg=tmpfs\n');
+    await l.ensure();
+    expect(warned(warn)).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(killed(calls)).toBe(false);
+    warn.mockRestore();
+  });
+
+  it('says nothing when no tmux server runs, or under a tmux backend', async () => {
+    const none = build('tmux', 'mux', 'tmux=0\nmux=1\nscope=0\n');
+    await none.l.ensure();
+    expect(warned(none.warn)).toBe(false);
+    none.warn.mockRestore();
+    const tmuxBackend = build('tmux', 'tmux', 'tmux=1\nmux=0\nscope=0\n');
+    await tmuxBackend.l.ensure();
+    expect(tmuxBackend.calls).toEqual([]);
+    tmuxBackend.warn.mockRestore();
   });
 });

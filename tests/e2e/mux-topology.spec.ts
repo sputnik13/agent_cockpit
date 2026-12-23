@@ -305,8 +305,13 @@ async function exitActiveMuxPane(): Promise<void> {
   await input.press('Enter');
 }
 
+/** The topology of the project on screen, named explicitly (main serves no unaddressed listing). */
 async function topologySnapshot(): Promise<TopologySnapshot> {
-  return page.evaluate(() => window.api.muxSessions.topology());
+  return page.evaluate(async () => {
+    const projectId = await window.api.projects.getActive();
+    if (projectId === null) throw new Error('no active project to list the mux topology of');
+    return window.api.muxSessions.topology(projectId);
+  });
 }
 
 async function topology(): Promise<Topology> {
@@ -1388,7 +1393,8 @@ test.describe('packaged Cockpit mux topology', () => {
       (window) => window.windowId === beforeSession.activeWindowId,
     )!;
     await page.getByRole('button', { name: 'Preferences' }).click();
-    const input = page.getByRole('checkbox', { name: 'Persist Cockpit mux scrollback' });
+    await page.getByRole('tab', { name: 'Terminal' }).click();
+    const input = page.getByRole('switch', { name: 'Keep scrollback across restarts' });
     await input.focus();
     await expect(input).toBeFocused();
     await page.keyboard.press('Shift+ArrowLeft');
@@ -1477,14 +1483,19 @@ test.describe('packaged Cockpit mux topology', () => {
     // still exercises the real provider/daemon boundary while avoiding a
     // layout-specific tab assumption in this mux acceptance suite.
     await page.evaluate(async () => {
-      await window.api.terminal.open({
-        key: 'run',
-        kind: 'run',
-        cols: 80,
-        rows: 24,
-        createIfMissing: true,
-      });
-      await window.api.terminal.write('run', "printf '%s\\n' cockpit-mux-run-output");
+      const projectId = await window.api.projects.getActive();
+      if (projectId === null) throw new Error('no active project for the Run terminal');
+      await window.api.terminal.open(
+        {
+          key: 'run',
+          kind: 'run',
+          cols: 80,
+          rows: 24,
+          createIfMissing: true,
+        },
+        projectId,
+      );
+      await window.api.terminal.write('run', "printf '%s\\n' cockpit-mux-run-output", undefined, projectId);
     });
     await expect
       .poll(async () =>
@@ -1503,7 +1514,11 @@ test.describe('packaged Cockpit mux topology', () => {
     // it is the only remaining daemon session. The terminal workspace must
     // immediately replace its exited root, then reload without mounting Run
     // into the interactive workspace.
-    await page.evaluate((key) => window.api.terminal.close(key, true), terminalPane.key);
+    await page.evaluate(async (key) => {
+      const projectId = await window.api.projects.getActive();
+      if (projectId === null) throw new Error('no active project to close the terminal in');
+      await window.api.terminal.close(key, true, projectId);
+    }, terminalPane.key);
     await expect
       .poll(async () =>
         (await topology()).some((session) =>
@@ -1516,7 +1531,14 @@ test.describe('packaged Cockpit mux topology', () => {
     await page.reload();
     await page.waitForLoadState('domcontentloaded');
     await page.locator('.dv-tab', { hasText: 'Terminal' }).first().click();
-    await expect.poll(() => page.evaluate(() => window.api.terminal.list())).toHaveLength(1);
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const projectId = await window.api.projects.getActive();
+          return projectId === null ? [] : window.api.terminal.list(projectId);
+        }),
+      )
+      .toHaveLength(1);
     await expect(activeWindowTerminals().locator('textarea')).toHaveCount(1);
   });
 
@@ -2851,7 +2873,9 @@ test.describe('packaged Cockpit mux topology', () => {
       )
       .toBe(3);
     const keys = await page.evaluate(async (activeSessionId) => {
-      const sessions = (await window.api.muxSessions.topology()).sessions;
+      const projectId = await window.api.projects.getActive();
+      if (projectId === null) throw new Error('no active project to list the mux topology of');
+      const sessions = (await window.api.muxSessions.topology(projectId)).sessions;
       const active = sessions.find((session) => session.sessionId === activeSessionId);
       return active?.windows[0]?.panes.map((pane) => pane.key) ?? [];
     }, sessionId);
@@ -2874,7 +2898,11 @@ test.describe('packaged Cockpit mux topology', () => {
     await activeWindowTerminal(source.key).click();
     const sourceInput = activeWindowTerminal(source.key).locator('textarea');
     await expect(sourceInput).toBeFocused();
-    const inspection = page.evaluate(async () => window.api.muxSessions.topology());
+    const inspection = page.evaluate(async () => {
+      const projectId = await window.api.projects.getActive();
+      if (projectId === null) throw new Error('no active project to list the mux topology of');
+      return window.api.muxSessions.topology(projectId);
+    });
     await Promise.all([
       page.keyboard.press(MUX_SHORTCUT.splitRight),
       inspection,

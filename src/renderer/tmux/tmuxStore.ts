@@ -252,7 +252,14 @@ export function reduce(state: TmuxViewState, n: TmuxNotification): TmuxViewState
       return { ...state, sessionName: n.name, sessionId: n.sessionId };
     }
     case 'exit': {
-      return { ...emptyView() };
+      // A LOCAL control client ended (main does not forward a remote exit: a remote link reports every outcome as
+      // connection status, and reattaches on its own). Nothing re-opens a local one, so the panel shows why (tmux's
+      // own %exit reason when it gave one) with Retry, instead of "Connecting…" forever. A later exit without a
+      // reason (the process ending after its %exit line) keeps the reason already recorded. open() clears it.
+      const openError = n.reason
+        ? `The tmux control session ended: ${n.reason}.`
+        : (state.openError ?? 'The tmux control session ended.');
+      return { ...emptyView(), openError };
     }
     case 'pause':
     case 'continue': {
@@ -330,22 +337,27 @@ export interface TmuxStore {
    */
   setOpenError: (projectId: string, error: string | null) => void;
 
-  // Actions (IPC behind them). Every one of these accepts an optional
-  // trailing `projectId` that EXPLICITLY addresses a specific live session on
-  // main, instead of implicitly targeting whichever project main considers
-  // active right now (local_repo_explorer-0255). Required for any call tied
-  // to one particular project — including CapturePane/Input/Resize, which
-  // paint captured bytes/keystrokes/geometry into a specific pane or client
-  // and can otherwise cross-wire content between DIFFERENT tmux servers
-  // (pane ids are only unique per-server). Omit only when "whatever's active
-  // right now" is the genuinely intended target (a direct user keystroke/
-  // click while looking at the active project).
+  // Actions (IPC behind them). Every one of these names its project
+  // (`projectId`, required): main resolves that exact live session and refuses
+  // one that is gone, instead of targeting whichever project main considers
+  // active (local_repo_explorer-0255). That covers CapturePane/Input/Resize too,
+  // which paint captured bytes/keystrokes/geometry into a specific pane or
+  // client and could otherwise cross-wire content between DIFFERENT tmux servers
+  // (pane ids are only unique per-server). The ONE ambient call is
+  // `commandOnScreen`, for a single-shot user action on the terminal on screen.
   open: (projectId: string, opts?: { cols?: number; rows?: number }) => Promise<void>;
-  close: (kill?: boolean, projectId?: string) => Promise<void>;
+  close: (kill: boolean | undefined, projectId: string) => Promise<void>;
   command: (
     args: string,
-    projectId?: string,
+    projectId: string,
   ) => Promise<{ num: number; error: boolean; lines: string[]; projectId?: string }>;
+  /**
+   * A single-shot user action on the terminal on screen (a chord, a tab or pane
+   * click, a toolbar split/zoom): the one tmux command main resolves against the
+   * project active in main when it runs. Never for a sequence or a project-scoped
+   * flow (those use `command` with their own project).
+   */
+  commandOnScreen: (args: string) => Promise<{ num: number; error: boolean; lines: string[]; projectId?: string }>;
   /** Send literal input bytes to a pane (encoded to hex pairs). `projectId` is
    *  the pane's OWN project — required so keystrokes can't cross-wire into a
    *  different project's real pane across different tmux servers. */
@@ -354,7 +366,7 @@ export interface TmuxStore {
    *  optimistically clear the paused flag (tmux also emits `%continue`). No-op if
    *  the pane is not paused. Gated feature; only fires when pause-mode is on. */
   resumePane: (projectId: string, paneId: string) => void;
-  resize: (cols: number, rows: number, projectId?: string) => Promise<void>;
+  resize: (cols: number, rows: number, projectId: string) => Promise<void>;
   /** Drop a single project's slice + its sinks. */
   resetProject: (projectId: string) => void;
   /** Clear every project (backend switch / teardown). */
@@ -473,6 +485,7 @@ export const useTmuxStore = create<TmuxStore>((set, get) => {
       await agentCockpit.tmuxControl.close(kill, projectId);
     },
     command: (args, projectId) => agentCockpit.tmuxControl.command(args, projectId),
+    commandOnScreen: (args) => agentCockpit.tmuxControl.commandOnScreen(args),
     sendInput: async (projectId, paneId, data) => {
       // The main-process manager `input()` does the encoding-aware chunking
       // (printable ASCII via send-keys -l, the rest via -H; split so a large

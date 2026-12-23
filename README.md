@@ -22,10 +22,12 @@ seam. The exception is **task detail**, which can also act on the beads issue gr
 - **Two operating modes** behind one workspace-provider abstraction: **Local**
   (filesystem) and **Remote** (SSH, via an auto-provisioned static Go helper that
   serves a narrow read-only RPC — no bulk transfer or filesystem mount).
-- **First-class terminal** (`xterm.js`) running an interactive agent harness
-  inside `tmux` on a dedicated `agent-cockpit` socket, so sessions persist across
-  restarts. Two selectable backends: session-per-tab and tmux control mode
-  (`-CC`).
+- **First-class terminal** whose sessions persist across app restarts and
+  disconnects. Three selectable backends: **Cockpit mux** (the bundled
+  `cockpit-mux` daemon; the default for a fresh profile on macOS/Linux), and the
+  two tmux backends on a dedicated `agent-cockpit` socket, session-per-tab and
+  tmux control mode (`-CC`), kept for hosts that use them. Native agent tabs
+  (Claude, Codex, Pi, agy) sit in the same tab strip as terminals.
 - **Review surfaces:** workgraph, changes list, a content viewer (unified diff,
   rendered Markdown with changed-block callouts, Mermaid, image compare), and
   notes are read-only; **task detail** can also act on the beads graph
@@ -92,8 +94,8 @@ See [docs/BUILD.md](docs/BUILD.md) for details.
 1. Launch the app (`npm run dev`, or a packaged build).
 2. Add a project — a **Local** path or a **Remote** SSH target — from the project
    tab strip.
-3. The center terminal attaches to a persistent `tmux` session; run your CLI
-   coding agent there. The agent performs all repository writes.
+3. The center terminal attaches to a persistent session (Cockpit mux or `tmux`);
+   run your CLI coding agent there, or open a native agent tab. The agent performs all repository writes.
 4. Watch the work through the read-only panels (workgraph, changes, content
    viewer). Switch projects with the tab strip or `Cmd/Ctrl+1..9`; flip between
    the Edit and Review layout presets as needed.
@@ -121,7 +123,7 @@ npm run typecheck    # tsc
   button) or resizing the window repaints it cleanly. An experimental alternative
   renderer (`wterm`, selectable in Preferences) aims to resolve this but is not yet
   stable.
-- **Tight split widths:** dragging a control-mode split until one pane is roughly
+- **Tight split widths (tmux control mode):** dragging a control-mode split until one pane is roughly
   prompt-wide can surface zsh's `%` missing-newline marker on the next prompt,
   because tmux, xterm's fit addon, and the flex layout round cell counts
   independently. Resizing the panel or window clears it.

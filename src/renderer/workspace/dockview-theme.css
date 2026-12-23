@@ -11,14 +11,16 @@
  * theme so every dockview chrome surface is covered, but recolors the
  * chrome (tabs, group/panel content, borders, sashes) with cockpit tokens.
  *
- * Token vars consumed (from the Tailwind `@theme` block):
- *   --color-bg     #002b36  app background (Solarized base03)
- *   --color-panel  #073642  panel/tab strip surface (base02)
- *   --color-panel-2 #0a3a47 raised surface (active tab)
- *   --color-fg     #93a1a1  primary text (base1)
- *   --color-dim    #586e75  secondary/inactive text (base01)
- *   --color-accent #268bd2  accent (active sash, drag-over) (blue)
- *   --color-edge   #0f3e4b  borders/dividers
+ * Token vars consumed (from the Tailwind `@theme` block; values per theme
+ * live only in styles.css):
+ *   --color-bg       app background
+ *   --color-panel    panel/tab strip surface
+ *   --color-panel-2  raised surface (active tab)
+ *   --color-fg       primary text
+ *   --color-dim      secondary/inactive text
+ *   --color-accent   accent (active sash, drag-over)
+ *   --color-edge     borders/dividers
+ *   --elevation-menu floating group shadow
  */
 
 .dockview-theme-agent-cockpit {
@@ -58,13 +60,13 @@
   --dv-active-sash-transition-delay: 0s;
 
   /* Drag-and-drop overlay */
-  --dv-drag-over-background-color: rgba(91, 141, 239, 0.18);
+  --dv-drag-over-background-color: color-mix(in srgb, var(--color-accent) 18%, transparent);
   --dv-drag-over-border-color: var(--color-accent);
 
   /* Icons / scrollbars / misc chrome */
   --dv-icon-hover-background-color: var(--color-panel-2);
   --dv-tabs-container-scrollbar-color: var(--color-edge);
-  --dv-floating-box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  --dv-floating-box-shadow: var(--elevation-menu);
   --dv-overlay-z-index: 999;
   --dv-border-radius: 0px;
 }
@@ -78,4 +80,69 @@
   .dv-active-group
   .dv-tab.dv-active-tab {
   box-shadow: inset 0 -2px 0 0 var(--color-accent);
+}
+
+/*
+ * Two docks, one visibly active group (docs/design/ui-global-area.md, "Focused-area accent rule"): only the area that
+ * holds keyboard focus draws the accent line on its selected tab; the other draws it in the neutral edge colour. With
+ * the keyboard in neither (the top bar), the project area keeps the accent, as before the split.
+ */
+.ac-window-body:not([data-keyboard-area='global'])
+  [data-dock-area='global']
+  .dockview-theme-agent-cockpit
+  .dv-active-group
+  .dv-tab.dv-active-tab,
+.ac-window-body[data-keyboard-area='global']
+  [data-dock-area='project']
+  .dockview-theme-agent-cockpit
+  .dv-active-group
+  .dv-tab.dv-active-tab {
+  box-shadow: inset 0 -2px 0 0 var(--color-edge-strong);
+}
+
+/*
+ * One header row per panel group (docs/design/ui-ux-revamp.md, "Panel groups", package 6).
+ *
+ * The group header holds Dockview's tabs on the left and the active panel's actions at the
+ * right end (GroupHeaderActions, in Dockview's right-actions container). The header carries the
+ * edge line the panels' own header rows used to draw. The actions never shrink: when they do not
+ * fit beside the tabs they collapse into a "More actions" popover (GroupHeaderActions measures
+ * that), and in a group too narrow even for that button and Maximize, Dockview's tabs give way
+ * into Dockview's own list of hidden tabs. Nothing is clipped.
+ */
+.dockview-theme-agent-cockpit .dv-tabs-and-actions-container {
+  border-bottom: 1px solid var(--color-edge);
+}
+
+.dockview-theme-agent-cockpit .dv-right-actions-container {
+  flex: 0 0 auto;
+}
+
+/*
+ * A panel whose actions fill the row (the terminal's tab strip): its actions take the free width
+ * after Dockview's tabs, which never shrink for it. The strip scrolls and lists what does not fit.
+ */
+.dockview-theme-agent-cockpit .dv-tabs-and-actions-container:has([data-header-fill]) > .dv-right-actions-container {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.dockview-theme-agent-cockpit .dv-tabs-and-actions-container:has([data-header-fill]) > .dv-right-actions-container > .dv-react-part {
+  min-width: 0;
+}
+
+.dockview-theme-agent-cockpit .dv-tabs-and-actions-container:has([data-header-fill]) > .dv-void-container {
+  flex-grow: 0;
+}
+
+.dockview-theme-agent-cockpit .dv-tabs-and-actions-container:has([data-header-fill]) > .dv-scrollable,
+.dockview-theme-agent-cockpit .dv-tabs-and-actions-container:has([data-header-fill]) > .dv-tabs-container {
+  flex-shrink: 0;
+}
+
+.ac-group-actions:has([data-header-fill]),
+.ac-group-actions:has([data-header-fill]) > [data-actions-inline],
+.ac-panel-header-slot:has(> [data-header-fill]) {
+  flex: 1 1 0;
+  min-width: 0;
 }

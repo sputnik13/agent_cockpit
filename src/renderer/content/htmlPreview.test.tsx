@@ -33,6 +33,8 @@ vi.mock('../providerClient', () => ({
     (sel: (s: { activeId: string | null }) => unknown) => sel({ activeId: 'p1' }),
     { getState: () => ({ activeId: 'p1' }) },
   ),
+  // The file bar reads the active project (for a remote host's chip); this suite has none.
+  selectActiveProject: () => null,
 }));
 
 (globalThis as unknown as { window: Window }).window ??= globalThis as unknown as Window;
@@ -134,7 +136,7 @@ describe('HtmlPreview in ContentViewer', () => {
     );
     expect(created.length).toBeGreaterThan(0);
     // The file's working-tree content is read (no git ref).
-    expect(readFile).toHaveBeenCalledWith('mockup.html', { worktreePath: '/wt' });
+    expect(readFile).toHaveBeenCalledWith('mockup.html', { worktreePath: '/wt' }, 'p1');
   });
 
   it('revokes the blob URL on unmount (no object-URL leak)', async () => {

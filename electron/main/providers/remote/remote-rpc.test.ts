@@ -670,4 +670,18 @@ describe('Changeset assembly', () => {
     ]);
     expect(typeof cs.generatedAt).toBe('string');
   });
+
+  it("carries the helper's line counts as the size of each change (absent from an older helper)", () => {
+    const cs = assembleChangeset('/repo', 'HEAD', [
+      { path: 'src/a.ts', status: ' M', added: 12, removed: 3 },
+      { path: 'gone.ts', status: ' D', added: 0, removed: 40 },
+      { path: 'old-helper.ts', status: ' M' },
+    ]);
+    expect(cs.files.map((f) => [f.newPath, f.linesAdded, f.linesRemoved])).toEqual([
+      ['src/a.ts', 12, 3],
+      ['gone.ts', 0, 40],
+      ['old-helper.ts', undefined, undefined],
+    ]);
+    expect('linesAdded' in cs.files[2]!).toBe(false);
+  });
 });

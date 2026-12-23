@@ -2,18 +2,21 @@ import { BrowserWindow, shell } from 'electron';
 import { join } from 'node:path';
 import { developmentAppIcon } from './appIcon';
 import { logger } from './logger';
+import { currentWindowColors, initialSchemeArgument } from './windowScheme';
 
 const DEV_SERVER_URL = process.env['ELECTRON_RENDERER_URL'];
 
-export function createDiagnosticsWindow(): BrowserWindow {
+/** The Logs window (its page keeps the older name, diagnostics.html). */
+export function createLogsWindow(): BrowserWindow {
   const window = new BrowserWindow({
-    width: 900,
-    height: 600,
+    width: 1040,
+    height: 640,
     minWidth: 600,
     minHeight: 400,
     show: false,
-    title: 'Diagnostics',
-    backgroundColor: '#0e0f12',
+    title: 'Logs',
+    // The scheme's background before the page paints (it applies the same scheme).
+    backgroundColor: currentWindowColors().background,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
       contextIsolation: true,
@@ -25,6 +28,8 @@ export function createDiagnosticsWindow(): BrowserWindow {
       // no prose fields worth spellchecking — disable it so the app makes no
       // default-on external requests at all.
       spellcheck: false,
+      // The scheme in force, so the page paints in it before the settings arrive.
+      additionalArguments: [initialSchemeArgument()],
     },
   });
 
@@ -35,16 +40,16 @@ export function createDiagnosticsWindow(): BrowserWindow {
   window.webContents.on('console-message', (_e, level, message, line, sourceId) => {
     const levels = ['debug', 'info', 'warning', 'error'];
     const tag = levels[level] ?? 'log';
-    console.log(`[diagnostics-renderer:${tag}] ${message} (${sourceId}:${line})`);
+    console.log(`[logs-renderer:${tag}] ${message} (${sourceId}:${line})`);
   });
   window.webContents.on('render-process-gone', (_e, details) => {
-    // Route through the logger so a diagnostics-renderer crash lands in the
+    // Route through the logger so a Logs-window crash lands in the
     // persisted on-disk log, not just the (Dock-launch-invisible) unified log.
     logger.error(
-      `diagnostics renderer gone: reason=${details.reason} exitCode=${details.exitCode}`,
+      `Logs window renderer gone: reason=${details.reason} exitCode=${details.exitCode}`,
       'renderer',
     );
-    console.error('[diagnostics-renderer:crash]', details);
+    console.error('[logs-renderer:crash]', details);
   });
 
   if (DEV_SERVER_URL && process.env['AC_OPEN_DEVTOOLS'] === '1') {
@@ -74,16 +79,21 @@ export function createMainWindow(): BrowserWindow {
   // Theme the window chrome so the dark UI extends to the frame instead of
   // sitting under a system-grey title bar:
   // - macOS: `hiddenInset` hides the title bar and insets the traffic lights
-  //   over the (themed) project-tab strip, which becomes the drag region.
+  //   into the left end of the renderer's one top bar (project tabs, Layout,
+  //   Attention, Hosts), whose empty space is the drag region.
   // - Windows: `hidden` + a themed `titleBarOverlay` keeps native caption
-  //   controls but paints them to match the theme.
+  //   controls but paints them to match the theme, over the top bar's right end.
   // - Linux: keep the default frame — frameless there drops window controls
   //   across desktop environments, which is worse than a plain frame.
-  // TITLE_BAR_HEIGHT must match the empty title strip rendered by the renderer
-  // (src/renderer/shell/AppShell.tsx) so the OS window controls vertically center
-  // within it.
-  const TITLE_BAR_HEIGHT = 32;
+  // TITLE_BAR_HEIGHT must match the top bar's height (TOP_BAR_HEIGHT in
+  // src/renderer/shell/ProjectTabs.tsx, 36px) so the OS window controls
+  // vertically center within it; the bar leaves room for them on each platform.
+  const TITLE_BAR_HEIGHT = 36;
   const icon = developmentAppIcon(__dirname, Boolean(DEV_SERVER_URL));
+  // The scheme in force paints the window before its page does, and the Windows
+  // overlay matches the top bar (bg-panel); windowScheme.ts keeps both on
+  // the scheme after a change.
+  const colors = currentWindowColors();
   const chrome: Pick<
     Electron.BrowserWindowConstructorOptions,
     'titleBarStyle' | 'titleBarOverlay' | 'trafficLightPosition'
@@ -91,15 +101,15 @@ export function createMainWindow(): BrowserWindow {
     process.platform === 'darwin'
       ? {
           titleBarStyle: 'hiddenInset',
-          // Center the traffic lights within the 32px title strip.
-          trafficLightPosition: { x: 19, y: 9 },
+          // Center the traffic lights (about 14px tall) within the 36px top bar.
+          trafficLightPosition: { x: 19, y: 11 },
         }
       : process.platform === 'win32'
         ? {
             titleBarStyle: 'hidden',
             titleBarOverlay: {
-              color: '#11141a',
-              symbolColor: '#e6e6e6',
+              color: colors.titleBar,
+              symbolColor: colors.titleBarSymbol,
               height: TITLE_BAR_HEIGHT,
             },
           }
@@ -113,7 +123,7 @@ export function createMainWindow(): BrowserWindow {
     show: false,
     title: 'Agent Cockpit',
     ...(icon ? { icon } : {}),
-    backgroundColor: '#0e0f12',
+    backgroundColor: colors.background,
     ...chrome,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
@@ -121,9 +131,11 @@ export function createMainWindow(): BrowserWindow {
       nodeIntegration: false,
       sandbox: true,
       webSecurity: true,
-      // See createDiagnosticsWindow: disable the default-on spellchecker so no
+      // See createLogsWindow: disable the default-on spellchecker so no
       // dictionary download (Win/Linux Google CDN) can ever fire.
       spellcheck: false,
+      // The scheme in force, so the page paints in it before the settings arrive.
+      additionalArguments: [initialSchemeArgument()],
     },
   });
 

@@ -9,11 +9,13 @@
 import { spawnSync } from 'node:child_process';
 import * as pty from 'node-pty';
 import type { CallbackEnvironmentSource } from '@shared/callback/env';
+import { harnessShellCommand, validateTerminalDir } from '@shared/agent/terminalCommand';
 import { withNativeArch } from './nativeArch';
 import { startTmuxServer, tmuxClientEnv } from './tmuxServer';
 import { resolveCallbackEnvironment } from '../../callback/resolveEnvironment';
 import { tmuxSocket } from '../../instanceConfig';
-import { TERMINAL_TERM, terminalPaneEnv } from '@shared/tmux';
+import { TERMINAL_SESSION_PREFIX } from '../sessionKey';
+import { TERMINAL_TERM, escapeFormat, terminalPaneEnv } from '@shared/tmux';
 import type {
   TerminalDataHandler,
   TerminalExitHandler,
@@ -31,7 +33,7 @@ function defaultShell(): string {
 
 let tmuxChecked = false;
 let tmuxPresent = false;
-function hasTmux(): boolean {
+export function hasTmux(): boolean {
   if (!tmuxChecked) {
     tmuxChecked = true;
     try {
@@ -88,7 +90,7 @@ export class LocalTerminalManager {
    *  `sessionToken` is the project id (default) or a sha of the project root
    *  when deterministic session names are enabled — resolved by the caller. */
   private terminalPrefix(): string {
-    return `agent-cockpit-terminal-${sanitize(this.sessionToken)}-`;
+    return `${TERMINAL_SESSION_PREFIX}${sanitize(this.sessionToken)}-`;
   }
   /**
    * tmux session name for a given kind/key. `run` is a single per-project
@@ -102,9 +104,13 @@ export class LocalTerminalManager {
 
   open(opts: TerminalOpenOptions): TerminalHandle {
     const key = opts.key ?? `t${++counter}`;
-    const cwd = opts.cwd ?? this.rootPath;
+    // A harness window runs the harness in place of the shell. Main builds the command (validated, every word
+    // quoted) and the directory comes from the validated spec, never from the renderer's own `cwd`.
+    const harnessCommand = opts.harness ? harnessShellCommand(opts.harness) : null;
+    const cwd = opts.harness ? validateTerminalDir(opts.harness.cwd) : (opts.cwd ?? this.rootPath);
     const name = this.sessionName(opts.kind ?? 'terminal', key);
     const tmux = hasTmux();
+    if (harnessCommand !== null && !tmux) throw new Error('a harness terminal needs tmux');
     const configArgs = this.options.configPath ? ['-f', this.options.configPath] : [];
     // Apply the shared server options BEFORE the session (single source), so the
     // session-per-tab backend gets history-limit/mouse/color too. This is its own
@@ -146,7 +152,8 @@ export class LocalTerminalManager {
           '-s',
           name,
           '-c',
-          cwd,
+          escapeFormat(cwd),
+          ...(harnessCommand !== null ? [harnessCommand] : []),
         ])
       : withNativeArch(defaultShell(), []);
     const proc = pty.spawn(file, args, {
@@ -234,6 +241,27 @@ export class LocalTerminalManager {
       .map((l) => l.trim())
       .filter((n) => n.startsWith(prefix))
       .map((n) => n.slice(prefix.length));
+  }
+
+  /**
+   * `#{pane_synchronized} #{pane_in_mode}` of the pane the session `id` shows, asked of tmux for exactly that
+   * session (`=name:` is an exact-name match, never a prefix). The name comes from the key, so a tab whose
+   * client is not attached yet is still answerable. `null` when it cannot be read (no tmux, no such session,
+   * an unexpected reply): the caller refuses rather than guesses.
+   */
+  paneState(id: string): { synchronized: boolean; inMode: boolean } | null {
+    if (!hasTmux()) return null;
+    const name = this.sessions.get(id)?.name ?? this.sessionName('terminal', id);
+    const res = spawnSync(
+      'tmux',
+      ['-L', this.socket, 'display-message', '-p', '-t', `=${name}:`, '#{pane_synchronized} #{pane_in_mode}'],
+      { encoding: 'utf8' },
+    );
+    if (res.status !== 0) return null;
+    const [sync, mode] = (res.stdout ?? '').trim().split(/\s+/);
+    const isFlag = (v: string | undefined): v is '0' | '1' => v === '0' || v === '1';
+    if (!isFlag(sync) || !isFlag(mode)) return null;
+    return { synchronized: sync === '1', inMode: mode === '1' };
   }
 
   /** Detach all attached clients (keep sessions); used on disconnect/quit. */

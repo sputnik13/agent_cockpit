@@ -24,6 +24,7 @@ import type {
   TerminalExitHandler,
   TerminalHandle,
   TerminalOpenOptions,
+  MuxShutdownOutcome,
   MuxTopologySnapshot,
   MuxSessionInfo,
   TerminalScrollbackLine,
@@ -117,8 +118,17 @@ export class FakeProvider implements WorkspaceProvider {
   async splitMuxTerminal(_sourceId: string, id: string): Promise<TerminalHandle> {
     return this.openTerminal({ key: id, cols: 80, rows: 24 });
   }
-  async newMuxWindow(_sourceId: string, id: string): Promise<TerminalHandle> {
+  async newMuxWindow(_sourceId: string, id: string, _cwd?: string): Promise<TerminalHandle> {
     return this.openTerminal({ key: id, cols: 80, rows: 24 });
+  }
+  async harnessTerminalSupport(): Promise<{ open: boolean; resume: boolean }> {
+    return { open: false, resume: false };
+  }
+  async harnessTerminalInfo(): Promise<null> {
+    return null;
+  }
+  async resumeHarnessTerminal(): Promise<void> {
+    throw new Error('not supported');
   }
   async listTerminals(): Promise<string[]> {
     return [...this.terminalData.keys()];
@@ -146,11 +156,21 @@ export class FakeProvider implements WorkspaceProvider {
   }
   async destroyMuxSession(): Promise<void> {}
   async pinMuxSession(): Promise<void> {}
-  async shutdownMux(): Promise<void> {}
+  async shutdownMux(): Promise<MuxShutdownOutcome> {
+    return 'not-open';
+  }
+  releaseMuxShutdown(): void {}
+  latchMuxShutdown(): void {}
+  muxDaemonKey(): string {
+    return 'fake';
+  }
   async writeTerminal(id: string, data: string): Promise<void> {
     for (const h of this.terminalData.get(id) ?? []) h(data);
   }
   async resizeTerminal(): Promise<void> {}
+  async terminalPaneState(): Promise<null> {
+    return null;
+  }
   async setTerminalBroadcast(): Promise<void> {}
   async setTerminalBroadcastScope(): Promise<void> {}
   async scrollbackTerminal(): Promise<TerminalScrollbackLine[]> {

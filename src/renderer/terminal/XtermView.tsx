@@ -1,7 +1,13 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useSettingsStore } from '../settings';
+import { useSchemeKey } from '../settings/useSchemeId';
 import type { TerminalKind } from '@shared/providers/types';
 import * as registry from './terminalRegistry';
+import { selectTerminalEpoch, useTerminalEpochStore } from './terminalEpochStore';
+import { useAskAgentAffordance } from '../workspace/askAgentAffordance';
+import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
+import { TerminalFailedState } from './TerminalFailedState';
+import { projectOfScope } from '../windows/scopes';
 
 /**
  * Thin view over a registry-owned terminal. The xterm instance lives in
@@ -38,9 +44,15 @@ export function XtermView({
 }): JSX.Element {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const entryRef = useRef<registry.TerminalEntry | null>(null);
-  const theme = useSettingsStore((s) => s.settings.theme);
+  // Bumped when this project's terminals were retired by a disconnect and it is connected again.
+  const epoch = useTerminalEpochStore(selectTerminalEpoch(projectId));
+  const schemeId = useSchemeKey();
   const fontFamily = useSettingsStore((s) => s.settings.fontFamily);
   const fontSize = useSettingsStore((s) => s.settings.fontSize);
+  // Why this terminal's open failed (the provider refused it or the backend could not start), or null. Shown as
+  // the error state over the host; the host stays mounted and measured, so nothing about its size changes.
+  const [failure, setFailure] = useState<{ reason: string; logged: boolean } | null>(null);
+  const [retry, setRetry] = useState(0);
 
   // Acquire + reparent the persistent terminal; detach (never dispose) on unmount.
   useEffect(() => {
@@ -48,6 +60,23 @@ export function XtermView({
     if (!host) return;
     const entry = registry.acquire(projectId, kind, terminalKey);
     entryRef.current = entry;
+    const outcome = registry.openOutcome(projectId, kind, terminalKey);
+    setFailure(
+      outcome?.state === 'failed'
+        ? { reason: outcome.detail ?? 'The terminal could not be opened.', logged: outcome.logged === true }
+        : null,
+    );
+    const mine = (d: registry.TerminalOpenedDetail): boolean =>
+      d.projectId === projectId && d.kind === kind && d.key === terminalKey;
+    const onFailed = (event: Event): void => {
+      const d = (event as CustomEvent<registry.TerminalOpenFailedDetail>).detail;
+      if (mine(d)) setFailure({ reason: d.message, logged: d.logged });
+    };
+    const onOpened = (event: Event): void => {
+      if (mine((event as CustomEvent<registry.TerminalOpenedDetail>).detail)) setFailure(null);
+    };
+    window.addEventListener(registry.TERMINAL_OPEN_FAILED_EVENT, onFailed);
+    window.addEventListener(registry.TERMINAL_OPENED_EVENT, onOpened);
     registry.attach(entry, host);
     const onRendererGeometry = (): void => registry.fit(entry);
     entry.container.addEventListener('ac:terminal-geometry', onRendererGeometry);
@@ -63,8 +92,11 @@ export function XtermView({
     // for full-screen programs such as Neovim to redraw their grid.
     const settleFrame = requestAnimationFrame(() => registry.fit(entry));
     const settleTimer = window.setTimeout(() => registry.fit(entry), 50);
-    if (focusOnVisible) registry.focus(entry);
+    // Never from the All projects area: a project switch mounts this project's views.
+    if (focusOnVisible && mayTakeFocusAutomatically()) registry.focus(entry);
     return () => {
+      window.removeEventListener(registry.TERMINAL_OPEN_FAILED_EVENT, onFailed);
+      window.removeEventListener(registry.TERMINAL_OPENED_EVENT, onOpened);
       ro.disconnect();
       entry.container.removeEventListener('ac:terminal-geometry', onRendererGeometry);
       cancelAnimationFrame(settleFrame);
@@ -73,9 +105,9 @@ export function XtermView({
       entryRef.current = null;
     };
     // `visible` is handled by its own effect; re-running attach on it would churn.
-    // `resetToken` is included so a reset re-acquires the (freshly disposed) entry.
+    // `resetToken` (and a Retry from the failed state) re-acquires the (freshly disposed) entry.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectId, terminalKey, kind, resetToken]);
+  }, [projectId, terminalKey, kind, resetToken, epoch, retry]);
 
   // Visibility is not a sizing boundary: retained mux windows remain mounted
   // with a real layout box while hidden. Re-fitting them on every window return
@@ -87,7 +119,7 @@ export function XtermView({
     if (!entry) return;
     if (!visible) return;
     const frame = requestAnimationFrame(() => {
-      if (focusOnVisible) registry.focus(entry);
+      if (focusOnVisible && mayTakeFocusAutomatically()) registry.focus(entry);
     });
     return () => {
       cancelAnimationFrame(frame);
@@ -117,19 +149,28 @@ export function XtermView({
     };
   }, [layoutEpoch]);
 
-  // Apply font/theme changes to the live terminal without recreating it.
+  // Apply scheme/font changes to the live terminal without recreating it.
   useEffect(() => {
     const entry = entryRef.current;
     if (!entry) return;
     registry.applyAppearance(entry, useSettingsStore.getState().settings);
     requestAnimationFrame(() => registry.fit(entry));
-  }, [theme, fontFamily, fontSize]);
+  }, [schemeId, fontFamily, fontSize]);
+
+  // A terminal selection can be handed to an agent (right-click menu and primary+Shift+K).
+  const ask = useAskAgentAffordance({
+    // A hand-off is the project's (its agents), also from a terminal on another host (P4.5: `projectId` may be a scope).
+    projectId: projectOfScope(projectId),
+    hostRef,
+    getSelection: () => entryRef.current?.renderer.getSelection() ?? '',
+    focusTerminal: () => entryRef.current?.renderer.focus(),
+  });
 
   return (
     <div
       ref={hostRef}
       data-terminal-key={terminalKey}
-      className="h-full w-full bg-bg"
+      className="relative h-full w-full bg-bg"
       style={
         visible || keepLayoutWhenHidden
           ? {
@@ -142,6 +183,22 @@ export function XtermView({
       onMouseDown={() => {
         if (entryRef.current) registry.focus(entryRef.current);
       }}
-    />
+      onContextMenu={ask.onContextMenu}
+    >
+      {ask.menu}
+      {failure !== null && visible ? (
+        <div className="absolute inset-0 z-10 bg-bg" onMouseDown={(e) => e.stopPropagation()}>
+          <TerminalFailedState
+            reason={failure.reason}
+            logged={failure.logged}
+            projectId={projectOfScope(projectId)}
+            onRetry={() => {
+              setFailure(null);
+              void registry.reset(projectId, kind, terminalKey).then(() => setRetry((n) => n + 1));
+            }}
+          />
+        </div>
+      ) : null}
+    </div>
   );
 }

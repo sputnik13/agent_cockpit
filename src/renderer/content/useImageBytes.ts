@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { contentReads, useContentAddress } from './contentLocation';
 
 /**
  * Extension -> MIME map for building an image `data:` URL. Deliberately small
@@ -78,6 +79,7 @@ export function useImageBytes(path: string, worktreePath: string, opts?: { ref?:
   const [state, setState] = useState<ImagePaneState>({ kind: 'loading' });
   const ref = opts?.ref;
 
+  const readAt = useContentAddress();
   useEffect(() => {
     let active = true;
     setState({ kind: 'loading' });
@@ -92,8 +94,8 @@ export function useImageBytes(path: string, worktreePath: string, opts?: { ref?:
       };
     }
 
-    void window.api.provider
-      .readFileBytes(path, { worktreePath, ref })
+    void contentReads
+      .readFileBytes(readAt, path, { worktreePath, ref })
       .then((r) => {
         if (!active) return;
         switch (r.reason) {
@@ -126,7 +128,7 @@ export function useImageBytes(path: string, worktreePath: string, opts?: { ref?:
     return () => {
       active = false;
     };
-  }, [path, worktreePath, ref]);
+  }, [path, worktreePath, ref, readAt]);
 
   return state;
 }

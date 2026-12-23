@@ -22,6 +22,9 @@ func VerifyHandoffManifest(manifest HandoffManifest) error {
 		return fmt.Errorf("incompatible mux handoff engine %q (expected %q)", manifest.EngineVersion, engineVersion)
 	}
 	for _, pane := range manifest.Panes {
+		if pane.isAgent() {
+			continue
+		}
 		shadow, err := RestoreShadow(pane.Snapshot)
 		if err != nil {
 			return fmt.Errorf("import mux handoff pane %s: %w", pane.PaneID, err)

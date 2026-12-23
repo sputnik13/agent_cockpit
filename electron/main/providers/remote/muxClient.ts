@@ -45,7 +45,12 @@ export class MuxClient {
     this.writeFrame({ protocol: 1 });
   }
 
-  request<T>(method: string, data: unknown): Promise<T> {
+  /**
+   * `projectId` names the project namespace of this one request (a host's shared
+   * bridge carries every project of the host, so each request names its own);
+   * absent, the client's own project id is sent.
+   */
+  request<T>(method: string, data: unknown, projectId: string = this.projectId): Promise<T> {
     if (this.closed) return Promise.reject(new MuxClientError('mux channel is closed'));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
@@ -54,7 +59,7 @@ export class MuxClient {
         this.writeFrame({
           id,
           method,
-          ...(this.projectId ? { project_id: this.projectId } : {}),
+          ...(projectId ? { project_id: projectId } : {}),
           data: encode(data),
         });
       } catch (cause) {

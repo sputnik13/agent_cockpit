@@ -1,0 +1,85 @@
+; Seatbelt profile template for running `agy acp` so that it cannot change the machine.
+; docs/proposals/_active_agy-harness.md, "Live testing under an operating-system sandbox".
+; Rendered by scripts/agy-acp-lib.mjs (renderProfile) and written to the run's control directory, a sibling of
+; @WORK@ that no rule below lets agy write (or read). Placeholders, all absolute, symlink-free paths:
+;   @WORK@       the run's throwaway directory (the only writable place)
+;   @AGY@        the resolved agy binary (the only executable)
+;   @REAL_HOME@  the account's home from the user database (getpwuid, resolved), never $HOME (unreadable)
+;   @PORT@       the one loopback TCP port agy may connect to (the proxy or the fake endpoint, started by the driver)
+;   @ANCESTORS@  the directories above @AGY@ and @WORK@ (metadata only, for path lookups)
+; Optional blocks, empty unless the caller asks for them (each is named in the run's report):
+;   @EXEC_EXTRA@  more executables. Fake-endpoint probes only: a real-model run never passes any.
+;   @SIGNIN@      sign-in option A (the owner's keychain sign-in): /usr/bin/security and the keychain files,
+;                 readable. A real-model run only, with the owner's go-ahead. Never together with @EXEC_EXTRA@.
+;   @MACH_ALLOW@  the mach services calibration found agy needs
+; How the rules combine: when several match, the later one decides. This profile relies on that only in one
+; form: a broad deny, then an allow narrower than it. It never relies on a narrow deny after a broad allow: a
+; per-port deny placed after `(allow network-outbound (remote tcp "localhost:*"))` was measured to hold for some
+; ports and not others (scripts/test-agy-sandbox-tooling.mjs, round 2), so no rule below has that shape.
+(version 1)
+(allow default)
+
+; L1: no write anywhere but the throwaway directory.
+(deny file-write*)
+(allow file-write* (subpath "@WORK@") (literal "/dev/null") (literal "/dev/dtracehelper"))
+
+; L2: nothing can be executed but agy itself (no shell, hook, updater, `open`, MCP server).
+(deny process-exec*)
+(allow process-exec (literal "@AGY@"))
+@EXEC_EXTRA@
+
+; L3 (shape A): no network but TCP to this run's one port. No unix sockets (ssh agent, Docker, tmux, the
+; cockpit's own), no UDP, no DNS, nothing off the machine, and no connection to any other TCP port, the machine's
+; other listeners included. agy (1.6.1) cannot start a session without a loopback listener of its own on a port
+; the kernel picks ("language server failed to start: listen tcp 127.0.0.1:0"), so binding and accepting on
+; loopback stay allowed on any port. Connecting OUT to that listener is not allowed: whether agy needs to (its
+; own process connecting to its own listener) is unproven, and is settled by one no-quota `calibrate` run. If
+; it does, the fallback (shape B, described in the proposal, not implemented) allows the run port and the
+; ephemeral ports nothing listens on, in forms of at most 256 ports each, never a wildcard allow followed by
+; denies. "localhost" in these filters is not only the loopback interface: it also matches this machine's own
+; non-loopback addresses, so the run port is reachable on the LAN address too, and agy may bind a listener there
+; or on the wildcard address (every interface: measured with a stand-in nc); the process audit (L9) checks that every listener of the run is bound to loopback and every socket has
+; loopback ends.
+(deny network*)
+(allow network-bind (local tcp "localhost:*"))
+(allow network-inbound (local tcp "localhost:*"))
+(allow network-outbound (remote tcp "localhost:@PORT@"))
+
+; L4: all of /Users and the account's home (the login keychain with it; named on its own in case it is not
+; under /Users), other volumes, the shared user directory, every per-user temp
+; and cache directory, the package-manager prefixes, the installed applications and the machine-wide
+; preferences, application data, keychains and logs cannot be read. The binary itself and the throwaway
+; directory can; the binary's ancestors only for metadata. (Still readable: the system itself, /private/etc and the rest of /Library.)
+(deny file-read*
+  (subpath "/Users") (subpath "@REAL_HOME@") (subpath "/Volumes") (subpath "/Users/Shared")
+  (subpath "/private/var/folders") (subpath "/private/tmp") (subpath "/private/var/tmp")
+  (subpath "/opt/homebrew") (subpath "/usr/local")
+  (subpath "/Applications") (subpath "/Library/Preferences") (subpath "/Library/Application Support")
+  (subpath "/Library/Keychains") (subpath "/private/var/log"))
+(allow file-read* (literal "@AGY@") (subpath "@WORK@"))
+(allow file-read-metadata @ANCESTORS@)
+@SIGNIN@
+
+; Other processes: no Apple events, no launchd jobs, no LaunchServices open, no signal outside the sandbox,
+; and no look at another process (its arguments and environment).
+(deny appleevent-send)
+(deny job-creation)
+(deny lsopen)
+(deny signal)
+(allow signal (target same-sandbox))
+(deny process-info* (target others))
+
+; Changes another process would make for agy, or that outlive it: preferences (cfprefsd), notifications,
+; shared memory, mounts and any mach service that calibration did not show agy needs.
+(deny user-preference-write)
+(deny distributed-notification-post)
+(deny ipc-posix-shm-write*)
+(deny ipc-sysv*)
+(deny file-mount)
+(deny file-mount-update)
+(deny file-unmount)
+(deny iokit-set-properties)
+(deny nvram*)
+(deny system-kext*)
+(deny mach-lookup)
+@MACH_ALLOW@

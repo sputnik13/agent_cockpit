@@ -314,6 +314,31 @@ describe('RemoteTmuxControlManager (fake channel, no live SSH)', () => {
     mgr.close();
   });
 
+  it('logs the tmux %exit reason when a long-lived channel ends (the renderer is not told)', async () => {
+    vi.useFakeTimers();
+    try {
+      const { getBuffer } = await import('../../logger');
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const channels: FakeChannel[] = [];
+      const mgr = new RemoteTmuxControlManager(async () => {
+        const c = new FakeChannel();
+        channels.push(c);
+        return c;
+      });
+      await mgr.open();
+      await vi.advanceTimersByTimeAsync(5_000); // past the immediate-drop window
+      channels[0]!.push('%exit server exited\r\n');
+      channels[0]!.drop();
+      expect(
+        getBuffer().some((e) => e.level === 'warn' && /channel ended after \d+ms — tmux %exit reason: server exited/.test(e.message)),
+      ).toBe(true);
+      mgr.close();
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
   it('emits an `attached` epoch on first open and a higher one on reattach', async () => {
     const channels: FakeChannel[] = [];
     const opener = async (): Promise<ControlChannel> => {

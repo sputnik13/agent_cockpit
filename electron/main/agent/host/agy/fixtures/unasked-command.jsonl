@@ -1,0 +1,2 @@
+{"update":{"sessionUpdate":"tool_call","toolCallId":"tc-2","name":"run_command","kind":"execute","title":"ls placeholder","status":"in_progress","rawInput":{"CommandLine":"ls placeholder","Cwd":"/w"}}}
+{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-2","status":"completed","rawOutput":"placeholder\n"}}

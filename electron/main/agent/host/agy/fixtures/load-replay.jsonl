@@ -1,0 +1,3 @@
+{"update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Placeholder question."},"messageId":"u-1"}}
+{"update":{"sessionUpdate":"tool_call","toolCallId":"tc-9","name":"run_command","kind":"execute","title":"echo placeholder","status":"completed","rawInput":{"CommandLine":"echo placeholder"},"rawOutput":"placeholder\n"}}
+{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Placeholder answer."},"messageId":"step-1"}}

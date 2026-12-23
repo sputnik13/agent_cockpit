@@ -1,7 +1,10 @@
 import { create } from 'zustand';
 import type { BeadsComment, BeadsCreateInput, BeadsTaskGraph } from '@shared/ipc/channels';
-import { agentCockpit, useProjectsStore } from '../providerClient';
+import { logDiagnostic, projectLogScope } from '../providerClient';
+import { locationReads, type ReadTarget } from '@renderer/locations/reads';
+import { memoryProjectOf, readTargetOf, useActiveKey } from '@renderer/workspace/navigationStore';
 import { readFocus, writeFocus } from '@renderer/workspace/focusMemory';
+import { selectionBase } from '@renderer/worktree/worktreeStore';
 
 /** Strip Electron's IPC wrapper noise from a thrown error so the inline message
  *  shows br's own text (FA-6 / D-2: error message string inline). */
@@ -92,7 +95,7 @@ function writeView(projectId: string | null, view: WorkgraphView): void {
 /**
  * One project's Beads workgraph state. `view` holds the live value; localStorage
  * remains the durable per-project store (persistence is NOT moved into the
- * slice). Every read is addressed by the slice's `projectId`.
+ * slice). Every read is addressed by the slice's location.
  */
 export interface BeadsSlice {
   graph: BeadsTaskGraph | null;
@@ -107,100 +110,134 @@ export interface BeadsSlice {
    *  against the loaded graph (only ids that still exist AND are epics survive). */
   focusEpicIds: string[];
   view: WorkgraphView;
+  /**
+   * The directory `graph` was read from: null = the project root, else the active worktree / agent tab's
+   * directory (`selectionBase`). A load for another directory drops `graph` first, so the panel never shows
+   * one directory's tasks while another is selected.
+   */
+  base: string | null;
 }
 
-function emptySlice(projectId: string | null): BeadsSlice {
+function emptySlice(memory: string | null): BeadsSlice {
   return {
     graph: null,
     loading: false,
     error: null,
     selectedId: null,
-    focusId: readFocus('wg-focus', projectId),
-    focusEpicIds: readFocusSet(projectId),
-    view: readView(projectId),
+    focusId: readFocus('wg-focus', memory),
+    focusEpicIds: readFocusSet(memory),
+    view: readView(memory),
+    base: null,
   };
 }
 
 /**
- * Renderer Beads workgraph store, keyed per project (`byProject`). Each live
- * session owns an isolated slice resident until the session ends, so a switch
- * renders the selected project's graph instantly and never bleeds another
- * project's tasks (FR1–FR3). Every IPC call lives inside an action so the store
+ * Renderer Beads workgraph store, keyed per LOCATION (`byLocation`, step 4 P4.3).
+ * Each shown location owns an isolated slice resident while a connected project
+ * shows or is at it, so a switch renders the selected project's shown location
+ * instantly and never bleeds another location's tasks (FR1–FR3). The remembered
+ * selection, focus, focus set and view stay per project (`memoryProjectOf`). Every IPC call lives inside an action so the store
  * can be exercised with a faked `window.api` in tests.
  */
 interface BeadsState {
-  byProject: Record<string, BeadsSlice>;
-  load: (projectId: string) => Promise<void>;
-  select: (projectId: string, id: string | null) => void;
+  byLocation: Record<string, BeadsSlice>;
+  load: (key: string) => Promise<void>;
+  select: (key: string, id: string | null) => void;
   /** Set (or clear, with null) the tree/graph focus anchor for a project. */
-  setFocus: (projectId: string, id: string | null) => void;
+  setFocus: (key: string, id: string | null) => void;
   /** Pin an epic into the side-by-side focus set (idempotent, appends in pin
    *  order). */
-  pinEpic: (projectId: string, id: string) => void;
+  pinEpic: (key: string, id: string) => void;
   /** Remove an epic from the focus set. */
-  unpinEpic: (projectId: string, id: string) => void;
+  unpinEpic: (key: string, id: string) => void;
   /** Clear the entire focus set. */
-  clearFocusSet: (projectId: string) => void;
-  setView: (projectId: string, view: WorkgraphView) => void;
+  clearFocusSet: (key: string) => void;
+  setView: (key: string, view: WorkgraphView) => void;
   // Beads writes (FA-6b). Each calls the provider's `br` seam, then reloads the
   // graph on success so the view reflects the change. Mutations resolve to an
   // error string (null = success) so the UI can render it inline (D-2); reads
   // resolve to a { comments, error } pair.
-  beadsClose: (projectId: string, issueId: string, reason?: string) => Promise<string | null>;
-  beadsReopen: (projectId: string, issueId: string) => Promise<string | null>;
-  beadsComment: (projectId: string, issueId: string, message: string) => Promise<string | null>;
-  beadsCreate: (projectId: string, input: BeadsCreateInput) => Promise<string | null>;
+  beadsClose: (key: string, issueId: string, reason?: string) => Promise<string | null>;
+  beadsReopen: (key: string, issueId: string) => Promise<string | null>;
+  beadsComment: (key: string, issueId: string, message: string) => Promise<string | null>;
+  beadsCreate: (key: string, input: BeadsCreateInput) => Promise<string | null>;
   beadsListComments: (
-    projectId: string,
+    key: string,
     issueId: string,
   ) => Promise<{ comments: BeadsComment[]; error: string | null }>;
   /** Reset a project's slice to the disconnected (empty) state, keeping the key
    *  so its panel shows an explicit disconnected affordance (FR4). */
-  clearForDisconnect: (projectId: string) => void;
+  clearForDisconnect: (key: string) => void;
   /** Delete a project's slice entirely (the project was removed) (FR7). */
-  evict: (projectId: string) => void;
+  evict: (key: string) => void;
+}
+
+/** The directory a beads write or comment read is made in (undefined = the location's root). */
+const baseOf = (key: string): string | undefined => selectionBase(key) ?? undefined;
+
+/** The project whose remembered selection, focus, focus set and view a location's workgraph uses. */
+const mem = (key: string): string | null => memoryProjectOf(key);
+
+/** The read target of a location, or a refusal (no connected project shows or is at it any more). */
+function sourceOf(key: string): ReadTarget {
+  const t = readTargetOf(key);
+  if (!t) throw new Error('This location is not available.');
+  return t;
 }
 
 export const useBeadsStore = create<BeadsState>((set, get) => {
-  const patch = (projectId: string, p: Partial<BeadsSlice>): void =>
+  const patch = (key: string, p: Partial<BeadsSlice>): void =>
     set((s) => ({
-      byProject: {
-        ...s.byProject,
-        [projectId]: { ...(s.byProject[projectId] ?? emptySlice(projectId)), ...p },
+      byLocation: {
+        ...s.byLocation,
+        [key]: { ...(s.byLocation[key] ?? emptySlice(mem(key))), ...p },
       },
     }));
 
   return {
-    byProject: {},
+    byLocation: {},
 
-    load: async (projectId) => {
+    load: async (key) => {
+      const base = selectionBase(key);
+      // The selection moved to another directory since the graph was read: it is not this directory's.
+      const moved = get().byLocation[key] !== undefined && (get().byLocation[key]!.base ?? null) !== base;
+      // The error a failed read showed before this load (cleared below while it runs): logged once per reason.
+      const priorError = get().byLocation[key]?.error ?? null;
       // Restore the per-project view on every (re)load.
-      patch(projectId, { view: readView(projectId), loading: true, error: null });
+      patch(key, {
+        view: readView(mem(key)),
+        loading: true,
+        error: null,
+        base,
+        ...(moved ? { graph: null, selectedId: null } : {}),
+      });
+      // The selection can move again while a read is in flight; that move starts its own load.
+      const current = (): boolean => get().byLocation[key] !== undefined && selectionBase(key) === base;
       try {
-        const present = await agentCockpit.provider.detectBeads(projectId);
+        const present = await locationReads.detectBeads(sourceOf(key), base ?? undefined);
         // Stale-resolution guard: discard if the slice was evicted mid-load.
-        if (!get().byProject[projectId]) return;
+        if (!current()) return;
         if (!present) {
-          patch(projectId, { graph: null, loading: false, error: null, selectedId: null });
+          patch(key, { graph: null, loading: false, error: null, selectedId: null });
           return;
         }
-        const graph = await agentCockpit.provider.getTaskGraph(projectId);
-        if (!get().byProject[projectId]) return;
+        const graph = await locationReads.getTaskGraph(sourceOf(key), base ?? undefined);
+        if (!current()) return;
         // Content-dedupe backstop: if the freshly-read graph is identical to the
         // one we already hold, replace only the loading/error flags and KEEP the
         // existing graph object reference so subscribers don't re-render on a
         // no-op refresh (e.g. a spurious .beads watch event).
-        const prev = get().byProject[projectId]?.graph ?? null;
+        const prev = get().byLocation[key]?.graph ?? null;
         if (prev && sameGraph(prev, graph)) {
-          patch(projectId, { loading: false, error: null });
+          patch(key, { loading: false, error: null });
         } else {
           // Restore the per-project selected task, but only if it still exists
           // in the freshly loaded graph; otherwise leave nothing selected.
-          const saved = readFocus('wg-sel', projectId);
+          const saved = readFocus('wg-sel', mem(key));
           const selectedId = saved && graph.issues.some((i) => i.id === saved) ? saved : null;
           // Restore the per-project focus anchor too, but only if it still
           // exists in the freshly loaded graph; otherwise drop focus.
-          const savedFocus = readFocus('wg-focus', projectId);
+          const savedFocus = readFocus('wg-focus', mem(key));
           const focusId =
             savedFocus && graph.issues.some((i) => i.id === savedFocus) ? savedFocus : null;
           // Reconcile the side-by-side focus set: keep only ids that still exist
@@ -208,79 +245,87 @@ export const useBeadsStore = create<BeadsState>((set, get) => {
           const isEpic = new Set(
             graph.issues.filter((i) => i.issueType === 'epic').map((i) => i.id),
           );
-          const focusEpicIds = readFocusSet(projectId).filter((id) => isEpic.has(id));
-          writeFocusSet(projectId, focusEpicIds);
-          patch(projectId, { graph, loading: false, error: null, selectedId, focusId, focusEpicIds });
+          const focusEpicIds = readFocusSet(mem(key)).filter((id) => isEpic.has(id));
+          writeFocusSet(mem(key), focusEpicIds);
+          patch(key, { graph, loading: false, error: null, selectedId, focusId, focusEpicIds });
         }
       } catch (e) {
-        if (!get().byProject[projectId]) return;
+        if (!current()) return;
         // The main-side read is open-read-close against the live beads.db and
         // already retries transient SQLITE_BUSY/LOCKED. If a read still fails
         // while we already hold a graph for this project, this is almost always
         // a transient contention window: keep the last-good graph (no flap —
         // locked decision on local_repo_explorer-fg5z).
-        if (get().byProject[projectId]?.graph) {
-          patch(projectId, { loading: false, error: null });
+        if (get().byLocation[key]?.graph) {
+          patch(key, { loading: false, error: null });
         } else {
-          patch(projectId, { loading: false, error: String(e) });
+          const reason = String(e);
+          // The panel offers "Show in Logs" for this error: write it once per distinct reason.
+          if (priorError !== reason) {
+            logDiagnostic('error', 'workgraph', `Could not load the workgraph: ${reason}`, {
+              event: 'workgraph.read.failed',
+              scope: projectLogScope(mem(key)),
+            });
+          }
+          patch(key, { loading: false, error: reason });
         }
       }
     },
 
-    select: (projectId, id) => {
-      writeFocus('wg-sel', projectId, id);
-      patch(projectId, { selectedId: id });
+    select: (key, id) => {
+      writeFocus('wg-sel', mem(key), id);
+      patch(key, { selectedId: id });
     },
 
-    setFocus: (projectId, id) => {
-      writeFocus('wg-focus', projectId, id);
-      patch(projectId, { focusId: id });
+    setFocus: (key, id) => {
+      writeFocus('wg-focus', mem(key), id);
+      patch(key, { focusId: id });
     },
 
-    pinEpic: (projectId, id) => {
-      const cur = get().byProject[projectId]?.focusEpicIds ?? readFocusSet(projectId);
+    pinEpic: (key, id) => {
+      const cur = get().byLocation[key]?.focusEpicIds ?? readFocusSet(mem(key));
       if (cur.includes(id)) return; // idempotent, preserve existing order
       const next = [...cur, id];
-      writeFocusSet(projectId, next);
-      patch(projectId, { focusEpicIds: next });
+      writeFocusSet(mem(key), next);
+      patch(key, { focusEpicIds: next });
     },
-    unpinEpic: (projectId, id) => {
-      const cur = get().byProject[projectId]?.focusEpicIds ?? readFocusSet(projectId);
+    unpinEpic: (key, id) => {
+      const cur = get().byLocation[key]?.focusEpicIds ?? readFocusSet(mem(key));
       const next = cur.filter((x) => x !== id);
-      writeFocusSet(projectId, next);
-      patch(projectId, { focusEpicIds: next });
+      writeFocusSet(mem(key), next);
+      patch(key, { focusEpicIds: next });
     },
-    clearFocusSet: (projectId) => {
-      writeFocusSet(projectId, []);
-      patch(projectId, { focusEpicIds: [] });
-    },
-
-    setView: (projectId, view) => {
-      writeView(projectId, view);
-      patch(projectId, { view });
+    clearFocusSet: (key) => {
+      writeFocusSet(mem(key), []);
+      patch(key, { focusEpicIds: [] });
     },
 
-    beadsClose: async (projectId, issueId, reason) => {
+    setView: (key, view) => {
+      writeView(mem(key), view);
+      patch(key, { view });
+    },
+
+    beadsClose: async (key, issueId, reason) => {
       try {
-        await agentCockpit.provider.beadsClose(issueId, reason, projectId);
-        await get().load(projectId);
+        await locationReads.beadsClose(sourceOf(key), issueId, reason, baseOf(key));
+        await get().load(key);
         return null;
       } catch (e) {
         return writeError(e);
       }
     },
-    beadsReopen: async (projectId, issueId) => {
+    beadsReopen: async (key, issueId) => {
       try {
-        await agentCockpit.provider.beadsReopen(issueId, projectId);
-        await get().load(projectId);
+        await locationReads.beadsReopen(sourceOf(key), issueId, baseOf(key));
+        await get().load(key);
         return null;
       } catch (e) {
         return writeError(e);
       }
     },
-    beadsComment: async (projectId, issueId, message) => {
+    beadsComment: async (key, issueId, message) => {
       try {
-        await agentCockpit.provider.beadsComment(issueId, message, projectId);
+        await locationReads.beadsComment(sourceOf(key), issueId, message, baseOf(key));
         // No graph reload: comments don't change the graph shape. The caller
         // refreshes its comment list.
         return null;
@@ -288,42 +333,42 @@ export const useBeadsStore = create<BeadsState>((set, get) => {
         return writeError(e);
       }
     },
-    beadsCreate: async (projectId, input) => {
+    beadsCreate: async (key, input) => {
       try {
-        await agentCockpit.provider.beadsCreate(input, projectId);
-        await get().load(projectId);
+        await locationReads.beadsCreate(sourceOf(key), input, baseOf(key));
+        await get().load(key);
         return null;
       } catch (e) {
         return writeError(e);
       }
     },
-    beadsListComments: async (projectId, issueId) => {
+    beadsListComments: async (key, issueId) => {
       try {
-        const comments = await agentCockpit.provider.beadsListComments(issueId, projectId);
+        const comments = await locationReads.beadsListComments(sourceOf(key), issueId, baseOf(key));
         return { comments, error: null };
       } catch (e) {
         return { comments: [], error: writeError(e) };
       }
     },
 
-    clearForDisconnect: (projectId) =>
-      set((s) => ({ byProject: { ...s.byProject, [projectId]: emptySlice(projectId) } })),
+    clearForDisconnect: (key) =>
+      set((s) => ({ byLocation: { ...s.byLocation, [key]: emptySlice(mem(key)) } })),
 
-    evict: (projectId) =>
+    evict: (key) =>
       set((s) => {
-        if (!(projectId in s.byProject)) return s;
-        const next = { ...s.byProject };
-        delete next[projectId];
-        return { byProject: next };
+        if (!(key in s.byLocation)) return s;
+        const next = { ...s.byLocation };
+        delete next[key];
+        return { byLocation: next };
       }),
   };
 });
 
-/** The active project's Beads slice (empty when none/cold), as a pure
- *  derivation of `(activeId, byProject)` — never another project's data. */
+/** The Beads slice of the location the active project's panels show (empty when none/cold), a pure derivation of
+ *  the navigation value and `byLocation` — never another location's data. */
 export function useActiveBeads(): BeadsSlice {
-  const activeId = useProjectsStore((s) => s.activeId);
-  return useBeadsStore((s) => (activeId ? s.byProject[activeId] : undefined) ?? EMPTY_SLICE);
+  const key = useActiveKey();
+  return useBeadsStore((s) => (key ? s.byLocation[key] : undefined) ?? EMPTY_SLICE);
 }
 
 const EMPTY_SLICE: BeadsSlice = emptySlice(null);

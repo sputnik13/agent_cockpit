@@ -74,6 +74,7 @@ vi.mock('../store/notes', () => ({
   updateNote: () => undefined,
 }));
 vi.mock('../config', () => ({
+  onSettingsSaved: () => () => undefined,
   loadSettings: () => ({ deterministicSessionNames: false, tmuxPauseMode: false }),
   saveSettings: () => ({}),
 }));
@@ -113,7 +114,7 @@ describe('evt:callback-open wiring in registerIpc', () => {
   it('sends the classified open to the main window only, never to other windows', () => {
     registerIpc(
       () => main as never,
-      () => undefined,
+      { open: () => undefined, take: () => null },
     );
     expect(h.openListeners.size).toBe(1);
     emitOpen({
@@ -139,7 +140,7 @@ describe('evt:callback-open wiring in registerIpc', () => {
     const warn = vi.spyOn(logger, 'warn');
     registerIpc(
       () => null,
-      () => undefined,
+      { open: () => undefined, take: () => null },
     );
     emitOpen({ projectId: 'p1', selection: { kind: 'file', path: 'a', worktreePath: '' } });
     expect(callbackPushes(main)).toEqual([]);
@@ -152,7 +153,7 @@ describe('evt:callback-open wiring in registerIpc', () => {
   it('sends nothing to a destroyed main window', () => {
     registerIpc(
       () => main as never,
-      () => undefined,
+      { open: () => undefined, take: () => null },
     );
     main.destroyed = true;
     emitOpen({ projectId: 'p1', selection: { kind: 'file', path: 'a', worktreePath: '' } });

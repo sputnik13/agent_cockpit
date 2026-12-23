@@ -6,7 +6,6 @@
  * are implemented by the PTY host task (br h7a.3.1) and watch by the chokidar
  * task (br h7a.2.3); until then they throw a clear NotImplemented error.
  */
-import { join, isAbsolute } from 'node:path';
 import type {
   BeadsComment,
   BeadsCreateInput,
@@ -15,7 +14,6 @@ import type {
   Changeset,
   WorktreeRecord,
 } from '@shared/ipc/channels';
-import { beadsArgs, parseComments, parseCreatedId, runBr } from '../../beads/runner';
 import type {
   DiffBundle,
   DirEntry,
@@ -24,7 +22,9 @@ import type {
   FileBytesResult,
   FileReadOptions,
   FileReadResult,
+  MuxAgentPaneApi,
   MuxSessionInfo,
+  MuxShutdownOutcome,
   MuxTopologySnapshot,
   ProjectKind,
   ResolvedPath,
@@ -32,37 +32,32 @@ import type {
   StatResult,
   TerminalDataHandler,
   TerminalExitHandler,
+  HarnessTerminalInfo,
+  ResumeExpectation,
+  HarnessTerminalSupport,
   TerminalHandle,
   TerminalOpenOptions,
+  TerminalPaneState,
   TerminalScrollbackLine,
   TerminalWriteKind,
   WatchHandler,
   WatchSubscription,
   WorkspaceProvider,
 } from '../types';
-import {
-  localChangeset,
-  localDetectBeads,
-  localFileDiff,
-  localGetTask,
-  localListDir,
-  localListWorktrees,
-  localReadFile,
-  localResolvePath,
-  localStat,
-  localTaskGraph,
-} from './reads';
-import { localReadFileBytes } from './readFileBytes';
-import { localExportFile } from './export';
+import { LocalLocationReads } from './locationReads';
 import { LocalWatchManager } from './watch';
-import { LocalTerminalManager } from './terminal';
-import { LocalMuxLauncher } from './mux';
-import { RemoteMuxConnectionManager } from '../remote/muxConnection';
-import { RemoteMuxTerminalManager } from '../remote/muxTerminal';
+import { LocalTerminalManager, hasTmux } from './terminal';
+import type { HarnessTerminalSpec } from '@shared/agent/terminalCommand';
+import { LocalMuxLauncher, localMuxHome } from './mux';
+import {
+  RemoteMuxConnectionManager,
+  shutdownMuxLatched,
+  wireMuxConnectionStatus,
+} from '../remote/muxConnection';
+import { RemoteMuxTerminalManager, type MuxWindowMoved } from '../remote/muxTerminal';
 import { sessionNameToken } from '../sessionKey';
 import { loadSettings } from '../../config';
 import { createConnectionMachine, type ConnectionMachine } from '../connectionMachine';
-import { resolveBranchPoint as gitResolveBranchPoint } from '../../git/branchPoint';
 import type { BranchPoint } from '@shared/ipc/channels';
 import { NO_CALLBACK_ENVIRONMENT, type CallbackEnvironmentSource } from '@shared/callback/env';
 import { noteCallbackDisabledForSharedSessions } from '../../callback/sharedSessions';
@@ -85,16 +80,21 @@ export class LocalProvider implements WorkspaceProvider {
   // guarded no-ops (illegal transitions are rejected by the machine).
   private readonly machine: ConnectionMachine;
   private readonly watch: LocalWatchManager;
+  /** This project's read surface: its home location (./locationReads.ts). */
+  private readonly reads: LocalLocationReads;
   private readonly terminals: LocalTerminalManager;
   private readonly callbackEnvironment: CallbackEnvironmentSource | undefined;
   private muxConnectionManager: RemoteMuxConnectionManager | null = null;
   private muxTerminals: RemoteMuxTerminalManager | null = null;
+  /** An explicit mux shutdown happened; nothing here starts the daemon again until the next connect(). */
+  private muxShutDown = false;
 
   constructor(projectId: string, rootPath: string, deps: LocalProviderDeps = {}) {
     this.projectId = projectId;
     this.rootPath = rootPath;
     this.machine = createConnectionMachine(projectId, 'connected');
     this.watch = new LocalWatchManager(rootPath);
+    this.reads = new LocalLocationReads(rootPath);
     this.callbackEnvironment = deps.callbackEnvironment;
     // ONE settings read both NAMES the session-per-tab sessions and decides whether
     // callback injection may write to them (requirement 12): with shared session
@@ -114,10 +114,6 @@ export class LocalProvider implements WorkspaceProvider {
     });
   }
 
-  private resolve(path: string): string {
-    return isAbsolute(path) ? path : join(this.rootPath, path);
-  }
-
   private muxTerminalManager(): RemoteMuxTerminalManager {
     if (!this.muxTerminals) {
       const launcher = new LocalMuxLauncher();
@@ -125,13 +121,11 @@ export class LocalProvider implements WorkspaceProvider {
         () => launcher.launch(),
         this.projectId,
       );
+      if (this.muxShutDown) this.muxConnectionManager.hold();
       // The local project has no transport lifecycle, but its mux daemon can
       // still disappear. Surface that sub-resource outage through the shared
       // machine without ever treating the project itself as disconnected.
-      this.muxConnectionManager.onReconnecting = () => this.machine.toReconnecting();
-      this.muxConnectionManager.onReattached = () => this.machine.shortCircuitConnected();
-      this.muxConnectionManager.onReattachExhausted = () =>
-        this.machine.toFailed('local cockpit-mux daemon lost');
+      wireMuxConnectionStatus(this.muxConnectionManager, this.machine, 'local');
       this.muxTerminals = new RemoteMuxTerminalManager(
         this.muxConnectionManager,
         this.rootPath,
@@ -146,6 +140,9 @@ export class LocalProvider implements WorkspaceProvider {
 
   // Lifecycle — local access has no transport; always connected.
   async connect(): Promise<void> {
+    // The explicit connect is what lifts an explicit mux shutdown: the daemon may be started on demand again.
+    this.muxShutDown = false;
+    this.muxConnectionManager?.release();
     // Local is always connected; machine was initialized to 'connected'.
     // Re-emit via shortCircuit so any late subscriber gets the current status.
     this.machine.shortCircuitConnected();
@@ -170,99 +167,66 @@ export class LocalProvider implements WorkspaceProvider {
     return this.machine.subscribe(handler);
   }
 
-  // Git (read-only)
+  /**
+   * Every read goes to this project's location read surface (./locationReads.ts), rooted at `rootPath`: behaviour is
+   * exactly that of the code moved there.
+   */
   listWorktrees(): Promise<WorktreeRecord[]> {
-    return localListWorktrees(this.rootPath);
+    return this.reads.listWorktrees();
   }
   getChangeset(worktreePath: string, baseline?: string): Promise<Changeset> {
-    return localChangeset(worktreePath || this.rootPath, baseline);
+    return this.reads.getChangeset(worktreePath, baseline);
   }
   getFileDiff(worktreePath: string, filePath: string, baseline?: string): Promise<string> {
-    return localFileDiff(worktreePath || this.rootPath, filePath, baseline);
+    return this.reads.getFileDiff(worktreePath, filePath, baseline);
   }
-  async getDiffBundle(
-    worktreePath: string,
-    filePath: string,
-    baseline?: string,
-  ): Promise<DiffBundle> {
-    // Local reads are free, so just compose the existing primitives behind the
-    // shared one-call contract (the bundle exists to save round trips on remote).
-    const cwd = worktreePath || this.rootPath;
-    const [patch, newR, oldR] = await Promise.all([
-      localFileDiff(cwd, filePath, baseline),
-      // Read both sides from the worktree (not the fixed project root) so a linked
-      // worktree's content is highlighted — matching remote, which already reads
-      // the new side from the worktree.
-      localReadFile(this.rootPath, filePath, { worktreePath: cwd }),
-      // No explicit baseline means "compare against HEAD" (the default diff
-      // target), not "there is no old side" — read at the literal 'HEAD' ref so
-      // the default view resolves old content the same way an explicit
-      // baseline would. A genuinely new file still resolves to null: getFile's
-      // ref branch catches a failed `git cat-file` (path absent at that ref)
-      // and returns content: null, so "no history at this ref" and "no
-      // baseline supplied" stay correctly distinct.
-      localReadFile(this.rootPath, filePath, { ref: baseline || 'HEAD', worktreePath: cwd }),
-    ]);
-    const usable = (r: FileReadResult | null): string | null =>
-      r && !r.truncated && !r.isBinary ? r.content : null;
-    return { patch, newContent: usable(newR), oldContent: usable(oldR) };
+  getDiffBundle(worktreePath: string, filePath: string, baseline?: string): Promise<DiffBundle> {
+    return this.reads.getDiffBundle(worktreePath, filePath, baseline);
   }
   resolveBranchPoint(worktreePath: string): Promise<BranchPoint | null> {
-    return gitResolveBranchPoint(worktreePath || this.rootPath);
+    return this.reads.resolveBranchPoint(worktreePath);
   }
-
-  // Filesystem (read-only)
   readFile(path: string, opts?: FileReadOptions): Promise<FileReadResult> {
-    return localReadFile(this.rootPath, path, opts);
+    return this.reads.readFile(path, opts);
   }
-  async stat(path: string): Promise<StatResult> {
-    return localStat(this.resolve(path));
+  stat(path: string): Promise<StatResult> {
+    return this.reads.stat(path);
   }
-  async listDir(dirPath: string, worktreePath?: string): Promise<DirEntry[]> {
-    return localListDir(this.rootPath, dirPath, worktreePath);
+  listDir(dirPath: string, worktreePath?: string): Promise<DirEntry[]> {
+    return this.reads.listDir(dirPath, worktreePath);
   }
-  async resolvePath(input: string, opts?: ResolvePathOptions): Promise<ResolvedPath> {
-    return localResolvePath(this.rootPath, input, opts);
+  resolvePath(input: string, opts?: ResolvePathOptions): Promise<ResolvedPath> {
+    return this.reads.resolvePath(input, opts);
   }
-  async readFileBytes(path: string, opts?: FileBytesOptions): Promise<FileBytesResult> {
-    return localReadFileBytes(this.rootPath, path, opts);
+  readFileBytes(path: string, opts?: FileBytesOptions): Promise<FileBytesResult> {
+    return this.reads.readFileBytes(path, opts);
   }
-
-  // Filesystem (bounded export — the one write, OUT of the repo only)
-  async exportFile(
-    path: string,
-    destAbsPath: string,
-    opts?: { worktreePath?: string },
-  ): Promise<void> {
-    return localExportFile(this.rootPath, path, destAbsPath, opts);
+  exportFile(path: string, destAbsPath: string, opts?: { worktreePath?: string }): Promise<void> {
+    return this.reads.exportFile(path, destAbsPath, opts);
   }
-
-  // Beads (read-only)
-  async detectBeads(): Promise<boolean> {
-    return localDetectBeads(this.rootPath);
+  detectBeads(base?: string): Promise<boolean> {
+    return this.reads.detectBeads(base);
   }
-  async getTaskGraph(): Promise<BeadsTaskGraph> {
-    return localTaskGraph(this.rootPath);
+  getTaskGraph(base?: string): Promise<BeadsTaskGraph> {
+    return this.reads.getTaskGraph(base);
   }
-  async getTask(issueId: string): Promise<BeadsIssue | null> {
-    return localGetTask(this.rootPath, issueId);
+  getTask(issueId: string, base?: string): Promise<BeadsIssue | null> {
+    return this.reads.getTask(issueId, base);
   }
-
-  // Beads (write — via the `br` CLI in the project root; argv only, no shell).
-  async beadsClose(issueId: string, reason?: string): Promise<void> {
-    runBr(this.rootPath, beadsArgs.close(issueId, reason));
+  beadsClose(issueId: string, reason?: string, base?: string): Promise<void> {
+    return this.reads.beadsClose(issueId, reason, base);
   }
-  async beadsReopen(issueId: string): Promise<void> {
-    runBr(this.rootPath, beadsArgs.reopen(issueId));
+  beadsReopen(issueId: string, base?: string): Promise<void> {
+    return this.reads.beadsReopen(issueId, base);
   }
-  async beadsComment(issueId: string, message: string): Promise<void> {
-    runBr(this.rootPath, beadsArgs.comment(issueId, message));
+  beadsComment(issueId: string, message: string, base?: string): Promise<void> {
+    return this.reads.beadsComment(issueId, message, base);
   }
-  async beadsCreate(input: BeadsCreateInput): Promise<string | null> {
-    return parseCreatedId(runBr(this.rootPath, beadsArgs.create(input)));
+  beadsCreate(input: BeadsCreateInput, base?: string): Promise<string | null> {
+    return this.reads.beadsCreate(input, base);
   }
-  async beadsListComments(issueId: string): Promise<BeadsComment[]> {
-    return parseComments(runBr(this.rootPath, beadsArgs.listComments(issueId)));
+  beadsListComments(issueId: string, base?: string): Promise<BeadsComment[]> {
+    return this.reads.beadsListComments(issueId, base);
   }
 
   // Terminal (node-pty)
@@ -279,8 +243,35 @@ export class LocalProvider implements WorkspaceProvider {
   ): Promise<TerminalHandle> {
     return this.muxTerminalManager().split(sourceId, id, direction);
   }
-  async newMuxWindow(sourceId: string, id: string): Promise<TerminalHandle> {
-    return this.muxTerminalManager().newWindow(sourceId, id);
+  async newMuxWindow(
+    sourceId: string,
+    id: string,
+    cwd?: string,
+    harness?: HarnessTerminalSpec,
+  ): Promise<TerminalHandle> {
+    return this.muxTerminalManager().newWindow(sourceId, id, cwd, harness);
+  }
+  async harnessTerminalSupport(): Promise<HarnessTerminalSupport> {
+    const backend = loadSettings().terminalBackend;
+    if (backend === 'cockpit-mux') {
+      // The window itself needs only the create operations every daemon has; Resume needs `pane.respawn`.
+      const resume = await this.muxTerminalManager().canRespawn().catch(() => null);
+      return resume === null ? { open: true, resume: false, resumeUnknown: true } : { open: true, resume };
+    }
+    if (backend === 'session-per-tab') return { open: hasTmux(), resume: false };
+    return { open: false, resume: false };
+  }
+  async harnessTerminalInfo(id: string): Promise<HarnessTerminalInfo | null> {
+    // Not only an attached pane: after an app restart a background window is just listed by the daemon.
+    if (loadSettings().terminalBackend !== 'cockpit-mux') return null;
+    const info = await this.muxTerminalManager().harnessInfo(id);
+    return info
+      ? { harness: info.harness, sessionId: info.resume ?? '', cwd: info.cwd, recovered: info.recovered }
+      : null;
+  }
+  async resumeHarnessTerminal(id: string, expected?: ResumeExpectation): Promise<void> {
+    if (!this.muxTerminals?.has(id)) throw new Error('only a cockpit-mux terminal can be resumed');
+    await this.muxTerminals.resumeHarness(id, expected);
   }
   async writeTerminal(id: string, data: string, kind?: TerminalWriteKind): Promise<void> {
     if (this.muxTerminals?.has(id)) {
@@ -303,6 +294,11 @@ export class LocalProvider implements WorkspaceProvider {
   ): Promise<TerminalScrollbackLine[]> {
     if (loadSettings().terminalBackend !== 'cockpit-mux') return [];
     return this.muxTerminalManager().scrollback(id, before, count);
+  }
+  async terminalPaneState(id: string): Promise<TerminalPaneState | null> {
+    // Mux terminals have their own (broadcast) check; only a session-per-tab tmux session is asked.
+    if (this.muxTerminals?.has(id) || loadSettings().terminalBackend === 'cockpit-mux') return null;
+    return this.terminals.paneState(id);
   }
   async setTerminalBroadcast(id: string, enabled: boolean): Promise<void> {
     if (this.muxTerminals?.has(id)) await this.muxTerminals.setBroadcast(id, enabled);
@@ -365,8 +361,28 @@ export class LocalProvider implements WorkspaceProvider {
   ): Promise<MuxTopologySnapshot> {
     return this.muxTerminalManager().resizeMuxSplit(sessionId, windowId, paneId, ratio);
   }
+  /**
+   * The agent-pane surface of this project's cockpit mux; null for any other terminal backend (tmux and
+   * session-per-tab projects never place agent panes).
+   */
+  muxAgentPanes(): MuxAgentPaneApi | null {
+    if (loadSettings().terminalBackend !== 'cockpit-mux') return null;
+    const mux = this.muxTerminalManager();
+    return {
+      supported: () => mux.agentPanesKnown() !== false,
+      created: () => mux.agentPanesKnown() === true,
+      topology: () => mux.listMuxTopology(),
+      createAgentPane: (req) => mux.createAgentPane(req),
+      destroyPane: (paneSessionId) => mux.destroySession(paneSessionId),
+      selectWindow: (logicalSessionId, windowId) => mux.selectMuxWindow(logicalSessionId, windowId),
+    };
+  }
   async destroyMuxWindow(sessionId: string, windowId: string): Promise<MuxTopologySnapshot> {
     return this.muxTerminalManager().destroyWindow(sessionId, windowId);
+  }
+  /** Move one mux window to another project on the same daemon (step 4, P4.6; `window.move`). */
+  async moveMuxWindow(windowId: string, targetProjectId: string): Promise<MuxWindowMoved> {
+    return this.muxTerminalManager().moveWindow(windowId, targetProjectId);
   }
   async destroyMuxSession(sessionId: string): Promise<void> {
     await this.muxTerminalManager().destroySession(sessionId);
@@ -374,11 +390,40 @@ export class LocalProvider implements WorkspaceProvider {
   async pinMuxSession(sessionId: string, pinned: boolean): Promise<void> {
     await this.muxTerminalManager().pinSession(sessionId, pinned);
   }
-  async shutdownMux(): Promise<void> {
-    if (!this.muxTerminals) return;
-    await this.muxTerminals.shutdown();
+  /** See {@link shutdownMuxLatched}; with no channel the daemon's socket is probed without launching. */
+  async shutdownMux(): Promise<MuxShutdownOutcome> {
+    const terminals = this.muxTerminals;
+    const connection = this.muxConnectionManager;
+    const outcome = await shutdownMuxLatched({
+      connection,
+      terminals,
+      setLatched: (latched) => {
+        this.muxShutDown = latched;
+      },
+      probe: () => new LocalMuxLauncher().connectExisting(),
+      projectId: this.projectId,
+    });
+    // A disconnect or connect during the await may have replaced them: only the instances that were shut down go.
+    if (outcome === 'stopped') {
+      if (this.muxTerminals === terminals) this.muxTerminals = null;
+      if (this.muxConnectionManager === connection) this.muxConnectionManager = null;
+    }
+    return outcome;
+  }
+  releaseMuxShutdown(): void {
+    this.muxShutDown = false;
+    this.muxConnectionManager?.release();
+  }
+  /** Another project stopped the daemon this one uses: latch, and drop the channel and terminals of the gone daemon. */
+  latchMuxShutdown(): void {
+    this.muxShutDown = true;
+    this.muxTerminals?.closeAll();
     this.muxTerminals = null;
+    this.muxConnectionManager?.close();
     this.muxConnectionManager = null;
+  }
+  muxDaemonKey(): string {
+    return `local:${localMuxHome()}`;
   }
 
   // Watch (chokidar, debounced)

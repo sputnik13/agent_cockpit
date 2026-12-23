@@ -26,6 +26,10 @@ const h = vi.hoisted(() => {
       };
     });
     focus = vi.fn();
+    paste = vi.fn();
+    selection = '';
+    hasSelection = vi.fn(() => this.selection !== '');
+    getSelection = vi.fn(() => this.selection);
     scrollToBottom = vi.fn();
     refresh = vi.fn();
     clearTextureAtlas = vi.fn();
@@ -57,9 +61,6 @@ vi.mock('@xterm/addon-webgl', () => ({
     dispose = vi.fn();
   },
 }));
-vi.mock('../../terminal/terminalRegistry', () => ({
-  XTERM_THEMES: { 'solarized-dark': { background: '#002b36' }, 'solarized-light': {} },
-}));
 vi.mock('../oscLinkHandler', () => ({ createOscLinkHandler: vi.fn(() => ({})) }));
 
 const settings = vi.hoisted(() => ({
@@ -71,6 +72,7 @@ vi.mock('../../settings', () => ({
 
 import { XtermPaneRenderer } from './xtermAdapter';
 import { DEFAULT_SETTINGS } from '@shared/settings';
+import { SCHEMES } from '@shared/schemes';
 import { TERMINAL_SCROLLBACK } from '@shared/tmux/scrollback';
 
 function make(): XtermPaneRenderer {
@@ -88,6 +90,28 @@ describe('XtermPaneRenderer', () => {
     const t = termInstances[0]!;
     expect(t.options.scrollback).toBe(TERMINAL_SCROLLBACK);
     expect(t.open).toHaveBeenCalledWith(r.container);
+  });
+
+  it("builds its theme from the scheme's terminal palette, selected text included, and follows a change", () => {
+    const r = make();
+    const t = termInstances[0]!;
+    const dark = SCHEMES['solarized-dark'].terminal;
+    expect(t.options.theme).toMatchObject({
+      background: dark.bg,
+      foreground: dark.fg,
+      selectionBackground: dark.selection,
+      selectionForeground: dark.selectionFg,
+      black: dark.ansi[0],
+      brightWhite: dark.ansi[15],
+    });
+    expect(t.options.minimumContrastRatio).toBe(1);
+    // High Contrast also raises the contrast of colours a program picks itself.
+    r.applyAppearance({ ...DEFAULT_SETTINGS, colorScheme: 'high-contrast' });
+    expect(t.options.theme).toMatchObject({ background: SCHEMES['high-contrast'].terminal.bg });
+    expect(t.options.minimumContrastRatio).toBe(7);
+    r.applyAppearance({ ...DEFAULT_SETTINGS, colorScheme: 'github-light' });
+    expect(t.options.theme).toMatchObject({ background: '#ffffff' });
+    expect(t.options.minimumContrastRatio).toBe(1);
   });
 
   it('write() forwards the Uint8Array verbatim (raw-byte invariant)', () => {
@@ -132,6 +156,22 @@ describe('XtermPaneRenderer', () => {
     expect(input).toHaveBeenCalledTimes(3);
   });
 
+  it('paste() hands the text to xterm\'s own paste (its conditional bracketed-paste wrapping), adding nothing', () => {
+    const r = make();
+    const t = termInstances[0]!;
+    r.paste('git status');
+    expect(t.paste).toHaveBeenCalledTimes(1);
+    expect(t.paste).toHaveBeenCalledWith('git status');
+  });
+
+  it('getSelection() is the terminal selection, or empty when nothing is selected', () => {
+    const r = make();
+    const t = termInstances[0]!;
+    expect(r.getSelection()).toBe('');
+    t.selection = 'selected text';
+    expect(r.getSelection()).toBe('selected text');
+  });
+
   it('repaintFromBuffer() clears the atlas and refreshes the full viewport (no re-seed)', () => {
     const r = make();
     const t = termInstances[0]!;
@@ -160,4 +200,21 @@ describe('XtermPaneRenderer', () => {
     expect(t2.loadAddon.mock.calls.length).toBe(webglBefore + 1);
   });
 
+
+  it('focus() never takes focus from a tab-strip rename input (late mux/select focus moves)', () => {
+    const r = make();
+    const t = termInstances[0]!;
+    const scroller = document.createElement('div');
+    scroller.setAttribute('data-strip-scroller', '');
+    const input = document.createElement('input');
+    scroller.appendChild(input);
+    document.body.appendChild(scroller);
+    input.focus();
+    r.focus();
+    expect(t.focus).not.toHaveBeenCalled();
+    input.blur();
+    r.focus();
+    expect(t.focus).toHaveBeenCalledTimes(1);
+    scroller.remove();
+  });
 });

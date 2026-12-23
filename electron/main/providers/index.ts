@@ -13,9 +13,14 @@ import { LocalProvider } from './local';
 import { RemoteProvider } from './remote';
 import { helperDistDir } from './remote/helper';
 import { backendSwitchPrompt, type BackendSwitchInfo } from './remote/hostBackend';
-import { ProviderRegistry } from './registry';
+import { HostConnectionManager } from './remote/hostConnection';
+import { callbackHooksFor, ProviderRegistry } from './registry';
 import { SessionManager } from './sessionManager';
 import type { ConnectionSpec } from './types';
+import { LocationManager } from '../locations/locationManager';
+import { homeLocationOfSpec } from '../locations/hostIds';
+import { diffCache, locationCacheId } from './diffCache';
+import { defaultHomeLocation } from './sessionManager';
 
 /** Native confirmation before a connect ends the other backend's panes on a host. */
 async function confirmBackendSwitch(info: BackendSwitchInfo): Promise<boolean> {
@@ -33,22 +38,34 @@ async function confirmBackendSwitch(info: BackendSwitchInfo): Promise<boolean> {
   return res.response === 1;
 }
 
+/**
+ * The connection owner of every remote host: N remote projects on one host share
+ * ONE connection status, ONE helper and ONE dev-env ensure() (docs/ARCHITECTURE.md
+ * "Connection State Machine").
+ */
+export const hostConnections = new HostConnectionManager();
+
 function buildRegistry(): ProviderRegistry {
   const registry = new ProviderRegistry();
-  registry.register('local', ({ projectId, spec }) => {
+  // An attachment to another host (P4.5) gets no callback hooks at all (`callbackHooksFor`): nothing is bound,
+  // injected or handled for it, local or remote.
+  registry.register('local', (input) => {
+    const { projectId, spec } = input;
     if (spec.kind !== 'local') throw new Error('expected local spec');
     return new LocalProvider(projectId, spec.rootPath, {
-      callbackEnvironment: localCallbackEnvironment(projectId),
+      ...callbackHooksFor(input, { callbackEnvironment: localCallbackEnvironment(projectId) }),
     });
   });
-  registry.register('remote', ({ projectId, spec }) => {
+  registry.register('remote', (input) => {
+    const { projectId, spec } = input;
     if (spec.kind !== 'remote') throw new Error('expected remote spec');
     return new RemoteProvider(projectId, spec, {
-      // The project's helper serves its callback socket and forwards each request
-      // here; the SAME decision function as the local listener, bound to THIS
-      // project (never the ambiently active one).
-      handleCallback: (request) => callbackBroker.handle(projectId, request),
+      // The host's helper serves this project's callback socket and forwards each
+      // request here; the SAME decision function as the local listener, bound to
+      // THIS project (never the ambiently active one).
+      ...callbackHooksFor(input, { handleCallback: (request: unknown) => callbackBroker.handle(projectId, request) }),
       confirmBackendSwitch: confirmBackendSwitch,
+      hosts: hostConnections,
     });
   });
   return registry;
@@ -65,6 +82,17 @@ function loadSpec(projectId: string): ConnectionSpec | null {
 export const sessionManager: SessionManager = new SessionManager(providerRegistry, {
   loadSpec,
   persistActive: (projectId): void => setActiveProjectId(projectId),
+  // A project's home location names its host as the Hosts dialog does (the host record's id), so a
+  // location-addressed call from the renderer and the project's own hold key the same watch.
+  homeLocation: (projectId, spec) => {
+    try {
+      return homeLocationOfSpec(spec);
+    } catch {
+      return defaultHomeLocation(projectId, spec); // never lose the watch to a store failure
+    }
+  },
+  // One primary watch per live location; a released location's location-addressed diff bundles go with it.
+  locations: new LocationManager({ onReleased: (location) => diffCache.evictProject(locationCacheId(location)) }),
   // A local session serves its terminal callback socket for exactly as long as
   // it is connected (the same lifecycle as its watch).
   callback: {

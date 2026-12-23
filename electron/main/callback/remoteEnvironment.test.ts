@@ -10,10 +10,10 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-describe('remote callback environment (from the helper handshake)', () => {
+describe('remote callback environment (from the project bind on its host helper)', () => {
   it('describes the three tmux variables with the helper-reported host paths', () => {
     const source = remoteCallbackEnvironmentSource('p', {
-      helperValues: () => ({ callbackSock: SOCK, cliPath: CLI }),
+      boundValues: () => ({ callbackSock: SOCK, cliPath: CLI }),
     });
     expect(source()?.vars).toEqual({
       COCKPIT_CALLBACK_SOCK: SOCK,
@@ -30,21 +30,19 @@ describe('remote callback environment (from the helper handshake)', () => {
       { callbackSock: '', cliPath: CLI },
       { callbackSock: SOCK, cliPath: '' },
     ]) {
-      expect(
-        remoteCallbackEnvironmentSource('p', { helperValues: () => values })(),
-      ).toBeUndefined();
+      expect(remoteCallbackEnvironmentSource('p', { boundValues: () => values })()).toBeUndefined();
     }
   });
 
   it('supplies nothing without a live helper (not connected, disconnected, or its stream ended)', () => {
     expect(
-      remoteCallbackEnvironmentSource('p', { helperValues: () => undefined })(),
+      remoteCallbackEnvironmentSource('p', { boundValues: () => undefined })(),
     ).toBeUndefined();
   });
 
   it('reads the values at every evaluation, never caching them', () => {
     let values: { callbackSock?: string; cliPath?: string } | undefined;
-    const source = remoteCallbackEnvironmentSource('p', { helperValues: () => values });
+    const source = remoteCallbackEnvironmentSource('p', { boundValues: () => values });
     expect(source()).toBeUndefined();
     values = { callbackSock: SOCK, cliPath: CLI };
     expect(source()).toBeDefined();
@@ -55,7 +53,7 @@ describe('remote callback environment (from the helper handshake)', () => {
   it('refuses a value that cannot be injected, with one log line per project', () => {
     const warn = vi.spyOn(logger, 'warn');
     const source = remoteCallbackEnvironmentSource('p', {
-      helperValues: () => ({ callbackSock: '/tmp/a\nb.sock', cliPath: CLI }),
+      boundValues: () => ({ callbackSock: '/tmp/a\nb.sock', cliPath: CLI }),
     });
     expect(source()).toBeUndefined();
     expect(source()).toBeUndefined();
@@ -65,7 +63,7 @@ describe('remote callback environment (from the helper handshake)', () => {
 
   it('accepts spaces and shell metacharacters (they travel as argv or quoted tmux arguments)', () => {
     const source = remoteCallbackEnvironmentSource('p', {
-      helperValues: () => ({
+      boundValues: () => ({
         callbackSock: "/home/it's me/$x;y/a b.sock",
         cliPath: "/home/it's me/cockpit",
       }),

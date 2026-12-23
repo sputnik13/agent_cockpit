@@ -1,20 +1,18 @@
 import { useState, type MouseEvent } from 'react';
-import { Badge, EmptyState, Row, cn } from '../ui';
+import { Row, StateBlock, cn } from '../ui';
 import { PinButton } from './PinButton';
+import { ExtraWaitBadges, IssueTitle, StateBadge, TypeTag } from './StateBadge';
 import {
   ancestorsOf,
   buildTree,
   deriveState,
   findTreeNode,
   issueMatchesNeedle,
-  openBlockerCount,
-  openChildCount,
-  priorityLabel,
-  STATE_TONE,
   type WorkgraphState,
   type TreeNode,
 } from './graphSelectors';
 import type { BeadsTaskGraph } from '@shared/ipc/channels';
+import { ChevronDownIcon, ChevronIcon } from '../ui/icons';
 
 /** True when the node or any descendant matches the needle (ancestor-context
  *  pruning: keep parent if a child matches so the tree stays legible). */
@@ -48,6 +46,8 @@ interface TreeViewProps {
   /** Toggle an epic's membership in the Columns focus set. When provided, epic
    *  rows show a pin toggle. */
   onTogglePin?: (id: string) => void;
+  /** Clears the state filter and the search, offered when nothing matches them. */
+  onClearFilters?: () => void;
 }
 
 /**
@@ -78,6 +78,7 @@ export function TreeView({
   rootId,
   pinnedEpicIds,
   onTogglePin,
+  onClearFilters,
 }: TreeViewProps): JSX.Element {
   const needle0 = searchNeedle?.trim().toLowerCase() ?? '';
 
@@ -87,7 +88,7 @@ export function TreeView({
   if (rootId) {
     const node = findTreeNode(buildTree(graph), rootId);
     if (!node) {
-      return <EmptyState title="Epic not found" hint="It may have been closed or removed." />;
+      return <StateBlock kind="empty" title="Epic not found" detail="It may have been closed or removed." />;
     }
     const kids = node.children.filter(
       (c) =>
@@ -145,21 +146,12 @@ export function TreeView({
                 <span className="mr-1 inline-block w-3 shrink-0 text-dim" aria-hidden>
                   ↳
                 </span>
-                <Badge tone={STATE_TONE[deriveState(graph, ancestor)]}>
-                  {priorityLabel(ancestor.priority)} {ancestor.issueType}
-                </Badge>
+                <TypeTag type={ancestor.issueType} />
               </span>
             }
+            suffix={<StateBadge graph={graph} issue={ancestor} />}
           >
-            <span className="flex min-w-0 items-baseline gap-1.5">
-              <code
-                className="shrink-0 rounded bg-elev px-0.5 font-mono text-[9px] text-dim"
-                title={ancestor.id}
-              >
-                {ancestor.id.split('-').pop() ?? ancestor.id}
-              </code>
-              <span className="truncate">{ancestor.title}</span>
-            </span>
+            <IssueTitle issue={ancestor} />
           </Row>
         ))}
         <TreeRow
@@ -189,9 +181,11 @@ export function TreeView({
 
   if (roots.length === 0) {
     return (
-      <EmptyState
+      <StateBlock
+        kind="no-match"
         title="No tasks match the filter"
-        hint={needle ? 'Adjust the search text or state filter.' : 'Adjust the state filter to show more tasks.'}
+        detail={needle ? 'Adjust the search text or state filter.' : 'Adjust the state filter to show more tasks.'}
+        actions={onClearFilters ? [{ label: 'Clear filters', onAction: onClearFilters }] : []}
       />
     );
   }
@@ -252,10 +246,7 @@ function TreeRow({
   const [collapsed, setCollapsed] = useState(false);
   const expanded = !collapsed;
   const { issue } = node;
-  const state = deriveState(graph, issue);
   const isFocused = issue.id === focusId;
-  const blockerN = openBlockerCount(graph, issue);
-  const childN = openChildCount(graph, issue);
   const visibleChildren = node.children.filter(
     (c) =>
       visibleStates.has(deriveState(graph, c.issue)) &&
@@ -288,55 +279,31 @@ function TreeRow({
                 type="button"
                 aria-label={expanded ? 'Collapse' : 'Expand'}
                 onClick={toggle}
-                className="mr-1 w-3 shrink-0 text-dim hover:text-fg"
+                className="mr-1 w-3 shrink-0 rounded-sm text-dim outline-none hover:text-fg focus-ring"
               >
-                {expanded ? '▾' : '▸'}
+                {expanded ? <ChevronDownIcon size={12} /> : <ChevronIcon size={12} />}
               </button>
             ) : (
               <span className="mr-1 inline-block w-3 shrink-0" aria-hidden />
             )}
-            <Badge tone={STATE_TONE[state]} title={`${issue.issueType} · ${priorityLabel(issue.priority)}`}>
-              {priorityLabel(issue.priority)} {issue.issueType}
-            </Badge>
+            <TypeTag type={issue.issueType} />
           </span>
         }
         suffix={
-          (() => {
-            const showPin = issue.issueType === 'epic' && onTogglePin != null;
-            if (!showPin && blockerN === 0 && childN === 0) return undefined;
-            return (
-              <span className="flex items-center gap-1">
-                {blockerN > 0 && (
-                  <Badge tone="warn" aria-label="blocked by open work">
-                    blocked by {blockerN}
-                  </Badge>
-                )}
-                {childN > 0 && (
-                  <Badge tone="warn" aria-label="blocked by open children">
-                    {childN} open {childN === 1 ? 'child' : 'children'}
-                  </Badge>
-                )}
-                {showPin && (
-                  <PinButton
-                    pinned={pinnedEpicIds?.has(issue.id) ?? false}
-                    onToggle={() => onTogglePin(issue.id)}
-                    label={`${pinnedEpicIds?.has(issue.id) ? 'Unpin' : 'Pin'} epic ${issue.title} (columns)`}
-                  />
-                )}
-              </span>
-            );
-          })()
+          <span className="flex items-center gap-1">
+            <StateBadge graph={graph} issue={issue} />
+            <ExtraWaitBadges graph={graph} issue={issue} />
+            {issue.issueType === 'epic' && onTogglePin != null && (
+              <PinButton
+                pinned={pinnedEpicIds?.has(issue.id) ?? false}
+                onToggle={() => onTogglePin(issue.id)}
+                label={`${pinnedEpicIds?.has(issue.id) ? 'Unpin' : 'Pin'} epic ${issue.title} (columns)`}
+              />
+            )}
+          </span>
         }
       >
-        <span className="flex min-w-0 items-baseline gap-1.5">
-          <code
-            className="shrink-0 rounded bg-elev px-0.5 font-mono text-[9px] text-dim"
-            title={issue.id}
-          >
-            {issue.id.split('-').pop() ?? issue.id}
-          </code>
-          <span className="truncate">{issue.title}</span>
-        </span>
+        <IssueTitle issue={issue} strong={issue.id === selectedId} />
       </Row>
       {hasChildren && expanded && (
         <div role="group">

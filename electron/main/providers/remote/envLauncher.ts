@@ -12,7 +12,7 @@
  * per-project socket and is a deferred follow-up.
  */
 import type { RemoteTransport } from './transportTypes';
-import type { DevEnvConfig } from '@shared/settings';
+import { DEFAULT_DEV_ENV_MEMORY_MB, DEFAULT_DEV_ENV_TASKS_MAX, type DevEnvConfig } from '@shared/settings';
 import { logger } from '../../logger';
 import {
   backendProbeCommand,
@@ -27,7 +27,23 @@ import {
  *  tmux server OR the cockpit-mux daemon — only one backend runs at a time). */
 export const DEV_ENV_SCOPE_UNIT = 'cockpit-devenv';
 
-const TASKS_MAX = 512;
+
+/** Host-RAM fallback when /proc/meminfo can't be read: the previous fixed default. */
+const UNKNOWN_HOST_MEMORY_MB = 16384;
+
+/** Effective MemoryMax (MB). An explicit user value (anything but the default) is
+ *  used verbatim; the default 32 GB is capped at 50% of the host's RAM so a small
+ *  host keeps headroom (32 GB host → 16 GB). Unknown host RAM → 16 GB. */
+export function effectiveMemoryMaxMb(configuredMb: number, hostMemKb: number | null): number {
+  if (configuredMb !== DEFAULT_DEV_ENV_MEMORY_MB) return configuredMb;
+  if (hostMemKb === null) return Math.min(configuredMb, UNKNOWN_HOST_MEMORY_MB);
+  return Math.min(configuredMb, Math.floor(hostMemKb / 1024 / 2));
+}
+
+export function parseHostMemKb(probeStdout: string): number | null {
+  const m = /memkb=(\d+)/.exec(probeStdout);
+  return m ? Number(m[1]) : null;
+}
 
 export interface EnvLauncher {
   /** Provision prerequisites before the control session is opened. */
@@ -74,7 +90,7 @@ export function systemdScopeWrap(
   serverStartCmd: string,
 ): string {
   const denyBus = opts.denyBus ?? true;
-  const tasks = opts.tasksMax ?? TASKS_MAX;
+  const tasks = opts.tasksMax ?? DEFAULT_DEV_ENV_TASKS_MAX;
   return (
     `systemd-run --user --scope --unit=${opts.scopeUnit} ` +
     `-p MemoryMax=${opts.memoryMaxMb}M -p MemorySwapMax=0 -p TasksMax=${tasks} ` +
@@ -112,12 +128,40 @@ export function preflightReason(probeStdout: string): string | null {
 const PREFLIGHT_PROBE =
   'printf "cg=%s\\n" "$(stat -fc %T /sys/fs/cgroup 2>/dev/null)"; ' +
   'systemctl --user show -p Version 2>/dev/null || echo Version=; ' +
-  'loginctl show-user "$(id -u)" -p Linger 2>/dev/null || echo Linger=';
+  'loginctl show-user "$(id -u)" -p Linger 2>/dev/null || echo Linger=; ' +
+  'printf "memkb=%s\\n" "$(awk \'/^MemTotal:/{print $2}\' /proc/meminfo 2>/dev/null)"';
+
+/**
+ * Under Cockpit mux, say so (WARN) when the host still runs the cockpit tmux server
+ * and this connect does not remove it: only the systemd-scope launcher ends the
+ * other backend, after the per-host confirm, so with straight tmux or a host that
+ * cannot run the scope a leftover server (and every pane in it) keeps running
+ * outside the app. Nothing is killed here: a kill without the confirm is not
+ * allowed. Best-effort: a failed probe says nothing.
+ */
+export async function warnTmuxLeftUnderMux(ctx: EnvLauncherContext, why: string): Promise<void> {
+  if (ctx.backend !== 'mux') return;
+  const probe = await ctx.transport
+    .exec(backendProbeCommand({ tmuxSocket: ctx.tmuxSocket, scopeUnit: ctx.scopeUnit }), { timeoutMs: 5_000 })
+    .catch(() => null);
+  const state = probe ? parseBackendProbe(probe.stdout) : null;
+  if (!state?.tmux) return;
+  logger.warn(
+    `dev-env: the cockpit tmux server is still running on ${ctx.hostLabel} although the terminal backend is ` +
+      `cockpit-mux; it was not stopped (${why}), so its panes keep running outside the app. ` +
+      `To end it: tmux -L ${ctx.tmuxSocket} kill-server on that host, or use the systemd-scope dev environment ` +
+      'and reconnect (it asks before it ends the other backend)',
+    'dev-env',
+  );
+}
 
 /** Straight tmux — no cap. The shipped default fallback and an explicit choice. */
 class TmuxLauncher implements EnvLauncher {
+  constructor(private readonly ctx: EnvLauncherContext) {}
+
   async ensure(): Promise<void> {
-    /* no-op: the opener starts an uncapped server itself. */
+    // The opener starts an uncapped server itself; this mode never ends the other backend.
+    await warnTmuxLeftUnderMux(this.ctx, 'the straight-tmux dev environment does not switch backends');
   }
   wrapExec(command: string): string {
     return command;
@@ -139,8 +183,14 @@ class SystemdScopeLauncher implements EnvLauncher {
 
   constructor(
     private readonly ctx: EnvLauncherContext,
-    private readonly memoryMaxMb: number,
-  ) {}
+    private readonly configuredMemoryMaxMb: number,
+    private readonly tasksMax: number = DEFAULT_DEV_ENV_TASKS_MAX,
+  ) {
+    this.memoryMaxMb = configuredMemoryMaxMb;
+  }
+
+  /** Resolved in ensure() from the probed host RAM; the configured value until then. */
+  private memoryMaxMb: number;
 
   wrapExec(command: string): string {
     return command;
@@ -152,7 +202,7 @@ class SystemdScopeLauncher implements EnvLauncher {
   wrapDaemonStart(command: string): string {
     if (!this.capActive) return command;
     return systemdScopeWrap(
-      { scopeUnit: this.ctx.scopeUnit, memoryMaxMb: this.memoryMaxMb, denyBus: false },
+      { scopeUnit: this.ctx.scopeUnit, memoryMaxMb: this.memoryMaxMb, tasksMax: this.tasksMax, denyBus: false },
       command,
     );
   }
@@ -207,15 +257,38 @@ class SystemdScopeLauncher implements EnvLauncher {
     }
   }
 
+  /** A scope that is already running keeps the limits it was created with, so push the
+   *  current ones onto it (`set-property --runtime` changes a live scope; nothing is
+   *  restarted or killed). Best-effort: a failure only warns. */
+  private async applyToRunningScope(): Promise<void> {
+    const { transport, scopeUnit, hostLabel } = this.ctx;
+    const unit = `${scopeUnit}.scope`;
+    const cmd =
+      `if systemctl --user is-active -q ${unit}; then ` +
+      `systemctl --user set-property --runtime ${unit} MemoryMax=${this.memoryMaxMb}M TasksMax=${this.tasksMax} ` +
+      `&& echo applied || echo failed; else echo inactive; fi`;
+    const res = await transport.exec(cmd, { timeoutMs: 10_000 }).catch(() => null);
+    const out = res?.stdout.trim() ?? '';
+    if (out === 'applied') {
+      logger.info(`dev-env limits applied to running ${unit} on ${hostLabel}: MemoryMax=${this.memoryMaxMb}M TasksMax=${this.tasksMax}`, 'dev-env');
+    } else if (out !== 'inactive') {
+      logger.warn(`dev-env: could not update limits of running ${unit} on ${hostLabel}; they apply after the server is restarted`, 'dev-env');
+    }
+  }
+
   async ensure(): Promise<void> {
     const { transport, scopeUnit, hostLabel, serverStartCmd, backend } = this.ctx;
     const probe = await transport.exec(PREFLIGHT_PROBE, { timeoutMs: 5_000 }).catch(() => null);
     const reason = probe ? preflightReason(probe.stdout) : 'preflight probe failed';
     if (reason) {
       logger.warn(`dev-env uncapped on ${hostLabel}: ${reason}`, 'dev-env');
+      // The backend switch below needs the scope, so it is skipped too.
+      await warnTmuxLeftUnderMux(this.ctx, `the host cannot run the capped dev environment: ${reason}`);
       return; // graceful fallback — the opener / daemon launcher starts uncapped.
     }
+    this.memoryMaxMb = effectiveMemoryMaxMb(this.configuredMemoryMaxMb, parseHostMemKb(probe?.stdout ?? ''));
     await this.reconcileBackend();
+    await this.applyToRunningScope();
     if (backend === 'mux') {
       // The daemon is started lazily by RemoteMuxLauncher (through
       // wrapDaemonStart); NO tmux server is started under the mux backend.
@@ -232,7 +305,7 @@ class SystemdScopeLauncher implements EnvLauncher {
     // server is restarted; logged below when the scope didn't come up.)
     const cmd =
       `systemctl --user is-active ${scopeUnit}.scope >/dev/null 2>&1 || ` +
-      systemdScopeWrap({ scopeUnit, memoryMaxMb: this.memoryMaxMb }, serverStartCmd);
+      systemdScopeWrap({ scopeUnit, memoryMaxMb: this.memoryMaxMb, tasksMax: this.tasksMax }, serverStartCmd);
     const res = await transport.exec(cmd, { timeoutMs: 10_000 }).catch((e: unknown) => {
       logger.warn(`dev-env uncapped on ${hostLabel}: scope start failed (${String(e)})`, 'dev-env');
       return null;
@@ -269,9 +342,9 @@ class DevcontainerLauncher implements EnvLauncher {
 export function createEnvLauncher(devEnv: DevEnvConfig, ctx: EnvLauncherContext): EnvLauncher {
   switch (devEnv.mode) {
     case 'tmux':
-      return new TmuxLauncher();
+      return new TmuxLauncher(ctx);
     case 'systemd-scope':
-      return new SystemdScopeLauncher(ctx, devEnv.memoryMaxMb);
+      return new SystemdScopeLauncher(ctx, devEnv.memoryMaxMb, devEnv.tasksMax);
     default:
       // 'devcontainer' (reserved) or any unexpected value.
       return new DevcontainerLauncher();

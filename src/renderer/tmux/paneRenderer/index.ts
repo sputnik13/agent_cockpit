@@ -55,6 +55,15 @@ export interface PaneRenderer {
   onReply(handler: (data: string) => void): RendererDisposable;
   /** Move keyboard focus to the terminal. */
   focus(): void;
+  /**
+   * Paste `text` exactly as the terminal's own paste handler does for a user paste: the renderer
+   * wraps it in bracketed-paste markers ONLY when the application in the pane enabled DECSET 2004,
+   * and delivers the result through {@link onData}. The caller never adds markers or a newline
+   * (docs/design/unified-tabs.md "Hand-offs").
+   */
+  paste(text: string): void;
+  /** The user's current text selection in this terminal ('' when none). */
+  getSelection(): string;
 
   /** Called when the pane becomes visible in a host: load any GPU renderer and
    *  fit. */

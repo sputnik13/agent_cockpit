@@ -1,13 +1,14 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import { useSettingsStore } from '@renderer/settings/settingsStore';
 import { useProjectsStore } from '../providerClient';
 import { parsePatch } from './parsePatch';
 import { resolveLanguage } from './highlight/languages';
 import { tokenizeLines, type TokenLine } from './highlight/highlighter';
 import { CodeLineTokens } from './highlight/CodeTokens';
 import { LineNoteThread, lineNotesByLine, useNotesStore } from '../notes';
+import { useContentLocation } from './contentLocation';
 import { pickTokenLine } from './diffTokens';
 import { BinaryPlaceholder, type BinaryPlaceholderReason } from './BinaryPlaceholder';
+import { DIFF_LINE_WASH_PERCENT, roleWash } from '../ui/wash';
 
 /** Above this content length a side is left un-highlighted (rendered plain). */
 const SIZE_LIMIT = 256 * 1024;
@@ -87,10 +88,11 @@ export function DiffView({
   knownSize,
 }: DiffViewProps): JSX.Element {
   const parsed = useMemo(() => parsePatch(patch), [patch]);
-  const theme = useSettingsStore((s) => s.settings.theme);
 
   // Line notes are anchored to the NEW-file line number. Commentable rows are
   // those with a newLine (added/context); deleted lines have none.
+  // Line notes are those taken at this tab's location (step 4, P4.3; null: the project's home).
+  const location = useContentLocation();
   const notes = useNotesStore((s) => s.notes);
   const loadNotes = useNotesStore((s) => s.load);
   const addLineNote = useNotesStore((s) => s.addLineNote);
@@ -101,8 +103,8 @@ export function DiffView({
     void loadNotes();
   }, [activeId, loadNotes]);
   const notesByLine = useMemo(
-    () => (filePath ? lineNotesByLine(notes, filePath) : new Map<number, typeof notes>()),
-    [notes, filePath],
+    () => (filePath ? lineNotesByLine(notes, filePath, location) : new Map<number, typeof notes>()),
+    [notes, filePath, location],
   );
 
   const [tokenSides, setTokenSides] = useState<{
@@ -123,7 +125,7 @@ export function DiffView({
     const tokSide = async (content: string | null): Promise<TokenLine[] | null> => {
       if (content == null || content.length > SIZE_LIMIT) return null;
       try {
-        return (await tokenizeLines(content, lang, theme)).lines;
+        return (await tokenizeLines(content, lang)).lines;
       } catch {
         return null;
       }
@@ -134,7 +136,7 @@ export function DiffView({
     return () => {
       active = false;
     };
-  }, [filePath, theme, oldContent, newContent]);
+  }, [filePath, oldContent, newContent]);
 
   if (parsed.binary) {
     // git reported its binary-diff summary line — no hunks were ever
@@ -186,7 +188,9 @@ export function DiffView({
       }}
     >
       {parsed.hunks.map((h, idx) => (
-        <div key={idx} style={{ borderTop: '1px solid var(--border)' }}>
+        // `data-change-index`: the Content viewer's previous/next change buttons step through these (one per
+        // hunk, the same count its file bar shows).
+        <div key={idx} data-change-index={idx} style={{ borderTop: '1px solid var(--border)' }}>
           <div
             style={{
               padding: '4px 8px',
@@ -202,9 +206,9 @@ export function DiffView({
             {h.lines.map((ln, j) => {
               const color =
                 ln.kind === 'add'
-                  ? 'rgba(127, 201, 122, 0.15)'
+                  ? roleWash('added', DIFF_LINE_WASH_PERCENT)
                   : ln.kind === 'del'
-                    ? 'rgba(255, 122, 122, 0.15)'
+                    ? roleWash('removed', DIFF_LINE_WASH_PERCENT)
                     : 'transparent';
               const prefix = ln.kind === 'add' ? '+' : ln.kind === 'del' ? '-' : ln.kind === 'meta' ? '\\' : ' ';
 
@@ -321,7 +325,7 @@ export function DiffView({
                       liveText={ln.text}
                       composing={open}
                       onSubmit={(body) => {
-                        if (filePath) void addLineNote(filePath, newLine, ln.text, body);
+                        if (filePath) void addLineNote(filePath, newLine, ln.text, body, location);
                         setComposing(null);
                       }}
                       onCancel={() => setComposing(null)}

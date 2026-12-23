@@ -15,6 +15,7 @@
  */
 import type { AppSettings } from '@shared/settings';
 import type { ConnectionStatus } from './types';
+import { describeScopeId, parseTerminalScopeId } from '@shared/hostProject/scope';
 import { logger } from '../logger';
 
 const CTX = 'session-reaper';
@@ -31,6 +32,8 @@ export const AGED_OUT_DETAIL = 'idle — aged out (re-select to reconnect)';
  */
 export interface ReaperSessionManager {
   listOpen(): string[];
+  /** Every live session, attachments to other hosts included (P4.5); absent: `listOpen()`. */
+  listScopes?(): string[];
   activeProjectId(): string | null;
   get(id: string): { readonly kind: 'local' | 'remote' } | undefined;
   statusOf(id: string): ConnectionStatus | undefined;
@@ -57,7 +60,8 @@ export interface SessionReaperHandle {
  * (tests call this rather than relying on a real setInterval).
  *
  * Candidate gating (per FR1–FR3 + remote-only v1):
- *   - skip the active/focused session (FR2)
+ *   - skip the active/focused session (FR2), and every attachment of the active project to another host: an
+ *     attachment holds windows of its project, so "never a host with a window in the active project" (P4.5)
  *   - skip non-remote sessions (remote-only v1)
  *   - skip sessions whose status is not `connected` (covers connecting/
  *     reconnecting/failed/disconnected — FR3)
@@ -74,8 +78,11 @@ export async function sweepIdleSessions(deps: SessionReaperDeps): Promise<void> 
   const thresholdMs = timeoutMin * 60_000;
   const at = now();
 
-  for (const id of sm.listOpen()) {
-    if (id === sm.activeProjectId()) continue; // never reap the active session (FR2)
+  // The project a session belongs to: its own id for a home session, the scope's project for an attachment.
+  const projectOf = (id: string): string => parseTerminalScopeId(id)?.projectId ?? id;
+  for (const id of sm.listScopes?.() ?? sm.listOpen()) {
+    // Never reap the active session (FR2) nor an attachment of the active project (its windows are on screen).
+    if (projectOf(id) === sm.activeProjectId()) continue;
     if (sm.get(id)?.kind !== 'remote') continue; // remote-only aging in v1
     if (sm.statusOf(id)?.state !== 'connected') continue; // only settled live sessions (FR3)
 
@@ -84,14 +91,14 @@ export async function sweepIdleSessions(deps: SessionReaperDeps): Promise<void> 
 
     // Focus race: the user could have activated this session between the scan
     // above and here. Re-check immediately before close().
-    if (sm.activeProjectId() === id) continue;
+    if (projectOf(id) === sm.activeProjectId()) continue;
 
     try {
       await sm.close(id, AGED_OUT_DETAIL);
-      logger.info(`aged out idle session '${id}' (idle ${Math.round((at - lastActivity) / 1000)}s)`, CTX);
+      logger.info(`aged out idle session '${describeScopeId(id)}' (idle ${Math.round((at - lastActivity) / 1000)}s)`, CTX);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      logger.error(`failed to age out session '${id}': ${msg}`, CTX);
+      logger.error(`failed to age out session '${describeScopeId(id)}': ${msg}`, CTX);
       // Continue: one failed close must not stop the loop or affect others (FR7).
     }
   }

@@ -2,6 +2,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { useImageBytes, mimeForImagePath, fmtImageSize } from './useImageBytes';
+import { useProjectsStore } from '@renderer/providerClient';
 
 const readFileBytes = vi.fn();
 
@@ -12,6 +13,8 @@ const readFileBytes = vi.fn();
 
 beforeEach(() => {
   readFileBytes.mockReset();
+  // A reader on its own reads at the active project, named in the request.
+  useProjectsStore.setState({ activeId: 'p1' });
 });
 
 describe('mimeForImagePath', () => {
@@ -49,7 +52,7 @@ describe('useImageBytes', () => {
     expect(result.current.kind).toBe('loading');
     await waitFor(() => expect(result.current.kind).toBe('shown'));
     expect(result.current).toEqual({ kind: 'shown', url: 'data:image/png;base64,Zm9v' });
-    expect(readFileBytes).toHaveBeenCalledWith('a.png', { worktreePath: '/wt' });
+    expect(readFileBytes).toHaveBeenCalledWith('a.png', { worktreePath: '/wt' }, 'p1');
   });
 
   it('SVG bytes also resolve to a data: URL with the svg+xml MIME (still the <img> sink, never injected markup)', async () => {
@@ -104,7 +107,7 @@ describe('useImageBytes', () => {
     readFileBytes.mockResolvedValue({ bytesBase64: 'AAAA', sizeBytes: 3, exists: true, reason: null });
     renderHook(() => useImageBytes('a.png', '/repo/.worktrees/feature'));
     await waitFor(() =>
-      expect(readFileBytes).toHaveBeenCalledWith('a.png', { worktreePath: '/repo/.worktrees/feature' }),
+      expect(readFileBytes).toHaveBeenCalledWith('a.png', { worktreePath: '/repo/.worktrees/feature' }, 'p1'),
     );
   });
 
@@ -128,13 +131,13 @@ describe('useImageBytes', () => {
     const { result } = renderHook(() => useImageBytes('a.png', '/wt', { ref: 'HEAD' }));
     await waitFor(() => expect(result.current.kind).toBe('shown'));
     expect(result.current).toEqual({ kind: 'shown', url: 'data:image/png;base64,QkFTRQ==' });
-    expect(readFileBytes).toHaveBeenCalledWith('a.png', { worktreePath: '/wt', ref: 'HEAD' });
+    expect(readFileBytes).toHaveBeenCalledWith('a.png', { worktreePath: '/wt', ref: 'HEAD' }, 'p1');
   });
 
   it('omits `ref` from the call when not supplied (working-tree read, unchanged)', async () => {
     readFileBytes.mockResolvedValue({ bytesBase64: 'AAAA', sizeBytes: 3, exists: true, reason: null });
     renderHook(() => useImageBytes('a.png', '/wt'));
-    await waitFor(() => expect(readFileBytes).toHaveBeenCalledWith('a.png', { worktreePath: '/wt' }));
+    await waitFor(() => expect(readFileBytes).toHaveBeenCalledWith('a.png', { worktreePath: '/wt' }, 'p1'));
   });
 
   it('reason "missing" at a ref (e.g. an added file with no baseline version) -> absent, same as a deleted working-tree file', async () => {

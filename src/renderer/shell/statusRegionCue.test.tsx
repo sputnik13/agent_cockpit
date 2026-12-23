@@ -12,6 +12,7 @@ import { useProjectsStore } from '../providerClient';
 import { OPEN_CUE_MS, useOpenCueStore } from '../workspace/openCueStore';
 import { PanelIds } from '../workspace/panelIds';
 import { useWorkspaceControlsStore } from '../workspace/workspaceControlsStore';
+import { TooltipProvider } from '../ui';
 import { StatusRegion } from './StatusRegion';
 
 const project = (id: string, label: string): ProjectInfo =>
@@ -54,14 +55,14 @@ const live = (): HTMLElement => screen.getByRole('status');
 
 describe('StatusRegion: the open cue', () => {
   it('always has the live region, empty until a cue is raised (so a screen reader announces the text)', () => {
-    render(<StatusRegion />);
+    render(<StatusRegion />, { wrapper: TooltipProvider });
     expect(live()).toBeEmptyDOMElement();
     raise('README.md');
     expect(live()).toHaveTextContent('Opened README.md in Content (hidden)');
   });
 
   it('offers a Show action named for the file, and the tooltip carries the path and the reason', () => {
-    render(<StatusRegion />);
+    render(<StatusRegion />, { wrapper: TooltipProvider });
     raise('README.md', 'p1', 'the Content panel is tabbed behind the Terminal');
     expect(screen.getByRole('button', { name: 'Show README.md in Content' })).toHaveTextContent(
       'Show',
@@ -73,7 +74,7 @@ describe('StatusRegion: the open cue', () => {
   });
 
   it('Show opens the Content panel through the workbench controls and dismisses the cue', () => {
-    render(<StatusRegion />);
+    render(<StatusRegion />, { wrapper: TooltipProvider });
     raise('README.md');
     act(() => screen.getByRole('button', { name: /^Show / }).click());
     expect(openPanel).toHaveBeenCalledTimes(1);
@@ -83,7 +84,7 @@ describe('StatusRegion: the open cue', () => {
   });
 
   it("is shown only while the cue's own project is the active one", () => {
-    render(<StatusRegion />);
+    render(<StatusRegion />, { wrapper: TooltipProvider });
     raise('b.md', 'p2');
     expect(live()).toBeEmptyDOMElement(); // p1 is active
     act(() => useProjectsStore.setState({ activeId: 'p2' }));
@@ -91,7 +92,7 @@ describe('StatusRegion: the open cue', () => {
   });
 
   it('a newer cue replaces the older one', () => {
-    render(<StatusRegion />);
+    render(<StatusRegion />, { wrapper: TooltipProvider });
     raise('a.md');
     raise('b.md');
     expect(live()).toHaveTextContent('Opened b.md in Content (hidden)');
@@ -99,7 +100,7 @@ describe('StatusRegion: the open cue', () => {
   });
 
   it('dismisses itself after the timeout', () => {
-    render(<StatusRegion />);
+    render(<StatusRegion />, { wrapper: TooltipProvider });
     raise('a.md');
     act(() => {
       vi.advanceTimersByTime(OPEN_CUE_MS);
@@ -109,14 +110,14 @@ describe('StatusRegion: the open cue', () => {
 
   it('shows no cue and still renders with no active project', () => {
     act(() => useProjectsStore.setState({ activeId: null }));
-    render(<StatusRegion />);
+    render(<StatusRegion />, { wrapper: TooltipProvider });
     raise('a.md');
     expect(screen.getByText('No active project')).toBeInTheDocument();
     expect(live()).toBeEmptyDOMElement();
   });
 
   it('exposes the active project id on the bar (a stable hook for tests and DevTools)', () => {
-    const { container } = render(<StatusRegion />);
+    const { container } = render(<StatusRegion />, { wrapper: TooltipProvider });
     expect(container.firstElementChild).toHaveAttribute('data-active-project', 'p1');
     act(() => useProjectsStore.setState({ activeId: 'p2' }));
     expect(container.firstElementChild).toHaveAttribute('data-active-project', 'p2');

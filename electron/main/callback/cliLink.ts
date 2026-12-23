@@ -129,6 +129,18 @@ function hostBinary(
   return { ok: true, path };
 }
 
+/** The host's helper binary as an absolute path, for running its subcommands directly. */
+export function localHelperPath(
+  distDir: string,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): { ok: true; path: string } | { ok: false; detail: string } {
+  const host = manifestPlatform(platform, arch);
+  if (!host) return { ok: false, detail: `unsupported platform ${platform}/${arch}` };
+  const binary = hostBinary(distDir, host);
+  return binary.ok ? binary : { ok: false, detail: binary.detail };
+}
+
 /**
  * Make `<userData>/callback/bin/cockpit` a symlink to the host's helper binary.
  * Idempotent: an already-correct link is left untouched (`changed: false`).

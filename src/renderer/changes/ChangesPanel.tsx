@@ -3,23 +3,25 @@ import type { FileChange, FileChangeStatus } from '@shared/ipc/channels';
 import {
   Badge,
   ContextMenu,
-  EmptyState,
   IconButton,
   Panel,
   PanelBody,
-  PanelFullscreenButton,
+  PanelHeaderActions,
   Row,
   Select,
-  Spinner,
+  StateBlock,
   Toolbar,
   cn,
 } from '@renderer/ui';
 import { useActiveChanges, useChangesStore, type DiffTarget } from './changesStore';
-import { useActiveWorktree, useWorktreeStore } from '@renderer/worktree/worktreeStore';
+import { unlistedSelectionOf, useActiveWorktree, useWorktreeStore } from '@renderer/worktree/worktreeStore';
+import { useActiveScope, useActiveProjectId } from '@renderer/workspace/navigationStore';
+import { LocationChip } from '@renderer/locations/LocationChip';
 import { worktreeSelectOptions } from '@renderer/worktree/worktreeOptions';
 import { useFollowTerminalCwd } from './followCwd';
 import { useContentSelection } from '@renderer/content';
 import {
+  projectProblemsFilter,
   useProjectsStore,
   useSessionStore,
   isDisconnected,
@@ -27,28 +29,77 @@ import {
 } from '@renderer/providerClient';
 import { useSettingsStore } from '@renderer/settings/settingsStore';
 import { isHiddenFromChanges } from '@shared/watch/policy';
-import { buildFileRowMenuItems, useRowMenuFeedback, type FileRowDescriptor } from '@renderer/files/rowMenu';
+import { fileRowMenu, notifyRowAction, type FileRowDescriptor } from '@renderer/files/rowMenu';
+import { OfflineState } from '@renderer/workspace/panelStates';
+import { CheckIcon, RefreshIcon, SearchIcon } from '../ui/icons';
+import {
+  ListFooter,
+  PathName,
+  StatusBadge,
+  UpdatedAt,
+  changeSizeText,
+  changeTotals,
+  isChanged,
+} from './changeRows';
 
-type Tone = 'neutral' | 'accent' | 'added' | 'removed' | 'warn';
+/** A filter chip (ui-design-language.md, "Filter chip"): a rounded toggle with a label and a count. */
+function FilterChip({
+  label,
+  count,
+  on,
+  onSelect,
+}: {
+  label: string;
+  count: number;
+  on: boolean;
+  onSelect: () => void;
+}): JSX.Element {
+  return (
+    <button
+      type="button"
+      aria-pressed={on}
+      onClick={onSelect}
+      className={cn(
+        'inline-flex h-[22px] shrink-0 items-center gap-[4px] rounded-full border px-[8px] text-[12px] outline-none focus-ring transition-colors',
+        on ? 'border-accent bg-accent/15 text-fg-strong' : 'border-control-edge text-dim hover:text-fg',
+      )}
+    >
+      {/* The chosen filter carries a check, not only a colour. */}
+      {on ? <CheckIcon size={12} aria-hidden /> : null}
+      {label}{' '}
+      <span className="font-semibold tabular-nums">{count.toLocaleString('en-US')}</span>
+    </button>
+  );
+}
 
-/** Single-letter status glyph + badge tone per change status. */
-const STATUS_GLYPH: Record<FileChangeStatus, { letter: string; tone: Tone }> = {
-  added: { letter: 'A', tone: 'added' },
-  modified: { letter: 'M', tone: 'warn' },
-  deleted: { letter: 'D', tone: 'removed' },
-  renamed: { letter: 'R', tone: 'accent' },
-  untracked: { letter: '?', tone: 'neutral' },
-  ignored: { letter: '!', tone: 'neutral' },
-  conflicted: { letter: 'C', tone: 'removed' },
-};
+/** A small outlined word on a row ("staged", "binary"). */
+function RowTag({ children }: { children: string }): JSX.Element {
+  return (
+    <span className="inline-flex h-[16px] items-center rounded-full border border-edge-strong px-[6px] text-[10px] leading-none text-dim">
+      {children}
+    </span>
+  );
+}
 
 type FilterMode = 'all' | 'changed' | 'untracked';
 
 const FILTERS: { id: FilterMode; label: string }[] = [
-  { id: 'all', label: 'all' },
-  { id: 'changed', label: 'changed' },
-  { id: 'untracked', label: 'untracked' },
+  { id: 'all', label: 'All' },
+  { id: 'changed', label: 'Changed' },
+  { id: 'untracked', label: 'Untracked' },
 ];
+
+/** The list's groups, in order, each under its heading. */
+const GROUPS: { id: 'changed' | 'untracked' | 'ignored'; label: string; has: (s: FileChangeStatus) => boolean }[] = [
+  { id: 'changed', label: 'Changed', has: isChanged },
+  { id: 'untracked', label: 'Untracked', has: (st) => st === 'untracked' },
+  { id: 'ignored', label: 'Ignored', has: (st) => st === 'ignored' },
+];
+
+/** A virtual list item: a group heading or a file row (both one row high). */
+type ListItem =
+  | { kind: 'heading'; key: string; label: string; count: number }
+  | { kind: 'file'; key: string; file: FileChange };
 
 /**
  * Changes rows are deliberately fixed-height so the PanelBody scroll range can
@@ -78,11 +129,6 @@ function getVirtualRange(
   };
 }
 
-/** Tracked (changed) statuses, i.e. not untracked/ignored. */
-function isChanged(status: FileChangeStatus): boolean {
-  return status !== 'untracked' && status !== 'ignored';
-}
-
 function matchesMode(file: FileChange, mode: FilterMode): boolean {
   switch (mode) {
     case 'changed':
@@ -99,34 +145,44 @@ export function ChangesPanel(): JSX.Element {
   // Auto-follow the active terminal pane's cwd when the toggle is on.
   useFollowTerminalCwd();
 
-  const { changeset, loading, selectedPath, baseline, target, branchPoint } = useActiveChanges();
-  const { worktrees, activeWorktree } = useActiveWorktree();
+  const { changeset, loading, selectedPath, baseline, target, branchPoint, error } = useActiveChanges();
+  const worktreeSlice = useActiveWorktree();
+  const { worktrees, activeWorktree } = worktreeSlice;
+  const adhoc = unlistedSelectionOf(worktreeSlice);
+  // The location the panels show (step 4, P4.3): the Changes slice is keyed by it; a location other than the
+  // project's home is carried on what this panel opens, so Content reads it there.
+  const scope = useActiveScope();
+  const key = scope?.key ?? null;
+  const awayLocation = scope && scope.key !== scope.homeKey ? scope.location : null;
   const setWorktree = useWorktreeStore((s) => s.setWorktree);
   const select = useChangesStore((s) => s.select);
   const setTarget = useChangesStore((s) => s.setTarget);
   const selectContent = useContentSelection((s) => s.select);
-  const activeId = useProjectsStore((s) => s.activeId);
+  const activeId = useActiveProjectId();
   const activeProject = useProjectsStore(selectActiveProject);
   const disconnected = useSessionStore(isDisconnected(activeId));
-  // D3/feedback (local_repo_explorer-dpqo): same visible, transient toolbar
-  // confirmation ExplorerPanel already renders after a row's Copy/Download
-  // action — closes the cross-panel asymmetry flagged in ynz8.5's review.
-  const { message: feedbackMessage, notify: onActionComplete } = useRowMenuFeedback();
+  // Copy and download are confirmed with a toast.
+  const onActionComplete = notifyRowAction;
 
   const selectFile = (file: FileChange): void => {
-    if (!activeId) return;
-    select(activeId, file.newPath);
+    if (!activeId || !key) return;
+    select(key, file.newPath);
     selectContent(activeId, {
       path: file.newPath,
       worktreePath: activeWorktree ?? '',
       kind: 'change',
       oldPath: file.oldPath,
       ...(baseline !== undefined ? { baseline } : {}),
+      ...(awayLocation ? { location: awayLocation } : {}),
     });
   };
 
   const [text, setText] = useState('');
   const [mode, setMode] = useState<FilterMode>('all');
+  const clearFilters = (): void => {
+    setText('');
+    setMode('all');
+  };
   const listRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT);
@@ -142,32 +198,50 @@ export function ChangesPanel(): JSX.Element {
     [files, showAllChanges],
   );
 
-  const filtered = useMemo(() => {
+  // The text filter first: each chip counts what it would show with the text as typed.
+  const textMatched = useMemo(() => {
     const needle = text.trim().toLowerCase();
-    return surfaced.filter((f) => {
-      if (!matchesMode(f, mode)) return false;
-      if (needle.length > 0 && !f.newPath.toLowerCase().includes(needle)) return false;
-      return true;
-    });
-  }, [surfaced, mode, text]);
+    return needle.length === 0 ? surfaced : surfaced.filter((f) => f.newPath.toLowerCase().includes(needle));
+  }, [surfaced, text]);
+  const chipCounts = useMemo(
+    () => ({
+      all: textMatched.length,
+      changed: textMatched.filter((f) => matchesMode(f, 'changed')).length,
+      untracked: textMatched.filter((f) => matchesMode(f, 'untracked')).length,
+    }),
+    [textMatched],
+  );
+  const filtered = useMemo(() => textMatched.filter((f) => matchesMode(f, mode)), [textMatched, mode]);
 
-  const worktreeOptions = worktreeSelectOptions(worktrees);
+  // The list: each group under its heading, in the changeset's (path) order within a group.
+  const items = useMemo<ListItem[]>(() => {
+    const out: ListItem[] = [];
+    for (const g of GROUPS) {
+      const groupFiles = filtered.filter((f) => g.has(f.status));
+      if (groupFiles.length === 0) continue;
+      out.push({ kind: 'heading', key: `group:${g.id}`, label: g.label, count: groupFiles.length });
+      for (const f of groupFiles) out.push({ kind: 'file', key: f.newPath, file: f });
+    }
+    return out;
+  }, [filtered]);
+  const totals = useMemo(() => changeTotals(filtered), [filtered]);
+
+  const worktreeOptions = worktreeSelectOptions(worktrees, adhoc);
 
   // Diff-target selector options. The branch-point label shows the resolved
   // parent ref so the user sees exactly what they're comparing against.
   const branchPointLabel =
     target === 'branchPoint' && branchPoint
-      ? `Branch point (vs ${branchPoint.parentRef})`
+      ? `Branch point (${branchPoint.parentRef})`
       : target === 'branchPoint' && branchPoint === null
         ? 'Branch point (no parent)'
         : 'Branch point';
   const targetOptions: { value: DiffTarget; label: string }[] = [
-    { value: 'head', label: 'Working tree vs HEAD' },
+    { value: 'head', label: 'HEAD' },
     { value: 'branchPoint', label: branchPointLabel },
   ];
 
-  const count = `${filtered.length}/${surfaced.length}`;
-  const virtualRange = getVirtualRange(filtered.length, scrollTop, viewportHeight);
+  const virtualRange = getVirtualRange(items.length, scrollTop, viewportHeight);
 
   // PanelBody remains the only scroll owner. The list is its direct child, so
   // use its parent to observe and drive the virtual window without introducing
@@ -177,12 +251,12 @@ export function ChangesPanel(): JSX.Element {
     if (!scroller) return;
 
     const nextViewportHeight = scroller.clientHeight || DEFAULT_VIEWPORT_HEIGHT;
-    const maxScrollTop = Math.max(0, filtered.length * CHANGE_ROW_HEIGHT - nextViewportHeight);
+    const maxScrollTop = Math.max(0, items.length * CHANGE_ROW_HEIGHT - nextViewportHeight);
     if (scroller.scrollTop > maxScrollTop) scroller.scrollTop = maxScrollTop;
 
     setViewportHeight(nextViewportHeight);
     setScrollTop(scroller.scrollTop);
-  }, [filtered.length]);
+  }, [items.length]);
 
   useEffect(() => {
     const scroller = listRef.current?.parentElement;
@@ -203,7 +277,7 @@ export function ChangesPanel(): JSX.Element {
       scroller.removeEventListener('scroll', syncViewport);
       resizeObserver?.disconnect();
     };
-  }, [filtered.length]);
+  }, [items.length]);
 
   // Manual refresh escape hatch (store-backed): re-invokes the existing
   // refresh action for the active project. No new data path — refresh()
@@ -211,131 +285,172 @@ export function ChangesPanel(): JSX.Element {
   // same-worktree reload (changesStore.ts:90-96), so this never blanks the
   // file list.
   const onRefresh = (): void => {
-    if (activeId) void useChangesStore.getState().refresh(activeId);
+    if (key) void useChangesStore.getState().refresh(key);
   };
 
   return (
     <Panel>
+      {/* Panel actions sit in the group header (docs/design/ui-ux-revamp.md, "Panel groups"). */}
+      <PanelHeaderActions label="Changes actions">
+        <IconButton label="Refresh changes" size="sm" disabled={!activeId} onClick={onRefresh}>
+          <RefreshIcon />
+        </IconButton>
+      </PanelHeaderActions>
       <Toolbar>
-        {worktreeOptions.length > 0 && (
-          <Select
-            aria-label="Worktree"
-            value={activeWorktree ?? ''}
-            onValueChange={(v) => activeId && void setWorktree(activeId, v)}
-            options={worktreeOptions}
-            placeholder="Worktree"
-            className="max-w-[220px] shrink"
-          />
-        )}
-        <Select
-          aria-label="Diff target"
-          value={target}
-          onValueChange={(v) => activeId && void setTarget(activeId, v as DiffTarget)}
-          options={targetOptions}
-          className="shrink"
-        />
-        <input
-          aria-label="Filter files"
-          type="text"
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder="Filter…"
-          className={cn(
-            'h-7 min-w-0 flex-1 rounded border border-edge bg-bg px-2 text-[13px] text-fg',
-            'outline-none placeholder:text-dim hover:border-accent',
-            'focus-visible:ring-2 focus-visible:ring-accent/60',
+        {/* One item, so the bar never wraps: the selects shrink (their values truncate). */}
+        <div className="flex min-w-0 flex-1 items-center gap-[8px]">
+          <LocationChip panel="Changes" />
+          {worktreeOptions.length > 0 && (
+            <Select
+              aria-label="Worktree"
+              label="Worktree"
+              value={activeWorktree ?? ''}
+              onValueChange={(v) => key && void setWorktree(key, v)}
+              options={worktreeOptions}
+              placeholder="none"
+              className="min-w-[48px] max-w-[240px] shrink"
+            />
           )}
-        />
-        <div className="flex items-center gap-1" role="group" aria-label="Status filter">
+          <Select
+            aria-label="Compare with"
+            label="Compare with"
+            value={target}
+            onValueChange={(v) => key && void setTarget(key, v as DiffTarget)}
+            options={targetOptions}
+            // The compared-with value is the shorter and the more telling one: the worktree gives way first.
+            className="max-w-[240px] shrink-0"
+          />
+        </div>
+      </Toolbar>
+      <Toolbar aria-label="Show">
+        <div className="flex items-center gap-[4px]" role="group" aria-label="Status filter">
           {FILTERS.map((f) => (
-            <button
+            <FilterChip
               key={f.id}
-              type="button"
-              aria-pressed={mode === f.id}
-              onClick={() => setMode(f.id)}
-              className={cn(
-                'rounded border px-1.5 py-px text-[10px] font-medium leading-none',
-                mode === f.id
-                  ? 'border-accent/40 bg-accent/15 text-accent'
-                  : 'border-edge bg-panel-2 text-dim hover:text-fg',
-              )}
-            >
-              {f.label}
-            </button>
+              label={f.label}
+              count={chipCounts[f.id]}
+              on={mode === f.id}
+              onSelect={() => setMode(f.id)}
+            />
           ))}
         </div>
-        <span className="shrink-0 text-xs text-dim tabular-nums">{count}</span>
-        {feedbackMessage && (
-          <span className="shrink-0 text-xs text-dim" role="status">
-            {feedbackMessage}
-          </span>
-        )}
-        <IconButton label="Refresh changes" size="sm" disabled={!activeId} onClick={onRefresh}>
-          ⟳
-        </IconButton>
-        <PanelFullscreenButton />
+        <label className="ml-auto flex h-[24px] min-w-[96px] max-w-[220px] flex-[1_1_96px] items-center gap-[4px] rounded border border-control-edge bg-bg px-[6px] focus-within:outline focus-within:outline-2 focus-within:outline-[var(--color-focus)]">
+          <SearchIcon size={12} className="shrink-0 text-dim" aria-hidden />
+          <input
+            aria-label="Filter files"
+            type="text"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && text !== '') {
+                e.stopPropagation();
+                setText('');
+              }
+            }}
+            placeholder="Filter files"
+            className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-dim"
+          />
+        </label>
       </Toolbar>
 
       <PanelBody>
-        {disconnected ? (
-          <EmptyState title="Disconnected" hint="Reconnect to view changes." />
+        {disconnected && activeId ? (
+          <OfflineState projectId={activeId} what="its changes" />
         ) : activeWorktree === null || changeset === null ? (
           loading ? (
-            <div className="flex h-full items-center justify-center">
-              <Spinner />
-            </div>
+            <StateBlock kind="loading" title="Reading changes…" />
+          ) : activeWorktree !== null && error ? (
+            /not a git repository/i.test(error) ? (
+              <StateBlock
+                kind="empty"
+                title="Not a git repository"
+                detail={`${activeWorktree} has no git repository, so there are no changes to show.`}
+              />
+            ) : (
+              <StateBlock
+                kind="error"
+                title="Could not read changes"
+                detail={error}
+                logged
+                logsFilter={projectProblemsFilter(activeId)}
+                actions={[{ label: 'Retry', onAction: onRefresh }]}
+              />
+            )
           ) : (
-            <EmptyState
+            <StateBlock
+              kind="empty"
               title="No changes"
-              hint={worktrees.length === 0 ? 'No worktree available' : 'Select a worktree to inspect'}
+              detail={worktrees.length === 0 ? 'No worktree available' : 'Select a worktree to inspect'}
             />
           )
         ) : loading && files.length === 0 ? (
-          <div className="flex h-full items-center justify-center">
-            <Spinner />
-          </div>
+          <StateBlock kind="loading" title="Reading changes…" />
+        ) : surfaced.length === 0 ? (
+          <StateBlock kind="empty" title="No changes" detail="The working tree matches what it is compared with." />
         ) : filtered.length === 0 ? (
-          <EmptyState title="No matching files" hint="Adjust the filter to see changes" />
+          <StateBlock
+            kind="no-match"
+            title="No file matches the filter"
+            detail={`${surfaced.length} changed ${surfaced.length === 1 ? 'file is' : 'files are'} hidden by the filter.`}
+            actions={[{ label: 'Clear filters', onAction: clearFilters }]}
+          />
         ) : (
           <div
             ref={listRef}
             data-testid="changes-virtual-list"
             className="relative"
-            style={{ height: filtered.length * CHANGE_ROW_HEIGHT }}
+            style={{ height: items.length * CHANGE_ROW_HEIGHT }}
           >
-            {filtered.slice(virtualRange.start, virtualRange.end).map((file, index) => {
+            {items.slice(virtualRange.start, virtualRange.end).map((item, index) => {
               const rowIndex = virtualRange.start + index;
-              const glyph = STATUS_GLYPH[file.status];
+              const place = { top: rowIndex * CHANGE_ROW_HEIGHT, height: CHANGE_ROW_HEIGHT };
+              if (item.kind === 'heading') {
+                return (
+                  <div
+                    key={item.key}
+                    role="heading"
+                    aria-level={3}
+                    className="absolute inset-x-0 flex items-center gap-[8px] px-[10px] text-[11px] font-semibold uppercase tracking-wide text-dim"
+                    style={place}
+                  >
+                    {item.label}
+                    <Badge>{item.count.toLocaleString('en-US')}</Badge>
+                  </div>
+                );
+              }
+              const file = item.file;
+              const selected = selectedPath === file.newPath;
+              const size = changeSizeText(file);
               const descriptor: FileRowDescriptor = {
                 relPath: file.newPath,
                 worktreePath: activeWorktree,
                 isDir: false,
                 downloadable: file.status !== 'deleted',
+                location: awayLocation,
               };
-              const menuItems = buildFileRowMenuItems(descriptor, { activeProject, onActionComplete });
+              const menuItems = fileRowMenu(descriptor, { activeProject, onActionComplete });
               return (
-                <ContextMenu key={file.newPath} items={menuItems}>
+                <ContextMenu key={item.key} items={menuItems}>
                   <Row
                     data-testid="change-file-row"
-                    active={selectedPath === file.newPath}
+                    active={selected}
                     onClick={() => selectFile(file)}
                     className="absolute inset-x-0"
-                    style={{ top: rowIndex * CHANGE_ROW_HEIGHT, height: CHANGE_ROW_HEIGHT }}
-                    prefix={
-                      <Badge tone={glyph.tone} aria-label={file.status} title={file.status}>
-                        {glyph.letter}
-                      </Badge>
-                    }
+                    style={place}
+                    prefix={<StatusBadge status={file.status} />}
                     suffix={
-                      <span className="flex items-center gap-1 text-[10px] text-dim">
-                        {file.isBinary && <span title="binary">bin</span>}
-                        {file.staged && <span title="staged" className="text-added">staged</span>}
+                      <span className="flex items-center gap-[8px]">
+                        {file.isBinary ? <RowTag>binary</RowTag> : null}
+                        {file.staged ? <RowTag>staged</RowTag> : null}
+                        {size ? (
+                          <span className="font-mono text-[11px] tabular-nums text-dim" title="Lines added and removed">
+                            {size}
+                          </span>
+                        ) : null}
                       </span>
                     }
                   >
-                    <span className={cn('truncate', file.isGenerated && 'text-dim italic')}>
-                      {file.newPath}
-                    </span>
+                    <PathName path={file.newPath} strong={selected} dimmed={file.isGenerated} />
                   </Row>
                 </ContextMenu>
               );
@@ -343,6 +458,20 @@ export function ChangesPanel(): JSX.Element {
           </div>
         )}
       </PanelBody>
+      {changeset !== null && !(disconnected && activeId) ? (
+        <ListFooter updated={<UpdatedAt at={new Date(changeset.generatedAt)} />}>
+          {filtered.length === surfaced.length
+            ? `${surfaced.length.toLocaleString('en-US')} ${surfaced.length === 1 ? 'file' : 'files'}`
+            : `${filtered.length.toLocaleString('en-US')} of ${surfaced.length.toLocaleString('en-US')} files`}
+          {totals.added > 0 || totals.removed > 0 ? (
+            <>
+              {' · '}
+              <span className="text-added">+{totals.added.toLocaleString('en-US')}</span>{' '}
+              <span className="text-removed">−{totals.removed.toLocaleString('en-US')}</span>
+            </>
+          ) : null}
+        </ListFooter>
+      ) : null}
     </Panel>
   );
 }

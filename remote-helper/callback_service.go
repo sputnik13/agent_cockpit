@@ -48,6 +48,11 @@ type callbackServiceOptions struct {
 	// a failed write. It can block on a stuck output stream; the service never
 	// waits on it past the forward timeout.
 	emit func(Event) error
+	// projectID names the project whose socket this service serves. Every
+	// forwarded `callback` event carries it, so main routes the request to that
+	// project's decision function (one helper serves every project of a host). An
+	// older main ignores the field.
+	projectID string
 	// forwardTimeout is how long a forwarded request waits for main's reply.
 	forwardTimeout time.Duration
 	// nextConnID allocates a correlation id. It MUST be server-wide, not
@@ -193,7 +198,7 @@ func (c *callbackService) forward(id int64, raw json.RawMessage) callbackReply {
 	defer c.unregister(connID)
 
 	job := eventJob{
-		event: Event{Event: "callback", Data: map[string]any{"connId": connID, "request": raw}},
+		event: Event{Event: "callback", Data: map[string]any{"connId": connID, "projectId": c.opts.projectID, "request": raw}},
 		done:  make(chan error, 1),
 	}
 	select {

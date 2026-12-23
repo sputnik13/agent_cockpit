@@ -26,8 +26,12 @@ function branchLabel(w: WorktreeRecord): string {
  * the **primary** workspace: it is pinned at the top, and the remaining worktrees
  * are sorted by workspace (directory) name, tie-broken by branch.
  */
-export function worktreeSelectOptions(worktrees: WorktreeRecord[]): WorktreeOption[] {
+export function worktreeSelectOptions(worktrees: WorktreeRecord[], adhoc: string | null = null): WorktreeOption[] {
   if (worktrees.length === 0) return [];
+  // The ad-hoc selection (an agent tab's directory that is not a listed worktree) is last, so the select's
+  // value is always one of its options.
+  const extra: WorktreeOption[] =
+    adhoc !== null && !worktrees.some((w) => w.path === adhoc) ? [{ value: adhoc, label: `${workspaceName(adhoc)} (agent)` }] : [];
   const toOption = (w: WorktreeRecord): WorktreeOption => ({
     value: w.path,
     label: `${workspaceName(w.path)} - ${branchLabel(w)}`,
@@ -37,5 +41,5 @@ export function worktreeSelectOptions(worktrees: WorktreeRecord[]): WorktreeOpti
     const byWorkspace = workspaceName(a.path).localeCompare(workspaceName(b.path));
     return byWorkspace !== 0 ? byWorkspace : (a.branch ?? '').localeCompare(b.branch ?? '');
   });
-  return [toOption(primary), ...rest.map(toOption)];
+  return [toOption(primary), ...rest.map(toOption), ...extra];
 }

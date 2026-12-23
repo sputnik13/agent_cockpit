@@ -1,7 +1,7 @@
 import type { LayoutNode } from '@shared/tmux';
-import { tryParseLayout } from '@shared/tmux';
+import { escapeFormat, shellQuote, tryParseLayout } from '@shared/tmux';
 import { agentCockpit } from '../providerClient';
-import { selectActiveView, useTmuxStore } from './tmuxStore';
+import { selectActiveView, useTmuxStore, type TmuxStore } from './tmuxStore';
 import { useSettingsStore } from '../settings/settingsStore';
 import * as paneRegistry from './controlPaneRegistry';
 
@@ -194,15 +194,26 @@ async function listWindows(format: string, projectId: string): Promise<{ id: str
     .filter((w): w is { id: string; rest: string } => w != null);
 }
 
+/**
+ * Who a tmux command of a creation helper is for: a project, named (every
+ * project-scoped sequence, e.g. {@link ensureWindows}, and the Run panel), or
+ * {@link ON_SCREEN} for a direct, single-shot user action (+, ⌘T, the
+ * last-tab-closed respawn), which keeps "whatever is on screen right now" as its
+ * target through the store's one ambient seam (`commandOnScreen`).
+ */
+export const ON_SCREEN: unique symbol = Symbol('on-screen');
+export type TmuxTarget = string | typeof ON_SCREEN;
+
+function commandAt(target: TmuxTarget, args: string): ReturnType<TmuxStore['command']> {
+  return target === ON_SCREEN ? store().commandOnScreen(args) : store().command(args, target);
+}
+
 /** Create a hidden, fixed-name window (automatic-rename off so the name — used
  *  for filtering — never drifts to the running command). Exported so the Run
  *  panel can create `run-1` on demand when opened while the setting is off and
- *  no `run-1` exists yet (reconcile then keeps that single survivor).
- *  `projectId` is omitted for direct user-triggered creation (targets
- *  whichever project is active now, the correct semantic there) and passed
- *  explicitly when called from a project-scoped sequence like
- *  {@link ensureWindows} (local_repo_explorer-0255). */
-export async function createReservedWindow(name: string, projectId?: string): Promise<void> {
+ *  no `run-1` exists yet (reconcile then keeps that single survivor). Always
+ *  addressed to its project (local_repo_explorer-0255). */
+export async function createReservedWindow(name: string, projectId: string): Promise<void> {
   const reply = await store().command(`new-window -dP -n ${name} -F "#{window_id}"`, projectId);
   const id = reply.lines[0]?.trim();
   if (id) await store().command(`set-window-option -t ${id} automatic-rename off`, projectId);
@@ -221,15 +232,20 @@ export async function createReservedWindow(name: string, projectId?: string): Pr
  *
  * The single creation seam for real terminal tabs — used by `ensureWindows`
  * (first tab) and every renderer new-window affordance (+, ⌘T, last-tab respawn)
- * so the naming rule lives in exactly one place. `projectId` is omitted by the
- * direct user affordances (targets whichever project is active now, the
- * correct semantic there) and passed explicitly by {@link ensureWindows}
+ * so the naming rule lives in exactly one place. `target` is {@link ON_SCREEN}
+ * for the panel's direct user affordances and the project for everything else
  * (local_repo_explorer-0255).
  */
-export async function createTerminalWindow(projectId?: string): Promise<string | null> {
-  const reply = await store().command('new-window -P -F "#{window_id}"', projectId);
+export async function createTerminalWindow(
+  target: TmuxTarget,
+  directory?: string,
+): Promise<string | null> {
+  // `-c` sets the start directory; the rename below still derives the name from the new
+  // pane's cwd basename, so the naming invariant holds for any directory.
+  const dir = directory ? ` -c ${shellQuote(escapeFormat(directory))}` : '';
+  const reply = await commandAt(target, `new-window${dir} -P -F "#{window_id}"`);
   const id = reply.lines[0]?.trim() ?? null;
-  if (id) await store().command(`rename-window -t ${id} '#{b:pane_current_path}'`, projectId);
+  if (id) await commandAt(target, `rename-window -t ${id} '#{b:pane_current_path}'`);
   return id;
 }
 
@@ -498,8 +514,10 @@ function clientCellsFromLayout(
 export function pushClientSize(host: HTMLElement | null): void {
   if (!host) return;
   const { cols, rows } = clientCells(host);
-  const projectId = useTmuxStore.getState().activeProjectId ?? undefined;
-  if (cols > 0 && rows > 0) sendClientSize(cols, rows, projectId, false);
+  // The project whose control session is on screen; with none there is no client to size (main never sizes
+  // its ambient project's client).
+  const projectId = useTmuxStore.getState().activeProjectId;
+  if (projectId !== null && cols > 0 && rows > 0) sendClientSize(cols, rows, projectId, false);
 }
 
 /** Last client size sent per project, tagged with the channel epoch it was sent
@@ -516,13 +534,11 @@ const lastSentSize = new Map<string, { epoch: number | undefined; cols: number; 
  * (local_repo_explorer-6ywh). `nudgeClientSize` passes `force` — its
  * shrink/restore is deliberately a real round-trip — but still records the size.
  */
-function sendClientSize(cols: number, rows: number, projectId: string | undefined, force: boolean): void {
-  const epoch = projectId === undefined ? undefined : channelEpoch.get(projectId);
-  if (projectId !== undefined) {
-    const last = lastSentSize.get(projectId);
-    if (!force && last && last.epoch === epoch && last.cols === cols && last.rows === rows) return;
-    lastSentSize.set(projectId, { epoch, cols, rows });
-  }
+function sendClientSize(cols: number, rows: number, projectId: string, force: boolean): void {
+  const epoch = channelEpoch.get(projectId);
+  const last = lastSentSize.get(projectId);
+  if (!force && last && last.epoch === epoch && last.cols === cols && last.rows === rows) return;
+  lastSentSize.set(projectId, { epoch, cols, rows });
   void store().resize(cols, rows, projectId);
 }
 
@@ -577,12 +593,14 @@ export function nudgeClientSize(host: HTMLElement | null, windowId?: string | nu
   const { cols, rows } = root ? { cols: root.w, rows: root.h } : clientCells(host);
   if (cols <= 0 || rows <= 0) return;
   const projectId = st.activeProjectId;
-  sendClientSize(cols, Math.max(1, rows - 1), projectId ?? undefined, true);
+  // No control session on screen: no client to round-trip.
+  if (projectId === null) return;
+  sendClientSize(cols, Math.max(1, rows - 1), projectId, true);
   requestAnimationFrame(() => {
     if (useTmuxStore.getState().activeProjectId !== projectId) return;
     // identity restore of the CAPTURED size — never a recompute; addressed at
     // the SAME projectId captured above, not re-read (local_repo_explorer-0255).
-    sendClientSize(cols, rows, projectId ?? undefined, true);
+    sendClientSize(cols, rows, projectId, true);
   });
 }
 
@@ -817,6 +835,24 @@ const channelEpoch = new Map<string, number>();
  *  relative to the prior manager). Replaces the old boolean `initialized` guard,
  *  whose one-shot nature skipped re-init on reattach. */
 const initializedEpoch = new Map<string, number>();
+/** Channel epoch assumed for a manager that was already open when first acquired. */
+const ALREADY_ATTACHED_EPOCH = 0;
+const initListeners = new Set<() => void>();
+function notifyInitChanged(): void {
+  for (const fn of [...initListeners]) fn();
+}
+/** True once the project's CURRENT channel epoch finished a non-empty authoritative
+ *  window sync (the same signal that marks `initializedEpoch`). Before that the tmux
+ *  view's window list may be unread, so it must not be used to prune saved state. */
+export function isControlSessionInitialized(projectId: string): boolean {
+  const target = channelEpoch.get(projectId);
+  return target !== undefined && initializedEpoch.get(projectId) === target;
+}
+/** Subscribe to changes of {@link isControlSessionInitialized}. Returns an unsubscribe. */
+export function subscribeControlInitialized(fn: () => void): () => void {
+  initListeners.add(fn);
+  return () => initListeners.delete(fn);
+}
 /** Per-project single-flight for reinit, so a burst of `attached` events (or an
  *  acquire racing an `attached`) runs exactly one reinit at a time. */
 const reinitInFlight = new Map<string, Promise<void>>();
@@ -900,7 +936,10 @@ function notifyReinit(projectId: string): void {
  * it is next activated (channelEpoch is retained until then).
  */
 function onAttached(projectId: string, epoch: number): void {
+  // A live channel makes any earlier open failure stale.
+  store().setOpenError(projectId, null);
   channelEpoch.set(projectId, epoch);
+  notifyInitChanged();
   maybeReinit(projectId);
 }
 
@@ -928,6 +967,7 @@ function maybeReinit(projectId: string): void {
     clearReinitRetry(projectId);
     await restoreActiveWindow(projectId); // focus the window the user last worked in
     initializedEpoch.set(projectId, target);
+    notifyInitChanged();
     notifyReinit(projectId); // panel re-seeds panes + resize round-trip
   };
   const p = run()
@@ -1008,6 +1048,17 @@ export function acquireControlSession(projectId: string): void {
       // first attach, and on every silent reattach). This call is the backstop
       // that catches (a) an `attached` that raced ahead of open() resolving and
       // (b) switching TO a project whose channel flapped while backgrounded.
+      //
+      // (c) A manager that was ALREADY open before this renderer subscribed (a window
+      // reload, a dev reload) announces nothing: open() is idempotent on main, so no
+      // `attached` ever arrives and the channel would never initialize (names unread,
+      // order never reconciled). A real attach emits its epoch BEFORE open() resolves,
+      // so no epoch here means "already attached": adopt a baseline epoch (main's
+      // epochs start at 1, so a later real attach still differs and re-inits).
+      if (!channelEpoch.has(projectId)) {
+        channelEpoch.set(projectId, ALREADY_ATTACHED_EPOCH);
+        notifyInitChanged();
+      }
       maybeReinit(projectId);
     })
     .catch((err: unknown) => {
@@ -1061,6 +1112,7 @@ export function releaseControlSession(): void {
 export function resetControlSession(projectId?: string): void {
   if (projectId !== undefined) {
     initializedEpoch.delete(projectId);
+    notifyInitChanged();
     reinitInFlight.delete(projectId);
     reinitPending.delete(projectId);
     clearReinitRetry(projectId);
@@ -1074,6 +1126,7 @@ export function resetControlSession(projectId?: string): void {
   subscription = null;
   channelEpoch.clear();
   initializedEpoch.clear();
+  notifyInitChanged();
   reinitInFlight.clear();
   reinitPending.clear();
   for (const t of reinitRetry.values()) clearTimeout(t);
@@ -1102,4 +1155,20 @@ export function teardownControlSession(projectId: string): void {
   releaseControlSession();
   resetControlSession(projectId);
   useTmuxStore.getState().resetProject(projectId);
+}
+
+/**
+ * Every project's control session to a clean slate, INCLUDING its channel epoch:
+ * the terminal backend switch. Main closes every control manager when the backend
+ * leaves tmux control mode, and the manager a later switch back opens counts its
+ * attach epochs from 1 again. A kept `channelEpoch`/`initializedEpoch` of 1 would
+ * read that first attach as "caught up" (no window sync, no reserved-window
+ * reconcile, no restore), and a kept `lastSentSize` would skip its first client
+ * size push. Unlike {@link teardownControlSession} this also forgets the epoch,
+ * which is right only when the channel itself is gone.
+ */
+export function teardownAllControlSessions(): void {
+  paneRegistry.disposeAll();
+  resetControlSession();
+  useTmuxStore.getState().reset();
 }

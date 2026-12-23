@@ -39,3 +39,25 @@ describe('Workspace', () => {
     expect(themed).toHaveClass('extra-host');
   });
 });
+
+// ---- the Agents panel is gone from the presets ----
+
+import { mountDockview } from '../testing/dockviewHarness';
+import { applyPreset } from './presets';
+import { PANEL_TITLES, PanelIds } from './panelIds';
+
+describe('the retired Agents panel', () => {
+  it.each(['edit', 'review'] as const)('the %s preset does not contain it', async (preset) => {
+    const api = await mountDockview((a) => {
+      a.layout(1500, 900);
+      applyPreset(a, preset);
+    });
+    expect(api.getPanel('agents')).toBeUndefined();
+    expect(api.getPanel(PanelIds.terminal)).toBeDefined();
+  });
+
+  it('is not a panel id, so the Panels menu (built from the ids) has no Agents entry', () => {
+    expect(Object.values(PanelIds)).not.toContain('agents');
+    expect(Object.values(PANEL_TITLES)).not.toContain('Agents');
+  });
+});

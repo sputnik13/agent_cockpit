@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import type { BranchPoint, Changeset } from '@shared/ipc/channels';
-import { agentCockpit, useProjectsStore } from '@renderer/providerClient';
+import { logDiagnostic, projectLogScope } from '@renderer/providerClient';
+import { locationReads } from '@renderer/locations/reads';
+import { memoryProjectOf, readTargetOf, useActiveKey } from '@renderer/workspace/navigationStore';
 import { useWorktreeStore } from '@renderer/worktree/worktreeStore';
 import { readFocus, writeFocus } from '@renderer/workspace/focusMemory';
 
@@ -9,10 +11,11 @@ import { readFocus, writeFocus } from '@renderer/workspace/focusMemory';
 export type DiffTarget = 'head' | 'branchPoint';
 
 /**
- * Renderer store for the Changes panel, keyed per project (`byProject`). Each
- * live session owns an isolated slice that stays resident and warm until the
- * session ends, so switching projects renders the selected project's slice
- * instantly and never bleeds another project's data (FR1–FR3). All IPC lives in
+ * Renderer store for the Changes panel, keyed per LOCATION (`byLocation`, step 4
+ * P4.3; see `workspace/navigationStore.ts`). Each shown location owns an isolated
+ * slice that stays resident and warm while a connected project shows or is at it,
+ * so switching projects renders the selected project's shown location instantly
+ * and never bleeds another location's data (FR1–FR3). All IPC lives in
  * actions; load/refresh/clear are orchestrated externally by `panelDataSync`
  * off per-session connection status + watch events — never panel mount.
  *
@@ -21,8 +24,9 @@ export type DiffTarget = 'head' | 'branchPoint';
  * active worktree from there. `baseline` is an optional ref/commit passed to
  * `getChangeset` (undefined == provider default, typically HEAD). `selectedPath`
  * tracks the focused file row so the detail/diff streams can react to selection.
- * Every read is addressed by the slice's `projectId`, so a backgrounded project's
- * refresh hits its own session.
+ * Every read is addressed by the slice's location (`readTargetOf`), so a
+ * backgrounded location's refresh hits its own source. The remembered file
+ * selection ('ch-sel') stays per project (`memoryProjectOf`).
  */
 export interface ChangesSlice {
   baseline: string | undefined;
@@ -37,6 +41,12 @@ export interface ChangesSlice {
    * undefined = not yet resolved / not in branchPoint mode.
    */
   branchPoint: BranchPoint | null | undefined;
+  /**
+   * Why the changeset for the current selection could not be read (e.g. an agent tab's directory that is
+   * not a git repository), shown only while there is no changeset to keep. Null after a successful read
+   * and when the selection changes.
+   */
+  error: string | null;
 }
 
 function emptySlice(): ChangesSlice {
@@ -47,21 +57,22 @@ function emptySlice(): ChangesSlice {
     selectedPath: null,
     target: 'head',
     branchPoint: undefined,
+    error: null,
   };
 }
 
 interface ChangesState {
-  byProject: Record<string, ChangesSlice>;
+  byLocation: Record<string, ChangesSlice>;
 
-  refresh: (projectId: string) => Promise<void>;
-  select: (projectId: string, path: string) => void;
+  refresh: (key: string) => Promise<void>;
+  select: (key: string, path: string) => void;
   /** Set the diff target and trigger a refresh. */
-  setTarget: (projectId: string, target: DiffTarget) => Promise<void>;
+  setTarget: (key: string, target: DiffTarget) => Promise<void>;
   /** Reset a project's slice to the disconnected (empty) state, keeping the key
    *  so its panel shows an explicit disconnected affordance (FR4). */
-  clearForDisconnect: (projectId: string) => void;
+  clearForDisconnect: (key: string) => void;
   /** Delete a project's slice entirely (the project was removed) (FR7). */
-  evict: (projectId: string) => void;
+  evict: (key: string) => void;
 }
 
 /**
@@ -84,11 +95,19 @@ interface RefreshRun {
   target: DiffTarget;
 }
 
+/** The reason text of a failed read, without the IPC wrapper. */
+function readError(e: unknown): string {
+  return (e instanceof Error ? e.message : String(e))
+    .replace(/^Error invoking remote method '[^']*':\s*/, '')
+    .replace(/^Error:\s*/, '')
+    .trim();
+}
+
 export const useChangesStore = create<ChangesState>((set, get) => {
   const refreshCoordinators = new Map<string, RefreshCoordinator>();
 
-  const coordinatorFor = (projectId: string): RefreshCoordinator => {
-    const existing = refreshCoordinators.get(projectId);
+  const coordinatorFor = (key: string): RefreshCoordinator => {
+    const existing = refreshCoordinators.get(key);
     if (existing) return existing;
     const coordinator: RefreshCoordinator = {
       lifecycle: 0,
@@ -96,21 +115,21 @@ export const useChangesStore = create<ChangesState>((set, get) => {
       pending: false,
       drain: null,
     };
-    refreshCoordinators.set(projectId, coordinator);
+    refreshCoordinators.set(key, coordinator);
     return coordinator;
   };
 
   /** Patch a single project's slice immutably; absent slices start empty. */
-  const patch = (projectId: string, p: Partial<ChangesSlice>): void =>
+  const patch = (key: string, p: Partial<ChangesSlice>): void =>
     set((s) => ({
-      byProject: {
-        ...s.byProject,
-        [projectId]: { ...(s.byProject[projectId] ?? emptySlice()), ...p },
+      byLocation: {
+        ...s.byLocation,
+        [key]: { ...(s.byLocation[key] ?? emptySlice()), ...p },
       },
     }));
 
-  const invalidateRefresh = (projectId: string): void => {
-    const coordinator = coordinatorFor(projectId);
+  const invalidateRefresh = (key: string): void => {
+    const coordinator = coordinatorFor(key);
     coordinator.lifecycle += 1;
     coordinator.requestGeneration += 1;
     // A request made before the lifecycle transition must not cause a rerun
@@ -120,24 +139,24 @@ export const useChangesStore = create<ChangesState>((set, get) => {
   };
 
   const isCurrentRun = (
-    projectId: string,
+    key: string,
     coordinator: RefreshCoordinator,
     run: RefreshRun,
   ): boolean =>
     coordinator.lifecycle === run.lifecycle &&
     coordinator.requestGeneration === run.requestGeneration &&
-    (useWorktreeStore.getState().byProject[projectId]?.activeWorktree ?? null) === run.activeWorktree &&
-    (get().byProject[projectId]?.target ?? 'head') === run.target;
+    (useWorktreeStore.getState().byLocation[key]?.activeWorktree ?? null) === run.activeWorktree &&
+    (get().byLocation[key]?.target ?? 'head') === run.target;
 
   const runRefresh = async (
-    projectId: string,
+    key: string,
     coordinator: RefreshCoordinator,
   ): Promise<RefreshRun> => {
     // The active worktree is owned by `worktreeStore` (single owner of
     // `(worktrees, activeWorktree)`); read the current selection from there.
     const activeWorktree =
-      useWorktreeStore.getState().byProject[projectId]?.activeWorktree ?? null;
-    const slice = get().byProject[projectId];
+      useWorktreeStore.getState().byLocation[key]?.activeWorktree ?? null;
+    const slice = get().byLocation[key];
     const target: DiffTarget = slice?.target ?? 'head';
     const run: RefreshRun = {
       lifecycle: coordinator.lifecycle,
@@ -145,10 +164,11 @@ export const useChangesStore = create<ChangesState>((set, get) => {
       activeWorktree,
       target,
     };
-    const isCurrent = (): boolean => isCurrentRun(projectId, coordinator, run);
+    const isCurrent = (): boolean => isCurrentRun(key, coordinator, run);
 
-    if (activeWorktree === null) {
-      if (isCurrent()) patch(projectId, { changeset: null });
+    const source = readTargetOf(key);
+    if (activeWorktree === null || source === null) {
+      if (isCurrent()) patch(key, { changeset: null });
       return run;
     }
 
@@ -157,54 +177,68 @@ export const useChangesStore = create<ChangesState>((set, get) => {
     // so the panel shows a spinner instead of another worktree's files. A
     // same-worktree refresh (a watch event) keeps last-good — no flicker.
     if (slice?.changeset && slice.changeset.worktree !== activeWorktree && isCurrent()) {
-      patch(projectId, { changeset: null, selectedPath: null });
+      patch(key, { changeset: null, selectedPath: null, error: null });
     }
-    if (isCurrent()) patch(projectId, { loading: true });
+    if (isCurrent()) patch(key, { loading: true });
 
     try {
       // Re-resolve the branch-point on every refresh so it tracks new commits.
       let baseline: string | undefined;
-      let branchPoint: BranchPoint | null | undefined = get().byProject[projectId]?.branchPoint;
+      let branchPoint: BranchPoint | null | undefined = get().byLocation[key]?.branchPoint;
       if (target === 'branchPoint') {
-        const resolved = await agentCockpit.provider.resolveBranchPoint(activeWorktree, projectId);
+        const resolved = await locationReads.resolveBranchPoint(source, activeWorktree);
         if (!isCurrent()) return run;
         branchPoint = resolved;
         baseline = resolved?.mergeBase;
-        patch(projectId, { branchPoint });
+        patch(key, { branchPoint });
       } else {
         // HEAD mode: clear any stale branch-point and use the provider default.
         baseline = undefined;
         branchPoint = undefined;
       }
 
-      const changeset = await agentCockpit.provider.getChangeset(activeWorktree, baseline, projectId);
+      const changeset = await locationReads.getChangeset(source, activeWorktree, baseline);
       if (!isCurrent()) return run;
-      patch(projectId, { changeset, baseline, branchPoint });
+      patch(key, { changeset, baseline, branchPoint, error: null });
       // Restore the per-project selected file, but only when nothing is
       // selected yet (don't clobber an active selection) and it still exists.
-      if (get().byProject[projectId]?.selectedPath == null) {
-        const saved = readFocus('ch-sel', projectId);
+      if (get().byLocation[key]?.selectedPath == null) {
+        const saved = readFocus('ch-sel', memoryProjectOf(key));
         if (saved && changeset.files.some((f) => f.newPath === saved) && isCurrent()) {
-          patch(projectId, { selectedPath: saved });
+          patch(key, { selectedPath: saved });
         }
       }
-    } catch {
+    } catch (e) {
       if (!isCurrent()) return run;
       // Keep last-good changeset on transient errors. The drain owns clearing
       // loading so it remains true while a coalesced trailing run is pending.
+      // With nothing to keep (a selection that cannot be read at all), say why.
+      const prev = get().byLocation[key];
+      if (prev?.changeset == null) {
+        const reason = readError(e);
+        // The panel offers "Show in Logs" for this error: write it once per distinct reason. A folder that is not
+        // a git repository is shown as an empty state, not an error.
+        if (prev?.error !== reason && !/not a git repository/i.test(reason)) {
+          logDiagnostic('error', 'changes', `Could not read changes: ${reason}`, {
+            event: 'changes.read.failed',
+            scope: projectLogScope(memoryProjectOf(key)),
+          });
+        }
+        patch(key, { error: reason });
+      }
     }
     return run;
   };
 
   const drainRefreshes = async (
-    projectId: string,
+    key: string,
     coordinator: RefreshCoordinator,
     drain: Promise<void>,
     resolveDrain: () => void,
   ): Promise<void> => {
     while (true) {
       coordinator.pending = false;
-      const completedRun = await runRefresh(projectId, coordinator);
+      const completedRun = await runRefresh(key, coordinator);
       if (coordinator.pending) continue;
 
       // Clear ownership before either notifying loading=false subscribers or
@@ -217,15 +251,15 @@ export const useChangesStore = create<ChangesState>((set, get) => {
 
       // Never let a stale run's finalizer mutate newer target/worktree/lifecycle
       // state. Evicted slices are intentionally not recreated.
-      if (get().byProject[projectId] && isCurrentRun(projectId, coordinator, completedRun)) {
-        patch(projectId, { loading: false });
+      if (get().byLocation[key] && isCurrentRun(key, coordinator, completedRun)) {
+        patch(key, { loading: false });
       }
       return;
     }
   };
 
-  const scheduleRefresh = (projectId: string): Promise<void> => {
-    const coordinator = coordinatorFor(projectId);
+  const scheduleRefresh = (key: string): Promise<void> => {
+    const coordinator = coordinatorFor(key);
     coordinator.requestGeneration += 1;
     if (coordinator.drain) {
       coordinator.pending = true;
@@ -234,8 +268,8 @@ export const useChangesStore = create<ChangesState>((set, get) => {
 
     // An idle project with no active worktree has no provider pipeline to
     // coordinate; preserve the existing no-op behavior.
-    if (useWorktreeStore.getState().byProject[projectId]?.activeWorktree == null) {
-      patch(projectId, { changeset: null, loading: false });
+    if (useWorktreeStore.getState().byLocation[key]?.activeWorktree == null) {
+      patch(key, { changeset: null, loading: false });
       return Promise.resolve();
     }
 
@@ -244,47 +278,47 @@ export const useChangesStore = create<ChangesState>((set, get) => {
       resolveDrain = resolve;
     });
     coordinator.drain = drain;
-    void drainRefreshes(projectId, coordinator, drain, resolveDrain);
+    void drainRefreshes(key, coordinator, drain, resolveDrain);
     return drain;
   };
 
   return {
-    byProject: {},
+    byLocation: {},
 
     refresh: scheduleRefresh,
 
-    select: (projectId, path) => {
-      writeFocus('ch-sel', projectId, path);
-      patch(projectId, { selectedPath: path });
+    select: (key, path) => {
+      writeFocus('ch-sel', memoryProjectOf(key), path);
+      patch(key, { selectedPath: path });
     },
 
-    setTarget: async (projectId, target) => {
-      patch(projectId, { target, changeset: null, selectedPath: null });
-      await get().refresh(projectId);
+    setTarget: async (key, target) => {
+      patch(key, { target, changeset: null, selectedPath: null });
+      await get().refresh(key);
     },
 
-    clearForDisconnect: (projectId) => {
-      invalidateRefresh(projectId);
-      set((s) => ({ byProject: { ...s.byProject, [projectId]: emptySlice() } }));
+    clearForDisconnect: (key) => {
+      invalidateRefresh(key);
+      set((s) => ({ byLocation: { ...s.byLocation, [key]: emptySlice() } }));
     },
 
-    evict: (projectId) => {
-      invalidateRefresh(projectId);
+    evict: (key) => {
+      invalidateRefresh(key);
       set((s) => {
-        if (!(projectId in s.byProject)) return s;
-        const next = { ...s.byProject };
-        delete next[projectId];
-        return { byProject: next };
+        if (!(key in s.byLocation)) return s;
+        const next = { ...s.byLocation };
+        delete next[key];
+        return { byLocation: next };
       });
     },
   };
 });
 
-/** The active project's Changes slice (empty when none/cold), as a pure
- *  derivation of `(activeId, byProject)` — never another project's data. */
+/** The Changes slice of the location the active project's panels show (empty when none/cold), a pure derivation
+ *  of the navigation value and `byLocation` — never another location's data. */
 export function useActiveChanges(): ChangesSlice {
-  const activeId = useProjectsStore((s) => s.activeId);
-  return useChangesStore((s) => (activeId ? s.byProject[activeId] : undefined) ?? EMPTY_SLICE);
+  const key = useActiveKey();
+  return useChangesStore((s) => (key ? s.byLocation[key] : undefined) ?? EMPTY_SLICE);
 }
 
 const EMPTY_SLICE: ChangesSlice = emptySlice();

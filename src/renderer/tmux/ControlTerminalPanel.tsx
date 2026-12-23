@@ -11,26 +11,58 @@ import { selectActiveView, useTmuxStore } from './tmuxStore';
 import { PaneTree, firstPaneId, paneIds } from './PaneXterm';
 import * as paneRegistry from './controlPaneRegistry';
 import { FOCUS_TERMINAL_EVENT } from '../terminal/terminalRegistry';
+import { isHostVisible } from '../terminal/hostVisibility';
 import { isTerminalKeyboardTarget } from '../terminal/keyboardScope';
+import { createUnifiedTerminal, cycleUnifiedTab } from '../workspace/unifiedTabNav';
+import { registerControlTabActions, type ControlTabActions } from './controlTabActions';
 import { readFocus, writeFocus } from '../workspace/focusMemory';
 import {
   acquireControlSession,
   controlBridgeReady,
   createTerminalWindow,
+  ON_SCREEN,
   filterVisibleTabs,
   nudgeClientSize,
   nudgePaneRows,
   pushClientSize,
   queueRefreshForOtherVisibleTabs,
   queueRefreshForOtherWindows,
+  queueWindowRefresh,
   releaseControlSession,
   subscribeReinit,
   syncFromTmux,
   takePendingWindowRefresh,
   visibleTabWindowIds,
 } from './controlSession';
-import { killWindow as killWindowCmd, renameWindow as renameWindowCmd } from '@shared/tmux';
-import { Button, Dialog, EmptyState, IconButton, TabbedPanelHeader, cn } from '../ui';
+import { escapeFormat, killWindow as killWindowCmd, renameWindow as renameWindowCmd } from '@shared/tmux';
+import { ConfirmDialog, DropdownMenu, IconButton, StateBlock, TabbedPanelHeader, cn } from '../ui';
+import { NoProjectState, OfflineState } from '../workspace/panelStates';
+import { StripPaneActions, useStripActionsSlot } from '../workspace/stripActionsSlot';
+import { isMacPlatform } from '../workspace/tabShortcuts';
+import { TerminalFailedState } from '../terminal/TerminalFailedState';
+import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
+import {
+  ChevronDownIcon,
+  CloseIcon,
+  MaximizeIcon,
+  PlusIcon,
+  RefreshIcon,
+  RestoreIcon,
+  SplitDownIcon,
+  SplitRightIcon,
+} from '../ui/icons';
+import type { LayoutNode } from '@shared/tmux';
+
+/** The size tmux gives a pane (its layout cell), for the active pane's label. */
+function leafOf(node: LayoutNode | null, paneId: string): Extract<LayoutNode, { type: 'leaf' }> | null {
+  if (!node) return null;
+  if (node.type === 'leaf') return node.paneId === paneId ? node : null;
+  for (const child of node.children) {
+    const hit = leafOf(child, paneId);
+    if (hit) return hit;
+  }
+  return null;
+}
 
 /**
  * Control-mode terminal surface (flag-gated alternative to the session-per-tab
@@ -40,12 +72,26 @@ import { Button, Dialog, EmptyState, IconButton, TabbedPanelHeader, cn } from '.
  * a project shows its windows instantly. Reserved windows (`persistent`, `run-1`)
  * and windows without a layout yet are hidden from the tab strip.
  */
-export function ControlTerminalPanel(): JSX.Element {
+/** pushClientSize that ignores a hidden (zero-size) host; the visible transition
+ *  re-fires the host ResizeObserver, which pushes once (lastSentSize dedupes). */
+function pushClientSizeIfVisible(host: HTMLElement | null): void {
+  if (isHostVisible(host)) pushClientSize(host);
+}
+
+export function ControlTerminalPanel({
+  hideTabStrip = false,
+}: {
+  /** Hosted by the unified workspace: its strip replaces this panel's own tab headers. */
+  hideTabStrip?: boolean;
+} = {}): JSX.Element {
   const activeId = useProjectsStore((s) => s.activeId);
+  // Hosted by the unified workspace: where this panel's pane actions go (the strip), else null.
+  const stripSlot = useStripActionsSlot();
   const isOpen = useTmuxStore((s) => selectActiveView(s).isOpen);
   const openError = useTmuxStore((s) => selectActiveView(s).openError);
   const providerConnected = useSessionStore(isConnected(activeId));
   const providerDisconnected = useSessionStore(isDisconnected(activeId));
+  const providerReconnecting = useSessionStore((s) => (activeId ? s.statuses[activeId]?.state === 'reconnecting' : false));
   const windowOrder = useTmuxStore((s) => selectActiveView(s).windowOrder);
   const windows = useTmuxStore((s) => selectActiveView(s).windows);
   const panes = useTmuxStore((s) => selectActiveView(s).panes);
@@ -82,9 +128,11 @@ export function ControlTerminalPanel(): JSX.Element {
   // active one — see teardownControlSession in controlSession.ts and
   // local_repo_explorer-j4p3). This effect only ever ACQUIRES; it must not
   // duplicate that teardown, since a component-local effect keyed on
-  // `activeId` cannot observe a BACKGROUNDED project's disconnect (activeId
-  // only changes to a project after `projectsStore.activate()`'s reconnect has
-  // already fully succeeded).
+  // `activeId` cannot observe a BACKGROUNDED project's disconnect (it is not
+  // the active one; and with the blocking `projectsStore.activate()` activeId
+  // changes only after the reconnect succeeded). The non-blocking `navigate()`
+  // (step 4, P4.5) flips activeId first: this effect then waits on
+  // `providerConnected` and acquires once the project is connected.
   //
   // useLayoutEffect (not useEffect), local_repo_explorer-tesz: `activeId`
   // (this store) and `selectActiveView`'s data (tmuxStore's OWN, separate
@@ -147,14 +195,36 @@ export function ControlTerminalPanel(): JSX.Element {
     // paying an unneeded hardRecoverTab/nudgePaneRows the next time it's
     // focused — wasted traffic and, for normal-screen panes, a visible
     // clear+rewrite flash on a tab that was never actually stale.
-    let sawFirstResize = false;
+    //
+    // The baseline is the last size seen while VISIBLE and is KEPT while the host is
+    // hidden: a resize that happened under an agent tab shows up on re-show as a size
+    // different from the baseline (a real resize: queue the other tabs), while a re-show
+    // at the same size is not one.
+    let lastVisibleSize: { w: number; h: number } | null = null;
     const push = (): void => {
       if (rafId !== null) cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(() => {
         rafId = null;
+        // A hidden (display:none) host reports 0x0: that is not a resize. Skip the
+        // push and the refresh queue, and do not consume the first-observation
+        // baseline; the visible transition re-fires the observer.
+        if (!isHostVisible(host)) return;
+        const prevSize = lastVisibleSize;
+        lastVisibleSize = { w: host.clientWidth, h: host.clientHeight };
         pushClientSize(host);
-        if (!sawFirstResize) {
-          sawFirstResize = true;
+        // A refresh queued while the host was hidden (a reattach under an agent
+        // tab) runs now that it shows; the tab-focus effect cannot, since the
+        // current window did not change.
+        const shownPid = activeIdRef.current;
+        const shownWin = currentWindowRef.current;
+        if (shownPid && shownWin && takePendingWindowRefresh(shownPid, shownWin)) {
+          void paneRegistry.hardRecoverTab(shownPid, shownWin).catch(() => {});
+          nudgeClientSize(host, shownWin);
+          nudgePaneRows(shownPid, shownWin);
+        }
+        // Baseline (first visible observation) or
+        // an unchanged size: not a resize, nothing to queue.
+        if (!prevSize || (prevSize.w === lastVisibleSize.w && prevSize.h === lastVisibleSize.h)) {
           return;
         }
         // The client resize only actually redraws the ACTIVE window (tmux only
@@ -186,7 +256,7 @@ export function ControlTerminalPanel(): JSX.Element {
   useEffect(() => {
     return paneRegistry.onCellSizeReady(() => {
       const host = hostRef.current;
-      if (host) requestAnimationFrame(() => pushClientSize(host));
+      if (host) requestAnimationFrame(() => pushClientSizeIfVisible(host));
     });
   }, []);
 
@@ -201,9 +271,10 @@ export function ControlTerminalPanel(): JSX.Element {
   useEffect(() => {
     if (!isOpen) return;
     const r1 = requestAnimationFrame(() => {
-      const r2 = requestAnimationFrame(() =>
-        paneRegistry.focusEntry(activeIdRef.current, activePaneIdRef.current),
-      );
+      // Never from the All projects area: a project switch leaves the keyboard there.
+      const r2 = requestAnimationFrame(() => {
+        if (mayTakeFocusAutomatically()) paneRegistry.focusEntry(activeIdRef.current, activePaneIdRef.current);
+      });
       focusRafRef.current = r2;
     });
     focusRafRef.current = r1;
@@ -228,7 +299,7 @@ export function ControlTerminalPanel(): JSX.Element {
     const host = hostRef.current;
     if (!host || !isOpen) return;
     const id1 = requestAnimationFrame(() => {
-      const id2 = requestAnimationFrame(() => pushClientSize(host));
+      const id2 = requestAnimationFrame(() => pushClientSizeIfVisible(host));
       // Cancel-safety: only the outer id is observable here; the inner runs at
       // most one frame later.
       void id2;
@@ -252,7 +323,7 @@ export function ControlTerminalPanel(): JSX.Element {
   // remounts this whole component when the Terminal panel is closed and
   // reopened, without touching fontFamily/fontSize at all) — that first firing
   // isn't a font CHANGE, so it must not queue anything either; skip it via a
-  // ref that only ever flips once, mirroring the resize effect's `sawFirstResize`.
+  // ref that only ever flips once, mirroring the resize effect's `lastVisibleSize` baseline.
   const skippedFirstFontEffect = useRef(false);
   useEffect(() => {
     if (!skippedFirstFontEffect.current) {
@@ -267,7 +338,9 @@ export function ControlTerminalPanel(): JSX.Element {
   // The one definition of "real, visible tab" — see filterVisibleTabs.
   const tabWindows = filterVisibleTabs(windowOrder, windows);
   const currentWindow =
-    selectedWindow && tabWindows.includes(selectedWindow) ? selectedWindow : tabWindows[0] ?? null;
+    selectedWindow && tabWindows.includes(selectedWindow)
+      ? selectedWindow
+      : (tabWindows[0] ?? null);
   // `layout` stays the FULL layout (drives pane-id resolution + persistence);
   // `renderLayout` is the zoom-aware view tmux reports (a single pane when
   // zoomed). Zoom can be toggled from inside the app or externally — both arrive
@@ -276,6 +349,10 @@ export function ControlTerminalPanel(): JSX.Element {
   const layout = currentWin?.layout ?? null;
   const isZoomed = currentWin?.isZoomed ?? false;
   const renderLayout = currentWin?.visibleLayout ?? layout;
+  // What a force close ends: every pane of that tab (at least one).
+  const closingPanes = closingWindow
+    ? Math.max(1, paneIds(windows[closingWindow.id]?.layout ?? null).length)
+    : 0;
   // Show the zoom toggle whenever the window is splittable (>1 pane) or already
   // zoomed (so the lone visible pane still offers an unzoom button — FR1.3).
   const showZoom = paneIds(layout).length > 1 || isZoomed;
@@ -373,7 +450,12 @@ export function ControlTerminalPanel(): JSX.Element {
         const pid = activeIdRef.current;
         if (!pid || pid !== projectId) return;
         const win = currentWindowRef.current;
-        if (win) {
+        if (win && !isHostVisible(hostRef.current)) {
+          // A hidden host (an agent tab is showing) measures 0x0: pushing a size
+          // or re-seeding now would act on no real geometry. Queue the window;
+          // the host-visible observation below runs it once the terminal shows.
+          queueWindowRefresh(pid, win);
+        } else if (win) {
           void paneRegistry.hardRecoverTab(pid, win).catch(() => {});
           nudgeClientSize(hostRef.current, win);
           nudgePaneRows(pid, win);
@@ -400,6 +482,9 @@ export function ControlTerminalPanel(): JSX.Element {
   // majority of tab switches, where nothing was queued.
   useEffect(() => {
     if (!activeId || !currentWindow) return;
+    // A hidden host (an agent tab in front) cannot be refreshed or sized: leave the
+    // entry queued; the host-visible observation above consumes it on show.
+    if (!isHostVisible(hostRef.current)) return;
     if (!takePendingWindowRefresh(activeId, currentWindow)) return;
     const pid = activeId;
     const win = currentWindow;
@@ -409,7 +494,11 @@ export function ControlTerminalPanel(): JSX.Element {
     // for the select-window this tab click issued can still be in flight).
     nudgeClientSize(hostRef.current, win);
     nudgePaneRows(pid, win);
-    logDiagnostic('info', 'control-terminal', `focus-reseed project=${pid} window=${win} trigger=queued-refresh`);
+    logDiagnostic(
+      'info',
+      'control-terminal',
+      `focus-reseed project=${pid} window=${win} trigger=queued-refresh`,
+    );
   }, [activeId, currentWindow]);
 
   // Persist the active pane per project so it can be restored on switch-back /
@@ -434,21 +523,55 @@ export function ControlTerminalPanel(): JSX.Element {
   // unzoom+resize+rezoom, redrawing every TUI at the wrong geometry
   // (local_repo_explorer-6ywh). It still re-syncs window/layout state.
   const afterStructural = (opts?: { push?: boolean }): void => {
-    if (opts?.push !== false) pushClientSize(hostRef.current);
+    if (opts?.push !== false) pushClientSizeIfVisible(hostRef.current);
     const pid = activeIdRef.current;
     if (pid) void syncFromTmux(pid);
   };
   const isZoomToggle = (args: string): boolean => /^resize-pane\s+-Z(\s|$)/.test(args);
   const cmd = (args: string): void => {
     const push = !isZoomToggle(args);
-    void useTmuxStore.getState().command(args).then(() => afterStructural({ push })).catch(() => {});
+    void useTmuxStore
+      .getState()
+      .commandOnScreen(args)
+      .then(() => afterStructural({ push }))
+      .catch(() => {});
   };
   // Open a new terminal tab via the single dir-named creation seam (the title
   // defaults to the directory basename and stays put — automatic-rename is off).
-  const newWindow = (): void => {
-    void createTerminalWindow().then(() => afterStructural()).catch(() => {});
+  // `projectId` is passed by the strip-driven path (explicit addressing); the panel's own + stays ambient.
+  const newWindow = (directory?: string, projectId?: string): void => {
+    void createTerminalWindow(projectId ?? ON_SCREEN, directory)
+      .then(() => afterStructural())
+      .catch(() => {});
   };
   const target = activePaneId ?? '';
+
+  // The unified strip's control-mode adapter runs these (same verbs as this panel's own
+  // tab headers: local selection + afterStructural push/sync). Latest closure via a ref.
+  const tabActionsRef = useRef<ControlTabActions>({
+    select: () => {},
+    create: () => {},
+    rename: () => {},
+    close: () => {},
+  });
+  tabActionsRef.current = {
+    select: (id) => {
+      setSelectedWindow(id);
+      cmd(`select-window -t ${id}`);
+    },
+    create: (directory, projectId) => newWindow(directory, projectId),
+    rename: (id, name) => cmd(renameWindowCmd(id, escapeFormat(name.trim()))),
+    close: (id) => cmd(killWindowCmd(id)),
+  };
+  useEffect(() => {
+    if (!activeId) return;
+    return registerControlTabActions(activeId, {
+      select: (id) => tabActionsRef.current.select(id),
+      create: (directory) => tabActionsRef.current.create(directory, activeId),
+      rename: (id, n) => tabActionsRef.current.rename(id, n),
+      close: (id) => tabActionsRef.current.close(id),
+    });
+  }, [activeId]);
 
   // Three-tier in-place tab refresh. Both click modes repaint every pane from
   // xterm's OWN buffer (no remount) and force a real client resize round-trip
@@ -511,35 +634,45 @@ export function ControlTerminalPanel(): JSX.Element {
       hadTerminalsRef.current = true;
       ensuringRef.current = false;
     } else if (hadTerminalsRef.current && !ensuringRef.current) {
+      // Effect-driven (the last tab closed), so it names the project this panel shows rather than
+      // the on-screen seam: by the time it runs, another project may be on screen in main.
+      const pid = activeIdRef.current;
+      if (!pid) return;
       ensuringRef.current = true;
-      void createTerminalWindow().then(() => afterStructural()).catch(() => {});
+      void createTerminalWindow(pid)
+        .then(() => afterStructural())
+        .catch(() => {});
     }
   }, [isOpen, tabWindows.length]);
 
   // Keyboard shortcuts: ⌘T new tab · ⌘D vertical split · ⌘⇧D horizontal split ·
   // ⌘⌥arrow move between splits · ⌘⇧[ / ⌘⇧] previous/next tab.
+  // Split and capture the new pane id from the reply (`-P -F '#{pane_id}'`),
+  // recording it as the pending-active pane so the resolution effect moves
+  // BOTH visual and keyboard focus to it once it lands in the layout (FR4).
+  // One definition for the ⌘D / ⇧⌘D chords and the strip's Split buttons.
+  const splitPane = (dir: 'h' | 'v', tgt: string): void => {
+    void useTmuxStore
+      .getState()
+      .commandOnScreen(`split-window -${dir} -t ${tgt} -P -F '#{pane_id}'`)
+      .then((r) => {
+        const newId = r.lines[0]?.trim();
+        if (newId) pendingActivePaneRef.current = newId;
+        afterStructural();
+      })
+      .catch(() => {});
+  };
+  const splitPaneRef = useRef(splitPane);
+  splitPaneRef.current = splitPane;
   useEffect(() => {
-    // Split and capture the new pane id from the reply (`-P -F '#{pane_id}'`),
-    // recording it as the pending-active pane so the resolution effect moves
-    // BOTH visual and keyboard focus to it once it lands in the layout (FR4).
-    const splitPane = (dir: 'h' | 'v', tgt: string): void => {
-      void useTmuxStore
-        .getState()
-        .command(`split-window -${dir} -t ${tgt} -P -F '#{pane_id}'`)
-        .then((r) => {
-          const newId = r.lines[0]?.trim();
-          if (newId) pendingActivePaneRef.current = newId;
-          afterStructural();
-        })
-        .catch(() => {});
-    };
+    const splitPane = (dir: 'h' | 'v', tgt: string): void => splitPaneRef.current(dir, tgt);
     const navPane = (flag: 'L' | 'R' | 'U' | 'D'): void => {
       void useTmuxStore
         .getState()
-        .command(`select-pane -${flag}`)
+        .commandOnScreen(`select-pane -${flag}`)
         .then(async () => {
           try {
-            const r = await useTmuxStore.getState().command('display-message -p "#{pane_id}"');
+            const r = await useTmuxStore.getState().commandOnScreen('display-message -p "#{pane_id}"');
             const id = r.lines[0]?.trim();
             if (id) setActivePaneId(id);
           } catch {
@@ -549,13 +682,19 @@ export function ControlTerminalPanel(): JSX.Element {
         .catch(() => {});
     };
     const navTab = (dir: -1 | 1): void => {
+      // The unified strip's order (terminal and agent tabs) when the workspace hosts this panel.
+      if (cycleUnifiedTab(activeIdRef.current, dir)) return;
       const tabs = visibleTabWindowIds(activeIdRef.current ?? '');
       const idx = currentWindowRef.current ? tabs.indexOf(currentWindowRef.current) : -1;
       if (idx < 0 || tabs.length === 0) return;
       const next = tabs[(idx + dir + tabs.length) % tabs.length];
       if (next) {
         setSelectedWindow(next);
-        void useTmuxStore.getState().command(`select-window -t ${next}`).then(() => afterStructural()).catch(() => {});
+        void useTmuxStore
+          .getState()
+          .commandOnScreen(`select-window -t ${next}`)
+          .then(() => afterStructural())
+          .catch(() => {});
       }
     };
     const onKey = (e: KeyboardEvent): void => {
@@ -578,7 +717,13 @@ export function ControlTerminalPanel(): JSX.Element {
       const k = e.key.toLowerCase();
       if (k === 't' && !e.shiftKey) {
         e.preventDefault();
-        void createTerminalWindow().then(() => afterStructural()).catch(() => {});
+        // A held key opens one tab, not one per repeat (as matchTabShortcut).
+        if (e.repeat) return;
+        // The unified strip opens it in the launching tab's directory.
+        if (createUnifiedTerminal(activeIdRef.current)) return;
+        void createTerminalWindow(ON_SCREEN)
+          .then(() => afterStructural())
+          .catch(() => {});
       } else if (k === 'd' && !e.shiftKey && tgt) {
         e.preventDefault();
         splitPane('h', tgt);
@@ -616,10 +761,16 @@ export function ControlTerminalPanel(): JSX.Element {
     };
     const run = (args: string): void => {
       const push = !isZoomToggle(args);
-      void useTmuxStore.getState().command(args).then(() => afterStructural({ push })).catch(() => {});
+      void useTmuxStore
+        .getState()
+        .commandOnScreen(args)
+        .then(() => afterStructural({ push }))
+        .catch(() => {});
     };
     // Move active-window selection by `dir`, wrapping (mirrors the ⌘⇧[ / ] nav).
     const navTab = (dir: -1 | 1): void => {
+      // The unified strip's order (terminal and agent tabs) when the workspace hosts this panel.
+      if (cycleUnifiedTab(activeIdRef.current, dir)) return;
       const tabs = visibleTabWindowIds(activeIdRef.current ?? '');
       const idx = currentWindowRef.current ? tabs.indexOf(currentWindowRef.current) : -1;
       if (idx < 0 || tabs.length === 0) return;
@@ -661,13 +812,22 @@ export function ControlTerminalPanel(): JSX.Element {
         else if (k === 'a' && tgt) {
           // Readline escape hatch: send a literal Ctrl+a (0x01) to the shell so
           // beginning-of-line stays reachable while Ctrl+a is the prefix.
-          void useTmuxStore.getState().sendInput(projectId, tgt, '\x01').catch(() => {});
+          void useTmuxStore
+            .getState()
+            .sendInput(projectId, tgt, '\x01')
+            .catch(() => {});
         }
         // Any other suffix is swallowed silently (screen behaviour).
         return;
       }
       // Arm on a bare Ctrl+a (no other modifiers).
-      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.key === 'a' || e.code === 'KeyA')) {
+      if (
+        e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.key === 'a' || e.code === 'KeyA')
+      ) {
         e.preventDefault();
         e.stopImmediatePropagation();
         arm();
@@ -686,146 +846,211 @@ export function ControlTerminalPanel(): JSX.Element {
   }, []);
 
   if (!activeId) {
-    return <EmptyState title="No active project" hint="Select a project to start a terminal." />;
+    return <NoProjectState detail="Open a project to start a terminal." />;
   }
   if (bridgeMissing) {
     return (
-      <EmptyState
+      <StateBlock
+        kind="error"
         title="Restart required"
-        hint="Restart the app (or the dev server) to enable tmux control mode — the preload bridge changed and cannot hot-reload."
+        detail="Restart the app (or the dev server) to enable tmux control mode — the preload bridge changed and cannot hot-reload."
       />
     );
   }
   if (providerDisconnected) {
-    return (
-      <EmptyState
-        title="Disconnected"
-        hint="Reconnect to view the terminal."
-      />
-    );
+    return <OfflineState projectId={activeId} what="its terminal" />;
+  }
+  if (openError && providerReconnecting) {
+    // The control channel dropped and main is reattaching on its own: not a failure yet.
+    return <StateBlock kind="loading" title="Reconnecting to the terminal…" />;
   }
   if (openError) {
+    // openError is set only by an open main refused or a local session that ended; main logs both.
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 p-4 text-center">
-        <span className="text-sm font-medium text-fg">Failed to connect to tmux</span>
-        <span className="max-w-xs text-xs text-dim">{openError}</span>
-        <button
-          type="button"
-          className="rounded border border-edge bg-panel-2 px-3 py-1 text-xs text-fg hover:bg-elev"
-          onClick={() => {
-            if (activeId) acquireControlSession(activeId);
-          }}
-        >
-          Retry
-        </button>
-      </div>
+      <TerminalFailedState reason={openError} logged projectId={activeId} onRetry={() => acquireControlSession(activeId)} />
     );
   }
 
+  // Pane actions (docs/design/ui-ux-revamp.md, "Window strip and terminal"): the same verbs as the
+  // chords and the pane's own zoom button, with the same handlers. Hosted by the unified workspace they
+  // sit at the right end of its tab strip; standalone they stay in this panel's header row.
+  const mac = isMacPlatform();
+  const splitDisabled = !target ? 'No pane is active yet.' : null;
+  const zoomDisabled = !target || !showZoom ? 'Only one pane: nothing to zoom.' : null;
+  const refreshDisabled = !layout;
+  const paneActions = (
+    <>
+      <IconButton
+        label={splitDisabled ?? (mac ? 'Split right (⌘D)' : 'Split right')}
+        size="sm"
+        disabled={splitDisabled !== null}
+        {...(mac ? { 'aria-keyshortcuts': 'Meta+D' } : {})}
+        onClick={() => splitPane('h', target)}
+      >
+        <SplitRightIcon />
+      </IconButton>
+      <IconButton
+        label={splitDisabled ?? (mac ? 'Split down (⇧⌘D)' : 'Split down')}
+        size="sm"
+        disabled={splitDisabled !== null}
+        {...(mac ? { 'aria-keyshortcuts': 'Meta+Shift+D' } : {})}
+        onClick={() => splitPane('v', target)}
+      >
+        <SplitDownIcon />
+      </IconButton>
+      <IconButton
+        label={zoomDisabled ?? (isZoomed ? 'Unzoom pane' : 'Zoom pane')}
+        size="sm"
+        disabled={zoomDisabled !== null}
+        aria-pressed={isZoomed}
+        onClick={() => cmd(`resize-pane -Z -t ${target}`)}
+      >
+        {isZoomed ? <RestoreIcon /> : <MaximizeIcon />}
+      </IconButton>
+      {/* Refresh keeps click (redraw) and shift-click (reload from tmux); the menu names both. */}
+      <span className="flex items-center" data-refresh-control>
+        <IconButton
+          label="Refresh tab (shift-click to reload from tmux)"
+          size="sm"
+          disabled={refreshDisabled}
+          className="rounded-r-none"
+          onClick={(e) => refreshActiveTab(e.shiftKey)}
+        >
+          <RefreshIcon />
+        </IconButton>
+        <DropdownMenu
+          label="Refresh"
+          returnFocus
+          trigger={
+            <IconButton label="Refresh options" size="sm" disabled={refreshDisabled} className="w-[16px] rounded-l-none">
+              <ChevronDownIcon size={12} />
+            </IconButton>
+          }
+          items={[
+            {
+              label: 'Redraw this tab',
+              description: 'Repaints and nudges the size so programs redraw. Safe for full-screen programs.',
+              shortcut: 'Click',
+              onSelect: () => refreshActiveTab(false),
+            },
+            {
+              label: 'Reload from tmux',
+              description: 'Also re-reads the scrollback of shell panes. Full-screen programs are only redrawn.',
+              shortcut: '⇧ Click',
+              onSelect: () => refreshActiveTab(true),
+            },
+          ]}
+        />
+      </span>
+      <IconButton label="Kill pane" size="sm" disabled={!target} onClick={() => cmd(`kill-pane -t ${target}`)}>
+        <CloseIcon />
+      </IconButton>
+    </>
+  );
+  // The active pane of a split carries a line along its top edge and a floating label (an overlay: it takes
+  // no rows, so the size reported to tmux is unchanged). A single or zoomed pane needs no marking.
+  const shownPanes = paneIds(renderLayout);
+  const activeLeaf = activePaneId && shownPanes.length > 1 ? leafOf(renderLayout, activePaneId) : null;
+  const activeLabel = activeLeaf
+    ? `pane ${paneIds(layout).indexOf(activeLeaf.paneId) + 1} of ${paneIds(layout).length} · ${activeLeaf.w}×${activeLeaf.h}`
+    : null;
+  const inStrip = hideTabStrip && stripSlot !== null;
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg" data-terminal-shortcut-scope>
-      <TabbedPanelHeader
-        tabs={
-          <>
-            {tabWindows.map((id, i) => {
-              const w = windows[id];
-              const name = w?.name;
-              // The title is the tmux WINDOW NAME — stable (automatic-rename off),
-              // defaulted to the directory basename at creation, and user-settable
-              // by double-click. Fall back to the 1-based index when unnamed. The
-              // live SCREEN-title displayName is now hover-only (tooltip), so the
-              // tab no longer drifts to the last command.
-              const label = name && name !== id ? name : String(i + 1);
-              const titleAttr = [
-                id,
-                name && name !== id ? name : null,
-                w?.displayName && w.displayName !== name ? w.displayName : null,
-              ]
-                .filter(Boolean)
-                .join(' · ');
-              const commitRename = (): void => {
-                const next = editDraft.trim();
-                // tmux format-expands rename-window args; escape `#` as `##` so a
-                // literal `#` in the user's title isn't read as a format directive.
-                if (next && next !== name) cmd(renameWindowCmd(id, next.replace(/#/g, '##')));
-                setEditingWindow(null);
-              };
-              return editingWindow === id ? (
-                <input
-                  key={id}
-                  autoFocus
-                  value={editDraft}
-                  onChange={(e) => setEditDraft(e.target.value)}
-                  onBlur={commitRename}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') commitRename();
-                    else if (e.key === 'Escape') setEditingWindow(null);
-                    e.stopPropagation();
-                  }}
-                  className="w-24 border-t-2 border-accent bg-bg px-2.5 py-1 text-[13px] text-fg outline-none"
-                />
-              ) : (
-                <div
-                  key={id}
-                  title={titleAttr}
-                  onClick={() => {
-                    setSelectedWindow(id);
-                    // Select in tmux so split/pane navigation targets this window.
-                    cmd(`select-window -t ${id}`);
-                  }}
-                  onDoubleClick={() => {
-                    setEditDraft(name && name !== id ? name : '');
-                    setEditingWindow(id);
-                  }}
-                  className={cn(
-                    'group flex cursor-pointer items-center gap-1 border-t-2 py-1 pl-2.5 pr-1 text-[13px]',
-                    id === currentWindow
-                      ? 'border-accent bg-bg text-fg'
-                      : 'border-transparent text-dim hover:bg-elev hover:text-fg',
-                  )}
-                >
-                  {label}
-                  <button
-                    type="button"
-                    aria-label={`Force close tab ${label}`}
-                    title="Force close (kills every pane in this tab)"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setClosingWindow({ id, label });
-                    }}
-                    className={cn(
-                      'flex h-4 w-4 items-center justify-center rounded-sm leading-none outline-none',
-                      'hover:bg-elev hover:text-removed focus-visible:ring-2 focus-visible:ring-accent/60',
-                      id === currentWindow ? 'opacity-60' : 'opacity-0',
-                      'group-hover:opacity-100',
-                    )}
-                  >
-                    ×
-                  </button>
-                </div>
-              );
-            })}
-            <IconButton label="New tmux window" size="sm" onClick={newWindow}>
-              +
-            </IconButton>
-          </>
-        }
-        actions={
-          <>
-            <IconButton
-              label="Refresh tab: repaint + resize round-trip. Shift-click for a hard refresh (re-seed shell panes from tmux)."
-              size="sm"
-              disabled={!layout}
-              onClick={(e) => refreshActiveTab(e.shiftKey)}
-            >
-              ⟳
-            </IconButton>
-            <IconButton label="Kill pane" size="sm" disabled={!target} onClick={() => cmd(`kill-pane -t ${target}`)}>
-              ×
-            </IconButton>
-          </>
-        }
-      />
+      {inStrip && stripSlot ? <StripPaneActions slot={stripSlot}>{paneActions}</StripPaneActions> : null}
+      {inStrip ? null : (
+        <TabbedPanelHeader
+          tabs={
+            hideTabStrip ? null : (
+              <>
+                {tabWindows.map((id, i) => {
+                  const w = windows[id];
+                  const name = w?.name;
+                  // The title is the tmux WINDOW NAME — stable (automatic-rename off),
+                  // defaulted to the directory basename at creation, and user-settable
+                  // by double-click. Fall back to the 1-based index when unnamed. The
+                  // live SCREEN-title displayName is now hover-only (tooltip), so the
+                  // tab no longer drifts to the last command.
+                  const label = name && name !== id ? name : String(i + 1);
+                  const titleAttr = [
+                    id,
+                    name && name !== id ? name : null,
+                    w?.displayName && w.displayName !== name ? w.displayName : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+                  const commitRename = (): void => {
+                    const next = editDraft.trim();
+                    // tmux format-expands rename-window args; escape `#` as `##` so a
+                    // literal `#` in the user's title isn't read as a format directive.
+                    if (next && next !== name) cmd(renameWindowCmd(id, escapeFormat(next)));
+                    setEditingWindow(null);
+                  };
+                  return editingWindow === id ? (
+                    <input
+                      key={id}
+                      autoFocus
+                      value={editDraft}
+                      onChange={(e) => setEditDraft(e.target.value)}
+                      onBlur={commitRename}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitRename();
+                        else if (e.key === 'Escape') setEditingWindow(null);
+                        e.stopPropagation();
+                      }}
+                      className="w-24 border-t-2 border-accent bg-bg px-2.5 py-1 text-[13px] text-fg outline-none"
+                    />
+                  ) : (
+                    <div
+                      key={id}
+                      title={titleAttr}
+                      onClick={() => {
+                        setSelectedWindow(id);
+                        // Select in tmux so split/pane navigation targets this window.
+                        cmd(`select-window -t ${id}`);
+                      }}
+                      onDoubleClick={() => {
+                        setEditDraft(name && name !== id ? name : '');
+                        setEditingWindow(id);
+                      }}
+                      className={cn(
+                        'group flex cursor-pointer items-center gap-1 border-t-2 py-1 pl-2.5 pr-1 text-[13px]',
+                        id === currentWindow
+                          ? 'border-accent bg-bg text-fg'
+                          : 'border-transparent text-dim hover:bg-elev hover:text-fg',
+                      )}
+                    >
+                      {label}
+                      <button
+                        type="button"
+                        aria-label={`Force close tab ${label}`}
+                        title="Force close (kills every pane in this tab)"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setClosingWindow({ id, label });
+                        }}
+                        className={cn(
+                          'flex h-4 w-4 items-center justify-center rounded-sm leading-none outline-none',
+                          'hover:bg-elev hover:text-removed focus-ring',
+                          id === currentWindow ? 'opacity-60' : 'opacity-0',
+                          'group-hover:opacity-100',
+                        )}
+                      >
+                        <CloseIcon size={12} />
+                      </button>
+                    </div>
+                  );
+                })}
+                <IconButton label="New tmux window" size="sm" onClick={() => newWindow()}>
+                  <PlusIcon />
+                </IconButton>
+              </>
+            )
+          }
+          actions={paneActions}
+        />
+      )}
       <div ref={hostRef} className="relative min-h-0 flex-1">
         {renderLayout ? (
           <PaneTree
@@ -837,50 +1062,43 @@ export function ControlTerminalPanel(): JSX.Element {
               // Tell tmux too so its active-pane state matches the click;
               // the resulting %window-pane-changed is a no-op via the
               // mirror effect since storeActivePaneId already equals id.
-              void useTmuxStore.getState().command(`select-pane -t ${id}`).catch(() => {});
+              void useTmuxStore
+                .getState()
+                .commandOnScreen(`select-pane -t ${id}`)
+                .catch(() => {});
             }}
             showZoom={showZoom}
             isZoomed={isZoomed}
             onZoomPane={(id) => cmd(`resize-pane -Z -t ${id}`)}
+            activeLabel={activeLabel}
           />
         ) : (
-          <EmptyState
-            title={isOpen ? 'No panes yet' : 'Connecting to tmux…'}
-            hint={isOpen ? 'Opening a terminal…' : undefined}
-          />
+          <StateBlock kind="loading" title={isOpen ? 'Opening a terminal…' : 'Connecting to tmux…'} />
         )}
       </div>
-      <Dialog
+      <ConfirmDialog
         open={closingWindow != null}
         onOpenChange={(open) => {
           if (!open) setClosingWindow(null);
         }}
-        title="Force close tab"
-        description={
-          <>
-            This immediately kills every pane and process running in{' '}
-            <strong className="text-fg">{closingWindow?.label}</strong>, with no chance to save
-            unsaved work. This cannot be undone.
-            {tabWindows.length <= 1 && ' A new tab will open automatically since this is the last one.'}
-          </>
-        }
-        footer={
-          <>
-            <Button variant="default" onClick={() => setClosingWindow(null)}>
-              Cancel
-            </Button>
-            <Button
-              variant="danger"
-              onClick={() => {
-                if (closingWindow) cmd(killWindowCmd(closingWindow.id));
-                setClosingWindow(null);
-              }}
-            >
-              Force Close
-            </Button>
-          </>
-        }
-      />
+        title={`Force close “${closingWindow?.label ?? ''}”?`}
+        keepLabel="Keep tab"
+        confirmLabel="End its panes and close"
+        onConfirm={() => {
+          if (closingWindow) cmd(killWindowCmd(closingWindow.id));
+          setClosingWindow(null);
+        }}
+      >
+        <p>
+          {closingPanes === 1
+            ? 'This ends the pane in this tab and the program running in it.'
+            : `This ends the ${closingPanes} panes in this tab and the programs running in them.`}{' '}
+          Unsaved work in them is lost, and this cannot be undone.
+        </p>
+        {tabWindows.length <= 1 && (
+          <p className="mt-[8px] text-dim">A new tab opens on its own, because this is the last one.</p>
+        )}
+      </ConfirmDialog>
     </div>
   );
 }

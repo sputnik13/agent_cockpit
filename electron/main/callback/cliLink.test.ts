@@ -22,6 +22,7 @@ import { logger } from '../logger';
 import {
   createLocalCliLinker,
   ensureLocalCliLink,
+  localHelperPath,
   manifestPlatform,
   type LocalCliLinkOptions,
 } from './cliLink';
@@ -71,6 +72,21 @@ describe('manifestPlatform', () => {
     expect(manifestPlatform('linux', 'arm64')).toEqual({ os: 'linux', arch: 'arm64' });
     expect(manifestPlatform('win32', 'x64')).toBeNull();
     expect(manifestPlatform('linux', 'ia32')).toBeNull();
+  });
+});
+
+describe('localHelperPath', () => {
+  it('is the host build the manifest names, as the file itself (not the cockpit link)', () => {
+    writeDist();
+    expect(localHelperPath(dist, 'linux', 'x64')).toEqual({ ok: true, path: join(dist, 'helper-0.1.0-linux-amd64') });
+    expect(localHelperPath(dist, 'darwin', 'arm64')).toEqual({ ok: true, path: join(dist, 'helper-0.1.0-darwin-arm64') });
+  });
+
+  it('says why there is none: an unsupported host, no manifest, or no build for the host', () => {
+    expect(localHelperPath(dist, 'win32', 'x64')).toMatchObject({ ok: false, detail: expect.stringContaining('win32') });
+    expect(localHelperPath(dist, 'darwin', 'arm64')).toMatchObject({ ok: false, detail: expect.stringContaining('manifest.json') });
+    writeDist([BINARIES[0]!]);
+    expect(localHelperPath(dist, 'darwin', 'arm64')).toMatchObject({ ok: false, detail: expect.stringContaining('darwin-arm64') });
   });
 });
 

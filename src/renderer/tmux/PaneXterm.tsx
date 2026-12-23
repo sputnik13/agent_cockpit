@@ -1,9 +1,13 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import type { LayoutNode } from '@shared/tmux';
 import { useSettingsStore } from '../settings';
+import { useSchemeKey } from '../settings/useSchemeId';
 import { cn } from '../ui';
 import * as registry from './controlPaneRegistry';
 import { useTmuxStore } from './tmuxStore';
+import { useAskAgentAffordance } from '../workspace/askAgentAffordance';
+import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
+import { MaximizeIcon, RestoreIcon } from '../ui/icons';
 
 /**
  * Thin view over a registry-owned control-mode pane terminal. The xterm lives in
@@ -21,6 +25,7 @@ export function PaneXterm({
   showZoom = false,
   isZoomed = false,
   onZoomPane,
+  markLabel = null,
 }: {
   projectId: string;
   paneId: string;
@@ -32,6 +37,12 @@ export function PaneXterm({
   isZoomed?: boolean;
   /** Toggle tmux `resize-pane -Z` on this pane. */
   onZoomPane?: (id: string) => void;
+  /**
+   * Marks this pane as the active pane of a split: a line along its top edge and this text as a floating
+   * label. Both are overlays (absolutely placed, no pointer events): they take no rows or columns, so the
+   * terminal's fit and the size reported to tmux are unchanged. `null` = not marked.
+   */
+  markLabel?: string | null;
 }): JSX.Element {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const entryRef = useRef<registry.PaneEntry | null>(null);
@@ -39,7 +50,7 @@ export function PaneXterm({
   // without taking `active` as a dependency (which would re-acquire the pane).
   const activeRef = useRef(active);
   activeRef.current = active;
-  const theme = useSettingsStore((s) => s.settings.theme);
+  const schemeId = useSchemeKey();
   const fontFamily = useSettingsStore((s) => s.settings.fontFamily);
   const fontSize = useSettingsStore((s) => s.settings.fontSize);
 
@@ -68,8 +79,9 @@ export function PaneXterm({
     // runs. Focusing on the stale schedule-time value let the remounting old pane
     // steal focus back from the new split (a race — sometimes it won). Only focus
     // if this pane is STILL the active one when the frame fires.
+    // Nor while the keyboard is in the All projects area (a project switch remounts every pane).
     const raf = requestAnimationFrame(() => {
-      if (!activeRef.current) return;
+      if (!activeRef.current || !mayTakeFocusAutomatically()) return;
       entry.renderer.focus();
     });
     return () => {
@@ -92,10 +104,10 @@ export function PaneXterm({
       firstActiveRun.current = false;
       return;
     }
-    if (active) entryRef.current?.renderer.focus();
+    if (active && mayTakeFocusAutomatically()) entryRef.current?.renderer.focus();
   }, [active]);
 
-  // Apply font/theme changes to the live terminal without recreating it.
+  // Apply scheme/font changes to the live terminal without recreating it.
   useEffect(() => {
     const entry = entryRef.current;
     if (!entry) return;
@@ -110,17 +122,39 @@ export function PaneXterm({
       registry.applyAppearance(entry, settings);
     }
     requestAnimationFrame(() => registry.fit(entry));
-  }, [theme, fontFamily, fontSize]);
+  }, [schemeId, fontFamily, fontSize]);
+
+  // A terminal selection can be handed to an agent (right-click menu and primary+Shift+K).
+  const ask = useAskAgentAffordance({
+    projectId,
+    hostRef,
+    getSelection: () => entryRef.current?.renderer.getSelection() ?? '',
+    focusTerminal: () => entryRef.current?.renderer.focus(),
+  });
 
   return (
     <div
       ref={hostRef}
-      className={cn('ac-term-host group relative h-full w-full bg-bg', active && 'ring-1 ring-accent')}
+      className="ac-term-host group relative h-full w-full bg-bg"
+      data-active-pane={markLabel !== null ? '' : undefined}
       onMouseDown={() => {
         onFocusPane?.(paneId);
         entryRef.current?.renderer.focus();
       }}
+      onContextMenu={ask.onContextMenu}
     >
+      {ask.menu}
+      {markLabel !== null ? (
+        <>
+          <span aria-hidden="true" data-pane-line className="pointer-events-none absolute inset-x-0 top-0 z-10 h-[2px] bg-accent" />
+          <span
+            data-pane-label
+            className="pointer-events-none absolute bottom-[4px] right-[12px] z-10 rounded-[3px] border border-edge-strong bg-panel px-[6px] py-[1px] font-mono text-[10px] leading-[14px] text-dim"
+          >
+            {markLabel}
+          </span>
+        </>
+      ) : null}
       {showZoom && onZoomPane && (
         // right-3 (not right-1) clears the ~10px xterm ::-webkit-scrollbar lane,
         // which would otherwise eat the pointerdown; z-10 paints above the xterm
@@ -143,7 +177,7 @@ export function PaneXterm({
             isZoomed && 'opacity-100 text-fg',
           )}
         >
-          {isZoomed ? '⊟' : '⛶'}
+          {isZoomed ? <RestoreIcon size={12} /> : <MaximizeIcon size={12} />}
         </button>
       )}
     </div>
@@ -160,6 +194,7 @@ export function PaneTree({
   showZoom = false,
   isZoomed = false,
   onZoomPane,
+  activeLabel = null,
 }: {
   projectId: string;
   node: LayoutNode;
@@ -168,6 +203,8 @@ export function PaneTree({
   showZoom?: boolean;
   isZoomed?: boolean;
   onZoomPane?: (id: string) => void;
+  /** The active pane's label in a split (see PaneXterm `markLabel`); `null` marks no pane. */
+  activeLabel?: string | null;
 }): JSX.Element {
   if (node.type === 'leaf') {
     return (
@@ -179,6 +216,7 @@ export function PaneTree({
         showZoom={showZoom}
         isZoomed={isZoomed}
         onZoomPane={onZoomPane}
+        markLabel={node.paneId === activePaneId ? activeLabel : null}
       />
     );
   }
@@ -191,6 +229,7 @@ export function PaneTree({
       showZoom={showZoom}
       isZoomed={isZoomed}
       onZoomPane={onZoomPane}
+      activeLabel={activeLabel}
     />
   );
 }
@@ -207,6 +246,7 @@ function SplitNode({
   showZoom = false,
   isZoomed = false,
   onZoomPane,
+  activeLabel = null,
 }: {
   projectId: string;
   node: Extract<LayoutNode, { type: 'split' }>;
@@ -215,6 +255,7 @@ function SplitNode({
   showZoom?: boolean;
   isZoomed?: boolean;
   onZoomPane?: (id: string) => void;
+  activeLabel?: string | null;
 }): JSX.Element {
   const isRow = node.dir === 'lr';
   const total = node.children.reduce((sum, c) => sum + (isRow ? c.w : c.h), 0) || 1;
@@ -253,7 +294,8 @@ function SplitNode({
       const leftPaneId = firstPaneId(node.children[idx] ?? null);
       if (!leftPaneId) return;
       const flag = isRow ? (deltaCells > 0 ? 'R' : 'L') : (deltaCells > 0 ? 'D' : 'U');
-      void useTmuxStore.getState().command(`resize-pane -t ${leftPaneId} -${flag} ${Math.abs(deltaCells)}`).catch(() => {});
+      // A drag of a separator on screen: the single-shot user action of the store's on-screen seam.
+      void useTmuxStore.getState().commandOnScreen(`resize-pane -t ${leftPaneId} -${flag} ${Math.abs(deltaCells)}`).catch(() => {});
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
@@ -291,6 +333,7 @@ function SplitNode({
                 showZoom={showZoom}
                 isZoomed={isZoomed}
                 onZoomPane={onZoomPane}
+                activeLabel={activeLabel}
               />
             </div>
           </Fragment>

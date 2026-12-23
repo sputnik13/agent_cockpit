@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { RemoteMuxTerminalManager } from './muxTerminal';
+import { MuxClientError } from './muxClient';
+import {
+  AgentPanesUnsupportedError,
+  MuxRecoveryConflictError,
+  RemoteMuxTerminalManager,
+} from './muxTerminal';
 
 describe('RemoteMuxTerminalManager', () => {
   it('serializes rapid pane resizes so the final geometry wins', async () => {
@@ -270,8 +275,8 @@ describe('RemoteMuxTerminalManager', () => {
             zoomedPaneId: null,
             layout: null,
             panes: [
-              { sessionId: 'session-1', paneId: 'pane-1', key: 'root', exited: false },
-              { sessionId: 'session-2', paneId: 'pane-2', key: 'split', exited: false },
+              { sessionId: 'session-1', paneId: 'pane-1', key: 'root', exited: false, kind: 'terminal', hostRef: null },
+              { sessionId: 'session-2', paneId: 'pane-2', key: 'split', exited: false, kind: 'terminal', hostRef: null },
             ],
           },
           {
@@ -279,7 +284,7 @@ describe('RemoteMuxTerminalManager', () => {
             activePaneId: 'pane-3',
             zoomedPaneId: null,
             layout: null,
-            panes: [{ sessionId: 'session-3', paneId: 'pane-3', key: 'other', exited: false }],
+            panes: [{ sessionId: 'session-3', paneId: 'pane-3', key: 'other', exited: false, kind: 'terminal', hostRef: null }],
           },
         ],
         },
@@ -545,6 +550,10 @@ describe('RemoteMuxTerminalManager', () => {
     expect(splitData).toHaveBeenCalledWith(
       '\r\n[terminal exited while Cockpit mux recovered from a daemon crash]\r\n',
     );
+    // A recovered exited pane is a read-only screen: a layout change sends no resize the daemon would refuse.
+    const resizesBefore = request.mock.calls.filter(([method]) => method === 'pane.resize').length;
+    await manager.resize('root', 90, 30);
+    expect(request.mock.calls.filter(([method]) => method === 'pane.resize')).toHaveLength(resizesBefore);
 
     await manager.close('split', { kill: true });
     await manager.close('root', { kill: true });
@@ -673,6 +682,29 @@ describe('RemoteMuxTerminalManager', () => {
       cwd: '/workspace',
       key: 'window',
     });
+  });
+
+  it('creates a new window in an explicit directory instead of the source pane directory', async () => {
+    const request = vi.fn(async (method: string) => {
+      if (method === 'session.create') return { session_id: 'session-root', pane_id: 'pane-root' };
+      if (method === 'window.new') return { session_id: 'session-window', pane_id: 'pane-window' };
+      if (method === 'session.attach') return { seed: new Uint8Array(), resume_sequence: 1 };
+      if (method === 'pane.output') return { outputs: [] };
+      return {};
+    });
+    const connection = {
+      open: vi.fn(async () => {}),
+      current: () => ({ request }),
+      close: vi.fn(),
+      onAttached: new Set<(epoch: number) => void>(),
+    };
+    const manager = new RemoteMuxTerminalManager(connection, '/workspace');
+    await manager.open({ key: 'root', cols: 80, rows: 24 });
+    await manager.newWindow('root', 'window', '/workspace/sub');
+    expect(request).toHaveBeenCalledWith(
+      'window.new',
+      expect.objectContaining({ session_id: 'session-root', cwd: '/workspace/sub', key: 'window' }),
+    );
   });
 
   it('retries attachment without repeating a split that already created a pane', async () => {
@@ -1379,6 +1411,8 @@ describe('RemoteMuxTerminalManager', () => {
         windowId: 'window-2',
         broadcastScope: 'session',
         recoveryDiagnostic: 'incompatible mux snapshot engine',
+        kind: 'terminal',
+        hostRef: null,
       },
     ]);
     await manager.destroySession('session-10');
@@ -1462,5 +1496,144 @@ describe('RemoteMuxTerminalManager', () => {
     expect(request).toHaveBeenCalledWith('mux.shutdown', {});
     expect(connection.close).toHaveBeenCalledOnce();
     expect(manager.has('t1')).toBe(false);
+  });
+});
+
+describe('RemoteMuxTerminalManager agent panes', () => {
+  const connectionOver = (request: ReturnType<typeof vi.fn>) => ({
+    open: vi.fn(async () => {}),
+    current: () => ({ request }),
+    close: vi.fn(),
+    onAttached: new Set<(epoch: number) => void>(),
+  });
+
+  it('sends pane.createAgent with the key and host reference and maps the placement', async () => {
+    const request = vi.fn(async (method: string) =>
+      method === 'pane.createAgent'
+        ? { session_id: 's1', pane_id: 'p1', logical_session_id: 'l1', window_id: 'w1' }
+        : {},
+    );
+    const manager = new RemoteMuxTerminalManager(connectionOver(request), '/workspace');
+    await expect(
+      manager.createAgentPane({ key: 'agent:abc', hostRef: 'prof/abc', paneId: 'p0', direction: 'vertical', ratio: 0.4 }),
+    ).resolves.toEqual({ sessionId: 's1', paneId: 'p1', logicalSessionId: 'l1', windowId: 'w1' });
+    expect(request).toHaveBeenCalledWith('pane.createAgent', {
+      key: 'agent:abc', host_ref: 'prof/abc', pane_id: 'p0', direction: 'vertical', ratio: 0.4,
+    });
+    expect(manager.agentPanesKnown()).toBe(true);
+  });
+
+  it('remembers an unknown-operation answer for the connection, asks once, then asks again after a new channel', async () => {
+    const request = vi.fn(async () => {
+      throw new Error('unknown mux operation: pane.createAgent');
+    });
+    const connection = connectionOver(request);
+    const manager = new RemoteMuxTerminalManager(connection, '/workspace');
+    await expect(manager.createAgentPane({ key: 'agent:a', hostRef: 'p/a' })).rejects.toBeInstanceOf(AgentPanesUnsupportedError);
+    await expect(manager.createAgentPane({ key: 'agent:b', hostRef: 'p/b' })).rejects.toBeInstanceOf(AgentPanesUnsupportedError);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(manager.agentPanesKnown()).toBe(false);
+    for (const handler of connection.onAttached) handler(2);
+    expect(manager.agentPanesKnown()).toBeNull();
+  });
+
+  it('does not take any other failure as "unsupported"', async () => {
+    const request = vi.fn(async () => {
+      throw new Error('mux channel closed');
+    });
+    const manager = new RemoteMuxTerminalManager(connectionOver(request), '/workspace');
+    await expect(manager.createAgentPane({ key: 'agent:a', hostRef: 'p/a' })).rejects.toThrow('mux channel closed');
+    expect(manager.agentPanesKnown()).toBeNull();
+  });
+
+  it('reads kind and host_ref in topology and listing, defaulting an older daemon to terminal', async () => {
+    const request = vi.fn(async (method: string) => {
+      if (method === 'session.topology') {
+        return {
+          revision: 1, sessions: [{ session_id: 'l1', windows: [{ window_id: 'w1', panes: [
+            { session_id: 's1', pane_id: 'p1', key: 'agent:a', exited: false, cols: 80, rows: 24, kind: 'agent', host_ref: 'p/a' },
+            { session_id: 's2', pane_id: 'p2', key: 't', exited: false, cols: 80, rows: 24 },
+          ] }] }],
+        };
+      }
+      return { sessions: [{ session_id: 's1', pane_id: 'p1', key: 'agent:a', exited: false, broadcast: false, pinned: false, kind: 'agent', host_ref: 'p/a' }, { session_id: 's2', pane_id: 'p2', key: 't', exited: false, broadcast: false, pinned: false }] };
+    });
+    const manager = new RemoteMuxTerminalManager(connectionOver(request), '/workspace');
+    const panes = (await manager.listMuxTopology()).sessions[0]!.windows[0]!.panes;
+    expect(panes.map((p) => [p.kind, p.hostRef])).toEqual([['agent', 'p/a'], ['terminal', null]]);
+    expect((await manager.listMuxSessions()).map((s) => [s.kind, s.hostRef])).toEqual([['agent', 'p/a'], ['terminal', null]]);
+  });
+
+  it('never lists an agent pane as a terminal key and never opens a terminal for one', async () => {
+    const request = vi.fn(async (method: string) =>
+      method === 'session.list'
+        ? {
+            sessions: [
+              { session_id: 's1', pane_id: 'p1', key: 'agent:a', exited: false, broadcast: false, pinned: false, kind: 'agent', host_ref: 'p/a' },
+              { session_id: 's2', pane_id: 'p2', key: 't1', exited: false, broadcast: false, pinned: false, kind: 'terminal' },
+            ],
+          }
+        : {},
+    );
+    const manager = new RemoteMuxTerminalManager(connectionOver(request), '/workspace');
+    expect(await manager.listSessions()).toEqual(['t1']);
+    expect(manager.hasDetached('agent:a')).toBe(false);
+    request.mockClear();
+    await expect(manager.open({ key: 'agent:a', cols: 80, rows: 24 } as never)).rejects.toThrow('agent pane');
+    expect(request.mock.calls.map(([method]) => method)).not.toContain('session.attach');
+    expect(request.mock.calls.map(([method]) => method)).not.toContain('session.create');
+  });
+});
+
+describe('RemoteMuxTerminalManager recovery refusal', () => {
+  const REFUSAL =
+    'mux recovery record must be explicitly destroyed before creating a session: incompatible mux snapshot engine "old" (expected "new")';
+  const connectionOver = (request: ReturnType<typeof vi.fn>) => ({
+    open: vi.fn(async () => {}),
+    current: () => ({ request }),
+    close: vi.fn(),
+    onAttached: new Set<(epoch: number) => void>(),
+  });
+
+  it('names the unrestorable record and the explicit Sessions action when a terminal create is refused, deleting nothing', async () => {
+    const request = vi.fn(async (method: string) => {
+      if (method === 'session.list') return { sessions: [] };
+      if (method === 'session.create') throw new MuxClientError(REFUSAL);
+      return {};
+    });
+    const manager = new RemoteMuxTerminalManager(connectionOver(request), '/workspace');
+    const failure = await manager.open({ key: 'blocked', cols: 80, rows: 24 }).catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(MuxRecoveryConflictError);
+    const message = (failure as Error).message;
+    expect(message).toContain('incompatible mux snapshot engine "old" (expected "new")');
+    expect(message).toContain('recovered-session');
+    expect(message).toContain('Sessions');
+    expect(message).toContain('Nothing has been deleted');
+    expect((failure as Error).cause).toBeInstanceOf(MuxClientError);
+    // The record is removed only by an explicit user destroy, never by the failed open.
+    expect(request).not.toHaveBeenCalledWith('session.destroy', expect.anything());
+  });
+
+  it('explains the same refusal for an agent pane create', async () => {
+    const request = vi.fn(async () => {
+      throw new MuxClientError(REFUSAL);
+    });
+    const manager = new RemoteMuxTerminalManager(connectionOver(request), '/workspace');
+    await expect(manager.createAgentPane({ key: 'agent:a', hostRef: 'p/a' })).rejects.toBeInstanceOf(
+      MuxRecoveryConflictError,
+    );
+    expect(request).not.toHaveBeenCalledWith('session.destroy', expect.anything());
+  });
+
+  it('leaves every other create failure unchanged', async () => {
+    const request = vi.fn(async (method: string) => {
+      if (method === 'session.list') return { sessions: [] };
+      if (method === 'session.create') throw new MuxClientError('mux pane command is required');
+      return {};
+    });
+    const manager = new RemoteMuxTerminalManager(connectionOver(request), '/workspace');
+    const failure = await manager.open({ key: 'other', cols: 80, rows: 24 }).catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(MuxClientError);
+    expect((failure as Error).message).toBe('mux pane command is required');
   });
 });

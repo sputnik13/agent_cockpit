@@ -1,0 +1,13 @@
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"user","content":"Say hello","timestamp":1766140000000}}
+{"type":"message_end","message":{"role":"user","content":"Say hello","timestamp":1766140000000}}
+{"type":"message_start","message":{"role":"assistant","content":[],"stopReason":"pending","timestamp":1766140000100}}
+{"type":"message_update","usage":{"input":10,"output":1},"assistantMessageEvent":{"type":"text_start","contentIndex":0}}
+{"type":"message_update","usage":{"input":10,"output":2},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Hello"}}
+{"type":"message_update","usage":{"input":10,"output":3},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":" there"}}
+{"type":"message_update","usage":{"input":10,"output":3},"assistantMessageEvent":{"type":"text_end","contentIndex":0,"content":"Hello there"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Hello there"}],"stopReason":"stop","timestamp":1766140000100}}
+{"type":"turn_end","message":{"role":"assistant"},"toolResults":[]}
+{"type":"agent_end","messages":[],"willRetry":false}
+{"type":"agent_settled","aborted":false}

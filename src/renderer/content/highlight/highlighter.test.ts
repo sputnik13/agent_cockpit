@@ -23,7 +23,7 @@ const SNIPPETS: Record<LangId, string> = {
 
 describe('tokenizeLines', () => {
   it('tokenizes a TypeScript sample into per-line colored tokens', async () => {
-    const r = await tokenizeLines('const x = 1;\nfoo();', 'typescript', 'solarized-dark');
+    const r = await tokenizeLines('const x = 1;\nfoo();', 'typescript');
     expect(r.lines).toHaveLength(2);
     expect(r.lines.flat().some((t) => t.color)).toBe(true);
     // Round-trips the source.
@@ -32,31 +32,35 @@ describe('tokenizeLines', () => {
     );
   });
 
-  it('produces different default backgrounds for light vs dark themes', async () => {
-    const dark = await tokenizeLines('x', 'typescript', 'solarized-dark');
-    __resetHighlighterForTest();
-    const light = await tokenizeLines('x', 'typescript', 'solarized-light');
-    expect(dark.bg).not.toBe(light.bg);
+  it("colours tokens with the scheme's CSS variables, so one tokenization serves every scheme", async () => {
+    const r = await tokenizeLines('// note\nconst s = "a"; function f() { return 42; }', 'typescript');
+    const colors = new Set(r.lines.flat().map((t) => t.color));
+    for (const c of colors) expect(c, String(c)).toMatch(/^var\(--(syn-[a-z]+|color-fg(-strong)?)\)$/);
+    for (const role of ['comment', 'keyword', 'string', 'number', 'function']) {
+      expect([...colors], role).toContain(`var(--syn-${role})`);
+    }
+    expect(r.fg).toBe('var(--color-fg)');
+    expect(r.bg).toBe('var(--color-bg)');
   });
 
   it.each(SUPPORTED_LANGS)('loads and tokenizes the %s grammar', async (lang) => {
-    const r = await tokenizeLines(SNIPPETS[lang], lang, 'solarized-dark');
+    const r = await tokenizeLines(SNIPPETS[lang], lang);
     expect(r.lines.length).toBeGreaterThan(0);
     expect(r.lines.flat().some((t) => t.color)).toBe(true);
   });
 
-  it('content-addressed cache: same (code, lang, theme) returns the cached result', async () => {
+  it('content-addressed cache: same (code, lang) returns the cached result', async () => {
     __resetHighlighterForTest();
-    const first = await tokenizeLines('const x = 1;', 'typescript', 'solarized-dark');
-    const second = await tokenizeLines('const x = 1;', 'typescript', 'solarized-dark');
+    const first = await tokenizeLines('const x = 1;', 'typescript');
+    const second = await tokenizeLines('const x = 1;', 'typescript');
     // Same object identity ⇒ served from cache, not re-tokenized.
     expect(second).toBe(first);
     // Different content recomputes (distinct object).
-    const other = await tokenizeLines('const y = 2;', 'typescript', 'solarized-dark');
+    const other = await tokenizeLines('const y = 2;', 'typescript');
     expect(other).not.toBe(first);
     // The reset clears the cache, so the same input recomputes a fresh object.
     __resetHighlighterForTest();
-    const afterReset = await tokenizeLines('const x = 1;', 'typescript', 'solarized-dark');
+    const afterReset = await tokenizeLines('const x = 1;', 'typescript');
     expect(afterReset).not.toBe(first);
   });
 });

@@ -3,25 +3,43 @@
 // app is routinely launched from inside a cockpit pane). Logged in whenReady, once
 // the log sink exists. See callback/startupScrub.ts.
 import { scrubbedCallbackEnv } from './callback/startupScrub';
-import { app, BrowserWindow, crashReporter, powerMonitor } from 'electron';
-import { createMainWindow, createDiagnosticsWindow } from './window';
+import { app, BrowserWindow, crashReporter, dialog, powerMonitor } from 'electron';
+import { createMainWindow, createLogsWindow } from './window';
+import { watchWindowScheme } from './windowScheme';
 import { setupSecurity } from './security';
 import { closeDb, getDb } from './store/sqlite';
-import { registerIpc } from './ipc';
+import { backupFailureDialog, openStoreWithRetry } from './store/openStore';
+import { disposeIpcResources, registerIpc } from './ipc';
+import { createHostsService, registerHostsIpc } from './hosts';
+import { createLocationService } from './locations';
+import { homeLocationOfSpec } from './locations/hostIds';
+import { getProject } from './store/projects';
+import { windowLocationOf } from '@shared/hostProject/panelLocation';
+import { Channels } from '@shared/ipc/channels';
+import { agentManager, agentWindows, attentionLedger } from './agent';
+import { registerWindowsIpc } from './agent/windowsIpc';
+import { createTerminalWindows, registerWindowsCreateIpc } from './windows';
+import { registerWindowMoveIpc } from './windows/moveIpc';
+import { createWindowMoveDeps } from './windows/moveWiring';
 import { callbackBroker, sessionManager } from './providers';
 import { stopLocalMuxOwners } from './providers/local/mux';
 import { startSessionReaper, type SessionReaperHandle } from './providers/sessionReaper';
 import { loadSettings } from './config';
-import { installApplicationMenu } from './menu';
+import { installApplicationMenu, isMainWindowPredicate } from './menu';
 import { bootstrapPath } from './pathBootstrap';
 import { developmentAppIcon } from './appIcon';
 import { logger } from './logger';
 import { initLogFileSink } from './logFileSink';
+import { setLogFileLocation } from './logFiles';
+import { createLogsWindowController } from './logsWindow';
+import { loadUserSchemes, userSchemesDir } from './userSchemes';
+import { registerUserSchemesIpc } from './userSchemesIpc';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { registerGhosttyWasmHandler, registerGhosttyWasmScheme } from './ghosttyWasm';
 import { tmuxSocket } from './instanceConfig';
+import { abandonStartup, claimSingleInstance } from './singleInstance';
 
 registerGhosttyWasmScheme();
 
@@ -37,8 +55,17 @@ registerGhosttyWasmScheme();
 crashReporter.start({ uploadToServer: false, compress: true });
 
 let mainWindow: BrowserWindow | null = null;
-let diagnosticsWindow: BrowserWindow | null = null;
 let sessionReaper: SessionReaperHandle | null = null;
+
+// One app process per profile (Electron keys the lock by userData, so an isolated
+// run with its own --user-data-dir is unaffected). A later launch on this profile
+// focuses this one's window and quits here, before it opens a window, the store or
+// any session: two processes on one profile reverted each other's settings. See
+// singleInstance.ts. Everything below that starts work checks `primaryInstance`.
+const primaryInstance = claimSingleInstance(app, {
+  mainWindow: () => mainWindow,
+  log: (level, message) => logger[level](message, 'app'),
+});
 
 // The dev launcher keeps electron-vite alive for hot reload. Let its process
 // guardian know when the Electron main process has actually exited so it can
@@ -101,18 +128,11 @@ function resolveLogsDir(): string {
   }
 }
 
-export function openDiagnosticsWindow(): void {
-  if (diagnosticsWindow && !diagnosticsWindow.isDestroyed()) {
-    diagnosticsWindow.focus();
-    return;
-  }
-  diagnosticsWindow = createDiagnosticsWindow();
-  diagnosticsWindow.on('closed', () => {
-    diagnosticsWindow = null;
-  });
-}
+// The Logs window (one at a time; "Show in Logs" opens it already filtered).
+const logsWindow = createLogsWindowController(createLogsWindow);
 
 app.whenReady().then(() => {
+  if (!primaryInstance) return;
   // Restore a realistic PATH BEFORE anything spawns tmux/br by bare name. A
   // Dock/Finder launch inherits launchd's minimal PATH (no Homebrew / ~/.local/bin),
   // so without this the terminal (tmux) and task detail pane (br) fail to find
@@ -131,7 +151,8 @@ app.whenReady().then(() => {
   // crash. The sink flushes the current in-memory buffer first, so any entry
   // logged before this point is captured too. It does not spawn, so it does not
   // violate the "no spawn before bootstrapPath" invariant.
-  initLogFileSink({ dir: resolveLogsDir() });
+  const logSink = initLogFileSink({ dir: resolveLogsDir() });
+  setLogFileLocation(logSink.location);
   if (scrubbedCallbackEnv.length > 0) {
     logger.info(`scrubbed inherited callback environment: ${scrubbedCallbackEnv.join(', ')}`, 'callback');
   }
@@ -147,24 +168,121 @@ app.whenReady().then(() => {
   powerMonitor.on('suspend', () => logger.info('system suspend', 'power'));
   powerMonitor.on('resume', () => logger.info('system resume', 'power'));
   setupSecurity();
-  installApplicationMenu();
+  installApplicationMenu(isMainWindowPredicate(() => mainWindow));
+  // User-made colour schemes (package 18): read before the settings, so a stored user scheme resolves (and its
+  // window background paints) from the first window. Read-only; a bad file is logged and skipped.
+  const schemesDir = userSchemesDir(app.getPath('userData'));
+  const userSchemes = loadUserSchemes(schemesDir);
   // Resolve whether this is a fresh or established profile before getDb()
   // creates store.db. Missing config + an older store.db means legacy tmux;
   // a truly fresh profile persists its chosen default in config.json.
   loadSettings();
-  getDb(); // open + migrate app-local store
-  registerIpc(() => mainWindow, openDiagnosticsWindow);
+  // Open + migrate the app-local store. The first start of a build with the host/project model backs the
+  // store up first; a failed backup asks Retry or Quit and migrates nothing (store/backup.ts).
+  openStoreWithRetry(getDb, backupFailureDialog((options) => dialog.showMessageBoxSync(options)));
+  // First-class hosts (Hosts dialog, host chips): derived from the projects and their windows on other hosts. An
+  // address edit rewrites projects: the windows re-read them, and the inbox's coverage line names them anew.
+  const hostsService = createHostsService(() => {
+    const at = new Date().toISOString();
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(Channels.evtProjectsChanged, { at });
+    }
+    attentionLedger.refresh();
+  });
+  // Windows on other hosts (P4.5): terminal records and the New window request; a change goes to the main window.
+  const terminalWindows = createTerminalWindows(hostsService, (projectId) => {
+    const win = mainWindow;
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(Channels.evtWindowsChanged, { projectId });
+  });
+  registerIpc(
+    () => mainWindow,
+    logsWindow,
+    createLocationService(),
+    {
+      db: getDb,
+      followTerminalCwd: () => loadSettings().followTerminalCwd === true,
+      homeOf: homeLocationOfSpec,
+    },
+    terminalWindows.recorder,
+  );
+  registerWindowsCreateIpc({ ...terminalWindows.deps, recorder: terminalWindows.recorder });
+  // Moving windows between projects, projects as names, orphans (P4.6).
+  registerWindowMoveIpc(
+    createWindowMoveDeps({
+      hosts: hostsService,
+      recorder: terminalWindows.recorder,
+      windowsChanged: (projectId) => {
+        const win = mainWindow;
+        if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(Channels.evtWindowsChanged, { projectId });
+      },
+      projectsChanged: () => {
+        const at = new Date().toISOString();
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(Channels.evtProjectsChanged, { at });
+        }
+        attentionLedger.refresh();
+      },
+    }),
+  );
+  registerUserSchemesIpc({
+    dir: schemesDir,
+    initial: userSchemes,
+    broadcast: (state) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(Channels.evtUserSchemes, state);
+      }
+    },
+  });
+  // A host change goes to every window: the main window and the Logs window, whose host strip shows each host's
+  // state (package 15).
+  registerHostsIpc({
+    service: hostsService,
+    send: (payload) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(Channels.evtHostsChanged, payload);
+      }
+    },
+  });
+  // Window records (agent windows): main's memory of each project's tabs; a change goes to the main window.
+  registerWindowsIpc({
+    registry: agentWindows,
+    // The location each agent window resolves to (P4.3), so the panels can follow to exactly what main serves.
+    locationOf: (record) => {
+      const spec = getProject(record.projectId)?.connection;
+      let home = null;
+      try {
+        home = spec ? homeLocationOfSpec(spec) : null;
+      } catch {
+        home = null;
+      }
+      return windowLocationOf(record, home);
+    },
+    send: (payload) => {
+      const win = mainWindow;
+      if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(Channels.evtWindowsChanged, payload);
+    },
+  });
+  // Native window colours follow the colour scheme: after a settings change and a
+  // system light/dark switch. Only the main window has a title-bar overlay (Windows).
+  watchWindowScheme(
+    () => BrowserWindow.getAllWindows(),
+    (win) => process.platform === 'win32' && win === mainWindow,
+  );
+  // Harness panels: an ended session stays a tab (it can be restarted or closed), so nothing is
+  // collected at startup; closing the tab is what removes a session from the helper.
   // Start the idle session reaper (the single periodic main-process timer). It
   // ages out unused remote sessions via SessionManager.close(); the off switch
   // and threshold live in settings (read each sweep).
   sessionReaper = startSessionReaper({ sessionManager, loadSettings, now: Date.now });
   mainWindow = createMainWindow();
+  // The attention inbox: the window coming back to the front means the agent tab on screen is being looked at.
+  app.on('browser-window-focus', (_e, win) => {
+    if (win === mainWindow) attentionLedger.windowFocused();
+  });
 
   mainWindow.on('closed', () => {
-    // Close diagnostics window when main window closes to avoid orphans.
-    if (diagnosticsWindow && !diagnosticsWindow.isDestroyed()) {
-      diagnosticsWindow.close();
-    }
+    // Close the Logs window when the main window closes to avoid orphans.
+    logsWindow.close();
     mainWindow = null;
   });
 
@@ -173,9 +291,13 @@ app.whenReady().then(() => {
       mainWindow = createMainWindow();
     }
   });
+}).catch((error: unknown) => {
+  // The lock holder must not sit on the profile with no window: later launches would hand over to it.
+  console.error('[main] startup failed', error);
+  abandonStartup(app, error, (level, message) => logger[level](message, 'app'));
 });
 
-// Quit only when the main window has closed (diagnostics window closing alone
+// Quit only when the main window has closed (the Logs window closing alone
 // should not quit the app). On macOS the existing behavior is preserved: the
 // app quits when the main window is gone (single-cockpit model).
 app.on('window-all-closed', () => {
@@ -185,14 +307,35 @@ app.on('window-all-closed', () => {
   }
 });
 
+/** An isolated, non-persistent run (`dev:isolated`): it owns a throwaway tmux socket. */
+const ephemeralRun = (): boolean => process.env['AC_TMUX_EPHEMERAL'] === '1' && tmuxSocket() !== 'agent-cockpit';
+
+// An isolated run stops the session hosts IT started before it quits, and no
+// other; a normal quit never stops one (a host outlives the app).
+let agentHostsStopped = false;
+app.on('before-quit', (e) => {
+  if (!primaryInstance) return;
+  if (agentHostsStopped || !ephemeralRun() || agentManager.ownCount() === 0) return;
+  agentHostsStopped = true;
+  e.preventDefault();
+  const bounded = new Promise<void>((r) => setTimeout(r, 20_000));
+  void Promise.race([agentManager.stopAllOwn(), bounded]).finally(() => app.quit());
+});
+
 app.on('will-quit', () => {
+  // A handed-over launch started nothing, so it has nothing to stop (and must not
+  // touch the running instance's sockets or store).
+  if (!primaryInstance) return;
   // Stop the reaper BEFORE closeAll so no sweep runs during teardown (FR7).
   sessionReaper?.stop();
   sessionReaper = null;
   stopLocalMuxOwners();
-  if (process.env['AC_TMUX_EPHEMERAL'] === '1' && tmuxSocket() !== 'agent-cockpit') {
+  if (ephemeralRun()) {
     spawnSync('tmux', ['-L', tmuxSocket(), 'kill-server'], { stdio: 'ignore', timeout: 2_000 });
   }
+  // Harness panels (experimental): only detach. The session hosts are detached and keep running.
+  agentManager.detachAll();
+  disposeIpcResources();
   void sessionManager.closeAll();
   // Backstop (idempotent): closeAll stops each session's callback socket through its
   // hooks; this also takes down any listener a session no longer references.

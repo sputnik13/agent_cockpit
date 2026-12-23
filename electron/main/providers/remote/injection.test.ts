@@ -159,6 +159,17 @@ describe('RemoteProvider remote control-mode opener', () => {
   });
 });
 
+describe('RemoteProvider control opener start directory', () => {
+  it("escapes '#' in the new-session -c value", async () => {
+    const log: string[] = [];
+    const { commands } = installTransport(log);
+    const provider = new RemoteProvider('proj-r', { ...SPEC, remotePath: '/srv/a#S b' }, {});
+    providers.push(provider);
+    await openAndLog(provider, log);
+    expect(commands[0]).toContain("-c '/srv/a##S b'");
+  });
+});
+
 describe('remote session-per-tab (out of scope for v1)', () => {
   it('gets nothing: the typed attach command carries no update-environment, set-environment or variable', async () => {
     const { shell } = installTransport([]);

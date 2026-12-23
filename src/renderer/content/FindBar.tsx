@@ -1,5 +1,6 @@
 import { useEffect, useRef, type KeyboardEvent } from 'react';
 import { cn } from '../ui';
+import { ChevronDownIcon, ChevronUpIcon, CloseIcon } from '../ui/icons';
 
 interface FindBarProps {
   query: string;
@@ -46,7 +47,7 @@ export function FindBar({
     <div
       role="search"
       aria-label="Find in file"
-      className="absolute right-3 top-2 z-10 flex items-center gap-1 rounded border border-edge bg-panel px-2 py-1 shadow-lg"
+      className="absolute right-3 top-2 z-10 flex items-center gap-1 rounded border border-edge bg-panel px-2 py-1 elevation-menu"
     >
       <input
         ref={inputRef}
@@ -58,8 +59,8 @@ export function FindBar({
         onKeyDown={onKeyDown}
         className={cn(
           'h-6 w-44 min-w-0 rounded border bg-bg px-2 text-[13px] text-fg outline-none',
-          'placeholder:text-dim focus-visible:ring-2 focus-visible:ring-accent/60',
-          noMatch ? 'border-removed' : 'border-edge',
+          'placeholder:text-dim focus-ring',
+          noMatch ? 'border-removed' : 'border-control-edge',
         )}
       />
       <span className="w-12 text-right text-[11px] tabular-nums text-dim" aria-live="polite">
@@ -72,7 +73,7 @@ export function FindBar({
         disabled={count === 0}
         className="w-5 shrink-0 text-dim hover:text-fg disabled:opacity-40"
       >
-        ↑
+        <ChevronUpIcon />
       </button>
       <button
         type="button"
@@ -81,7 +82,7 @@ export function FindBar({
         disabled={count === 0}
         className="w-5 shrink-0 text-dim hover:text-fg disabled:opacity-40"
       >
-        ↓
+        <ChevronDownIcon />
       </button>
       <button
         type="button"
@@ -89,7 +90,7 @@ export function FindBar({
         onClick={onClose}
         className="w-5 shrink-0 text-dim hover:text-fg"
       >
-        ✕
+        <CloseIcon />
       </button>
     </div>
   );

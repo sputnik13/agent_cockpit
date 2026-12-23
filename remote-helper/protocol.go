@@ -141,3 +141,12 @@ type HandshakeResult struct {
 	CallbackSock string `json:"callbackSock,omitempty"`
 	CLIPath      string `json:"cliPath,omitempty"`
 }
+
+// CallbackBindResult is returned by `callback.bind`: where the project's callback
+// socket is and where the `cockpit` CLI link is, both empty (and omitted) when
+// callback is unavailable for it. Additive to protocol version 2: a client that
+// never calls it sees no change.
+type CallbackBindResult struct {
+	CallbackSock string `json:"callbackSock,omitempty"`
+	CLIPath      string `json:"cliPath,omitempty"`
+}

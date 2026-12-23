@@ -1,8 +1,9 @@
 import { useEffect, useRef, type KeyboardEvent } from 'react';
-import { cn, ContextMenu, EmptyState, IconButton, type MenuItemDef } from '../ui';
+import { cn, ContextMenu, HeaderActionsShownProvider, IconButton, StateBlock, type MenuItemDef } from '../ui';
 import { ContentViewer } from './ContentViewer';
 import { selectTabs, useContentSelection } from './selectionStore';
 import { bulkCloseIds, type BulkCloseKind } from './tabState';
+import { CloseIcon } from '../ui/icons';
 
 function basename(path: string): string {
   const trimmed = path.replace(/\/+$/, '');
@@ -41,9 +42,10 @@ export function ContentTabs({ projectId }: { projectId: string }): JSX.Element {
 
   if (tabs.length === 0) {
     return (
-      <EmptyState
+      <StateBlock
+        kind="empty"
         title="No file selected"
-        hint="Select a file in Changes or Explorer to view it."
+        detail="Select a file in Changes or Explorer to view it."
       />
     );
   }
@@ -146,7 +148,7 @@ export function ContentTabs({ projectId }: { projectId: string }): JSX.Element {
                   onClick={() => close(projectId, tab.id)}
                   className={cn('mr-1', !active && 'opacity-60 group-hover:opacity-100')}
                 >
-                  ×
+                  <CloseIcon />
                 </IconButton>
               </div>
             </ContextMenu>
@@ -167,7 +169,10 @@ export function ContentTabs({ projectId }: { projectId: string }): JSX.Element {
               // invisible and inert: not focusable, not clickable.
               className={cn('absolute inset-0', !active && 'invisible pointer-events-none')}
             >
-              <ContentViewer selection={tab.selection} />
+              {/* Every visited viewer stays mounted; only the shown one's actions are in the group header. */}
+              <HeaderActionsShownProvider value={active}>
+                <ContentViewer selection={tab.selection} projectId={projectId} />
+              </HeaderActionsShownProvider>
             </div>
           );
         })}

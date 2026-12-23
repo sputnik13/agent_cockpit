@@ -33,13 +33,17 @@ type server struct {
 	// substitute it to hold the worker without touching the real methods.
 	handler func(Request) (interface{}, error)
 
-	// Terminal callback socket: host facts and limits (cb), the path of the
-	// `cockpit` CLI link the handshake reports (cliPath, set once before serve),
-	// and the live service (callback, replaced by each handshake; newest wins).
-	cb       callbackConfig
-	cliPath  string
-	cbMu     sync.Mutex
-	callback *callbackService
+	// Terminal callback sockets: host facts and limits (cb), the path of the
+	// `cockpit` CLI link the handshake and `callback.bind` report (cliPath, set once
+	// before serve), and the live service of each bound project (callbacks, keyed by
+	// project id). One helper serves every project of its host: `callback.bind`
+	// adds or replaces one project's service, `callback.unbind` retires only that
+	// one, and a handshake that names a project (an older client, one project per
+	// helper) replaces them all, as it always did.
+	cb        callbackConfig
+	cliPath   string
+	cbMu      sync.Mutex
+	callbacks map[string]*callbackService
 	// connSeq allocates the `callback` event correlation ids for EVERY service this
 	// server ever builds (see callbackServiceOptions.nextConnID).
 	connSeq atomic.Uint64
@@ -59,6 +63,13 @@ func main() {
 	// is load-bearing; TestCockpitDispatchesBeforeBootstrapPath pins it.
 	if args, ok := cockpitInvocation(os.Args); ok {
 		os.Exit(runCockpitCLI(newCockpitEnv(args)))
+	}
+
+	// The agent broker and bridge dispatch here too, for the same reason: they must
+	// not run the PATH bootstrap, start the RPC server or read the helper's stdin as
+	// requests. A broker outlives the connection that started it.
+	if code, ok := agentInvocation(os.Args, os.Stdin, os.Stdout, os.Stderr); ok {
+		os.Exit(code)
 	}
 
 	// Handle the `version` subcommand: print the build-time source hash on
@@ -191,6 +202,10 @@ func (s *server) handle(req Request) (interface{}, error) {
 	switch req.Method {
 	case "handshake":
 		return s.handleHandshake(req.Params)
+	case "callback.bind":
+		return s.handleCallbackBind(req.Params)
+	case "callback.unbind":
+		return s.handleCallbackUnbind(req.Params)
 	case "readFile":
 		return handleReadFile(req.Params)
 	case "readFileBytes":
@@ -237,7 +252,8 @@ func (s *server) handleHandshake(raw json.RawMessage) (interface{}, error) {
 	}
 	result := HandshakeResult{ProtocolVersion: ProtocolVersion, PID: os.Getpid()}
 	if p.ProjectID != "" {
-		result.CallbackSock, result.CLIPath = s.startCallback(p.ProjectID)
+		// An older client: this helper serves exactly the named project.
+		result.CallbackSock, result.CLIPath = s.startCallback(p.ProjectID, true)
 	}
 	return result, nil
 }

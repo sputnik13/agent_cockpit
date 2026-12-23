@@ -1,0 +1,29 @@
+{
+  "cases": [
+    {
+      "name": "a new session, at a level that asks",
+      "allowBypass": false,
+      "sessionId": "pending-0b6f4d2e-1a3c-4e5f-8a9b-0c1d2e3f4a5b",
+      "argv": ["acp"]
+    },
+    {
+      "name": "a restore of agy's own session, at a level that asks",
+      "allowBypass": false,
+      "sessionId": "325bfd55-a66d-4959-b6b1-533b63671451",
+      "argv": ["acp"]
+    },
+    {
+      "name": "Skip permissions",
+      "allowBypass": true,
+      "sessionId": "325bfd55-a66d-4959-b6b1-533b63671451",
+      "argv": ["acp", "--dangerously-skip-permissions"]
+    }
+  ],
+  "refusedSessionIds": [
+    "325BFD55-A66D-4959-B6B1-533B63671451",
+    "pending-abcdefgh",
+    "abcdefgh-1234",
+    "pending-325BFD55-A66D-4959-B6B1-533B63671451",
+    "325bfd55a66d4959b6b1533b63671451"
+  ]
+}

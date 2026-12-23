@@ -553,6 +553,7 @@ func TestPersistentOperationsRejectsDiagnosticRecoveryRecords(t *testing.T) {
 			}
 
 			operations := NewPersistentOperations(home)
+			defer operations.Close()
 			_, err = operations.Handle(context.Background(), operationRequest(t, 1, methodSessionAttach, AttachSessionRequest{SessionID: "recovered-session", Cols: 80, Rows: 24}))
 			if err == nil || !strings.Contains(err.Error(), scenario.want) {
 				t.Fatalf("diagnostic attach error = %v, want %q", err, scenario.want)
@@ -561,7 +562,36 @@ func TestPersistentOperationsRejectsDiagnosticRecoveryRecords(t *testing.T) {
 			if !errors.Is(err, ErrRecoveryConflict) {
 				t.Fatalf("diagnostic record allowed overwrite: %v", err)
 			}
-			requestOperation(t, operations, 3, methodSessionDestroy, DestroySessionRequest{SessionID: "recovered-session"})
+			_, err = operations.Handle(context.Background(), scopedOperationRequest(t, "project-a", 3, methodPaneCreateAgent, CreateAgentPaneRequest{Key: "agent:a", HostRef: "host-a"}))
+			if !errors.Is(err, ErrRecoveryConflict) {
+				t.Fatalf("diagnostic record allowed an agent pane: %v", err)
+			}
+			// The refusal is visible to every project as an exited row carrying the
+			// diagnostic, and that project may destroy it explicitly.
+			listedData, err := operations.Handle(context.Background(), scopedOperationRequest(t, "project-a", 4, methodSessionList, struct{}{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var listed ListSessionsResponse
+			decodeResponse(t, listedData, &listed)
+			if len(listed.Sessions) != 1 || listed.Sessions[0].SessionID != "recovered-session" || !listed.Sessions[0].Exited ||
+				listed.Sessions[0].ProjectID != "project-a" || !strings.Contains(listed.Sessions[0].RecoveryDiagnostic, scenario.want) {
+				t.Fatalf("diagnostic record listing = %#v, want one exited recovered-session row naming %q", listed.Sessions, scenario.want)
+			}
+			if _, err := operations.Handle(context.Background(), scopedOperationRequest(t, "project-a", 5, methodSessionDestroy, DestroySessionRequest{SessionID: "recovered-session"})); err != nil {
+				t.Fatalf("explicit destroy of the diagnostic record: %v", err)
+			}
+			listedData, err = operations.Handle(context.Background(), scopedOperationRequest(t, "project-a", 6, methodSessionList, struct{}{}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			decodeResponse(t, listedData, &listed)
+			if len(listed.Sessions) != 0 {
+				t.Fatalf("destroyed diagnostic record still listed: %#v", listed.Sessions)
+			}
+			if _, err := operations.Handle(context.Background(), scopedOperationRequest(t, "project-a", 7, methodSessionCreate, CreateSessionRequest{Command: "/bin/sh", Args: []string{"-c", "true"}})); err != nil {
+				t.Fatalf("create after explicit destroy: %v", err)
+			}
 		})
 	}
 }
@@ -611,5 +641,41 @@ func assertSameShadowSeed(t *testing.T, got, want *Shadow, phase string) {
 	}
 	if !bytes.Equal(gotSeed, wantSeed) {
 		t.Fatalf("%s differs from authoritative state\n got: %q\nwant: %q", phase, gotSeed, wantSeed)
+	}
+}
+
+// A reloaded daemon lists each window of a logical session with its own pane
+// key. The key used to be recalled from the session row, which every later
+// window overwrote, so all recovered panes carried the last window's key.
+func TestPersistentOperationsRecoversEachWindowsOwnKeyAfterDaemonDeath(t *testing.T) {
+	home, err := OpenHome(filepath.Join(t.TempDir(), "mux"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	operations := NewPersistentOperations(home)
+	defer operations.Close()
+	var root, second CreateSessionResponse
+	decodeResponse(t, requestOperation(t, operations, 1, methodSessionCreate, CreateSessionRequest{
+		Command: "/bin/sh", Args: []string{"-c", "printf one; sleep 30"}, Key: "root",
+	}), &root)
+	decodeResponse(t, requestOperation(t, operations, 2, methodWindowNew, NewWindowRequest{
+		SessionID: root.SessionID, Command: "/bin/sh", Args: []string{"-c", "printf two; sleep 30"}, Key: "second",
+	}), &second)
+
+	// Loading a second Operations from the same home without closing the first
+	// is what a restarted daemon sees after SIGKILL.
+	recovered := NewPersistentOperations(home)
+	var topology TopologyResponse
+	decodeResponse(t, requestOperation(t, recovered, 3, methodSessionTopology, struct{}{}), &topology)
+	keys := map[string]string{}
+	for _, session := range topology.Sessions {
+		for _, window := range session.Windows {
+			for _, pane := range window.Panes {
+				keys[pane.PaneID] = pane.Key
+			}
+		}
+	}
+	if keys["pane-1"] != "root" || keys["pane-2"] != "second" {
+		t.Fatalf("recovered pane keys = %v, want pane-1=root pane-2=second", keys)
 	}
 }

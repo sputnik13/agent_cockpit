@@ -291,7 +291,9 @@ function remotePosixBasename(remotePath: string): string {
  * name and the existing set of already-computed labels (in insertion order,
  * i.e. by sort_order / created_at).
  *
- * Rules (mirrors `remoteProjectLabel` in `src/renderer/shell/ProjectTabs.tsx`):
+ * Rules (the add-time rule of the build that introduced this migration; the
+ * renderer's `remoteProjectLabel` now disambiguates NEW projects with `name (2)`
+ * instead, and this one-time migration keeps its original output unchanged):
  *   - If `base` is not yet taken → use `base` directly.
  *   - If `base` is taken → use `${base} (${user}@${host})`.
  *   - If that is taken → append ` 2`, ` 3`, … until unique.

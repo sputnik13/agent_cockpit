@@ -5,9 +5,9 @@ import { Button } from '../ui';
 
 const PAGE_LINES = 200;
 
+/** An xterm-256 colour. The first 16 are the scheme's terminal colours, which the apply step sets as `--ansi-N`. */
 function ansiColor(index: number): string | undefined {
-  const base = ['#073642', '#dc322f', '#859900', '#b58900', '#268bd2', '#d33682', '#2aa198', '#eee8d5', '#002b36', '#cb4b16', '#586e75', '#657b83', '#839496', '#6c71c4', '#93a1a1', '#fdf6e3'];
-  if (index < base.length) return base[index];
+  if (index >= 0 && index < 16) return `var(--ansi-${index})`;
   if (index >= 232 && index <= 255) {
     const value = 8 + (index - 232) * 10;
     return `rgb(${value}, ${value}, ${value})`;

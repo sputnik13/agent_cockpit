@@ -24,32 +24,16 @@ during normal development startup or shutdown.
 
 ## GUI launches need an explicit PATH bootstrap (tmux/br by bare name)
 
-**Invariant:** The main process spawns local tools by **bare name** — `tmux`
-(`providers/local/terminal.ts`, `tmuxControl.ts`, `sessions.ts`) and `br`
-(`beads/runner.ts::runBr`) — so it depends on `process.env.PATH` containing
-their install dirs. A macOS Dock/Finder/Spotlight launch inherits **launchd's
-minimal PATH** (`/usr/bin:/bin:/usr/sbin:/sbin`), which omits Homebrew
-(`/opt/homebrew/bin`, `/usr/local/bin`) and user-local (`~/.local/bin`). Without
-a fix, the terminal (tmux) and task-detail pane (br) fail ENOENT even though the
-tools are installed; a **terminal launch works** because the shell's PATH already
-has those dirs — which is why the failure looks intermittent / "but it's
-installed". `git` survives via `/usr/bin/git`.
-
-**Required:** `electron/main/index.ts` calls `bootstrapPath()`
-(`electron/main/pathBootstrap.ts`) as the **first** step in `app.whenReady`,
-**before any spawn**. It imports the user's real login-shell PATH
-(`$SHELL -ilc`, marker-delimited so banner noise is ignored), unions in a static
-fallback set (`staticPathDirs()`), and dedupes order-preserving (login-shell
-PATH wins, then fallbacks, then prior PATH). No-op on win32. `runBr` ENOENT
-errors append the effective PATH via `resolveBin('br')` so a genuinely-missing
-tool reads as setup, not a bug. Home-grown (no runtime dep) to stay inside the
-existing spawn seams.
-
-**Regression check:** launch the packaged app from the Dock (NOT a terminal) on a
-host where tmux/br live only in Homebrew/`~/.local/bin`: a terminal must open and
-the task-detail pane must load comments without "not found". Do not move
-`bootstrapPath()` after IPC/session wiring, and do not start spawning tools from
-module top-level before `whenReady` (the bootstrap runs in `whenReady`).
+**Invariant:** main spawns `tmux` (`providers/local/terminal.ts`, `tmuxControl.ts`, `tmuxServer.ts`,
+`electron/main/sessions.ts`) and `br` (`beads/runner.ts::runBr`) by bare name; a Dock/Finder/Spotlight
+launch has launchd's minimal `PATH` (no Homebrew, no `~/.local/bin`), so both fail ENOENT while a
+terminal launch works. `bootstrapPath()` (`electron/main/pathBootstrap.ts`) MUST stay the first step in
+`app.whenReady`, before any spawn: login-shell `PATH` (`$SHELL -ilc`, marker-delimited), plus
+`staticPathDirs()`, deduped in order; no-op on win32; `runBr` ENOENT appends the effective PATH via
+`resolveBin('br')`. Do not move it after IPC/session wiring or spawn tools at module top level.
+**Regression check:** a packaged app launched from the Dock on a host with tmux/br only in
+Homebrew/`~/.local/bin` opens a terminal and loads task-detail comments. Design: docs/ARCHITECTURE.md
+"Configuration and Environment Contracts".
 
 ## Dev-environment memory cap (systemd-scope) two-knob invariant
 
@@ -72,7 +56,7 @@ with BOTH of these, or the cap silently fails to do its job:
   (`MemoryOOMGroup` defaults to no → per-process) and keeps the server + other panes
   alive.
 
-**One scope, active backend as payload (local_repo_explorer-ouok):** the cap covers whichever
+**One scope, active backend as payload:** the cap covers whichever
 backend `terminalBackend` selects — the tmux server (above) for `control-mode`/`session-per-tab`,
 or the cockpit-mux daemon for `cockpit-mux` (`EnvLauncher.wrapDaemonStart`, used by
 `RemoteMuxLauncher.ensureDaemon`) — in the SAME `cockpit-devenv` scope with ONE `MemoryMax`.
@@ -84,8 +68,10 @@ that host (`hostBackend.ts` probe/plan/kill; ends every project's panes), gated 
 Same-backend uncapped leftovers are logged, never killed. Do not drop the confirm or make the
 kill silent.
 
+**Changed limits reach a running scope:** `ensure()` runs `systemctl --user set-property --runtime cockpit-devenv.scope MemoryMax=… TasksMax=…` when the scope is already active (best-effort, WARN on failure, nothing restarted). A server running OUTSIDE the scope stays uncapped until restarted.
+
 **Granularity:** the cap is **per-host** (the `-L agent-cockpit` socket is one server
-per host, one session per project), so 16 GB is a shared ceiling across all projects
+per host, one session per project), so the default cap (32 GB, or 50% of host RAM if smaller; `TasksMax` 4096) is a shared ceiling across all projects
 on the host, not per-project. True per-project caps need a per-project socket (deferred).
 
 **Regression check:** on a lingering-enabled Linux host, after a fresh connect,
@@ -94,6 +80,39 @@ on the host, not per-project. True per-project caps need a per-project socket (d
 that process (`memory.events` `oom_kill>0`, `oom_group_kill=0`) with the scope staying
 `active` and other panes alive. The cap only binds a FRESHLY-created server —
 `tmux -L agent-cockpit kill-server` to re-cap a running one.
+
+## Settings writes merge into a fresh read; one process per profile; a backend switch closes remote tmux control
+
+**Invariant:** `ConfigStore.save` (`electron/main/config.ts`) sets ONLY the patch's keys on a FRESH read of
+`config.json` (shallow, then normalized; atomic per-write temp + rename), never the process's cached copy; `loadSettings` re-reads the file
+when its inode/size/mtime changed. The terminal backend in force changes only through the app's switch or a restart
+(another writer's backend is logged, not applied). An unparseable file is copied to `config.json.unreadable-*.bak`
+before a save replaces it. `claimSingleInstance` (`electron/main/singleInstance.ts`) takes Electron's per-userData
+lock at module load; a later launch on the profile focuses the first and quits, starting nothing; a lock holder whose
+startup throws releases the lock and quits (`abandonStartup`). A `settings:set`
+that leaves tmux control mode runs `applyTerminalBackendChange` before replying: every control manager and its
+forwarder is closed and evicted (per project, a throw logged, never failing the save), and on a switch to Cockpit mux
+each live remote project's own control session is `kill-session`ed. The renderer's switch resets EVERY project's
+control-session lifecycle including its channel epoch (`teardownAllControlSessions`): main's next manager counts
+attaches from 1 again, so a kept epoch reads its first attach as "caught up" and the session never initializes.
+Under Cockpit mux, `tmux:control-open` refuses (before AND after the callback-bind wait) and the remote manager's
+`canAttach` stops any open or scheduled reattach before the opener (`start-server` + `new-session -A`) runs.
+
+**Why:** a second app process on the same profile (another worktree's `npm run dev`) held the pre-switch settings and
+wrote them all back on an unrelated save, so the backend "kept switching back to tmux"; and a remote control manager
+left open under Cockpit mux reattached after a link drop and recreated the tmux server and session on the host.
+
+**Do NOT** write the whole cached object back, make the lock conditional for the normal dev profile, kill a whole
+host's backend outside the per-host `confirmBackendSwitch` (session-level kill of the project's own control session
+only), or let `switchTerminalRenderer` acquire a control session under another backend. Older builds take no lock and
+still write whole objects: they remain a hazard on a shared profile.
+
+**Regression check:** `config.test.ts` (two ConfigStores over one file), `singleInstance.test.ts`,
+`controlBackendSwitch.test.ts`, `controlManagerWiring.test.ts` "tmux control mode under the Cockpit mux backend",
+`terminalBackendChange.test.ts`, `envLauncher.test.ts` "tmux left running under Cockpit mux",
+`backendSwitch.test.ts`, `backendSwitchRoundTrip.test.ts` (control mode -> other -> control mode re-initializes)
+(each mutation-verified). Design: docs/ARCHITECTURE.md "Settings persistence", "Single
+instance per profile", "Terminal backend switch"; persisted-data rule: docs/DESIGN.md "Terminal backend default".
 
 ## beads_rust status model (ready vs not-ready; close, never free-text)
 
@@ -176,1225 +195,463 @@ in `beads.test.tsx` ("preserves tree collapse across a reload").
 
 ## tmux control mode (`-CC`) byte handling
 
-**Invariant:** The entire `-CC` data pipeline — from node-pty to the renderer
-xterm — MUST carry raw bytes. Never let any layer UTF-8-decode the control
-stream into a JavaScript string.
-
-**Why this matters:** tmux's `%output` notifications only octal-escape control
-bytes (`< 0x20`) and backslash. **Bytes `> 0x7E` (the UTF-8 sequences for every
-non-ASCII Unicode glyph — powerline arrows, box-drawing, emoji, etc.) are
-emitted verbatim.** If any layer decodes the chunk as UTF-8 into a JS string,
-those raw bytes become Unicode codepoints (e.g. `U+E0B0`), and downstream
-byte-extraction (`charCodeAt(i) & 0xff`) truncates each codepoint to its low
-byte — destroying every multi-byte glyph. Result: every rich TUI (Claude Code,
-htop, vim, lazygit, …) renders as garbled replacement chars.
-
-**Required configuration:**
-
-- `electron/main/providers/local/tmuxControl.ts` spawns node-pty with
-  `encoding: null` so `onData` delivers raw `Buffer` chunks. Do not remove this.
-- The shared parser (`src/shared/tmux/parser.ts`) accepts `string | Uint8Array`
-  but ONLY the `Uint8Array` path (which uses `latin1Decode` to map each byte to
-  a char 0..255 1:1) preserves the wire faithfully for `%output`. Feeding a
-  UTF-8 string is wrong for production data.
-- `src/shared/tmux/codec.ts::decodeOutput` assumes its input string was produced
-  via the latin1 1:1 byte-to-char mapping (or contains only ASCII escape
-  sequences). It does `charCodeAt(i) & 0xff`, which only works when chars map
-  back to bytes.
-- The renderer sink in `src/renderer/tmux/controlPaneRegistry.ts` passes
-  `Uint8Array` straight to `term.write(...)`; xterm UTF-8-decodes it. Do not
-  intercept with a `TextDecoder` mid-stream unless it is stateful (`{stream:
-  true}`) AND per-pane — multi-byte sequences can span writes.
-- The **capture-pane seed** in the same registry has a subtle twist:
-  `parser.feed(Uint8Array)` stores reply lines as **latin1-mapped strings**
-  (each JS char code = the original byte 0..255). The seed must re-encode that
-  string back to a `Uint8Array` (`bytes[i] = text.charCodeAt(i) & 0xff`) before
-  `term.write` — otherwise xterm reads bytes ≥ 0x80 as Unicode codepoints, the
-  C1 control bytes (0x9B CSI, 0x90 DCS, 0x9D OSC, …) put the VT parser into
-  unrecoverable states, and you get `xterm.js: Parsing error: [object Object]`
-  on every captured pane containing escape sequences. Test: open a fresh
-  control-mode terminal; if any pane logs Parsing error, the seed is going
-  through as a string again.
-
-**If a future transport (e.g. remote/SSH control mode) is added:** it must do
-the same — deliver raw bytes from the wire to `parser.feed(Uint8Array)`. A
-transport that hands the parser a UTF-8 string will silently break every rich
-TUI.
-
-**Regression check before changing anything in this pipeline:** open a
-control-mode terminal and run a TUI that uses powerline glyphs or box drawing
-(`vim`, `htop`, `claude`). Garbled glyphs = the invariant has been violated.
+**Invariant:** the whole `-CC` pipeline, node-pty or SSH channel to the renderer xterm, carries RAW
+BYTES; no layer UTF-8-decodes it. tmux's `%output` escapes only bytes `< 0x20` and backslash, so every
+non-ASCII glyph's UTF-8 bytes arrive verbatim; a UTF-8 decode followed by `charCodeAt(i) & 0xff`
+truncates them and garbles every rich TUI. Keep: local node-pty `encoding: null`
+(`providers/local/tmuxControl.ts`); remote channels deliver `Uint8Array` (`RemoteTransport` contract);
+only the parser's `Uint8Array` path (`latin1Decode`, 1:1) is used for production data;
+`codec.ts::decodeOutput` assumes that latin1 mapping; `controlPaneRegistry.ts` writes `Uint8Array` to
+`term.write` (any `TextDecoder` must be stateful `{stream:true}` AND per pane). The **capture-pane
+seed** re-encodes the parser's latin1-mapped reply string to bytes (`charCodeAt(i) & 0xff`) before
+`term.write`, or C1 bytes break xterm's VT parser (`xterm.js: Parsing error: [object Object]`). Any new
+transport feeds `parser.feed(Uint8Array)`. **Regression check:** run `vim`/`htop`/`claude` in a
+control-mode pane: no garbled glyphs, and no "Parsing error" on a fresh terminal's seed.
 
 ## Control-mode input is chunked by SIZE only, all `send-keys -H` (never split escape sequences)
 
-**Invariant:** A `send-keys` command is written to the tmux `-CC` stdin as a
-**single command line** (`tmuxControl.ts::command` → `proc.write(...\n)`), and
-tmux/PTY **silently drop an over-long control-command line** (PTY canonical
-`MAX_CANON` ≈ 4096; tmux's own command-line buffer is a second ceiling). So a
-large paste sent as one `send-keys` vanishes with no error while small input
-works — the classic "big paste does nothing" symptom.
+**Invariant:** tmux/PTY silently drop an over-long control-command line (`MAX_CANON` ≈ 4096), so the
+manager's `input()` (local and remote, the one seam for keys, paste and the mouse-wheel sequence) sends
+`buildSendKeysCommands(paneId, input)` (`src/shared/tmux/commands.ts`): every byte as `send-keys -H`,
+chunked only for size (`chunkBytesForSendKeys`, `MAX_SEND_KEYS_CHUNK_BYTES = 256` in `codec.ts`, never
+splitting a UTF-8 codepoint), awaited in order. The renderer (`tmuxStore.sendInput`) hex-encodes once
+and makes one `input()` call; never move chunking back to the renderer. **Do NOT split by byte class**
+(`-l` printable, `-H` controls): over SSH the gap between commands exceeds the app's escape timeout, so
+mouse reports, arrow keys and paste markers arrive as a lone ESC plus text (a real remote-only
+regression). **Do NOT add bracketed-paste markers**: xterm.js wraps a paste only when the app enabled
+DECSET 2004; adding our own double-wraps or leaks `200~`. A large atomic paste would use
+`paste-buffer`. **Regression check:** a multi-KB paste arrives whole on local and remote; no literal
+`00~`/`200~` in `zsh`/`vim`; a keystroke is one `send-keys`. Design (with the iTerm2 precedents):
+docs/ARCHITECTURE.md "tmux control-mode wire rules (invariant)".
 
-**Required:** the chunking lives in the **main-process manager's `input()`**
-(`LocalTmuxControlManager` / `RemoteTmuxControlManager`), the single seam for
-keystrokes, paste, AND the mouse-wheel `Uint8Array` seq. It calls
-`buildSendKeysCommands(paneId, input)` (`src/shared/tmux/commands.ts`), which
-sends **every byte via `send-keys -H` (raw hex)**, chunked **only for size** via
-`chunkBytesForSendKeys` (`MAX_SEND_KEYS_CHUNK_BYTES = 256` → command line < ~800
-chars, never splitting a multi-byte UTF-8 codepoint across a chunk). A mouse
-report / keystroke / small paste fits in one chunk → one atomic `send-keys -H`.
-`input()` issues the chunks **in order, awaited sequentially**. The renderer
-(`tmuxStore.sendInput`) stays dumb: it hex-encodes once (`toHex(data)`) and makes
-a single `input()` IPC call — main does all splitting. One main-side seam covers
-**both** transports; do not move chunking back into the renderer.
+## Every IPC call names its project, scope or location; one on-screen tmux form is the only ambient read
 
-**CRITICAL — do NOT split input by byte class (e.g. printable via `send-keys -l`,
-controls via `-H`).** That puts the ESC byte (control) and the rest of an escape
-sequence (printable) in **separate** `send-keys` commands. They arrive
-back-to-back locally (fine) but over **SSH the inter-command latency exceeds the
-receiving app's escape-sequence timeout**, so the app reads a lone ESC then
-literal text — corrupting mouse reports (`\x1b[<…M` typed as garbage), arrow/
-function keys, and bracketed-paste markers (`\x1b[200~`/`201~` separated from
-content, so a paste registers "one line at a time"). This was a real remote-only
-regression (`local_repo_explorer-gtls`); all-`-H` keeps each input event's bytes
-contiguous. A large paste still chunks by size, but its bracketed markers stay at
-the ends and the receiving app buffers `200~`..`201~` across the chunks. If
-genuinely-large *atomic* paste ever matters, use tmux `paste-buffer`, never a
-per-byte-class split.
+**Invariant:** every provider read (git, files, diff bundles, worktrees, beads), beads write,
+Download, terminal call, mux topology listing and tmux control call (`open`, `close`, `command`,
+`input`, `resize`, `capture-pane`) names what it acts on: a project id, a terminal scope id, or a
+location `{hostId, root}` (`ReadAddress` in `src/shared/ipc/channels.ts`; the `projectId`
+parameters in `src/shared/ipc/api.ts` are required). Main resolves that to exactly one live object
+(`providerFor`, `terminalProviderFor`, `readsFor`, `activeControl` in `electron/main/ipc/index.ts`,
+all taking a required id) or refuses: no address is `AddressRequiredError` (`kind:
+'address-required'`, `electron/main/ipc/addressing.ts`), a gone session `SessionGoneError`. The
+ONLY ambient read is `tmuxControl.commandOnScreen(args)` (`{ args, onScreen: true }`, served by
+`onScreenControl()` → `activeProvider()`), for a single-shot user action on the terminal on screen:
+the `+` button, ⌘T, a split, pane/window navigation, a pane click, a separator drag, zoom, Kill pane and the panel's other pane and window commands (`ON_SCREEN` is passed only
+by `ControlTerminalPanel` for the `+` button and ⌘T; the effect-driven last-tab respawn and the Run
+panel's reset name their project). A request that names a project wins over the marker. Nothing
+reachable from `acquireControlSession`/`ensureWindows`/`syncFromTmux`/`restoreActiveWindow`/
+`hardRecoverTab`/the pane registry's `acquire()` may use `commandOnScreen` or `ON_SCREEN`. ESLint bans the name `activeProvider` outside `ipc/index.ts`. The agent consent
+calls' optional project means "this computer", not the active project.
 
-**Do NOT add bracketed-paste markers (`ESC[200~`/`201~`) ourselves.** xterm.js's
-own paste handler already wraps pasted content **conditionally** on the pane
-app's bracketed-paste mode (DECSET 2004) before `onData` fires. Adding our own
-would double-wrap, and wrapping **unconditionally** leaks a literal `200~`/`00~`
-into apps that never enabled 2004 — the exact bug class iTerm2 documents.
+**Why:** a project-scoped sequence (`acquireControlSession`/`ensureWindows`/`syncFromTmux`/
+`restoreActiveWindow`/`hardRecoverTab`, the pane registry's `acquire()` capture-pane seed, a backend
+switch listing terminals) spans several IPC round trips; resolved ambiently, a later call runs
+against whichever project became active on MAIN meanwhile (main's `activeId`, not the renderer's
+`tmuxStore.activeProjectId`), so `kill-window`/`rename-window` hit another project's session and a
+capture-pane paints another project's bytes into this pane (pane/window ids are only unique per tmux
+server, so across servers a misrouted call SUCCEEDS on the wrong pane). A read that paints its result
+somewhere is as dangerous as a write. This was the cause of "switching projects doesn't restore the
+last-active tab"; `open` and then `capturePane`/`input`/`resize`/`close` each had to be fixed after
+`command` alone was.
 
-**Lessons copied from iTerm2's tmux integration (so we don't relearn them):**
-- iTerm2 splits long `send-keys` into **sub-1024-byte command lines** for this
-  same dropped-line reason — our 256-byte payload cap is the same defense.
-- iTerm2 adds bracketed-paste markers **only when the app enabled DECSET 2004**
-  (terminal-tracked), never unconditionally — hence we leave markers to xterm.js.
-- iTerm2 hit a real **"paste nothing" bug from splitting a codepoint at a chunk
-  boundary** — hence the UTF-8-codepoint-safe boundary back-off.
-- References: iTerm2 tmux integration docs
-  (`https://iterm2.com/documentation-tmux-integration.html`); Paste Bracketing
-  wiki (`https://gitlab.com/gnachman/iterm2/-/wikis/Paste-Bracketing`); DeepWiki
-  paste operations (`https://deepwiki.com/gnachman/iTerm2/4.3-paste-operations-and-string-utilities`);
-  leaked-marker write-up (`https://shivankaul.com/blog/paste-bracketing-iterm2`).
+**Do NOT** add an optional project back to any of these calls, add a second ambient form, or "fix"
+a misroute by detecting it after the fact (`TmuxCommandReply.projectId` is a diagnostic echo; a
+destructive command that ran on the wrong session cannot be undone). `isActiveProject()` is a cheap
+early bail, not load-bearing. A new IPC channel takes an explicit address from the start; a new
+single-shot on-screen action uses `commandOnScreen` and is added to the static test's list.
 
-**Regression check:** paste a multi-KB block into a control-mode pane on **both**
-local and remote — all of it must arrive. In an app with bracketed paste on
-(`zsh`, `vim`) a paste must NOT show a literal `00~`/`200~`, and small
-keystrokes must still send as one `send-keys` call.
+**Regression check:** `env -u TMUX -u TMUX_PANE npx vitest run electron/main/ipc/addressing.test.ts
+electron/main/ipc/addressing.static.test.ts electron/main/ipc/controlManagerWiring.test.ts` (every
+unaddressed channel refused with the active project never read; the lint rule through the real
+config; one `activeProvider()` caller; no optional project in the contract; only the listed files
+call `commandOnScreen`; `commandAt` and `tmuxStore` are its only users in those modules; every
+`tests/e2e` and `scripts` caller passes its project; only the listed main modules read the active
+project) and the "no project-scoped sequence uses the on-screen seam" block of `controlSession.test.ts` and the "explicit projectId addressing" blocks
+of `controlSession.test.ts` and `controlPaneRegistry.test.ts` (each mutation-verified). In the app:
+with 2+ projects across local and remote, each with 2+ tabs, switch rapidly (and create a window
+just before switching): the restored tab and its content are always that project's own. Design:
+docs/ARCHITECTURE.md "Explicit addressing at the IPC boundary".
 
-## tmux control commands must be explicitly addressed, never ambiently inferred (local_repo_explorer-0255)
+**Known residual (rendering, not addressing):** `ControlTerminalPanel.tsx` pairs `useProjectsStore`'s
+`activeId` with `selectActiveView`'s `tmuxStore.activeProjectId` layout; see "ControlTerminalPanel's
+project-switch corrections run in `useLayoutEffect`" below.
 
-**Invariant:** Every tmux control-mode command crosses the IPC boundary via
-`tmuxControl.command(args, projectId?)` (`src/renderer/tmux/tmuxStore.ts` →
-`Channels.tmuxControlCommand` → `electron/main/ipc/index.ts`'s
-`activeControl(targetProjectId?)`). When a caller supplies `projectId`, main
-resolves it via `providerFor(projectId)` — that EXACT live session, throwing
-`SessionGoneError` if it no longer exists. Only when `projectId` is omitted
-does main fall back to `activeProvider()` (whichever project is ambiently
-active on main right now). Any multi-step async sequence tied to one
-specific project — `ensureWindows`/`syncFromTmux`/`restoreActiveWindow` in
-`src/renderer/tmux/controlSession.ts` — MUST pass its own `projectId`
-explicitly on every command in the sequence. Direct, single-shot
-user-triggered actions (the `+` tab button, ⌘T, a keystroke) correctly omit
-it — "whatever's on screen right now" is the intended target there.
+## tmux control-mode NOTIFICATIONS are broadcast to every client on the server, not just the session they concern
 
-**Why this matters:** `activeProvider()` targets whichever project is active
-on main **at the moment each command executes**, not whichever project a
-caller believes it's operating on. A project-scoped sequence issues several
-sequential `command()` calls across separate IPC round-trips; if the
-ambient-active project changes on main between two of those calls (a genuine
-possibility any time a sequence spans more than one await — including
-ordinary project switching, since each switch itself kicks off exactly this
-kind of sequence), a LATER command in the sequence silently executes against
-the NEW active project's real tmux session while its result is still applied
-to the ORIGINAL project's store slice. This was live-confirmed as the actual
-cause of "switching projects doesn't restore the last-active tab" and, more
-seriously, can misroute the reconcile loop's `kill-window`/`rename-window`
-into an unrelated project's real session. A first attempted fix
-(`isActiveProject(projectId)`, checking the RENDERER's own
-`tmuxStore.activeProjectId`) was insufficient and shipped-then-reverted: it
-can only see the renderer's own belief, not main's independently-tracked
-`SessionManager.activeId`, so a cross-process desync between the two was
-invisible to it.
+**Not the same as explicit addressing (above): that is the COMMAND direction, this the
+NOTIFICATION direction.** tmux broadcasts session-scoped structural notifications to every `-CC`
+client on the server, and all local projects share one server (`-L agent-cockpit`; same-host remote
+projects one per-host socket). Main tags a notification with the channel it ARRIVED on, not whose
+session it reports, so `reduce()` in `src/renderer/tmux/tmuxStore.ts` must reject foreign ones:
+`%unlinked-window-add` is a no-op in its own `case` (never merged with `window-add`);
+`%session-window-changed` is rejected when the known `sessionId` differs; `%window-pane-changed`
+(no session id on the wire) is rejected unless its window is already in state. A re-init with no
+fresh attach must re-learn `sessionId`: `restoreActiveWindow` queries `'#{session_id} #{window_id}'`
+and folds a synthetic `session-changed` that never clobbers `sessionName`. A notification is not safe
+because it "only reads"; probe any newly modelled type against a real tmux (node-pty + throwaway `-L`
+socket) first. This, not addressing, was the root cause of "wrong tab after switching projects".
+**Regression check:** `tmuxStore.test.ts` "cross-session broadcast rejection" and the
+`restoreActiveWindow` sessionId re-learn tests in `controlSession.test.ts` (each guard
+mutation-verified); live with two LOCAL projects: create a window in one, switch away and back, the
+other's last-active tab is unchanged. Full list of probed notifications: docs/ARCHITECTURE.md "tmux
+control-mode notifications are server-wide (invariant)".
 
-**Do NOT** "fix" a future instance of this bug class by adding another
-after-the-fact detection/discard check (e.g. echoing the resolved
-`projectId` on the reply and comparing). Detection cannot undo a destructive
-command that already executed against the wrong session — `TmuxCommandReply.
-projectId` exists only as a diagnostic echo, not a correctness mechanism. The
-only real fix is the caller stating its target explicitly, so main can never
-resolve to the wrong session in the first place. `isActiveProject()` remains
-as a cheap early-bail pre-check (avoids wasted work on the common case) but
-is not load-bearing.
+## ControlTerminalPanel's project-switch corrections run in `useLayoutEffect`, not `useEffect`
 
-**`tmuxControl.open` needs the SAME explicit addressing as `command` — it is
-NOT covered by fixing `command` alone.** `acquireControlSession` (in
-`controlSession.ts`) calls `tmuxStore.open(projectId, ...)` on **every**
-acquire — i.e. every project switch, not just a project's first visit — and
-the first pass of this fix threaded `projectId` through `command()` but
-missed `open()`, which kept resolving via ambient `activeControl()`/
-`activeProvider()` on main (`electron/main/ipc/index.ts`'s
-`tmuxControlOpen` handler). A project switch racing main's own `activeId`
-update could still open/attach the WRONG project's control manager under the
-guise of "opening" the intended one — reproducing the exact same symptom
-(a pure project switch, no tmux interaction needed) even after the
-command-routing fix had landed. `open` now threads `projectId` the same way:
-`tmuxStore.open` → `tmuxControl.open(opts, projectId)` IPC →
-`activeControl(req.projectId)` / `providerFor(req.projectId)` (both
-resolved from the SAME explicit target, not two separate ambient calls).
-When adding any FUTURE tmux IPC call that a project-scoped sequence issues,
-check whether it's project-scoped and give it the same explicit `projectId`
-parameter from the start — do not assume the `command()` channel is the only
-one that needs it.
-
-**The full tmux IPC surface needed the same treatment, not just `command`/
-`open` — `capturePane`, `input`, `resize`, and `close` were the same gap,
-found by independent review after two rounds of "fixed" had both been
-reported still-broken.** `capturePane` in particular is NOT just a read: it
-is the channel that paints a pane's ACTUAL VISIBLE CONTENT
-(`controlPaneRegistry.ts`'s `acquire()` capture-pane backfill, and
-`hardRecoverTab`'s `reseedPane` hard-refresh re-seed). Left ambient, a
-project switch mid-flight doesn't just misroute a command — it silently
-writes a DIFFERENT project's real terminal bytes into this project's pane,
-and does so **invisibly**: a misrouted `-t %N`/`-t <paneId>` call doesn't
-error, it succeeds against whatever project is ambiently active, and pane/
-window ids (`%N`/`@N`) are only unique **per tmux server** — so this is most
-visible (but not exclusively reachable) across DIFFERENT servers (local +
-remote, or two different remote hosts), where each server independently
-numbers panes `%0, %1, …` and a misrouted call returns the wrong server's
-identically-numbered pane's real content, not an error. `input` (keystrokes),
-`resize` (client geometry — `pushClientSize`/`nudgeClientSize`/
-`nudgePaneRows`), `resumePane`, and the mouse/title format-subscription
-commands in `controlPaneRegistry.ts`'s `acquire()` all had the same gap;
-`tmuxStore.ts`'s `sendInput` was the most direct instance — it took a
-`_projectId` parameter and **discarded it**, never passing it anywhere.
-
-**When adding ANY future tmux IPC channel or call site, default to explicit
-`projectId` addressing from the start** — do not assume `command`/`open`
-were the only channels that needed it, and do not assume a channel is safe
-just because it "only reads." A read channel that paints its result
-somewhere (a pane, a store slice, a UI label) is exactly as dangerous as a
-write, because the danger is WHERE the read result gets applied, not whether
-tmux's own state changes. The one legitimate categorical exemption remains
-direct, single-shot, user-triggered actions on the visibly-active project
-(the `+` tab button, ⌘T, a drag-resize, a click) — everything else, especially
-anything reachable from `acquireControlSession`/`ensureWindows`/
-`syncFromTmux`/`restoreActiveWindow`/`hardRecoverTab`/`acquire()`, needs it.
-
-**Regression check:** `controlSession.test.ts`'s and
-`controlPaneRegistry.test.ts`'s "explicit projectId addressing" describe
-blocks assert every command/capture-pane/open call issued by
-`syncFromTmux`/`restoreActiveWindow`/`ensureWindows`/`acquireControlSession`/
-`acquire()`/`hardRecoverTab` (including the kill-window/rename-window/
-new-window reconcile mutations, and the capture-pane backfill/re-seed calls
-that paint pane content) carries the correct `projectId`, including under
-the same mid-flight active-project-switch race exercised by the adjacent
-"cross-project race guard" block — reverting any of these fixes individually
-reproduces a failing test (verified for both the `open()` fix and the
-`capturePane`/`acquire()` fix by temporarily reverting each and confirming
-the corresponding test fails). In the app: with 2+ projects — ideally
-spanning local **and** remote, or two different remote hosts, since that's
-where a content-level (not just window-selection) leak is most visible —
-each having 2+ tabs, rapidly switch between them (and/or create a new window
-in one right before switching away) — the restored tab must always match
-that project's own last-active window and content, never another project's.
-
-**Known residual, NOT covered by this invariant (tracked separately,
-`local_repo_explorer-tesz`):** `ControlTerminalPanel.tsx` passes `PaneTree`
-the project id from `useProjectsStore`'s `activeId`, while the
-`windowOrder`/`windows`/`panes` it renders alongside come from
-`selectActiveView`, keyed on a **separate** field — `tmuxStore`'s own
-`activeProjectId`, updated later, inside `acquireControlSession`'s effect.
-At least one committed render per switch can therefore pair the NEW
-project's identity with the OLD project's layout tree. This is a rendering-
-selection concern, not an IPC-addressing one — explicit addressing (this
-invariant) still guarantees any content fetched during that frame is sourced
-from the correct project, so the confirmed residual risk is a transient
-layout mismatch, not wrong content, unless `providerConnected` is somehow
-stale when `activeId` flips (unconfirmed). Do not assume this invariant's
-fix resolves that separate concern; do not conflate the two when
-investigating a future report in this area.
-
-## tmux control-mode NOTIFICATIONS are broadcast to every client on the server, not just the session they concern (local_repo_explorer-0255, actual root cause)
-
-**This is a DIFFERENT mechanism from the explicit-addressing invariant above
-— read both, do not conflate them.** The explicit-addressing invariant fixes
-the COMMAND direction: renderer → main → tmux, i.e. which session a command
-you send actually executes against. This invariant fixes the opposite,
-NOTIFICATION direction: tmux → main → renderer, i.e. whether an event tmux
-emits actually concerns the project whose channel it arrived on. Three full
-rounds of explicit-addressing fixes (all correct, all independently
-reviewed) did NOT fix the user-reported "wrong window/tab shown after
-switching projects" symptom, because the actual leak was here the whole
-time. Found only by a ground-up review that live-probed a real tmux binary
-(`node-pty` + an isolated throwaway `-L` socket) instead of re-reading code.
-
-**Invariant:** tmux's control-mode protocol broadcasts session-scoped
-structural notifications (window create/select/close, active-pane change) to
-**every `-CC` client attached to the server**, not just the client(s)
-attached to the session the event concerns. Every local project's control
-session lives on ONE shared server (`-L agent-cockpit`); same-host remote
-projects share one per-host socket the same way (see "Dev-environment memory
-cap" above — same server-sharing fact, different consequence). So a
-`new-window`/`select-window`/`kill-window`/`select-pane` in ANY project's
-session fires on the control channel of EVERY OTHER project sharing that
-server too. `src/renderer/tmux/tmuxStore.ts`'s `reduce()` must reject a
-notification that doesn't concern this project's own session rather than
-assume "arrived on my channel" means "is about my session" — main's own
-notification forwarding (`electron/main/ipc/index.ts`) correctly tags every
-notification with the CHANNEL's `projectId`, but that tags WHERE it arrived,
-not WHOSE session it's actually reporting on — those are different facts,
-and only the reducer sees both.
-
-**Live-probe-confirmed vulnerable notifications and their fixes (all in
-`reduce()`):**
-- **`%unlinked-window-add`** — tmux's own naming says it: a window NOT
-  linked to any session this client is attached to, i.e. always another
-  project's window. The pre-fix reducer folded it into the SAME case as
-  `%window-add`, adopting a foreign project's real window into this
-  project's tab strip on every window create in that OTHER project. Fixed:
-  unconditional no-op, split into its own `case`, never merged with
-  `window-add` again.
-- **`%session-window-changed $sessionId $windowId`** — applied
-  unconditionally regardless of which session it named. This is the
-  notification that directly sets `activeWindowId`/`activePaneId`, so this
-  was THE mechanism behind "switching projects doesn't restore the last-used
-  tab": a window-create/select/kill in ANY other project on the shared
-  server silently overwrote it. Fixed: reject when `state.sessionId` is
-  known and doesn't match `n.sessionId`. `state.sessionId` is learned from
-  `%session-changed` (whose `sessionId` field was already parsed but
-  previously discarded — only `name` was kept).
-- **`%window-pane-changed`** (fires on `select-pane`, a pane click, a
-  split) — broadcast the same way, but its wire payload carries **no
-  session id at all**, so it can't be filtered by id. Fixed: reject unless
-  `n.windowId` already exists in `state.windows`. This is a COMPLETE guard,
-  not best-effort: window/pane ids are unique per tmux **server**, live-
-  probe-confirmed never reused across two simultaneously-open sessions, so a
-  foreign window id can never coincidentally collide with one of ours.
-- **Checked and found NOT vulnerable (leave as-is, do not "fix" these):**
-  `%layout-change` (a live probe showed a `split-window`/`resize-pane` in a
-  different session produces NO notification on another session's channel
-  at all — so its existing "synthesize a window if we haven't seen an
-  explicit add yet" tolerance stays safe); `%output`/`%pause`/`%continue`
-  (strictly own-session); `%subscription-changed` (per-client — a
-  cross-session-targeted `refresh-client -B` registers without error but
-  never fires on the other client, live-probe-confirmed, even with
-  colliding subscription names). `%unlinked-window-close` stays folded into
-  `window-close` (parser-level) — its existing `!state.windows[n.windowId]`
-  existence guard is already a complete guard once `unlinked-window-add`
-  stops adding foreign windows (same never-reused-id argument as
-  `window-pane-changed`). `%unlinked-window-renamed`,
-  `%client-session-changed`, `%sessions-changed` are all cross-session too
-  but the parser doesn't model them (fall through to `{type:'unknown'}`,
-  which the reducer already no-ops on) and nothing else consumes them — if a
-  future feature ever DOES start consuming one of these, it needs the same
-  session-id-or-existence guard from the start, not an assumption that "it's
-  a read" makes it safe.
-
-**The re-init path must (re-)learn `sessionId` WITHOUT requiring a fresh
-attach, or the guard above goes permanently dark for a project.**
-`switchTerminalRenderer`'s `teardownControlSession` clears a project's
-`sessionId` (via `resetProject`) and forces a re-init via
-`resetControlSession`, but main's control manager stays open the whole
-time — no real `-CC` attach happens, so no real `%session-changed` ever
-replays to re-learn it. `restoreActiveWindow`'s existing re-init query
-(`display-message`) now asks for `'#{session_id} #{window_id}'` instead of
-just `'#{window_id}'`, and folds a synthetic `session-changed` to re-learn
-`sessionId` on every re-init regardless of whether a real attach occurred —
-preserving the project's existing `sessionName` (this query doesn't ask for
-it) so the synthetic event only ever ADDS the id, never clobbers a name
-already learned from a real event.
-
-**Do NOT** assume a notification type is safe just because it "only reads"
-state rather than mutating tmux. The danger here is not write-vs-read, it's
-WHOSE session the event actually concerns versus WHOSE channel it arrived
-on — a read that gets folded into the wrong project's slice is exactly as
-corrupting as a misrouted write. When adding a new notification type to the
-parser/reducer, live-probe whether it's broadcast cross-session (a real
-tmux binary + `node-pty` + an isolated throwaway `-L` socket, per the
-scratch scripts referenced in this bead's `br show local_repo_explorer-0255`
-comments) before assuming a plain "does this pane/window exist in my state"
-check is unnecessary.
-
-**Regression check:** `tmuxStore.test.ts`'s "cross-session broadcast
-rejection" describe block — reverting any of the three guards individually
-(un-splitting `unlinked-window-add`, removing the `session-window-changed`
-sessionId check, removing the `window-pane-changed` existence check)
-reproduces exactly the corresponding failing test (mutation-verified, not
-just written-and-assumed-correct). `controlSession.test.ts`'s
-`restoreActiveWindow` sessionId re-learn tests pin the teardown/re-init
-relapse fix specifically (also mutation-verified) and that it never clobbers
-`sessionName`. In the app: with 2+ **local** projects (this reproduces
-without any remote host at all, unlike the explicit-addressing bugs above,
-since it doesn't require a content-level cross-server id collision — the
-shared LOCAL server is the whole mechanism), create a new window in one
-project, then immediately switch to another project and back — the switched-
-to project's last-active tab must be unaffected by the other project's
-window creation.
-
-## ControlTerminalPanel's project-switch corrections run in `useLayoutEffect`, not `useEffect` (local_repo_explorer-tesz)
-
-**Invariant:** `ControlTerminalPanel.tsx` renders `PaneTree` with the project
-id from `useProjectsStore`'s `activeId`, but the `windowOrder`/`windows`/
-`panes` it renders alongside come from `selectActiveView`, keyed on a
-**separate** field — `tmuxStore`'s own `activeProjectId` — and the local
-`selectedWindow`/`activePaneId` state is not namespaced per project at all.
-Both are corrected by effects (the acquire effect's `setActiveProject` call,
-and the window/pane selection mirror effect) that run on the SAME render
-`activeId` changed on. Both of those correcting effects MUST be
-`useLayoutEffect`, not `useEffect`.
-
-**Why this matters:** a plain `useEffect` runs AFTER the browser paints. On
-every project switch there is at least one committed render pairing the NEW
-project's identity with the OLD project's tab bar and layout tree (`tabWindows`,
-`currentWindow`, `layout`, `renderLayout` are all derived from the stale
-data) — with a plain `useEffect`, that mismatched frame is genuinely painted
-to the screen before the correction lands one macrotask later, producing a
-user-visible flicker on every switch. This was live-confirmed: fixing the
-cross-session notification bug (the section above) resolved the more severe
-wrong-window-**selection** symptom, and the user then reported the flicker
-as a separate, lower-severity residual — confirming the "plausible but
-unconfirmed" diagnosis this section's fix was originally filed against.
-`useLayoutEffect` runs synchronously in the commit phase, before paint, so
-both corrections settle before the browser ever draws the mismatch — same
-state, same triggers, only WHEN they flush relative to paint.
-
-**Do NOT** "fix" this by trying to make `tmuxStore.activeProjectId` update
-synchronously with `useProjectsStore.activeId` via a cross-store subscription
-(e.g. a module-level `useProjectsStore.subscribe(...)` calling
-`setActiveProject`) — the relative ordering of independent Zustand store
-subscriber callbacks is not a contract either store makes, and depending on
-it would be fragile in a way `useLayoutEffect` (a React-guaranteed pre-paint
-synchronization point) is not. Do not revert either effect back to
-`useEffect` for stylistic consistency with the OTHER effects in this file —
-those don't affect what's rendered on the SAME pass `activeId` changes (they
-do imperative DOM/focus work, or don't gate on `activeId` at all), so they
-have no equivalent flicker risk and are correctly left as regular effects.
-
-**Regression check:** this is NOT mechanically testable via this repo's RTL/
-jsdom harness — `act()` flushes both layout effects and passive effects
-synchronously in tests (no real "yield to the browser for paint" step
-exists in jsdom), so a `useEffect`-vs-`useLayoutEffect` regression here is
-invisible to an automated test and must be confirmed live. In the app: with
-2+ projects each having different tab counts/layouts, switch rapidly between
-them and watch closely for a flash of the wrong tab bar or terminal content
-before it settles — there should be none.
+**Invariant:** `ControlTerminalPanel.tsx` pairs `useProjectsStore`'s `activeId` with the layout of
+`selectActiveView` (keyed on `tmuxStore.activeProjectId`), and its `selectedWindow`/`activePaneId`
+state is not per project. The two correcting effects (the acquire effect's `setActiveProject` and the
+window/pane selection mirror) MUST be `useLayoutEffect`, or the mismatched frame (new project, old tab
+bar) is painted: a flicker on every switch. Do NOT replace them with a cross-store
+`useProjectsStore.subscribe` (subscriber order across stores is no contract), and do not convert the
+file's OTHER effects for consistency (they do not gate the same render). **Regression check:** jsdom
+cannot see this (`act()` flushes both kinds); live only: switch rapidly between projects with
+different tab layouts, no flash of the wrong tab bar.
 
 ## Connection state has ONE authoritative owner (main); sessions are background-live
 
-**Invariant:** Per-project connection state is owned by the main-process
-`ConnectionMachine` (`electron/main/providers/connectionMachine.ts`) with guarded
-transitions. It is the single source of `ConnectionStatus`, forwarded to the
-renderer via one `evt:status`. The status indicator, terminal control session,
-and Changes/Explorer/Workgraph panels are **pure derivations** of that status
-(`sessionStore` + `isConnected`/`isDisconnected` selectors) — **the derivation
-must be keyed on each project's OWN status, never on `activeId`.** A
-component-local effect that only reacts while its project happens to be
-`activeId` cannot observe a BACKGROUNDED project's own status transition, since
-`projectsStore.activate()` awaits the full reconnect before updating `activeId`
-— a background disconnect-then-reconnect collapses into a single atomic jump
-the effect never sees (local_repo_explorer-j4p3, fixed: `ControlTerminalPanel`
-used to tear down its control session this way). The renderer-side control-
-session teardown (`teardownControlSession` in `controlSession.ts`: dispose
-`controlPaneRegistry` entries, reset control-session lifecycle state, clear the
-project's `tmuxStore` slice) is now invoked by `panelDataSync` itself, from the
-SAME per-project status-diff subscription that clears Changes/Beads/Worktree —
-so it fires for any project's `connected → disconnected/failed` edge regardless
-of which project is active. `ControlTerminalPanel`'s own effect only ever
-ACQUIRES a session (gated on `activeId` — correct, since only the active
-project's panes are rendered); it must never re-add its own teardown branch.
+**Invariant:** connection state is owned by the main-process `ConnectionMachine`
+(`electron/main/providers/connectionMachine.ts`, guarded transitions), the single source of
+`ConnectionStatus`, forwarded on `evt:status` (deprecated: kept until `sessionStore` is keyed by host
+and scope; no new consumer; an attachment's status goes on `evt:scope-status`). The status
+indicator, control session and Changes/Explorer/Workgraph panels are pure derivations of it, keyed
+on each project's OWN status, never `activeId`: `projectsStore.activate()` awaits the reconnect
+before moving `activeId`, so an `activeId`-gated effect never sees a backgrounded project's
+disconnect. The renderer control-session teardown (`teardownControlSession`: dispose
+`controlPaneRegistry` entries, reset lifecycle, clear the `tmuxStore` slice) runs from
+`panelDataSync`'s per-project status-diff subscription; `ControlTerminalPanel` only ACQUIRES and must
+never re-add a teardown branch. Every live session stays fully active (`suspend()`/`resume()` and
+`setPaused` are removed; `SessionManager.activate()` only sets `activeId`); per-session data stay
+resident until the session ends; liveness is lazy (first activation). Panel stores hold
+`byLocation[locationKey]` slices driven by `panelDataSync` off per-session status and
+location-routed watch events; a panel never shows another location's data, even for a frame.
+**Do NOT** add a second connection truth (a renderer `ControlSessionStatus`, a provider status read
+around the machine, panels keyed on `activeId` alone) or bring back suspend/resume.
 
-**Every live session stays fully active — there is NO warm/hot distinction.**
-`suspend()`/`resume()` (and `isSuspended()`/`LocalWatchManager.setPaused`) are
-**removed**. `SessionManager.activate()` only sets/persists `activeId`; it never
-pauses another session. A backgrounded session keeps its terminal, its watch, and
-its helper RPC fully live, so its per-session data (Changes, Workgraph) stays
-continuously current. Per-session data is **resident in memory until the session
-ends** (explicit kill via `SessionManager.close`, or remote idle aging-out — see
-the session-liveness section). Liveness is **lazy**: a project becomes live when
-first activated, not pre-connected on boot.
+**Remote: the HOST owns the link; a project's status is a projection.** One `HostConnection` per host
+identity (`providers/remote/hostConnection.ts`) owns the host machine, its helper and its one dev-env
+`ensure()`; a project's machine holds `projectStatus(phase, host status, own transport)` plus the
+control/mux `reconnecting` overlay, walked ONLY by `applyProjectStatus` (`projectStatus.ts`). Keep
+fixed: `acquire()` the host (status subscribed) BEFORE `ensure()`; the project's own transport never
+moves its machine; a host `disconnected` reaches EVERY project (`host connection lost`; a
+`reconnecting` one ends `failed`, no `reconnecting -> disconnected` edge); a project's disconnect
+releases only its own socket, watches, channels and host use, and only the LAST release disconnects
+the host, whose `disconnected` edge goes out BEFORE it awaits its transport; consent keys stay
+`user@host:port` of the project's spec. **Remote `connected` = helper-RPC-ready**: the host's
+`toConnected()` fires after `RemoteHelperLauncher.launch()` and the dev-env ensure, a project's only
+after that plus its own transport and callback bind (socket-up is `connecting`), so a read at
+`connected` never fails "helper unavailable". `connecting→disconnected` is legal (clean drop
+mid-provision), `connecting→failed` is the thrown-error edge. Local short-circuits to `connected` and
+never leaves it alone; `SessionManager` reports a plain local disconnect (see "Local
+soft-disconnect").
 
-**Per-session data are pure derivations of `(activeId, perSessionStatus,
-byProject slice)`.** `changesStore`/`beadsStore` hold one `byProject[projectId]`
-slice per live session; active-slice selectors render `byProject[activeId]`. A
-single renderer `panelDataSync` orchestrator drives load/refresh/clear off
-**per-session connection status + `projectId`-routed watch events**, never panel
-focus or `activeId` alone. A panel MUST NEVER show another project's data, even
-transiently; a cold/absent slice renders that project's own
-loading/disconnected affordance.
+**Ordering/teardown traps, keep fixed:** (1) `SessionManager.open()` wires status BEFORE `connect()`
+(else the first `connecting → connected` is lost and the UI sticks on `disconnected`). (2) On
+`disconnected`, dispose the project's `controlPaneRegistry` entries (`disposeProject`) AND evict the
+IPC `tmuxControl`/`tmuxDisposers`/`termDisposers` caches (`SessionManager.onEviction`): `acquire()`
+binds a sink only on create and `activeControl()` wires notifications only for a fresh subscription,
+so an asymmetric teardown leaves a blank terminal after reconnect. (3) The watch hold is released on
+the status → disconnected/failed edge AND on eviction (a plain `disconnect()` fires no eviction); the
+renderer clears the slice (`clearForDisconnect`) on disconnect and `evict`s it on removal.
 
-**Do NOT** reintroduce a parallel "connection-ish" state (e.g. a renderer
-`ControlSessionStatus` enum, a provider `statusValue` consumed independently of
-the machine, or panels reacting to `activeId` alone instead of connection
-status), and do NOT reintroduce `suspend()`/`resume()` or any second
-"connection truth". Multiple connection truths that can disagree is exactly the
-bug class this replaced: disconnect not reflected, terminal not recovering after
-reconnect, and panels showing a stale project's data.
-
-**Remote `connected` means helper-RPC-ready.** For remote, `toConnected()` fires
-**after** `RemoteHelperLauncher.launch()` resolves (RPC proven), not on raw
-socket-up; socket-up maps to `connecting`. A read issued the instant a project
-reports `connected` MUST NOT fail "helper unavailable". `connecting→disconnected`
-is a **legal** edge (a clean drop mid-provision resolves to `disconnected` rather
-than stranding the machine); `connecting→failed` is the thrown-error edge. Local
-projects short-circuit to `connected` (already "ready").
-
-**Three ordering/teardown traps that already bit us, keep them fixed:**
-
-- **Wire status BEFORE connect.** `SessionManager.open()` subscribes to provider
-  status before calling `connect()`. Wiring after connect drops the first
-  `connecting → connected` transition into the void and the UI sticks on the
-  `disconnected` fallback.
-- **Disconnect = symmetric teardown.** On the `disconnected` transition, dispose
-  the project's `controlPaneRegistry` entries (`disposeProject`) AND evict the
-  IPC `tmuxControl`/`tmuxDisposers`/`termDisposers` caches (via
-  `SessionManager.onEviction`). `controlPaneRegistry.acquire()` only binds a
-  pane's output sink when it *creates* the entry, and `activeControl()` only
-  wires a manager's notifications for a *fresh* subscription. If teardown is
-  asymmetric, a reconnect re-acquires a cached pane/manager with no sink/no
-  forwarder — input reaches tmux but no live `%output` renders (blank terminal),
-  or the terminal never recovers at all. On the renderer side this teardown
-  (`teardownControlSession`) is triggered by `panelDataSync`'s status-diff
-  subscription for THAT project, not by a component effect gated on `activeId`
-  — see above.
-- **Per-session watch teardown is symmetric.** The session-owned watch (one per
-  live session, started on `connected`) MUST be torn down on the provider's
-  **status → disconnected/failed** transition AND on `onEviction`. A plain
-  `SessionManager.disconnect()` keeps the session in the map and does **not** fire
-  `onEviction`, so wiring watch-stop only to eviction leaks the watcher on a plain
-  disconnect; the renderer slice is correspondingly cleared (`clearForDisconnect`)
-  on disconnect and evicted (`evict`) when the project is removed.
-
-**Regression check:** connect a remote project, disconnect (status → red,
-logged in the diagnostics window), reconnect → the terminal must re-acquire,
-re-focus, and show live output without an app restart; panels reload. With
-projects A and B both connected and A active, mutate B (commit / file write / `br`
-mutation) → switching to B shows B's current data with no spinner and no manual
-refresh; A→B→A never shows the other project's data at any frame. With A active
-and B backgrounded, let B disconnect (idle-timeout aging-out, or any other
-background disconnect) then reselect B → its control-mode terminal must acquire
-a fresh session with no stale cached panes/output (not a re-acquire of the
-pre-disconnect cached state) — covered by
-`src/renderer/workspace/panelDataSync.test.ts`.
+**Regression check:** `env -u TMUX -u TMUX_PANE npx vitest run
+electron/main/providers/remote/hostConnection.test.ts electron/main/providers/remote/projectStatus.test.ts
+electron/main/providers/remote/callback.test.ts` (mutation-verified) and
+`src/renderer/workspace/panelDataSync.test.ts`. Live: remote disconnect then reconnect re-acquires the
+terminal with live output and reloads panels; with A active, a change in backgrounded B shows on
+switching to B with no spinner; a backgrounded B that disconnected and is reselected acquires a fresh
+control session. Design: docs/ARCHITECTURE.md "Connection State Machine".
 
 ## Control-mode reconnect is epoch-driven, NOT status-driven
 
-**Invariant:** A remote `tmux -CC` control channel reattaches **independently of
-the `ConnectionMachine`**. On a silent flap — network/keepalive blip, sleep/wake,
-or the watchdog failing the link — `RemoteTmuxControlManager.scheduleReattach`
-(`electron/main/providers/remote/tmuxControl.ts`) opens a **fresh** channel and
-re-attaches to the surviving remote session while the machine stays `connected`
-the whole time. So **no `connecting`/`disconnected`/`connected` transition fires**,
-and renderer re-init MUST NOT be inferred from connection status — the old status-
-gated `initialized`-once guard skipped re-init on every reattach, which is exactly
-what left the window list stale (until a manual window switch) and pane displays
-frozen (until a manual refresh).
-
-**Required:** every control manager (local + remote) keeps a monotonic `epoch`,
-bumped on each successful attach (first open AND every reattach), and emits a
-synthetic `{ type: 'attached', epoch }` through the existing `onNotification` →
-`evt:tmux` seam. The renderer (`src/renderer/tmux/controlSession.ts`) keys re-init
-on `channelEpoch !== initializedEpoch` (per project), running an **authoritative**
-`syncFromTmux` (folds `list-windows` AND **prunes** windows absent from it — a
-window closed during the drop replays no `%window-close`), reserved-window
-reconcile, `restoreActiveWindow` (adopts tmux's session-active window via a
-synthetic `session-window-changed` so reconnect focuses the LAST-worked window,
-not `tabWindows[0]`), then fires `subscribeReinit` so `ControlTerminalPanel`
-mirrors the toolbar HARD refresh for the tab ON SCREEN right now. Every OTHER
-visible tab of the project is only QUEUED for a refresh, executed lazily the
-moment it's actually focused — see "Control-mode background-tab refresh is
-lazy" below for why (an earlier eager-refresh-every-tab attempt raced tmux's
-own catch-up stream) and for the full mechanism. Re-init single-flights with a
-pending re-drain (catch a mid-sync epoch). It marks the epoch initialized **only when
-`syncFromTmux` actually read a non-empty window list** — a just-attached `-CC`
-session is briefly not queryable (empty/errored `list-windows`), and marking it
-then stranded the window list until a manual switch (the "wrong until I switch
-windows" bug on fresh connect AND reconnect); an empty read instead schedules a
-**bounded** retry (~200 ms × 15) that converges with no user action and cannot
-spin on a dead session.
-`resetControlSession(projectId)` is **per-project** (keeps the shared subscription
-+ that project's `channelEpoch`, so a backend switch with tmux still open still
-re-inits and one project's disconnect never clobbers another). The
-`onReconnecting`/`onReattached`/`onReattachExhausted` manager hooks drive
-`machine.toReconnecting/toConnected/toFailed` for an honest status dot —
-**observability only**; do NOT gate re-init on that status. Do not reintroduce the
-boolean `initialized` guard or a status-inferred re-init. Full design:
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) "Control-channel reattach & re-init".
-
-**Regression check:** on a remote project, force a `-CC` flap (kill the SSH
-transport, or sleep/wake the host) so it auto-reattaches with NO user action: the
-window list and every pane display must be correct with no manual refresh/window
-switch, and the focused tab must be the window last worked in (not the first).
-With 2+ tabs open and a NON-active tab desynced before the flap, switching to
-that background tab after reattach must show it already correct — no manual
-refresh needed.
+**Invariant:** a remote `-CC` channel reattaches on its own (`RemoteTmuxControlManager.scheduleReattach`,
+`providers/remote/tmuxControl.ts`) while the machine stays `connected`, so re-init MUST NOT be
+inferred from status. Every control manager (local + remote) bumps a monotonic `epoch` per successful
+attach and emits `{ type: 'attached', epoch }` on `onNotification` → `evt:tmux`; `controlSession.ts`
+re-inits on `channelEpoch !== initializedEpoch` per project: authoritative `syncFromTmux` (prunes
+windows missing from `list-windows`), reserved-window reconcile, `restoreActiveWindow` (tmux's
+session-active window, not `tabWindows[0]`), then `subscribeReinit` (hard refresh of the tab on
+screen; other tabs only queued, see below). Single-flight with a pending re-drain; the epoch is marked
+initialized ONLY after a non-empty window list (an empty read retries 200 ms × 15,
+`REINIT_RETRY_DELAY_MS`/`REINIT_RETRY_MAX`). `resetControlSession(projectId)` is per project and keeps
+the subscription and that project's `channelEpoch`. The `onReconnecting`/`onReattached`/
+`onReattachExhausted` hooks drive the status dot only. Do not bring back the boolean `initialized`
+guard or a status-inferred re-init. **Regression check:** force a remote `-CC` flap (kill the
+transport, sleep/wake): window list and panes are correct with no user action and the focused tab is
+the one last worked in; a background tab desynced before the flap is correct when switched to.
+Design: docs/ARCHITECTURE.md "Control-channel reattach & re-init".
 
 ## Control-mode background-tab refresh is lazy, queue-on-focus
 
-**Invariant:** A background tab (tmux window) whose display went stale — a
-control-channel reattach, a host resize, or a font change — is never
-hard-refreshed while it's off screen. It is only QUEUED
-(`src/renderer/tmux/controlSession.ts`: `queueWindowRefresh`/
-`queueRefreshForOtherWindows`/`queueRefreshForOtherVisibleTabs`, a
-`Map<projectId, Set<windowId>>` named `pendingWindowRefresh` — matching this
-file's other per-project state containers, e.g. `channelEpoch`/`reinitPending`,
-rather than a flat `${projectId}:${windowId}` composite-key Set), and the
-queued refresh executes exactly once, the moment that window actually becomes
-the visible tab — `ControlTerminalPanel`'s `[activeId, currentWindow]` effect
-calls `takePendingWindowRefresh` and, only if it returns true, runs the same
-tier-1/2/3 refresh (`hardRecoverTab`/`nudgeClientSize`/`nudgePaneRows`) the
-toolbar's manual refresh uses.
+**Invariant:** a background tab made stale by a reattach, a settled host resize or a font change is
+never refreshed off screen: it is queued (`queueRefreshForOtherVisibleTabs` → `pendingWindowRefresh`,
+a `Map<projectId, Set<windowId>>`, idempotent) and run once, with the same three tiers, when
+`ControlTerminalPanel`'s `[activeId, currentWindow]` effect gets `takePendingWindowRefresh` true. The
+eager refresh of every tab on reattach raced tmux's catch-up stream and was reverted. **Do NOT:**
+bring the eager refresh back; fold font queuing into the `activeId`-keyed size effect (its own effect
+is keyed on `[fontFamily, fontSize]`); flatten the map to composite keys (per-project O(1) cleanup in
+`resetControlSession`); drop the resize baseline skip (the observer's first report and a re-show at
+the same size, `lastVisibleSize`) or `skippedFirstFontEffect` (a panel remount would queue every tab);
+remove `hardRecoverTab`'s `hardRecoverInFlight` guard or `nudgeClientSize`'s explicit `windowId`
+(the store's active window lags a just-sent `select-window`). `filterVisibleTabs` is the one
+definition of a visible tab. **Regression check:** `controlSession.test.ts` "window refresh queue",
+`controlPaneRegistry.test.ts` (in-flight guard), `controlTerminal.test.tsx` (reattach, font-change,
+and remount-queues-nothing); live: after a reattach, a window resize or a font change the background
+tab does not flash until focused, then shows correct. Design: docs/ARCHITECTURE.md "Background tabs
+refresh lazily, on focus".
 
-**Why:** an earlier version hard-refreshed EVERY visible tab eagerly and
-concurrently on reattach. That raced tmux's own `%layout-change`/`%window-add`
-catch-up stream after a reattach — a background tab's `capture-pane` reply
-could land against layout that had already changed again by the time it
-arrived, producing a tab whose displayed content didn't match its own panel.
-Queuing removes the race by construction: at most one window is EVER being
-refreshed at a time (whichever tab the user just switched into), well after
-`syncFromTmux` has settled — see "Control-mode reconnect is epoch-driven"
-above for the reattach trigger itself.
+## Filesystem watch: single-source "what to watch"; one watch per location
 
-**Three triggers queue every OTHER visible tab (never the one on screen,
-which is refreshed eagerly instead), each via `queueRefreshForOtherVisibleTabs`
-(the `visibleTabWindowIds` + `queueRefreshForOtherWindows` pairing collapsed
-into one call — use this directly unless the caller also needs the resolved
-tab list for something else, as the reattach handler does for its diagnostic
-log):**
-- **Reattach** (`ControlTerminalPanel`'s `subscribeReinit` handler): eagerly
-  refreshes `currentWindowRef.current`, queues the rest.
-- **Host resize** (the `ResizeObserver`/`window resize` effect): `tmux` only
-  SIGWINCHes the ACTIVE window's panes on a client-size push; every other
-  tab's geometry is stale until visited, so it's queued on every settled
-  resize (a full drag collapses to one pending entry per window via the Set).
-  `ResizeObserver.observe()` always fires once immediately with the CURRENT
-  size — a baseline report, not a real resize — so the effect skips queuing
-  (but still pushes the size) on that first callback via a local
-  `sawFirstResize` flag; otherwise every mount of this effect, INCLUDING a
-  Dockview panel close+reopen (which remounts `ControlTerminalPanel` without
-  touching `tmuxStore` at all), would spuriously mark every background tab
-  pending.
-- **Font change** (`fontFamily`/`fontSize`): a DEDICATED effect keyed ONLY on
-  `[fontFamily, fontSize]` — deliberately NOT on `activeId` like the sibling
-  effect that re-pushes client size, so a plain project switch never queues
-  that project's background tabs, only a genuine font change does. Same
-  mount-firing hazard as the resize effect (every dependency-array effect
-  fires once on mount/remount too) — guarded the same way, via a
-  `skippedFirstFontEffect` ref instead of a closure-local flag (this effect,
-  unlike the resize one, doesn't get a fresh closure per "establishment").
+**Invariant:** "What to watch" has exactly **one** definition, `src/shared/watch/policy.ts`
+(`deriveWatchSpec`, `classifyWatchPath`, `isHiddenFromChanges`). No layer may add a private watch or
+exclusion set: `LocalWatchManager` (`providers/local/watch.ts`) takes exclusions, signal paths and
+`DIRECTORY_GRANULARITY` from the `WatchSpec`; the Go helper (`remote-helper/watch.go`) receives the
+spec over `watch.subscribe` and hardcodes no `excludedDirs`; `electron/main/watch/ingest.ts` is the
+one classification call; the renderer hub (`src/renderer/watch/hub.ts`) routes by `WatchCategory`
+and stores never re-filter paths. Hiding `.git`/`.beads` from Changes is a DISPLAY concern
+(`isHiddenFromChanges`); both stay watched.
 
-**`nudgeClientSize` takes an optional explicit `windowId`.** Without it, it
-reads `view.activeWindowId` from the STORE — which tmux only updates once the
-`%session-window-changed` reply for a just-issued `select-window` lands, a
-reply that can still be in flight at the exact moment the queued-refresh-on-
-focus effect fires (it runs off a LOCAL `currentWindow` state change, not a
-store update). The reinit handler, the manual refresh button, and the
-queued-refresh-on-focus effect all now pass their own already-known window id
-explicitly rather than relying on the store having caught up.
+**Ownership:** main-owned, one primary watch per live LOCATION `(hostId, root)` in `LocationManager`
+(`electron/main/locations/locationManager.ts`), for a SET of holders: a session holds its home on the
+edge into `connected` and releases it on disconnected/failed, eviction and `closeAll`; a project's
+panels hold a shown non-home location (`panel:<projectId>`). Two projects at one root share one
+watch. Plus, lazily, at most ONE extra watch per location rooted at the SELECTED worktree, only when
+it is external to the root; the renderer (`panelDataSync` following `worktreeStore`) is the sole
+driver via `watch:set-active-worktree`. Its events carry `worktreePath` so `diffCache` and
+`FoldingView` match only that worktree. Do NOT reintroduce a renderer `watch.subscribe` keyed on
+`activeId` (that channel was removed) or an eager per-known-worktree fanout; the last release ends
+primary AND extra watch together. Design: docs/ARCHITECTURE.md "Filesystem Watch Subsystem", "Watch
+ownership by location (host and root)", "Active-external-worktree watch".
 
-**`hardRecoverTab` (`controlPaneRegistry.ts`) has its own in-flight guard**
-(`hardRecoverInFlight`, keyed `${projectId} ${windowId}`, self-clearing —
-correctly a flat Set, not nested, since it's per-call not per-project-bulk):
-multiple triggers can legitimately target the SAME window (a queued refresh
-firing right as the user shift-clicks the manual hard-refresh button, or a
-reattach racing a manual refresh) — without the guard, two concurrent calls
-independently `capture-pane` + re-seed the same pane and their
-`CLEAR_BEFORE_SEED` writes can interleave into a garbled screen. A second call
-for a window already being hard-recovered is a no-op.
+**After changing `remote-helper/*.go`:** dist binaries are not checked in; `remote-helper/build.sh`
+runs via `predev`/`prebuild` (hash short-circuit), and the provisioner re-uploads on reconnect when
+the hash mismatches; restart the app or the remote runs the stale helper. Go is a build dependency.
 
-**Dedup is structural, not a separate mechanism:** each project's entry in
-`pendingWindowRefresh` is a `Set<windowId>`, so `queueWindowRefresh` is
-idempotent — queuing an already-pending window (a resize burst, overlapping
-triggers) is a no-op. `nudgePaneRows`'s own single-flight guard
-(`paneNudgeInFlight`) is a SEPARATE, narrower case — see "Single-flight per
-(project, window)" above.
-
-**Cleanup:** `resetControlSession(projectId)` clears that project's pending
-entries via a direct `pendingWindowRefresh.delete(projectId)` (O(1), same as
-every other per-project map in this file); the no-arg full reset `.clear()`s
-the whole map. A pending entry for a window that closes without ever being
-focused is a harmless, unbounded-but-tiny leak (one id in one project's Set)
-— not worth a `%window-close` hook.
-
-**Do NOT:**
-- reintroduce eager-refresh-every-visible-tab-on-reattach (the raced, reverted
-  approach);
-- fold the font-change queuing into the `activeId`-keyed client-size-push
-  effect (would spuriously queue every background tab on every plain project
-  switch);
-- flatten `pendingWindowRefresh` back into a `${projectId}:${windowId}`
-  composite-key Set (loses the O(1) per-project cleanup every sibling
-  container in this file relies on);
-- drop either mount-firing skip (`sawFirstResize` / `skippedFirstFontEffect`)
-  — without them a Dockview panel close+reopen spuriously queues every
-  background tab, causing a needless capture-pane re-seed (visible
-  clear+rewrite flash on normal-screen panes) the next time each is focused;
-- remove `hardRecoverTab`'s in-flight guard, or `nudgeClientSize`'s
-  `windowId` parameter and its explicit-pass call sites.
-
-`filterVisibleTabs(windowOrder, windows)` is the ONE definition of "real,
-visible tab" (not hidden/reserved, has a layout) — `ControlTerminalPanel`'s
-own render-time `tabWindows` and `visibleTabWindowIds`'s imperative,
-fresh-store-read variant both call it; do not reintroduce a third inline copy
-(the two keyboard-shortcut `navTab` closures already call `visibleTabWindowIds`
-directly rather than re-inlining the predicate a second time).
-
-**Regression check:** with 2+ tabs open, desync a background tab (or just note
-its content), then (a) force a `-CC` reattach, (b) resize the app window, or
-(c) change the terminal font size in Preferences — in each case the background
-tab must NOT visibly refresh yet (no flash/scroll on the tab you're NOT
-looking at); switching to it must show it correctly refreshed, with no manual
-refresh needed. Close and reopen the Terminal panel with 2+ tabs already open
-(no resize/font change) — no tab should refresh/flash when later focused.
-`controlSession.test.ts`'s "window refresh queue" suite covers dedup/
-exclusion/cleanup in isolation; `controlPaneRegistry.test.ts` covers the
-`hardRecoverTab` concurrency guard; `controlTerminal.test.tsx` covers the
-reattach-, font-change-, and remount-triggered end-to-end queue-then-focus
-flow (including the negative: a remount alone must queue nothing).
-
-## Filesystem watch: single-source "what to watch"
-
-**Invariant:** "What to watch" has exactly **one** definition:
-`src/shared/watch/policy.ts`. No layer — local mechanism, remote Go helper, or
-renderer store — may add a private watch or exclusion set.
-
-**The watch is main-owned, one per live session over the session lifecycle.**
-`SessionManager` starts exactly one watch subscription per session when it reaches
-`connected` and stops it on the status → disconnected/failed transition AND on
-eviction (keyed by `(projectId, token)` in `watchSubs`). It is **no longer**
-renderer `activeId`-driven, and the `watch:subscribe`/`watch:unsubscribe` IPC
-channels were **removed** — main subscribes via `provider.subscribeWatch`
-directly. Events carry their `projectId` on the wire (`evt:watch {projectId,
-event}`); the renderer hub reads that tag and `panelDataSync` routes by
-`(projectId, category)` to the right per-project slice. Do not reintroduce a
-renderer-driven `watch.subscribe` keyed on `activeId`.
-
-**Watch coverage is `rootPath`/`remotePath` PLUS, lazily, at most ONE active
-EXTERNAL worktree (local_repo_explorer-g1je).** A session's watch is no longer
-just the primary root-rooted subscription: `SessionManager` also owns (in
-`worktreeWatchSubs`) at most one EXTRA subscription, rooted at the project's
-currently-ACTIVE worktree, established via `provider.subscribeWorktreeWatch`
-ONLY when that worktree is external to the project root (neither the root
-itself nor nested under it — a nested worktree is already covered by the
-primary watch, so a second subscription there would be redundant). The
-renderer (`panelDataSync`, following `worktreeStore`'s selection) is the SOLE
-driver of `SessionManager.setActiveWorktree`, via the one renderer→main watch
-channel, `watch:set-active-worktree` — main keeps no independent "desired
-worktree" cache of its own beyond the bookkeeping needed to (de)establish the
-subscription itself. Events from this extra subscription carry a
-`worktreePath` tag (`WatchPushEvent.worktreePath` / `HubWatchEvent.worktreePath`,
-both optional/absent for the primary watch's own events) so `diffCache` and
-`FoldingView`'s read cache (`watchTarget: {kind:'root'|'worktree'; ...}`)
-match a worktree-relative batch against only that SAME worktree's own
-entries, never against the primary root-rooted namespace. **Do NOT
-reintroduce an eager per-known-worktree fanout** — a worktree's watch follows
-the active SELECTION, not the worktree LIST; every OTHER known worktree stays
-deliberately unwatched, with staleness during the unwatched interval handled
-by `FoldingView`'s switch-away cache-eviction guard (evicts cached entries
-for a worktree the moment the selection moves away from it), not by adding
-more watchers. The session-owned teardown stays symmetric: `stopWatch` tears
-down BOTH the primary and the extra subscription in one place, so every
-existing teardown edge (disconnected/failed, eviction, `closeAll`) covers
-both without a second, independently-called teardown path. Full design
-(diagram, event tagging, covered/deferred scope boundary):
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) "Active-external-worktree watch
-(lazy, at most one; local_repo_explorer-g1je)".
-
-**Required configuration:**
-
-- `LocalWatchProvider` reads exclusions, signal paths, and
-  `DIRECTORY_GRANULARITY` from the `WatchSpec` derived by `deriveWatchSpec()`.
-  Do not inline regexes or path lists in the local watch implementation.
-- The **remote Go helper** (`remote-helper/watch.go`) receives a `WatchSpec`
-  over the `watch.subscribe` RPC params. It **must NOT hardcode** its own
-  `excludedDirs`. The spec is the single authoring site projected over the wire.
-- The **ingest pipeline** (`electron/main/watch/ingest.ts`) runs
-  `classifyWatchPath` as the one classification call. Do not add category logic
-  in stores or providers.
-- The **renderer dispatch hub** (`src/renderer/watch/hub.ts`) routes by
-  `WatchCategory` interest. Stores subscribe to the hub; they do not re-implement
-  path filtering.
-- **Surfacing (Changes list)** uses `isHiddenFromChanges(rel, { showAll })` from
-  the policy. `.git` and `.beads` are hidden by default — this is a **display**
-  concern, not a watch exclusion. Both remain watched so their events still drive
-  refresh signals.
-
-**After changing `remote-helper/*.go`:** the dist binaries are **not checked in**
-— they are built by `remote-helper/build.sh`, which runs automatically via the
-`predev`/`prebuild` npm hooks (so a normal `npm run dev` / `build` / `package`
-regenerates them). The script short-circuits when the source hash is unchanged,
-so only a real Go change triggers a recompile; restart the app (or re-run
-`dev`/`build`) after editing Go so the rebuilt binary is picked up. The
-provisioner re-uploads on reconnect when the hash mismatches — otherwise the
-remote runs the stale helper. (Go is therefore a required build dependency.)
-
-**Regression check:** on a remote project, run `br sync --flush-only` (writes
-`.beads/issues.jsonl`) and verify the workgraph panel auto-refreshes; also
-commit and switch branches and verify the Changes panel auto-refreshes — all
-without a manual refresh.
+**Regression check:** on a remote project, `br sync --flush-only` refreshes the Workgraph, and a
+commit or branch switch refreshes Changes, with no manual refresh.
 
 ## Working-tree watch mechanism is platform-split (native recursive vs chokidar)
 
-**Invariant:** The local **working-tree** watcher
-(`electron/main/providers/local/workingTreeWatcher.ts`,
-`createWorkingTreeWatcher`) is split by platform and MUST stay that way:
+**Invariant:** `createWorkingTreeWatcher` (`providers/local/workingTreeWatcher.ts`): **macOS/Windows**
+use ONE `fs.watch(root, {recursive:true})` (no tree walk, no per-directory FD); **Linux** uses chokidar
+(recursive `fs.watch` there is emulated per directory, cannot prune `node_modules` first, and is
+experimental). Both apply the same gitignore + excluded-segment predicate (native in the callback,
+chokidar via `ignored`); the dedicated `.git`/`.git/refs`/`.beads`/`.git/worktrees` `fs.watch`es stay
+the only git-state/beads signal source. Do NOT unify to either mechanism everywhere (Linux EMFILE, or
+the macOS large-repo walk and FD pressure). Rationale: docs/DESIGN.md "Watch".
 
-- **macOS / Windows** → a single `fs.watch(root, {recursive:true})` (FSEvents /
-  ReadDirectoryChangesW): ONE handle for the whole subtree, no upfront tree walk,
-  no per-file FD. This is the path that keeps large-repo load cheap.
-- **Linux** → chokidar. Linux has no recursive inotify; `fs.watch({recursive:true})`
-  there is **emulated** by adding a watch per directory (same cost as chokidar)
-  AND cannot prune `node_modules` before adding watches (the EMFILE risk
-  `NEVER_RECURSE` exists for), and is documented experimental. chokidar's
-  `ignored` prunes the descent, so it adds FEWER inotify watches — the better
-  Linux choice.
-
-**Why this matters:** chokidar v4 dropped its FSEvents backend and recurses by
-walking the tree + opening an `fs.watch` per directory, so on a big repo the old
-`chokidar.watch(['.'])` did a full walk and held thousands of handles. Whole-tree
-*coverage* is genuinely required (untracked/new files must be seen for the Changes
-panel) — but the per-FD cost was chokidar's implementation, not the requirement.
-The single native recursive handle keeps the coverage and drops the cost.
-
-**Do NOT** "simplify" to native-recursive-everywhere (regresses Linux to the
-EMFILE/experimental path) or back to chokidar-everywhere (reintroduces the
-large-repo walk + FD pressure on macOS). Both mechanisms apply the SAME
-`gitignore + excluded-segment` predicate — the native path filters in the event
-callback (no walk to prune), chokidar via `ignored`. The dedicated
-`.git`/`.git/refs`/`.beads` `fs.watch` watchers remain the single source of
-git-state/beads signals on BOTH platforms (the working-tree watcher excludes
-those segments), so the [filesystem-watch policy](#filesystem-watch-single-source-what-to-watch)
-stays the one definition of "what to watch".
-
-**Regression check:** on macOS, open a repo with a large untracked/gitignored
-tree (e.g. tens of thousands of files under `node_modules` or a `data/` dir): the
-process FD count must stay flat after the watch starts (no per-file growth), and
-the Changes panel must still update on an edit, a new untracked file, and a
-branch switch. `local.test.ts`'s file-change / git-refs / commit / `beads.db`
-integration tests exercise the native path on macOS.
+**Regression check:** on macOS, a repo with a large untracked/gitignored tree keeps a flat FD count
+after the watch starts, and Changes still updates on an edit, a new untracked file and a branch
+switch (`local.test.ts` integration tests run the native path).
 
 ## Control-mode scrollback has a single source (`TERMINAL_SCROLLBACK`)
 
-**Invariant:** Control-mode scrollback depth has **one** definition,
-`TERMINAL_SCROLLBACK` (`src/shared/tmux/scrollback.ts`, currently 5000), applied
-consistently to **all three** layers that must agree: the tmux server
-`history-limit`, the `capture-pane -S` seed depth, and the renderer xterm
-`scrollback` buffer. Changing one without the others reintroduces lost/truncated
-history on (re)attach.
-
-**Required configuration:**
-
-- The tmux global `history-limit` is set to `TERMINAL_SCROLLBACK` on the socket
-  **before the first `new-session`** (`new-session -A` creates the initial pane
-  as part of session creation, and `set-option` does not retroactively resize
-  existing panes). This is applied in **both** the local opener
-  (`electron/main/providers/local/tmuxControl.ts`) and the remote opener — the
-  remote path is a parallel implementation and must not be missed.
-  - **`set -g` does NOT start a tmux server** — it requires a running one, and on
-    a fresh socket fails with `error connecting to <socket> (No such file or
-    directory)`. The **remote** opener chains the two tmux invocations in one
-    shell command with `&&`, so a failed `set -g` short-circuits and the
-    `-CC new-session` never runs — a hard control-mode connect failure that
-    presents as the channel dropping a few ms after "open ok" with **no `%exit`**
-    (the remote command exited before tmux entered control mode). The opener must
-    therefore run `tmux -L <socket> start-server \; set -g exit-empty off \; set
-    -g history-limit N` (`\;` reaches the remote shell as a literal `;`, tmux's
-    command separator): `start-server` gives `set -g` a server to target, and
-    `exit-empty off` keeps that sessionless server alive so the `history-limit`
-    survives to the `&&`-chained `-CC new-session` (without it the empty server
-    exits between the two invocations and the first cold-start pane falls back to
-    tmux's default 2000 scrollback). The **local** opener is exempt from the
-    connect bug because it
-    uses two **separate** `spawnSync` calls (not `&&`): a failed `set` there does
-    not block the subsequent `-CC new-session`. Do not collapse the local opener
-    into a single `&&` command, and do not drop `start-server` from the remote
-    one.
-- The seed passes `capturePane(paneId, { startLine: TERMINAL_SCROLLBACK })` so it
-  captures history, not just the visible screen, and the renderer xterm is
-  constructed with `scrollback: TERMINAL_SCROLLBACK`.
-- The existing latin1→`Uint8Array` seed re-encode (the raw-byte invariant above)
-  is unchanged — seeding from deeper history pushes more high bytes through that
-  path, so the glyph regression check still applies.
+**Invariant:** `TERMINAL_SCROLLBACK` (`src/shared/tmux/scrollback.ts`, = `max_lines` of
+`cockpit-mux/daemon/scrollback-policy.json`, currently 10000) feeds all three layers: tmux
+`history-limit` (via `TMUX_SERVER_OPTIONS`), the `capture-pane` seed depth, and the xterm `scrollback`.
+`history-limit` must be set BEFORE the first `new-session`, and `set -g` needs a running server, so
+every opener starts with `start-server ; set -g exit-empty off ; set -g history-limit N`. The REMOTE
+opener chains it with `&&`: dropping `start-server` makes `set -g` fail and the `-CC new-session` never
+run (the channel drops ms after "open ok" with no `%exit`). The LOCAL opener runs it as a separate
+invocation (`startTmuxServer`), so do not collapse it into one `&&` command. Design: docs/ARCHITECTURE.md
+"tmux control-mode wire rules (invariant)".
 
 ## Reserved control-mode windows reconcile to exactly one of each
 
-**Invariant:** The reserved control-mode windows (`persistent` keep-alive,
-`run-N` Run-panel tty) are **reconciled to exactly one of each class on every
-attach** via a pure `reconcile()` in `src/renderer/tmux/controlSession.ts`. An
-empty `list-windows` reply is an **attach-race / not-ready signal** (a live
-session always has ≥1 window) — it is never grounds to create reserved windows;
-the ensure bails **without consuming the per-project one-shot init guard** so a
-later acquire/sync retries against a populated list. Violating either reintroduces
-unbounded duplicate-window accumulation (stray terminal tabs, bloated window
-list).
-
-**Required configuration:**
-
-- Reconcile keeps the first of each reserved class by **numeric window-id
-  ascending** (stable across reconnects), `kill-window`s the extras, and **never**
-  touches real terminal windows (classified via the single `isHiddenWindow`/
-  `RUN_RE` definition).
-- The surviving Run window MUST end up named literally `run-1` (RunPanel binds
-  that exact name); reconcile renames the survivor to `run-1` (`toRename`) so a
-  reaped survivor named `run-2` does not silently disable Run.
-- Concurrent/retried `acquireControlSession(projectId)` is **single-flight** (one
-  in-flight ensure promise per project); the slot clears on settle and
-  `initialized` is set only on a non-bail success.
+**Invariant:** the pure `reconcile()` in `src/renderer/tmux/controlSession.ts` keeps one `persistent`
+and one `run-N` window on every attach: the lowest numeric window id of each class, extras
+`kill-window`ed, the Run survivor renamed `run-1` (RunPanel binds that name), real windows never touched
+(`isHiddenWindow`/`RUN_RE`). An empty `list-windows` is an attach race, never grounds to create
+reserved windows: the ensure bails WITHOUT consuming the per-project init guard.
+`acquireControlSession(projectId)` is single-flight; `initialized` is set only on a non-bail success.
+Violations accumulate duplicate windows.
 
 ## Control-mode window titles are stable & cockpit-owned (`automatic-rename off`)
 
-**Invariant:** A terminal tab's title is the **tmux window name**, and the cockpit
-is the sole author of that name. tmux's default `automatic-rename on` makes tmux
-re-derive every window's name from its active pane's foreground command on a
-server refresh — and a `new-window` triggers a refresh — so it emits
-`%window-renamed` for *idle* windows too. That produced two bugs: a tab's title
-drifted to the **last command/cwd**, and **opening a new window relabeled the
-existing ones**. `automatic-rename` is therefore pinned **off** at the single
-option source `TMUX_SERVER_OPTIONS` (`src/shared/tmux/terminalConfig.ts`),
-consumed by **both** the local argv opener (`tmuxServerOptionArgs`) and the remote
-shell opener (`tmuxServerOptionShell`) — so a window name only ever changes when
-the cockpit (or the user) explicitly `rename-window`s.
-
-**Required:**
-- **One creation seam:** every real terminal tab is created by
-  `createTerminalWindow()` (`src/renderer/tmux/controlSession.ts`) — used by
-  `ensureWindows` (first tab) and all three renderer affordances (the `+` button,
-  ⌘T, and the last-tab-closed respawn). It does `new-window -P -F "#{window_id}"`
-  then `rename-window -t <id> '#{b:pane_current_path}'`: tmux **format-expands**
-  the rename arg to the creation-time cwd **basename** and stores it as a static
-  literal (frozen, since automatic-rename is off). This is transport-agnostic —
-  tmux computes the basename, so no project-path plumbing is needed and remote
-  behaves identically. Do **not** revert any site to a bare `new-window` (it would
-  land unnamed → index-only label) or add `set-window-option automatic-rename`
-  back on per-window (the global off already covers it; reserved windows keep
-  their explicit off only because they predate the global and it's harmless).
-- **Label source:** the tab label in `ControlTerminalPanel.tsx` is
-  `name && name !== id ? name : String(i + 1)` — the tmux window name, index
-  fallback. Do **not** reintroduce `displayName` (the live SCREEN-title scrape) as
-  the label; it is **hover-only** now (the tab tooltip), which is what keeps titles
-  from drifting per command. The SCREEN-title **stripping** in
-  `extractScreenTitle` stays (it prevents garbage `\ek…\e\` glyphs); only its
-  promotion-to-label was removed.
-- **User rename:** double-clicking a tab opens an inline `<input>`; Enter/blur
-  commits via `renameWindow(id, text)`, Escape cancels. The user text is escaped
-  `#` → `##` before the rename because tmux format-expands the arg (a literal `#`
-  must not be read as a directive). The committed name persists until the user
-  renames again or the window closes (automatic-rename off guarantees it).
-
-**Regression check:** open two+ terminal tabs and run different commands in each —
-no tab's title changes when a command runs, and creating a new tab does not
-relabel the others. New tabs default to the project directory's basename.
-Double-click a tab, type a name, Enter → it persists across command runs and tab
-switches. `terminalConfig.test.ts` pins `automatic-rename off` in both openers.
+**Invariant:** a tab's title is the tmux window name, authored only by the cockpit or the user.
+`automatic-rename off` is pinned in `TMUX_SERVER_OPTIONS` (`src/shared/tmux/terminalConfig.ts`), used by
+both openers (`tmuxServerOptionArgs`, `tmuxServerOptionShell`); tmux's default renames idle windows on
+every server refresh (a `new-window` triggers one). Every real tab comes from `createTerminalWindow()`
+(`new-window -P -F "#{window_id}"` then `rename-window -t <id> '#{b:pane_current_path}'`); never revert a
+site to a bare `new-window`. The label (control adapter in `terminalTabsSource.ts`) is
+`name && name !== id ? name : String(i + 1)`; `displayName` (the SCREEN-title scrape) is hover-only and
+must not become the label again (`extractScreenTitle` still strips it). A user rename escapes `#` → `##`.
+**Regression check:** running commands or opening a tab relabels no tab; new tabs take the directory
+basename; a double-click rename persists. `terminalConfig.test.ts` pins the option in both openers.
 
 ## Control-mode tab refresh is three-tier (repaint + resize round-trip + per-pane row nudge; gated re-seed)
 
-**Invariant:** The toolbar refresh button (`refreshActiveTab(hard)` in
-`ControlTerminalPanel.tsx`) has two click modes (normal / shift), and BOTH run
-all three tiers below:
+**Invariant:** `refreshActiveTab(hard)` (`ControlTerminalPanel.tsx`) runs all three tiers on a click and
+a shift-click: (1) `recover()`/`recoverTab()` repaint from xterm's own buffer (refit, atlas rebuild,
+`term.refresh`), and `recover()` MUST stay non-destructive (no dispose, re-seed or remount: a re-seed
+under a live alt-screen TUI runs away scrolling); (2) `nudgeClientSize` shrinks the client one row and
+restores it (tmux re-emits `%output` and SIGWINCHes only on a real size change), with shrink base and
+restore read from the active window's `visibleLayout ?? layout` root ONCE at click time and never
+recomputed (`clientCells` only as the no-layout fallback; recomputing oscillated `window_layout`), and
+`clientCells`/`clientCellsFromLayout` themselves stay pane-summing for their real resize callers; (3)
+`nudgePaneRows` gives every leaf with `h >= 2` its own `resize-pane -y h-1`, `run-shell -d 0.05`,
+`resize-pane -y h` as THREE separate `command()` calls (never `;`-sequenced: one `%begin`/`%end` block
+per sub-command desyncs the reply FIFO), because tmux passes a same-axis ±1 client change to only the
+first child of a split. Tier 3 skips a zoomed window (`resize-pane -y` unzooms it) and a single-pane
+one, is single-flight per `(project, window)` (`paneNudgeInFlight`), and MUST be called immediately
+after `nudgeClientSize` at every call site (rAF order + FIFO make it run at the restored size). The
+synchronous shrink targets the project active at click time; the deferred restore is guarded on
+`activeProjectId`. Shift-click adds `hardRecoverTab`'s re-seed ONLY for panes positively on the normal
+screen (`mayReseed(alt) === (alt === false)`: unknown, failed and alternate repaint only). A new split
+takes visual AND keyboard focus (`split-window … -P -F '#{pane_id}'` → pending active pane).
+Known residual (not a tier-2 regression): `recover()`'s `invalidateCellSize()` lets a later `fit()` fire
+`onCellSizeReady` → `pushClientSize`, which can overwrite tier 2's restore by a row. Design:
+docs/DESIGN.md "In-place tab refresh (three tiers)".
 
-1. repaint every pane **from xterm's OWN buffer** via the **non-destructive**
-   `recover()`/`recoverTab()` (`controlPaneRegistry.ts`) — refit (`fit`) +
-   glyph-atlas rebuild (`webgl?.clearTextureAtlas()` / `term.clearTextureAtlas?.()`)
-   + `term.refresh(0, rows-1)`;
-2. force a **real client resize round-trip** via `nudgeClientSize(host)`
-   (`controlSession.ts`) — shrink one row from tmux's own current size, then
-   restore that exact same value. This is load-bearing: tmux only re-emits
-   `%output` (and SIGWINCHes the pane apps) when the client size actually
-   CHANGES, so a same-size `pushClientSize` is a tmux no-op — which is why a
-   plain repaint rarely fixes mis-wrapped / size-desynced output. The manual
-   resize the user does (drag the window) worked for exactly this reason;
-   and
-3. force a **per-pane absolute-height resize round-trip** via
-   `nudgePaneRows(projectId, windowId)` (`controlSession.ts`, sibling of
-   `nudgeClientSize`, same store/command seams). ROOT CAUSE tier 3 closes: tmux's
-   `layout_resize_adjust` distributes a same-axis ±1 cell change to **only the
-   first child** of a split (live tmux 3.7b probe: a stacked/top-bottom window's
-   1-row client nudge SIGWINCHes just the first pane; a side-by-side split is
-   unaffected because rows are the perpendicular axis there) — so tier 2 alone
-   only visibly refreshes ONE pane of a multi-pane stacked split. `nudgePaneRows`
-   walks every LEAF of the window's full layout and, for each with `h >= 2`,
-   sends three SEPARATE `command()` calls: shrink (`resize-pane -t <pane> -y
-   <h-1>`), a server-side pure delay (`run-shell -d 0.05`, no shell command — it
-   gives the pane app a chance to OBSERVE the shrunken size before the restore
-   arrives, guarding against SIGWINCH coalescing / an app like ncurses not
-   redrawing on a same-size no-op; on tmux < 3.2, where `-d` doesn't exist yet,
-   this `%error`s harmlessly since it is its own command line, degrading to
-   at-worst tier-2-only behavior), then restore (`resize-pane -t <pane> -y <h>`,
-   the EXACT original height read from tmux's own layout).
-
-**Tier 2's shrink base and restore target are read from tmux's own layout
-root, captured ONCE at click time — never recomputed at restore
-(local_repo_explorer-ppjp).** `nudgeClientSize` reads the active window's
-`visibleLayout ?? layout` root `w`/`h` (the same `LayoutNode` tree tier 3's
-`nudgePaneRows` already reads; a live probe confirmed a control-mode client's
-`window_layout` root height equals the pushed client rows 1:1, with no
-status-line subtraction) instead of `clientCells(host)` — the pixel-derived
-estimate is now used ONLY as a defensive fallback when no layout exists yet
-(e.g. before the first window). Both the shrink value (`rows - 1`) and the
-restore value (`rows`) are captured **once**, before either command is sent;
-the rAF restore pushes the captured value verbatim, never re-derives it. Two
-specific regressions a future "simplification" could reintroduce here:
-
-- **Recomputing the restore via `pushClientSize`/`clientCells` instead of
-  reusing the click-time-captured value.** `clientCells` sums each pane's
-  LIVE, independently `fit()`-floored `term.rows` — a real cross-layer
-  rounding authority (React flex → xterm FitAddon floor → sum). Because the
-  shrink itself perturbs the layout (`%layout-change` → flex reweight → each
-  pane refits), recomputing at restore time can read a DIFFERENT sum than the
-  click-time value, producing a deterministic ±1-row `window_layout`
-  oscillation on repeated clicks against an otherwise-settled split — and made
-  the shrink itself a silent tmux no-op (no SIGWINCH) on every OTHER click
-  (the prior click's wrong "restore" became the next click's stale shrink
-  base).
-- **Changing `clientCells`/`clientCellsFromLayout` ITSELF to read layout-root
-  totals instead of summing live pane sizes.** `clientCells`'s OTHER callers
-  (via `pushClientSize`, from the host `ResizeObserver`, `onCellSizeReady`,
-  font-change, project-switch, and structural-command triggers) are genuine
-  resize paths whose entire purpose is deriving a NEW size from actual
-  pixel/font changes — sourcing from tmux's OWN current layout would make
-  every one of those a permanent no-op. The fix therefore lives ONLY inside
-  `nudgeClientSize`; `clientCells`/`clientCellsFromLayout` are unchanged and
-  must stay that way.
-
-**Known residual (out of ppjp's scope): a THIRD, separate trigger can still
-push a disagreeing size shortly after tier 2's now-correct restore.**
-`recover()` (`controlPaneRegistry.ts`, tier 1, runs first in
-`refreshActiveTab`) unconditionally calls `invalidateCellSize()` for every
-pane, every click. When tier 2/3's own cascading layout changes later cause
-ANY pane to `fit()` again, `fit()` finds the cache cleared and repopulates it
-(`populateCellCacheFrom`), which fires the `onCellSizeReady` listener in
-`ControlTerminalPanel.tsx` — an INDEPENDENT `pushClientSize(host)` call, i.e.
-the same `clientCells` pane-summing rounding-disagreement described above,
-just reached through a different door, on a timer tier 2 does not control.
-Because this fires causally AFTER tier 2's restore (it is triggered BY tier
-2/3's own commands settling), it can land LATER in the command channel's FIFO
-queue and overwrite tier 2's correct restore with a disagreeing value.
-Confirmed by live bisection (2026-08-05, local_repo_explorer-ppjp): with
-`recover()`'s `invalidateCellSize()` call temporarily no-op'd, repeated
-refresh clicks against a settled split produced a byte-identical
-`window_layout` across every sample; restoring it (the shipped, unmodified
-behavior) reproduces the SAME ±1-row oscillation this bead was filed to fix —
-now sourced from `recover()`/`onCellSizeReady`, not from `nudgeClientSize`'s
-own restore. This is a separate, pre-existing interaction, orthogonal to and
-NOT reintroduced by this fix (it does not touch `nudgeClientSize`, and fixing
-it would require touching `recover()`/`clientCells`, both out of this bead's
-guardrails) — tracked as a follow-up rather than folded in here, mirroring how
-this bead itself was spun out of local_repo_explorer-bvni. Full evidence:
-local_repo_explorer-ppjp's bead comments.
-
-**Tier 3 is ADDITIVE and an identity round-trip — do not conflate it with tiers
-1-2 or the *separate* "tight-split ghost `%`" issue below.** `nudgeClientSize`'s
-per-window (not per-pane) resize semantics are UNCHANGED by tier 3. The restore
-height is an integer read straight from tmux's own layout and written back
-verbatim — no pixel/FitAddon math anywhere in tier 3 — so the final
-`window_layout` is checksum-identical before/after (probe-verified across
-TB2/LR2/nested-TB-LR/TB3/h=2/h=1 topologies) and tier 3 cannot introduce a new
-rounding-mismatch bug class. It is also a **ONE-SHOT** action fired only by an
-explicit refresh click or a channel reattach — never by a resize-drag/
-layout-ack loop — so it does NOT reintroduce the every-drag cascade + IPC
-chatter hazard that the ghost-`%` entry separately (and permanently) rejected
-per-pane `resize-pane` for; that rejection was about doing it on EVERY resize
-drag, not a one-shot user-triggered action.
-
-**Skip conditions (each a plain bail, zero commands sent):** a **zoomed** window
-(`win.isZoomed`) — `resize-pane -y` on a zoomed window silently UNZOOMS it and
-can corrupt sizes read from the single-pane zoomed layout (probe-proven hazard;
-a zoomed window is already fully covered by tier 2); a **single-pane** window
-(fewer than 2 layout leaves) — already fully covered by tier 2; and, per leaf,
-`h < 2` (a `-y 0` restore clamps silently, so it is skipped rather than sent).
-
-**Ordering is load-bearing: `nudgePaneRows` MUST be called IMMEDIATELY AFTER
-`nudgeClientSize` in the same synchronous code path** — all three current call
-sites in `ControlTerminalPanel.tsx` (`refreshActiveTab`, the `subscribeReinit`
-reattach handler, and the queued-refresh-on-focus effect — see "Control-mode
-background-tab refresh is lazy") do this; do not reorder or separate them. Each
-defers to a single `requestAnimationFrame`; rAF callbacks fire in registration order,
-so `nudgePaneRows`'s rAF runs after `nudgeClientSize`'s own restore push was
-SENT, and the command channel's FIFO ordering then guarantees every pane-nudge
-command EXECUTES after the client shrink+restore completes, at the window's
-true (already-restored) size. This ordering contract is what lets tier 3 use a
-plain per-leaf loop with no client/pane resize interleaving analysis.
-
-**Single-flight per (project, window)** — NOT per project alone (changed by
-local_repo_explorer-lazy-refresh-on-focus-ewwk to support the queue-on-focus
-mechanism below, where different windows of the same project can legitimately
-nudge concurrently). A module-level guard (`paneNudgeInFlight` in
-`controlSession.ts`, keyed `${projectId}:${windowId}`) makes a rapid second
-refresh of the SAME window during an in-flight nudge a no-op: without it, a
-second call could read TRANSIENT heights from the store (a layout-change
-notification from the first nudge landing mid-flight) and "restore" to the
-wrong, already-shrunken height permanently. It clears once every command from
-the run has settled (or been swallowed by its own `.catch`), or immediately on
-a pre-send bail (a zoomed/single-pane window, or the active project switching
-before the deferred rAF fires — commands route via main's `activeControl()`,
-i.e. whichever project is active AT SEND TIME, so bailing before the first
-send guarantees a shrunken pane can never be stranded on an inactive/
-switched-away project).
-
-**CRITICAL — the three per-leaf commands (shrink / delay / restore) MUST NEVER
-be `;`-sequenced into one command line.** A live probe confirmed control mode
-emits a SEPARATE `%begin`/`%end` reply block PER SUB-COMMAND of a `;`-sequenced
-line (3 blocks for 1 written line), which desyncs the command manager's
-pending-reply FIFO correlation (each `command()` call expects exactly one reply
-block). Always send three genuinely separate `command()` calls, back-to-back
-with no `await` between them — the channel's FIFO ordering preserves send order
-regardless.
-
-**Normal click = tiers 1+2+3 (always non-destructive).** `recover()` itself
-MUST stay non-destructive: do NOT make it dispose the xterm, re-seed from
-`capture-pane`, or remount — a re-seed writes the captured screen as plain buffer
-lines that a live **alt-screen TUI** (Claude Code, vim, htop) redraws over,
-producing **runaway scroll**.
-
-**Shift-click = hard refresh (tiers 1+2+3 plus a STRICTLY GATED re-seed).**
-`hardRecoverTab()` queries each pane's tmux `#{alternate_on}` (`listPanesAltScreen`,
-one `list-panes` round-trip) and re-seeds ONLY panes positively on the **normal**
-screen (`reseedPane`: clear `ESC[3J ESC[2J ESC[H` + re-write via the shared
-`seedBytesFromCapture` latin1 re-encode). Alternate-screen panes get only the
-non-destructive repaint, now backed by tier 3's per-pane SIGWINCH (previously
-only tier 2's first-pane-only SIGWINCH) to redraw. The safety gate is
-`mayReseed(alt) === (alt === false)`: **unknown / query-failed / alternate ALL
-fall back to repaint**, never re-seed. Do NOT widen `reseedPane` to alt-screen
-panes or flip the safe default — that reintroduces the runaway-scroll bug the
-gate prevents. All three tiers work on local and remote
-(`capturePane`/`resizeClient`/`command` exist on both transports).
-
-**Ordering trap (keep it fixed):** the resize round-trip's first (shrink) push
-runs **SYNCHRONOUSLY** at click time, so it targets the project active **at click
-time**; the next-frame restore in `nudgeClientSize` is **guarded on
-`activeProjectId`** so a fast project switch never resizes the wrong project. Do
-not make the synchronous shrink deferred.
-
-**Related fix:** creating a split now takes **both** visual selection and xterm
-keyboard/input focus on the new pane — `split-window … -P -F '#{pane_id}'`
-captures the new pane id as a `pendingActivePaneRef`, and the active-pane
-resolution prefers it once it lands in `layout` (previously only visual focus
-moved; input stayed on the original pane).
-
-**Regression check:** mis-wrap an alt-screen TUI's output, **click** refresh →
-the resize round-trip reflows it cleanly with NO runaway scroll, tmux session
-intact, diagnostic `trigger=manual-refresh` logged. Desync a plain **shell**
-pane, **shift-click** → it re-seeds correctly (`trigger=hard-refresh`); do the
-same with a TUI in the pane → it must NOT re-seed (no runaway scroll). Switch
-projects during a refresh → the other project is never resized. Create a split →
-typing immediately goes to the new pane. **Multi-pane (tier 3):** create a
-TOP/BOTTOM (stacked) split with 2+ panes, desync a pane that is NOT the first
-one, click refresh → that pane must now ALSO visibly refresh (not just the
-first); `tmux display-message -p '#{window_layout}'` for the window must be
-BYTE-IDENTICAL before and after the click (tier 3 is a true layout no-op); a
-LEFT/RIGHT (side-by-side) split must keep refreshing exactly as before (tier 2
-alone already covered it — no regression). **Tier 2 restore correctness
-(ppjp):** `controlSession.test.ts`'s `nudgeClientSize` suite pins the fix in
-isolation — click-time layout-root capture, no restore-time recompute, the
-project-switch guard, and the pixel-derived fallback. End-to-end, repeated
-refresh clicks against a settled split can STILL show `window_layout` drift —
-this is the separate, known residual documented above (`recover()` →
-`onCellSizeReady` → `pushClientSize` → `clientCells`), not a regression of
-tier 2's own restore, which the unit suite plus a live bisection (temporarily
-no-op'ing `recover()`'s `invalidateCellSize()` call, which then keeps
-`window_layout` byte-identical across repeated clicks) confirm is now a
-strict identity round-trip on tmux's own integers.
+**Regression check:** a mis-wrapped alt-screen TUI reflows on click with no runaway scroll
+(`trigger=manual-refresh` logged); a desynced shell re-seeds on shift-click (`trigger=hard-refresh`),
+a TUI does not; a project switch mid-refresh resizes nothing else; on a stacked split a non-first pane
+refreshes too and `#{window_layout}` is byte-identical before and after; `controlSession.test.ts`'s
+`nudgeClientSize` suite pins the click-time capture, the project guard and the fallback.
 
 ## Remote `ssh2` is encapsulated behind `RemoteTransport`
 
-**Invariant:** `ssh2` (and `@types/ssh2`) is imported by **exactly one file**,
-`Ssh2Transport` (`electron/main/providers/remote/transport.ts`). All other code —
-`RemoteProvider`, `RemoteHelperLauncher`, `RemoteTerminalManager`, the
-control-mode path — depends only on the `RemoteTransport` interface
-(`transportTypes.ts`), never on `ssh2` types or a raw client. The
-`transport.client()` leak is gone; an ESLint `no-restricted-imports` rule enforces
-the boundary. A second transport plugs into `createRemoteTransport()`
-(`transportFactory.ts`) without touching consumers.
+**Invariant:** `ssh2`/`@types/ssh2` are imported by exactly one file, `Ssh2Transport`
+(`electron/main/providers/remote/transport.ts`), enforced by ESLint `no-restricted-imports` (it does
+not catch an inline `import('ssh2')`). Everything else depends on `RemoteTransport`
+(`transportTypes.ts`) and gets its transport from `createRemoteTransport()` (`transportFactory.ts`),
+never `new Ssh2Transport()`; no raw client leaks. Keep: `PtyChannel`/`DuplexChannel` `onData` is
+`(b: Uint8Array) => void` (raw bytes, never decoded in the transport); host-key verification against
+`known_hosts` (`hostVerifier`, mismatch = `RemoteTransportError` `phase: 'hostkey'`; `hostKeyPolicy` is
+in the `connect` contract) checks the RESOLVED host; `sshConfigResolve.ts` resolves only
+`HostName`/`Port`/`User`/`IdentityFile` of a `~/.ssh/config` alias (spec wins, then config, then
+default; imports only `node:fs`/`os`/`path`). Do not grow it into ProxyJump/`Match`/`Include` (that is
+the native-ssh transport). Connection status stays owned by `ConnectionMachine`. Design:
+docs/ARCHITECTURE.md "Remote Transport Provider Boundary".
 
-**Required configuration:**
+## Shared SSH connection per host: a pooled drop disconnects, never revives across projects
 
-- Control/RPC channels carry raw `Uint8Array`/`Buffer` end to end (`PtyChannel`/
-  `DuplexChannel` `onData` is typed `(b: Uint8Array) => void`); the raw-byte
-  invariant above is now a typed contract, not a convention. Do not UTF-8-decode
-  in the transport.
-- `Ssh2Transport` performs **host-key verification** against the user's
-  `known_hosts` (ssh2 `hostVerifier`); a mismatch surfaces as a typed
-  `RemoteTransportError` with `phase: 'hostkey'`, not a silent accept. The
-  `hostKeyPolicy` is part of the `connect` options contract so any future
-  transport satisfies the same verification.
-- The ssh2 path **resolves `~/.ssh/config` `Host`-alias fields** (an in-repo
-  resolver, `sshConfigResolve.ts`, applied in `Ssh2Transport`) because ssh2 does
-  not read `~/.ssh/config` — a project whose `host` is an alias would otherwise
-  fail `getaddrinfo ENOTFOUND <alias>`. Only `HostName`/`Port`/`User`/
-  `IdentityFile` are resolved (spec-explicit values win, then config, then
-  default); the resolver imports only `node:fs`/`node:os`/`node:path` so it does
-  not breach the single-`ssh2`-import boundary. **known_hosts verification uses
-  the RESOLVED host** (not the alias), so the host-key token matches the real
-  host. ProxyJump/`Match`/`Include` and the broader OpenSSH config surface stay
-  deferred to the native-ssh transport — do not grow this resolver into them.
-- `RemoteProvider` constructs its transport via the factory (not
-  `new Ssh2Transport()`), and connection status remains owned solely by
-  `ConnectionMachine`.
+**Invariant:** `createRemoteTransport()` returns a per-project `SharedHostTransport` over the host's
+`HostLink` (`electron/main/providers/remote/hostLink.ts`, `sharedTransport.ts`); the physical connections
+are `Ssh2Transport`s. These rules keep each project's status honest:
+
+- **Loss reports `disconnected` BEFORE closing the project's other channels** (`connectionLost`). Closing
+  first lets a control manager move the machine to `reconnecting`, which has no edge to `disconnected`:
+  the project strands there. ssh2 emits the client's `close` before its channels' closes only when the
+  socket dies abruptly; on a graceful close the channels may close first (the sticky dependency below
+  still finds the project, but its machine then ends `failed` (`host connection lost`), since it was already `reconnecting`).
+- **A project depends on every connection that carried one of its long-lived channels since it
+  connected (sticky until release), plus its home.** Channel closes and the connection close arrive in no
+  guaranteed order, so dropping the dependency on channel close hides the project from the loss.
+- **Every channel open requires the project's OWN transport to be `connected`, and a channel that opens
+  after it disconnected is closed.** Otherwise a dropped project's pending reattach gets a channel on a
+  connection another project re-established, with its helper dead and its status `disconnected`.
+- **A connection that does not answer is retired, and a reused one must prove it is alive.** A channel
+  open is bounded (`CHANNEL_OPEN_TIMEOUT_MS`); on timeout the connection is never offered again, its
+  projects are told and its socket is destroyed. A connect that reuses a connection probes it first unless
+  it answered in the last `LIVENESS_FRESH_MS`. Without this a Reconnect lands on a silently dead link.
+  **A failed probe only skips that connection for that one connect** (it opens a new one): never retire
+  or `lose()` on a probe, or one project's connect during a 5 s stall disconnects every project on a
+  busy, healthy link.
+- **One refusal teaches only its own connection.** A capacity refusal (reason 1, 2 or 4; OpenSSH sends
+  2 at `MaxSessions`) caps that
+  connection at its current count; the link-wide limit drops only when a second connection is refused,
+  never below `LEARNED_SESSION_LIMIT_FLOOR`, and resets when the link has no connection. A link-wide
+  "lower on any refusal" left the budget at 1 until restart.
+
+Do not make a pooled drop reconnect transparently (`reconnecting` then `connected`) without relaunching
+the helper first: `connected` must keep meaning helper-RPC-ready. **Regression check:**
+`env -u TMUX -u TMUX_PANE npx vitest run electron/main/providers/remote/hostLink.test.ts
+electron/main/providers/remote/sharedTransport.reattach.test.ts electron/main/providers/remote/transport.conformance.test.ts`
+(each rule mutation-verified). Design: docs/ARCHITECTURE.md "Shared SSH Connection per Host".
+
+## One remote mux bridge per host: a project uses only what it opened, and leaving never closes it for others
+
+**Invariant:** a remote project reaches the mux daemon only through its `HostMuxView` of its host's one
+`HostMuxBridge` (`electron/main/providers/remote/hostMux.ts`); every request names the view's project. A view
+is a user of the bridge only from its OWN first `open()` (project connected, not latched): never short-circuit
+`open()` to "the bridge is already open", or a disconnected project, or one latched after an explicit shutdown,
+rides another project's channel; and never join at view creation, or a polled disconnected project keeps the
+bridge up. Closing a view (disconnect, own-link loss, eviction; `releaseProject` detaches its mux terminals
+first) rejects its pending requests and drops later replies and events for it, and a closed view never opens
+again; only the LAST user closes the bridge. The bridge is held only while EVERY user is held. A reconnect
+cycle's START goes only to attached, unlatched views, but its END (`onReattached`/`onReattachExhausted`) goes
+to every view its start went to, latched since or not: a Settings shutdown latches every view while a reattach
+is in flight, and filtering the end by the latch strands every project `reconnecting` on a working bridge. It
+reattaches after a `session.stolen` (`reattachAfterSteal`): the daemon closes the whole client connection it
+stole from, so a shared bridge that stopped there would freeze every project on the host. **Regression check:**
+`env -u TMUX -u TMUX_PANE npx vitest run electron/main/providers/remote/hostMux.test.ts
+electron/main/providers/remote/muxResident.test.ts` (each rule mutation-verified). Design:
+docs/ARCHITECTURE.md "Remote mux bridge per host".
 
 ## Panel focus: visual focus and keyboard focus are separate, routed via one seam
 
-**Invariant:** "Which Dockview panel/tab is active" (visual focus, owned by
-`panel.api.setActive()`) and "which DOM element has keyboard focus" are distinct
-concerns. Keyboard focus is moved through a single registry,
-`src/renderer/workspace/panelFocus.ts` (`focusPanel`/`focusPanelForce`, with a
-**pending** target for not-yet-mounted panels, a **suppression** flag for
-programmatic layout/preset application, and a **force** variant for explicit
-restore/Ctrl+`). `PanelHost` wraps each panel in a focusable root and registers a
-handler (default focuses the wrapper only when focus is not already inside it — a
-containment guard); panels override via `usePanelFocusOverride` (terminal → active
-xterm pane via `FOCUS_TERMINAL_EVENT`; run → command input). `focusMemory.ts` is
-persistence only, not a focus mechanism.
+**Invariant:** which Dockview panel is active (`panel.api.setActive()`) and which DOM element has
+the keyboard are separate. The keyboard moves only through `src/renderer/workspace/panelFocus.ts`
+(`focusPanel`, `focusPanelForce`; one pending target for a panel not mounted yet, a suppression
+flag during layout/preset application, force for explicit restore and Ctrl+`). `PanelHost` gives
+each panel a focusable root whose default handler moves focus only when it is not already inside;
+panels override with `usePanelFocusOverride` (terminal: the agent tab's composer, else the active
+pane via `FOCUS_TERMINAL_EVENT`; run: its command input). `focusMemory.ts` is persistence only.
 
-**Two focus-race classes bit us — keep them fixed:**
+**Keep fixed:**
+- **Library focus-restore.** `ui/Menu.tsx` prevents Radix's `onCloseAutoFocus` by default
+  (`returnFocus` false); only a menu whose action does not move focus opts in. Otherwise Radix
+  puts focus back on the trigger after the action moved it into a panel.
+- **Re-emitted activation.** `onDidActivePanelChange` moves focus only on a genuine panel-id change
+  (`lastActivePanelId`): Dockview re-emits for the same panel, and re-running `focusPanel` re-fires
+  the terminal override against a lagging pane.
+- `choosePreset` (Cmd/Ctrl+E/R) must `focusPanelForce` after `loadLayout`, which suppresses focus.
+- **A programmatic reveal never activates** (`cockpit open` showing Content): use
+  `workspace/panelReveal.ts` (`group.model.openPanel(panel, { skipSetGroupActive: true })`), never
+  `setActive()` + `withFocusSuppressed` (that still fires the activation handler, which writes focus
+  memory). It declines where a hidden tab would drop DOM focus, pins the terminal group around an
+  `addPanel` (Dockview equalizes the splitview, resizing the terminal), and keys on the loaded
+  layout (`loadedRef`), never `activeId`. Details: docs/ARCHITECTURE.md "Panel Focus" and
+  "Terminal Callback Socket"; pinned against the real Dockview by `panelReveal.test.tsx` and
+  `callbackOpenWorkspace.test.tsx`.
 
-- **Library focus-restore.** The Panels dropdown (`ui/Menu.tsx`, Radix) must keep
-  `onCloseAutoFocus={(e) => e.preventDefault()}`; otherwise Radix restores focus to
-  the trigger button on close, *after* the selected action moved focus into a
-  panel, stealing it back.
-- **Re-emitted activation.** `onDidActivePanelChange` must only move focus on a
-  **genuine** panel-id change (guarded by a `lastActivePanelId`). Dockview re-emits
-  for the *same* panel when focus churns within it, and re-running `focusPanel`
-  re-fires the terminal override against the lagging active pane.
+**Split focus (fixed; keep both parts):** a new control-mode split takes keyboard focus through
+`ControlTerminalPanel`'s `pendingActivePaneRef` (the split reply's pane id wins once it is in the
+layout) AND `PaneXterm`'s two guards: the mount-time focus re-checks `active` when its frame FIRES,
+and the `[active]` effect skips its mount run. A split remounts the pre-existing pane; without the
+guards it re-focused itself and intermittently stole focus from the new pane (the Dockview re-emit
+guard alone did not fix it). Confirmed live by the user when the guards landed, not re-confirmed
+since the unified strip and All projects area changes. If it regresses, trace who calls
+`renderer.focus()` for which pane before changing logic. Regression check: `controlTerminal.test.tsx`
+"post-split focus".
 
-Also: `choosePreset` (Cmd/Ctrl+E/R view switch) must `focusPanelForce` the view's
-active panel after `loadLayout`, since `loadLayout` suppresses focus during the
-layout cascade and nothing else restores it.
+## All projects area: a second dock that never feeds the project's focus or layout
 
-**Showing a panel for a programmatic reason (a terminal's `cockpit open` showing
-Content) is a separate path that NEVER activates.** Do not use
-`panel.api.setActive()` + `withFocusSuppressed`: `setActive` makes the group the
-ACTIVE group and fires `onDidActivePanelChange`, whose handler in `CockpitWorkspace`
-calls `writeFocus` unconditionally (so the next project switch-back `focusPanelForce`s
-that panel) and records `lastActivePanelId`; suppression only silences the final
-`focusPanel`. Use `workspace/panelReveal.ts`
-(`group.model.openPanel(panel, { skipSetGroupActive: true })`: no activation event).
-Dockview's default `onlyWhenVisible` renderer DETACHES a hidden tab's DOM, so
-switching the visible tab of the group that holds focus (the terminal's, or the
-active group) drops DOM focus; the reveal declines there instead. A panel added
-`inactive` into a brand-new group renders blank until its group is activated, so
-follow it with the same `openPanel(…, { skipSetGroupActive: true })`. Pinned against
-the real Dockview by `panelReveal.test.tsx` and `callbackOpenWorkspace.test.tsx`
-(including a plain `setActive()` that DOES emit the event); design in
-docs/ARCHITECTURE.md "Terminal Callback Socket". Two more traps in the same path:
-re-adding a closed panel with `addPanel` makes Dockview EQUALIZE every sibling in the
-splitview it joins (`Sizing.Distribute`), which RESIZES THE TERMINAL (Review: its
-height falls by a third; any right-edge add shrinks the other columns), so
-`panelReveal.ts` pins the terminal group (`group.api.setConstraints`, min == max,
-restored in a `finally`) around the add and declines when there is no room; and
-anything that acts on "the layout" during a project switch must key on which
-project's layout is loaded (`CockpitWorkspace`'s `loadedRef`, set by `loadLayout`),
-never on `activeId`, which flips BEFORE the layout effect rebuilds the panels.
+**Invariant:** the All projects area (`src/renderer/globalArea/`) is a SECOND Dockview beside the
+project workbench, and a project switch leaves the keyboard in it. Every focus move a project's
+terminal or agent pane makes ON ITS OWN checks `mayTakeFocusAutomatically()` (`areaFocus.ts`) when
+it fires: `CockpitWorkspace`'s switch-time `restoreFocusedPanel` (it calls `isFocusInGlobalArea()`
+directly, the same test negated); control mode's focus-on-(re)open
+and switch effect (`ControlTerminalPanel`, two frames later) and `PaneXterm`'s mount and
+becoming-active focus; the Cockpit mux panel's restored-selection focus (next frame and at 75 ms),
+its newly-opened-terminal and after-selection focus (`TerminalPanel`); `XtermView`'s mount and
+focus-on-visible (mux and session-per-tab); the registry's late-open re-focus
+(`terminalRegistry`); the wterm renderer's focus asked for before it booted (`wtermAdapter`);
+`AgentPane`'s mount and becoming-active focus and `PendingAgentBody`'s Start. When "This project
+only" is on in the docked list and a switch removes the focused row, `InboxList` moves the keyboard
+to the list itself rather than letting it fall to the page.
+Explicit moves (a click in a pane, Ctrl+`, a jump's own select, a panel focus override) never ask.
+A new automatic focus move must ask too, or it pulls the keyboard out of the docked list on every
+switch. The area's `onDidActivePanelChange` never calls `writeFocus` (its activations would become
+a project's remembered panel). Area panels use their own ids (`GlobalPanelIds`, `all-attention`):
+the focus registry is keyed window-wide by panel id and the project's Attention panel stays
+registered. Dockview 4.13 refuses a drag from the other instance by itself (its root target refuses
+it; a group target hands it to `onUnhandledDragOverEvent`, which nothing accepts);
+`refuseForeignDrops` is defence in depth, so never accept an unhandled drag-over without checking
+its `viewId`. The area's dock is built only once first shown, and its arrangement is saved only
+while shown and non-zero (a hidden dock measures 0 by 0). Its one saved value is
+`agent-cockpit:global-area:v1` (localStorage, merged onto a fresh read of the stored object,
+keeping fields this build does not know); never a `config.json` key, a project layout rewrite or a
+`LAYOUT_VERSION` bump.
 
-**Known open:** keyboard focus does NOT reliably follow a newly-created tmux
-**split** inside the control-mode terminal (new windows/tabs work). The Dockview
-re-emit guard did not resolve it, so the cause is elsewhere (suspect:
-`ControlTerminalPanel`'s deferred-focus / `PaneXterm` active-transition timing).
-Diagnose with a focus trace (who calls `renderer.focus()` and for which pane)
-before changing logic — do not ship another untested guess.
+**Regression check:** `env -u TMUX -u TMUX_PANE npx vitest run src/renderer/globalArea
+src/renderer/shell/topBar.test.tsx src/renderer/tmux/controlAreaFocus.test.tsx
+src/renderer/terminal/terminalAreaFocus.test.tsx src/renderer/terminal/terminalOpenFocus.test.tsx
+src/renderer/agent/agentPanes.test.tsx src/renderer/agent/pendingAgentBodyFocus.test.tsx
+src/renderer/tmux/paneRenderer/wtermAdapter.test.ts` (the
+terminal and agent tests run the real panels; each rule mutation-verified). Design: docs/ARCHITECTURE.md
+"All Projects Area"; docs/design/ui-global-area.md.
 
 ## Terminal callback variables reach a pane through the tmux SESSION, never the client; the server start stays variable-free
 
@@ -1437,9 +694,12 @@ Design: docs/ARCHITECTURE.md "Environment injection (invariant)".
   `cockpit open` until its timeout.
 - The `cockpit` CLI (a multi-call mode of the helper binary) dispatches in `main()` BEFORE
   `bootstrapPath()` and before anything that could start the RPC server or read stdin.
-- Main registers its `callback` handler in the launcher's `onClient` hook BEFORE the handshake is
-  sent: the listener serves from inside the handshake, so a request from a surviving pane can reach
-  main ahead of the handshake reply.
+- The host connection registers its callback DEMULTIPLEXER in the launcher's `onClient` hook BEFORE
+  the handshake is sent, and a project registers its handler on it BEFORE sending its
+  `callback.bind`: a listener serves from the moment it is bound, so a request from a surviving pane
+  can reach main ahead of the bind reply. An event is routed only by the `projectId` the helper
+  stamps on it; one for a project not bound on that helper is refused `not-connected`, never routed
+  elsewhere. `callback.unbind` retires only its own project's listener.
 - The uploaded helper's name is keyed on the build's SOURCE HASH
   (`helper-<version>-<sourceHash12>-<os>-<arch>`) and every write goes to `<name>.incoming-<uuid>`
   then renames into place; the per-os/arch `cockpit` link retargets to the newest helper. Another
@@ -1448,7 +708,7 @@ Design: docs/ARCHITECTURE.md "Environment injection (invariant)".
 **Regression check:** `cd remote-helper && go test ./...` (a held slow method does not delay
 `callback.reply`; dispatch before `bootstrapPath` as a real process) and
 `env -u TMUX -u TMUX_PANE npx vitest run electron/main/callback electron/main/providers/remote`
-(`onClient` before the handshake; hash-keyed atomic upload). Design: docs/design/terminal-callback-socket.md "Remote
+(`onClient` before the handshake, handler before the bind; hash-keyed atomic upload). Design: docs/design/terminal-callback-socket.md "Remote
 helper".
 
 ## Content-panel code views: line-number gutters stay aligned; wrap is a toggle
@@ -1473,8 +733,8 @@ rows and the numbers stopped lining up. The fix is two parts, keep both:
   forcing the shrink.
 
 **Wrap mode** is a persisted global toggle (`AppSettings.wrapLines`, default off =
-scroll) flipped by the `Wrap` button in the Content `PanelHeader` actions (shown
-only for the `diff`/`raw` modes) and threaded as the `wrap` prop into both views.
+scroll) flipped by "Wrap long lines" in the Content header's View menu (listed
+only for the code views) and threaded as the `wrap` prop into both views.
 When on: the row uses `white-space: pre-wrap` and DROPS `minWidth:max-content`, and
 the code span gets `flex:1 1 auto; minWidth:0; overflowWrap:anywhere` so it wraps
 within the panel (breaking long unbroken tokens). Gutters stay `flexShrink:0` and
@@ -1491,11 +751,12 @@ row, and the choice persists across files and restarts.
 
 ## Worktree awareness: one selection owner + worktree-parametrized reads
 
-**Invariant (shared selection):** Per-project `(worktrees, activeWorktree)` has
+**Invariant (shared selection):** Per-location `(worktrees, activeWorktree)` (keyed by
+`locationKey`; two projects at one directory share it) has
 exactly **one** authoritative owner — `worktreeStore`
 (`src/renderer/worktree/worktreeStore.ts`, `useWorktreeStore`/`useActiveWorktree`).
 The Changes panel and the Explorer are **pure consumers**; neither owns the other's
-worktree state. `changesStore` no longer holds `worktrees`/`activeWorktree` — its
+worktree state. `changesStore` holds no `worktrees`/`activeWorktree`; its
 `refresh()` reads the active worktree from `worktreeStore`. Orchestration is
 centralized in `panelDataSync` (load/clear/evict off per-session status; a
 `worktreeStore.subscribe` seam fires `changesStore.refresh` on an `activeWorktree`
@@ -1515,18 +776,16 @@ carries `worktreePath?`; `listDir(dirPath, worktreePath?)` takes it positionally
 as before, so a version-skewed helper/renderer degrades to root-relative reads rather
 than erroring. Local (`localReadFile`/`localListDir`) resolves against
 `worktreePath || rootPath`, and `getDiffBundle` reads **both** content sides from the
-worktree `cwd` (previously local read them from the fixed root — a local/remote
-asymmetry now erased). Remote forwards `worktreePath`; the Go helper
+worktree `cwd`. Remote forwards `worktreePath`; the Go helper
 (`remote-helper/commands.go`) resolves relative targets against it (falling back to
 `remotePath`), and ref reads run in `cwd: base` so a linked worktree on another branch
 reads that branch's HEAD. The renderer read call-sites MUST pass the selection's
 `worktreePath`: `ContentViewer` (rendered), `RawFile`, `ImageCompare`, and
-`ExplorerPanel` (`listDir` + the file-open selection, which was previously a hardcoded
-`''`). Do NOT re-anchor any read to the fixed project root.
+`ExplorerPanel` (`listDir` + the file-open selection). Do NOT re-anchor any read to the fixed project root.
 
-**Known follow-up:** link resolution (`openLinkTarget`/`resolvePath`) is NOT yet
-worktree-aware (still resolves in-project links against the project root); tracked as
-a deferred bead. Full design + regression check:
+**Known gap:** a plain in-project link (`openLinkTarget`, not `confine`) still opens
+relative to the project root (`worktreePath: ''`); only an agent-output link (`confine`)
+opens relative to its deepest containing worktree. Full design + regression check:
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) "Worktree-Aware Reads & Shared Selection".
 
 **Regression check:** add a linked worktree on a branch that adds a file absent from
@@ -1537,50 +796,79 @@ local and remote. The primary worktree (or none) must read from the project root
 exactly as before. Covered by the linked-worktree case in `local.test.ts`, the
 `remote-helper` `*WorktreePath` Go tests, and `worktreeStore.test.ts`.
 
+## Panels by location: one navigation value, location-keyed stores, panel hold torn down with the home
+
+**Invariant:** Changes, Explorer and Workgraph show the location
+`navigationStore` (`src/renderer/workspace/navigationStore.ts`) derives for the active
+project, set in ONE `set` together with the active project; Changes, Explorer,
+Workgraph, Task Detail and the location chip read the project (`useActiveProjectId`,
+`activeProjectIdOf`) AND the key from it, never `projectsStore.activeId` beside it.
+The panel stores are keyed by location only (`byLocation`); per-project UI memory goes
+through `memoryProjectOf`. No store holds both a per-project and a per-location map.
+A shown location that is not the home is held in main by `panel:<projectId>`
+(`SessionManager.holdPanelLocation`) through the session that reaches its host, only while that
+session is connected: the home session on the home's host, the project's attachment on another
+(`releasePanelThrough`). A hold through the home is released in `releaseHome` with the home;
+one through an attachment on that attachment's own edges (disconnected/failed, eviction) and never by
+the home's, so every existing teardown edge covers it; the renderer sends it again on every edge into
+`connected`. Adoption
+(`adoptPanelLocationOn`) writes only a NULL `panel_mode`.
+
+The panel hold's watch source is ROOTED (working tree only). In `LocationManager` a FULL
+source (a session's own: git state and beads too) that holds a location replaces a rooted
+primary there, and a hand-off prefers a full source: otherwise project A's panel holding
+project B's home (before B connects, or across B's reconnect) leaves B's home with no
+git-state or beads watch. `selectionBase` (where Workgraph reads and `br` writes go) is
+null for the DEFAULT selection (at a home git's first worktree; away, the location's root)
+and is the selection only when the user CHOSE (`setWorktree`, recorded as `chosen`) a
+worktree that is neither the default nor the location's root. Never compare the default
+with the root by string: git prints the real path (a symlink component, a case
+difference) and, at a home that is itself a linked worktree, lists the MAIN worktree
+first, so the Workgraph read and wrote elsewhere and the home's untagged `.beads` events
+stopped reloading it. A home that no connected project is at but a connected project's
+panels show is read and told its selection BY LOCATION (`readTargetOf`,
+`projectSelection`): through its own project main refuses `SessionGoneError`. A Content
+tab at a location shows "This file's directory is not available" only for main's typed
+refusal (`isLocationRefusal`: `location refused`/`invalid location`/`host not connected`,
+matched on the message, which is all Electron passes on); any other failed read (a
+directory that is not a git repository) shows that view's own error and Raw/Rendered still
+read the file. A pin on another host than the home's is refused (`host-mismatch`), like
+follow. Remote byte-exact reads by location
+borrow the SFTP of the first connected remote project on that host in `listOpen()` order,
+resolved again per read and again after the save dialog.
+
+**Do NOT** pair `projectsStore.activeId` with a navigation key, add a second
+selection map per project, release the panel hold on a separate path, or let adoption
+overwrite a stored (or newer build's) mode; do not let a rooted primary stand for a full
+source, make the default selection a base (or compare it with the root by string), read a
+home through a project with no session while a connected project shows it, key the
+unavailable state on any failed read, or cache an SFTP lender. **Regression check:**
+`navigationStore.test.ts`, `panelDataSync.test.ts` "panel data by location",
+`panelDataSync.selectionBase.test.ts` (real stores), `sessionManager.test.ts` "panel
+location hold" and "a panel hold on another project's home", `locationManager.test.ts` "a
+full source takes over a rooted primary", `worktreeStore.test.ts`, `sftpBorrow.test.ts`,
+`locationAddressing.test.ts`, `locationUnavailable.test.tsx`, `refusal.test.ts`,
+`projectMeta.test.ts`, `panelLocations.test.ts` (each rule mutation-verified), and
+`panelsByLocation.render.test.tsx` (A to B to A for Changes, Workgraph and Explorer: a
+panel reading another location's data fails it). Reading the project from
+`projectsStore.activeId` instead of `useActiveProjectId` is NOT caught by any test (in
+jsdom both stores update in one batch); review holds that rule. Design:
+docs/ARCHITECTURE.md "Panels by Location".
+
 ## A plain file-open selection must never carry a `baseline` — it forces a git-ref read that falsely reports untracked files as missing
 
-**Invariant:** A `ContentSelection` with `kind: 'file'` (Explorer double-click,
-or an in-project link opened via `openLinkTarget.ts`) MUST leave `baseline`
-unset. Only a `kind: 'change'` selection (from the Changes panel, whose diff
-TARGET the user can actually pick) legitimately carries one.
+**Invariant:** a `ContentSelection` with `kind: 'file'` (Explorer open, an in-project link via
+`src/renderer/links/openLinkTarget.ts`) leaves `baseline` unset; only a `kind: 'change'` selection
+(Changes, whose diff target the user picks) carries one. A `baseline` becomes `RawFile`'s `gitRef`
+(`ContentViewer.tsx`), and a ref read of a file that exists only in the working tree fails (`getFile`
+in `electron/main/git/files.ts` turns the git error into `content: null`), so Raw shows "File not found
+at ref." for a file on disk. Diff mode needs no baseline: `getDiffBundle`
+(`electron/main/providers/local/locationReads.ts`) defaults its ref to `HEAD`. Do not hardcode
+`baseline: 'HEAD'` on a plain open again. Rationale: docs/ARCHITECTURE.md "Content Panel Tabs".
 
-**Why this matters:** `baseline`, whenever set, flows straight into
-`ContentViewer.tsx`'s `raw-file` branch as `RawFile`'s `gitRef` prop
-(`{...(baseline !== undefined ? { gitRef: baseline } : {})}`), and `RawFile`
-threads it into `provider.readFile({ ref: gitRef, ... })` regardless of
-whether the file was ever committed. For a file that exists ONLY in the
-working tree (untracked/new — exactly the case a freshly-created or
-just-linked file is in), that becomes a `git cat-file blob HEAD:<path>`
-read, which fails with git's own `fatal: path '<path>' exists on disk, but
-not in 'HEAD'` (exit 128) for a path absent at that ref. `getFile`'s ref
-branch (`electron/main/git/files.ts`) already `.catch(() => null)`s this
-subprocess failure, so the FAILURE MODE IS NOT A CRASH — it's a false
-`content: null` → RawFile's Raw/Rendered-as-raw view renders "File not
-found at ref.", even though the file is sitting right there on disk. Both
-`ExplorerPanel.tsx` and `openLinkTarget.ts` used to hardcode
-`baseline: 'HEAD'` unconditionally for every `kind: 'file'` selection —
-there is no diff-target UI for a plain file open, so this served no purpose
-and only ever introduced this failure mode.
-
-**Diff mode is unaffected by removing it.** `ContentViewer.tsx`'s diff-bundle
-effect calls `getDiffBundle(worktreePath, path, baseline)`, and
-`getDiffBundle` (`electron/main/providers/local/index.ts`) ALREADY defaults
-internally to `ref: baseline || 'HEAD'` for its own old-content read when no
-explicit baseline is supplied — so Diff mode still compares against HEAD by
-default with `baseline` left unset. Both of `getDiffBundle`'s own reads
-(`localReadFile`'s ref branch, and `localFileDiff`/`git diff <ref> --
-<path>`) already degrade gracefully for a path absent at that ref (verified
-live: `git diff HEAD -- <untracked-path>` exits 0 with empty output, never
-an error) — only `RawFile`'s OWN unconditional `gitRef` threading was the
-live bug.
-
-**Regression check:** open a project with an untracked (never-committed)
-markdown file that a tracked file links to. Click the link (or open the
-untracked file directly from the Explorer) and switch to Raw — it must show
-the file's real content, never "File not found at ref.". `explorer.test.tsx`
-asserts the resulting selection carries no `baseline` at all (not merely a
-truthy check) — reverting either fix site's removal reproduces the failure
-live-verified via a throwaway Playwright probe against the real built app.
+**Regression check:** open an untracked Markdown file (from the Explorer, or a link in a tracked file)
+and switch to Raw: it shows the file's content, never "File not found at ref.". `explorer.test.tsx`
+asserts the selection carries no `baseline` key at all.
 
 ## Download/export bytes go over SFTP/fs streams — `provider.readFile` is text-only by construction
 
@@ -1617,7 +905,11 @@ must leave no partial destination file.
 local `electron/main/providers/local/readFileBytes.ts`, remote
 `readFileBytesOverTransport` over SFTP — never the 2 MiB text helper RPC):
 stat-first, over-cap REFUSED with metadata (never truncated — a half-read PNG
-doesn't render), whole-file base64 over IPC, no `ref`, no range. `provider.readFile`
+doesn't render), whole-file base64 over IPC, no range. An optional `ref` reads the
+bytes at a git ref (the image diff's baseline pane) under the same cap: locally
+`binaryCatFile`, remotely the helper's byte-faithful `readFileBytes` RPC (never
+SFTP, which cannot read a git object, and never the text `readFile` RPC); a path
+absent at the ref is `reason: 'missing'`, not an error. `provider.readFile`
 returns `content: null` for binary by construction (see the Download entry), so a
 future "just read the file" preview (audio, PDF, …) silently renders a BLANK pane
 — it must consume `readFileBytes`. Consumers branch on `reason === null`, never
@@ -1634,8 +926,8 @@ provider read just to enrich a placeholder (e.g. a size): the removed size
 fallback fired real byte reads on remote purely for a placeholder and, ungated
 by view, an unconsumed read for every changed image — four review passes; size
 is omitted when RawFile never mounted (`ContentViewer.tsx`'s `rawFileSize` doc
-comment records the history). Remote `readFile` now performs real binary
-detection too (`local_repo_explorer-r3s6`): the Go helper sniffs for a NUL
+comment records the history). Remote `readFile` performs real binary
+detection too: the Go helper sniffs for a NUL
 byte (mirroring `looksBinary`'s bound) and reports it alongside the file's
 true size; `RemoteProvider.readFile`'s `toFileReadResult` nulls `content`
 when binary — the same null-content contract `getFile` uses locally — so
@@ -1643,183 +935,80 @@ when binary — the same null-content contract `getFile` uses locally — so
 taking the `content !== null` text path first.
 
 **Regression check:** `npm run verify:content-modes`
-(`scripts/screenshots/verify-content-modes.mjs`) — 41 real-UI assertions across
-the (class × mode) matrix, incl. real image pixels on the working-tree pane,
-the exact "Baseline preview unavailable" no-baseline state (never
-"(unavailable)"), the generic-binary placeholders naming Download, and Raw NOT
-offered once binary-ness is confirmed. Recorded run: 41/41 local PASS; remote
+(`scripts/screenshots/verify-content-modes.mjs`) — real-UI assertions across
+the (class × mode) matrix, incl. real image pixels on the working-tree pane AND
+the baseline pane of a modified image, an added image's baseline pane reading
+"Not present in the working tree." (never "(unavailable)" or the retired
+"Baseline preview unavailable"), the generic-binary placeholders naming Download, and Raw NOT
+offered once binary-ness is confirmed. It scopes to the Dockview group (`.dv-groupview`:
+the Content actions render in the group header) and runs in the Review layout. Recorded
+run (2026-12-22): 84/84 local PASS; remote
 pass explicitly SKIPPED (opt-in `AC_VERIFY_REMOTE_*` env vars; not exercised
 against a live host — do not assert remote parity from this harness).
 
 ## Inline-HTML sanitizer schema must never allowlist this app's own trusted attributes by name
 
-**Invariant:** `src/renderer/content/markdown.tsx` renders bare/inline HTML
-written directly in Markdown prose (`remark-rehype`'s `allowDangerousHtml`
-+ `rehype-raw` + `rehype-sanitize` against `hast-util-sanitize`'s
-`defaultSchema`, published as following GitHub's own sanitization rules).
-This app's OWN bookkeeping attributes — `data-start-line`/`data-end-line`
-(note-anchoring, changed-line highlighting) and `data-mermaid-id`/
-`data-graphviz-id` (the mermaid/dot/graphviz placeholder-div mechanism) —
-MUST NEVER appear in `inlineHtmlSchema`'s allowed-attribute lists, under any
-name form (dash-case or the camelCase hast-property form `rehype-raw`'s
-tree-wide parse5 round-trip normalizes them to). They are re-derived and
-re-applied to the tree by `applyTrustedAnnotations`, AFTER `rehypeSanitize`
-runs, matching each hast node's retained source-position (offset range)
-against a table built from the ORIGINAL mdast tree before any rehype
-processing.
+**Invariant:** `src/renderer/content/markdown.tsx` renders bare inline HTML in Markdown through
+`rehype-raw` + `rehype-sanitize` (`hast-util-sanitize`'s `defaultSchema`). The app's own attributes,
+`data-start-line`/`data-end-line` (note anchors, changed-line highlighting) and
+`data-mermaid-id`/`data-graphviz-id` (diagram placeholders), MUST NEVER be in `inlineHtmlSchema`'s
+allowed attributes in any form (dash-case or the camelCase hast property form). The schema is
+name-based and cannot tell the app's elements from attacker HTML with the same attribute: an earlier
+version allowlisted them, and a forged `data-start-line` survived with its value and a forged
+`data-mermaid-id` (ids are sequential, `m0`, `m1`, …) hijacked the diagram render loop. They are
+recorded from the original mdast tree by source-offset range and re-applied after sanitize by
+`applyTrustedAnnotations`; an offset range is not attacker-suppliable. A new app-owned attribute
+extends `applyTrustedAnnotations`/`TrustedAnnotation`, never the schema.
 
-**Why:** `rehype-sanitize`'s schema is a blanket NAME-based allow/deny list
-with no per-instance trust concept — it cannot distinguish "this attribute
-was set by `renderDoc`'s own trusted code" from "an attacker's own bare
-`<div>`/`<p>` set an attribute with the same name." An earlier version of
-this feature allowlisted these four names directly (reasoning that only the
-app's own `hProperties` writes were their source) — that reasoning was
-WRONG and was independently reproduced as exploitable: a forged
-`data-start-line="999"` on attacker-controlled bare HTML survived sanitize
-with the attacker's value intact (able to suppress this code-review tool's
-own changed-line highlighting, or misattribute a note thread to a decoy
-line), and a forged `data-mermaid-id` matching a real diagram's
-auto-assigned, sequential-and-predictable id (`m0`, `m1`, …) hijacked the
-render loop into silently replacing the attacker's own element with that
-diagram's real content. Source-position offsets are the fix precisely
-because they are NOT attacker-suppliable: an offset is the physical
-location a node's content actually started/ended at when `remark-parse`
-first parsed the source — an attacker's own content occupies its OWN
-(necessarily different) offset range and cannot claim another one, verified
-by direct probe through the full `rehypeRaw`+`rehypeSanitize` pipeline
-(distinct content ⇒ distinct, non-colliding offsets; an empty mermaid/
-graphviz placeholder `<div>` that explicitly carries `position:
-node.position` from its original code-fence node keeps that exact range
-too).
+`clobberPrefix: ''` is deliberate: `remark-rehype` already prefixes GFM footnote ids and hrefs with
+`user-content-`, and sanitize's default prefix would prefix the `id` a second time but not the `href`,
+breaking every footnote. Accepted trade-off: sanitize no longer prefixes other attacker-set
+`id`/`name`/aria-* values (a residual DOM-clobbering surface, not exhaustively audited). Do not restore
+the default without solving the footnote mismatch. Rationale: docs/ARCHITECTURE.md "System Overview and
+Boundaries", "Untrusted repository content".
 
-**A separate, deliberate deviation on the same schema: `clobberPrefix: ''`.**
-`remark-rehype` already prefixes GFM footnote ids/hrefs with `user-content-`
-(its own, independent anti-clobbering measure) and keeps every id/href PAIR
-consistent doing so. `hast-util-sanitize`'s OWN clobber protection (default
-`clobberPrefix: 'user-content-'`) re-prefixes `id` a SECOND time
-(`user-content-user-content-fn-1`) but never touches the REFERENCING `href`
-(`href` isn't in its clobber list — only `id`/`name`/aria-* are), breaking
-every GFM footnote's id/href pair (verified by direct probe). Setting
-`inlineHtmlSchema.clobberPrefix = ''` makes sanitize's own prefixing step a
-no-op, restoring byte-identical footnote output to before this feature.
-**Accepted trade-off:** this also disables sanitize's own clobber-id-prefixing
-for any OTHER (non-footnote) attacker-set `id`/`name`/aria-* from raw inline
-HTML — a real, lower-confidence residual DOM-clobbering surface (an
-attacker-chosen `id="constructor"`-style value could theoretically shadow a
-global if some other part of this app does an unguarded `window[name]`-style
-lookup; nothing observed in this codebase relies on that pattern, but it is
-not exhaustively audited). Do not remove `clobberPrefix: ''` to "restore" the
-default without re-solving the footnote id/href mismatch it exists to fix.
-
-**Do NOT** re-add `dataStartLine`/`dataEndLine`/`dataMermaidId`/
-`dataGraphvizId` (or their dash-case forms) to `inlineHtmlSchema.attributes`
-for any reason (convenience, a new feature needing one more custom
-attribute, etc.) — extend `applyTrustedAnnotations`/`TrustedAnnotation`
-instead, keeping the same "recorded pre-sanitize from a trusted source,
-applied post-sanitize by position match" shape for any new app-owned
-attribute this pipeline needs to carry through inline-HTML rendering.
-
-**Regression check:** `markdown.test.tsx`'s two `SECURITY:`-prefixed tests
-in the "GitHub-style inline HTML" describe block — a forged `data-start-line`
-on bare attacker HTML must resolve to the TRUE, re-derived line (not merely
-"not the forged value" — that weaker assertion previously passed even when
-the whole re-derivation mechanism was silently broken), and a forged
-`data-mermaid-id` matching a real diagram's id must not hijack the render
-loop. Both were confirmed to fail when the vulnerable schema entries are
-deliberately reintroduced (temporarily re-add them and re-run — both tests
-must fail before restoring the fix). A separate GFM-footnote test (source
-containing bare inline HTML, so the sanitize branch actually runs) pins the
-`clobberPrefix: ''` fix — matching id/href pairs, no double `user-content-`
-prefix; failing it back to the default `clobberPrefix` reproduces the
-mismatch.
+**Regression check:** `markdown.test.tsx`'s two `SECURITY:` tests in "GitHub-style inline HTML" (a
+forged `data-start-line` resolves to the TRUE re-derived line, not merely "not the forged value"; a
+forged `data-mermaid-id` does not hijack the render loop; both fail with the names put back in the
+schema) and the GFM-footnote test with bare inline HTML (matching id/href, no double
+`user-content-`; fails with the default `clobberPrefix`).
 
 ## Native modules on Electron 42: `cpu-features` is stripped post-install
 
-**Invariant:** A `postinstall` (`scripts/strip-cpu-features.mjs`) deletes
-`node_modules/cpu-features` after every install. `cpu-features` is a transitive
-**optional** dependency of `ssh2` (it detects AES-NI etc. to pick faster crypto)
-that calls `v8::External::New` with the pre-V8-13.6 **two-argument** signature —
-in its own `binding.cc` and via `nan` (2.28 still ships the old signature) — so it
-**fails to compile on Electron 42 (V8 13.6)** and aborts `electron-builder`'s
-native rebuild, even though every REQUIRED native (`better-sqlite3`, `node-pty`)
-builds cleanly. `ssh2` guards `require('cpu-features')` in a try/catch and falls
-back to pure-JS / OpenSSL crypto, so removing it is functionally safe (only a
-crypto micro-optimization is lost). Do NOT remove the postinstall or re-add
-cpu-features until it (or `nan`) ships V8-13.6 support.
+**Invariant:** `postinstall` runs `scripts/strip-cpu-features.mjs`, deleting `node_modules/cpu-features`
+(an optional `ssh2` dependency that uses the pre-V8-13.6 two-argument `v8::External::New`, in its own
+`binding.cc` and via `nan`, so it fails to compile on Electron 42 and aborts `electron-builder`'s native
+rebuild; `ssh2` falls back to pure-JS/OpenSSL crypto in a try/catch). Do NOT remove it until
+cpu-features or `nan` supports V8 13.6, and do NOT use `.npmrc omit=optional` (it drops `fsevents`).
+`postinstall` then runs `scripts/sign-dev-electron.mjs` (best-effort macOS dev re-sign; docs/BUILD.md).
+Playwright drives Electron 42 from 1.61.1 (`_electron.launch` + `firstWindow`); a regression shows as a
+`firstWindow` hang. Dockview tabs are `.dv-tab` with no ARIA role: target them by text.
 
-**Do NOT** "fix" this with `.npmrc omit=optional` — that would also drop
-`fsevents` (the macOS file-watch backend). The strip must be cpu-features-specific.
-
-**Playwright CAN drive Electron 42 as of Playwright 1.61.1** (was broken on
-1.60/early-1.61: `_electron.launch` reached `firstWindow` but timed out). Verified
-2026-07-07: `electron.launch` + `firstWindow` succeed against `out/main/index.js`
-under Electron 42.5.1, and a full renderer smoke test drives the real UI (add a
-local project via `window.api`, click `.dv-tab`s, read/interact with panels). The
-`scripts/screenshots/*` harnesses and ad-hoc Playwright smoke scripts work again —
-use them to verify renderer changes end-to-end. (Dockview tabs are `.dv-tab`
-elements with **no ARIA role**, so target them by text via
-`locator('.dv-tab', { hasText: '<Title>' })`, not `getByRole('tab')`.) If a future
-Playwright/Electron bump regresses this, it resurfaces as a `firstWindow` hang.
-
-**Regression check:** after `npm install`, `node_modules/cpu-features` must be
-absent; `npm run package:dir` must rebuild `better-sqlite3` + `node-pty` and
-produce an app bundle without a cpu-features compile error; the app must launch
-under Electron 42 (`electron out/main/index.js`) without a native-load crash.
+**Regression check:** after `npm install`, `node_modules/cpu-features` is absent; `npm run package:dir`
+rebuilds `better-sqlite3` + `node-pty` without a cpu-features compile error; `electron out/main/index.js`
+launches without a native-load crash.
 
 ## `package:*` scripts rewrite (clobber) the source `package.json`
 
-**Invariant:** The packaging scripts (`package`, `package:mac`, `package:linux`,
-`package:dir`) invoke electron-builder with
-`-c.extraMetadata.version="$(node scripts/release-version.mjs)"`. Because the app
-directory is the repo root, electron-builder writes the **effective, minified**
-production `package.json` back over the **source** working-tree file: it injects
-the release version (e.g. `0.1.0` → `0.1.15`) AND **strips `scripts` and
-`devDependencies`** (and drops the trailing newline). This is a real,
-reproducible mutation of a tracked file — not a code change — so it shows up as
-`M package.json` after any `npm run package*` and, if committed unnoticed, deletes
-every npm script and dev dependency from the repo.
-
-**Required:** treat the packaging scripts as tree-dirtying. After running any
-`package*` script, **restore the file**: `git checkout -- package.json` (the
-version bump belongs only in the built artifact via `extraMetadata`, never in
-source). Never `git add -A` / `git commit -a` blindly after a package build —
-stage intended paths explicitly. The same builds can also leave stray
-asar-extract output (e.g. a root-level `index.js`) if you extracted from
-`app.asar` during verification; delete those too.
-
-**Regression check:** run `npm run package:dir`, then `git status --short` — it
-lists `M package.json` with `scripts`/`devDependencies` removed; `git checkout --
-package.json` returns the tree to clean (`node -e "const p=require('./package.json');
-p.scripts && p.devDependencies"` truthy again). No packaging run should ever be
-committed with a modified `package.json`.
+**Invariant:** `package`, `package:mac`, `package:linux` and `package:dir` pass
+`-c.extraMetadata.version="$(node scripts/release-version.mjs)"`; with the app directory at the repo
+root electron-builder writes the effective, minified `package.json` back over the SOURCE file (release
+version injected, `scripts` and `devDependencies` stripped, no trailing newline). After any `package*`
+run, `git checkout -- package.json`; never `git add -A`/`commit -a` after a package build, and delete
+any stray asar-extract output (a root `index.js`). **Regression check:** `npm run package:dir` then
+`git status --short` shows `M package.json`; `git checkout -- package.json` restores it.
 
 ## Folding view: resolve exclusive-end offsets with `lastTouchedLine`, never `offsetToLine`
 
-**Invariant:** In the Content panel's folding pipeline
-(`src/renderer/content/foldingRows.ts` / `FoldingView.tsx`), any EXCLUSIVE end
-offset from a fold region (`region.end`, `region.headerEnd`,
-`row.suffixStart`) MUST be resolved to a line via
-`lastTouchedLine(starts, exclusiveEnd, minOffset)` (= the line containing
-`exclusiveEnd - 1`, clamped), never `offsetToLine(starts, exclusiveEnd)`
-directly. Relatedly, token lines are indexed by ORIGINAL source line
-(`tokenLines[row.line]`), never by visible-row position — folding hides rows,
-it never renumbers them.
-
-**Why this matters:** the `yaml` package's node ranges routinely extend
-through a block region's trailing `\n`, so a YAML region's end lands EXACTLY
-on the NEXT line's start offset; `offsetToLine` then resolves one line too
-far. jsonc-parser's offsets are always strictly mid-line, so **every JSON
-test passes with the naive resolution** — the bug is reachable only via
-YAML-shaped regions. Shipped in the JSON-only leaf (.5) and found in .6 with
-two real consequences: a document-ending collapsed region swallowed the next
-document's `---` marker line entirely, and a block scalar's folded row
-mis-anchored one line below its `|`/`>` indicator (inert indicator line,
-empty prefix).
-
-**Required:** keep `lastTouchedLine` at all three call sites
-(`visibleFoldRows`'s header/end resolution, `FoldedRowContent`'s
-`suffixLine`, `FoldingView`'s `expandableAt`). Do not "simplify" it back to
-`offsetToLine` — JSON tests cannot catch the regression.
+**Invariant:** in `src/renderer/content/foldingRows.ts` / `FoldingView.tsx`, an EXCLUSIVE end offset
+(`region.end`, `region.headerEnd`, `row.suffixStart`) resolves to a line through
+`lastTouchedLine(starts, exclusiveEnd, minOffset)` (the line holding `exclusiveEnd - 1`), never
+`offsetToLine(starts, exclusiveEnd)`, at all three sites (`visibleFoldRows`'s header/end resolution,
+`FoldedRowContent`'s `suffixLine`, `FoldingView`'s `expandableAt`). Token lines are indexed by ORIGINAL
+source line (`tokenLines[row.line]`), never by visible-row position. A YAML region's end often lands
+exactly on the next line's start (the `yaml` package's ranges run through the trailing newline);
+jsonc-parser offsets never do, so no JSON test catches a regression. Rationale: docs/ARCHITECTURE.md
+"View dispatch and the ContentViewer branch".
 
 **Regression check:** the three dedicated tests in `foldingRows.test.ts`
 against real `yamlFoldModel` output (document-boundary `---` preservation,
@@ -1828,7 +1017,7 @@ in the app, collapse the last region of document N in a multi-document YAML
 file — document N+1's `---` marker line must remain visible with its own
 line number.
 
-## Zoom (`resize-pane -Z`) must not trigger client-size pushes or clobber `visibleLayout` (local_repo_explorer-6ywh)
+## Zoom (`resize-pane -Z`) must not trigger client-size pushes or clobber `visibleLayout`
 
 **Invariant:** four rules keep a zoom to exactly ONE pane SIGWINCH (plain-tmux parity),
 in `controlSession.ts` / `ControlTerminalPanel.tsx` / `PaneXterm.tsx`:
@@ -1860,7 +1049,581 @@ zoom; rule 4 sidesteps it and the host ResizeObserver covers real pixel changes.
 **Regression check:** `controlSession.test.ts` "zoom-safe sync and client-size dedupe" and
 `controlTerminal.test.tsx` "zoom is non-structural and remount-safe" (each mutation-verified).
 Live: stream a large redraw in a pane (SIGWINCH-redraw TUI), zoom it; the pane sees one
-SIGWINCH and the renderer never commits an unzoomed frame.
+SIGWINCH and the renderer never commits an unzoomed frame. Design: docs/ARCHITECTURE.md "tmux
+control-mode wire rules (invariant)".
+
+## Unified tabs: one strip, two tab types, the strip owns order only
+
+**Invariant:** the `terminal` panel renders `TerminalWorkspace`: ONE strip of terminal tabs
+(any backend) and agent tabs (native harness sessions, local or remote). There is no Agents dock panel and no
+second strip; a saved layout's `agents` panel is removed by `migrateRetiredPanels` (never by a
+`LAYOUT_VERSION` bump, which would discard every layout). A `TabKey` is
+`term:<backend>:<epoch>:<id>` or `agent:<id>`; `workspaceTabsStore` holds only the saved order and
+active key per project (`agent-cockpit:tabs:<projectId>`, separate from the layout key).
+`composeStrip` keeps saved order, appends new keys, and drops a saved key only when every source
+owning its namespace is authoritative (loaded AND connected); a tab with a window record
+(`WindowRegistry`: every agent tab, every terminal window off the home) keeps its slot whatever a
+listing says, and leaves only when its record does. Terminal state stays in the backend
+stores (`tmuxStore`, `terminalsStore`, `muxTopologyStore`), read through one `TerminalTabsSource`
+per backend that reads stores, never a mounted component.
+
+**Why:** a strip that held terminal state, or pruned against a loading/disconnected list, deleted
+agent tabs on a backend sync or forgot the order on reconnect. Control-mode ids repeat across tmux
+servers, so every per-tab cache is scoped by project.
+
+**Regression check:** `workspaceTabsStore.test.ts`, `useUnifiedStrip.test.tsx`; live: a window killed
+from outside removes only that terminal tab. Design: docs/design/unified-tabs.md "Tab model and strip
+composition"; docs/ARCHITECTURE.md "Unified Terminal and Agent Tabs".
+
+## Unified tabs: bodies stay mounted; a hidden host never sizes
+
+**Invariant:** every opened tab body stays mounted and inactive ones get `display:none`. A hidden
+host measures 0x0, so every size-producing path treats a zero box as no observation. Only
+control-mode calls `isHostVisible` (`src/renderer/terminal/hostVisibility.ts`): it skips
+`pushClientSize` and background-tab refresh queueing for a hidden host; session-per-tab and mux
+terminals fit only with a non-zero container (`terminalRegistry` `fitTerminal`) and skip a resize
+equal to the last size sent (`lastGeometry`).
+
+**Why:** unmounting on a switch loses component-held state (control-mode selection and reattach
+listener, the mux's never-reuse-a-key bookkeeping, an agent pane's slot); pushing from a hidden host
+shrinks tmux to 0x0 and SIGWINCHes every app.
+
+**Regression check:** `hiddenHost.test.tsx`, `hostVisibility.test.ts`, `terminal.test.tsx`; live: switching
+terminal ↔ agent tab sends no same-size push, and a window resize while an agent tab shows sends nothing
+until the terminal is shown. Design: docs/design/unified-tabs.md "Panel and bodies".
+
+## Agent consent is enforced in main (`agentConsent`, `consentedRoot`)
+
+**Invariant:** the approval to start a harness in a directory is `agentConsent: {claude, codex, pi, agy}` of
+REAL paths in `userData/config.json` (a remote directory resolved on its own host and stored under
+`remote:user@host:port:`, so it never matches a local path or another host's), written ONLY by `electron/main/agent/consent.ts` (the
+`agent:consent-*` IPC). `settings:set` strips the key from every renderer patch (`withoutConsent`).
+`agent:start`, `agent:restart`, every harness terminal window (`guardHarnessSpec`) and Resume of a
+recovered harness window call `consentedRoot`: `realpath` once, check, and start the harness in the
+RESOLVED path; refusal is `agent-consent-required` before anything spawns. Nothing is written to a
+harness's own config or trust list.
+
+**Why:** a renderer check alone (or a check on the unresolved path) lets a renderer bug, a settings
+patch, or a symlink swapped after the check start a harness in an unapproved directory.
+
+**Regression check:** `consent.test.ts`, `ipc.test.ts`, `settingsConsent.test.ts`,
+`harnessTerminal.test.ts`. Do not add a renderer path that writes `agentConsent` or a spawn path that
+skips `consentedRoot`. Design: docs/design/unified-tabs.md "Launch and consent".
+
+## tmux format escaping: `escapeFormat` (`#` → `##`) at every `-c` and user rename
+
+**Invariant:** tmux format-expands a `-c` start directory and a `rename-window` name. Every `-c`
+(control-mode `new-window`/`split-window`, session-per-tab `new-session` local and remote, the local
+and remote control-mode openers) passes through `escapeFormat` (`src/shared/tmux/commands.ts`), and
+every user-supplied control-mode rename is escaped the same way (`escapeFormat` in
+`ControlTerminalPanel`, and the control adapter's store-level rename in `terminalTabsSource.ts`). The creation-time
+`rename-window '#{b:pane_current_path}'` is a deliberate format and stays unescaped; a pty's own `cwd`
+is passed raw.
+
+**Why:** a directory or name containing `#` (`#S`, `#(cmd)`) is otherwise expanded by tmux: wrong
+directory, wrong name, or a command run by the format.
+
+**Regression check:** `openerArgv.test.ts`, `tmuxCommand.test.ts` (`-c '/…/C##/##S/##(touch x)/…'`).
+When adding a tmux site that takes a path or name, escape it from the start.
+
+## Hand-offs type one safe line through the paste path, and fail closed
+
+**Invariant:** "Type in terminal tab" sends text only when `checkCommandForTyping`
+(`src/renderer/workspace/handoff.ts`) accepts it: ONE line (one trailing break dropped; LF, CR,
+U+2028/2029, U+0085 refuse), no C0/C1/DEL, no Unicode Cf (bidi, zero-width, tag, BOM), at most 4096
+chars; re-checked at send time. Delivery is `PaneRenderer.paste` (the terminal's own conditional
+bracketed paste) — NEVER a newline, never our own markers. `terminalInput.ts` refuses a tmux pane in
+a mode (copy-mode), a window with synchronize-panes, a mux pane with input broadcast, and ANY state it
+cannot read (fail closed; remote session-per-tab therefore always refuses).
+
+**Why:** a newline, a control byte or a hidden format character turns "type at the prompt" into
+"execute" or a disguised command; typing into copy-mode or a synchronized/broadcast pane sends it
+somewhere else or everywhere.
+
+**Regression check:** `handoff.test.ts`, `terminalInput.test.ts`, `handoffWorkspace.test.tsx`; live: the
+command sits at the prompt unexecuted and the approval stays pending. Design: docs/design/unified-tabs.md
+"Hand-offs".
+
+## Local soft-disconnect and the renderer terminal epoch
+
+**Invariant:** a local provider's `disconnect()` frees terminals and watch but never leaves
+`connected`, so `SessionManager.disconnect` records a local session in `softDisconnected`, pushes
+`disconnected`, and `statusOf` returns it (every reader agrees with the push); the next `open()`
+reconnects and clears it only after `connect()` succeeded; `closeAll`/eviction clear it. Remote
+sessions are excluded (their machine reports the drop; a `reconnecting` remote must not be revived
+with `connect()`). In the renderer, `panelDataSync` on the disconnect edge retires the project's
+session-per-tab and mux terminals (`terminalEpochStore.retire`) and clears agent tabs and attention,
+keeping saved order and drafts; on the next `connected` edge it bumps the project's terminal epoch so
+mounted views acquire FRESH entries.
+
+**Why:** without the reported edge the renderer kept panes main had freed; without the epoch bump a
+mounted view re-used a disposed registry entry (blank terminal after reconnect).
+
+**Regression check:** `sessionManager.test.ts`, `panelDataSync.test.ts`, `terminal.test.tsx` (retire and
+re-acquire). Design: docs/ARCHITECTURE.md "Connection State Machine"; docs/design/unified-tabs.md
+"Disconnect and reconnect".
+
+## A project's agent tabs are the app's memory; the helper only holds sessions
+
+**Invariant:** which agent tabs a project has is main's memory, never the helper's list: the version-2
+`userData/agent-windows.json` (keyed by host id and agent id, the project a field; `agentWindowFacts.ts` over
+`resumeFacts.ts`, read under the project's home host) plus one window record per tab (`agent_cockpit_windows`,
+`WindowRegistry`). The older builds' `agent-pane-resume.json` is imported once and mirrored for home-host entries
+only; an entry missing from it never deletes a record or memory (older builds drop fields on any write). A broker ends itself when unattached and quiet for its
+idle period (30 min default; Preferences `agentIdleMinutes` → launch-spec `idleMinutes`, sent only when non-default,
+applies to brokers started afterwards). On a project's own `connected` edge, `SessionRestorer`
+(`electron/main/agent/restore.ts`) runs ONE pass per connection **in the background**: `agent:list`,
+`agent:status-watch` and `agent:panes-reconcile` start it and never await it, so the tabs appear at once. Each
+remembered session whose broker is gone is started again under its **own agent id** (`BrokerAgentManager.revive`, with
+`consentedRoot`), resuming the harness session.
+
+**Keep fixed:**
+- **Same agent id.** The saved strip order, tab name, permission record and mux pane are keyed by it; a new id would
+  orphan all four.
+- **Nothing about tabs in the helper.** No tab/panel/order field in broker `meta.json`, the helper protocol or Go.
+  `idleMinutes` is the only field this feature adds to the launch spec.
+- **"The harness ended" comes only from the helper's answer** (a listing with `exited`), never from
+  `view.state === 'ended'`: a lost helper channel ends the view too, and would mark every session of a dropped
+  connection `halted` (never started again by itself). One narrow exception: agy's -32002 to a view's own
+  `session/load` (it no longer has the conversation) halts the tab, signalled ONLY by the adapter's typed
+  `sessionGone()` (never an error's text: a turn error can carry any text) and only when the helper answered the
+  listing as the view ended (`viewEnded`'s `known`).
+- **"Seen up" is told on the up transition, before the status dedupe** (`noteUp`): `starting → idle` publishes the
+  same attention, so a hook behind the dedupe never resets `tries` and a working session is refused after three
+  idle ends.
+- **Consent refusal writes nothing** (no `halted`, no consent); a failed start writes `halted` and is not retried.
+- **Entries leave only by a close** (or when nothing can resume them): `MuxAgentPanes.reconcile` must not prune a
+  `tab` entry that has neither pane nor session; that is exactly the case being restored; the window record
+  leaves with its entry, never on its own.
+- **Restoring is single-flight per agent id.** From the `restore()` call (synchronously) until its start settles, a
+  session is `restoring` (`SessionRestorer.restoring`): main shows it link `connecting` + additive `restoring: true`
+  (snapshot and status; never `not-running`, so no Restart), its mux pane `live` (never `ended`, so no Resume), and
+  refuses Restart, Close and a resume of the same harness session. Every settle (started, failed, not needed, pass
+  failed, disconnect) must end the mark and `recheck` the session, or its tab stays "Restoring…" for good.
+
+**Regression check:** `env -u TMUX -u TMUX_PANE npx vitest run electron/main/agent` (`restore.test.ts`, the
+"remembered session whose broker is gone" block of `brokerManager.test.ts` over the real helper, `ipc.test.ts`,
+`muxPanes.test.ts`, `resumeFacts.test.ts`), the restoring cases in `agentPanes.test.tsx`, `unifiedTabStrip.test.tsx`,
+`useUnifiedStrip.test.tsx`, `attentionStore.test.ts`, and `cd remote-helper && go test ./...`; each rule above is
+mutation-verified. Live: let a remote project's idle agent session be reaped (or `agent-stop` it behind the app),
+reconnect the project: its tab is back in place, resumed, with no message sent. Design:
+docs/design/unified-tabs.md "Remembered sessions".
+
+## Agent pane: settings are controls, not slash commands
+
+**Invariant:** in the native agent pane (`src/renderer/agent/`), a harness command that sets a
+preference or needs a terminal dialog (`/model`, `/effort`, `/fast`, `/mcp`, ...) is not offered as a
+`/` command; what it sets gets a native control (picker, toggle, panel row), the same for every
+harness that supports it, applied to the running session only and never written to the
+harness's own config. Never hide a command without providing the control. Before adding or hiding
+anything, or exploring what an SDK can do, read
+[docs/design/agent-pane-controls.md](docs/design/agent-pane-controls.md): the rules, the inventory,
+the wiring checklist, the old-host compatibility rules, and the no-quota SDK probe method.
+
+## Agent transcript: scroll anchoring is off while it follows the end
+
+**Invariant:** `AgentPane`'s transcript carries `[overflow-anchor:none]` while `atEnd` (following), and only then.
+A project switch remounts the rows and Markdown/code/Mermaid render late; with anchoring on, Chromium moves
+`scrollTop` itself as rows above the anchor grow, and that scroll event reads as the reader leaving the end
+(`onScroll`: not near, not our pin), so following stopped short and the user had to scroll down on every switch. A
+reader who scrolled up keeps anchoring, so late rows above do not move what they read. Do not drop the class or
+"fix" a recurrence with another `pinnedRef`-style guard (the earlier one missed this). jsdom has no layout or
+anchoring: `agentPanes.test.tsx` pins only the class switch; the real check is
+`node scripts/screenshots/verify-agent-scroll.mjs` (built app, faked agent IPC; it fails with the class removed).
+
+## Never `panel.api.setActive()` a Dockview panel that may already be on screen; use `activatePanel`
+
+**Invariant:** Dockview 4.13's `setActive()` on the tab its group already shows renders it again: the content
+container removes the panel's element and appends it back in one task, which resets every scroll position inside it
+with no scroll event and no size change (Ctrl+` put a following agent transcript on its first row and lost a reader's
+place). Activation sites that may hit a shown panel (Ctrl+`, the project-switch restore,
+the Panels menu, the All projects area's `openPanel`) call `activatePanel` (`src/renderer/workspace/activatePanel.ts`):
+the group only for the shown tab (same `onDidActivePanelChange`, maximized other group left first), `setActive()` for
+a hidden one. The preset builders still call `setActive()` (the panels were just added). Do not add a new
+`setActive()` site for a panel that can be on screen, and do not "fix" a recurrence inside a panel with another
+re-pin: nothing inside can observe this detach. **Regression check:** `activatePanel.test.tsx`,
+`globalAreaWorkspace.test.tsx` "showing a panel that is already on screen" (the helper and the Ctrl+`, Panels menu and Attention sites
+mutation-verified; the restore site is not) and
+`node scripts/screenshots/verify-agent-scroll.mjs` (the Ctrl+` cases fail with the helper reverted).
+
+## A resume reattaches to the live broker holding the harness session (single writer, every harness)
+
+**Invariant:** one process writes a harness session. Codex refuses a second `thread/resume` (`-32600 "thread
+<id> already has an active writer"`); Claude refuses nothing, so a second process interleaves writes into one
+transcript. A broker keeps running after its view detaches, so `BrokerAgentManager.start` with a `resume` (any
+harness) must first look in `agent-list` (`liveHolder`) for a `live && !exited` broker of the same harness, root and
+session id on the HOST, whichever project's tab it is (a moved or imported window keeps its origin project; `owner`
+says whose tab it is), and attach to the OLDEST one instead of launching. A failed list launches as before, except
+for agy (`agyStartDecision`: any root, fail closed; see the agy entries). Do not drop the lookup, key it by project,
+limit it to one harness, drop the `exited` filter, or pick the newest. Regression check: the "a Codex resume
+of a thread a live session already runs" and "a Claude resume of a session a live session already runs" blocks in
+`brokerManager.test.ts` (mutation-verified). Design: docs/design/unified-tabs.md "Launch and consent".
+
+## Fork is a new tab from the source's own record; declaring per-task stop changes Claude's Interrupt
+
+**Invariant:** a Fork (`agent:fork` → `BrokerAgentManager.fork`, `electron/main/agent/fork.ts`) is a NEW agent id,
+broker and pane; the source's agent id, session and tab never change. Main takes harness, directory and session
+from the source (the renderer sends only a title), re-checks `consentedRoot` for the source's harness and refuses
+a root that now resolves elsewhere, forks only an attached, idle session with a conversation (checked again after
+the awaits), and writes the source's permissions as the new record (an agy fork: Ask, always, as an agy resume
+under a new agent id). Claude forks by the spec field `forkFrom`,
+which `BrokerClient.start` must pass on (it rebuilds the spec from a fixed list; once it dropped `forkFrom` and every
+"fork" was a plain new session); the helper builds `--resume=<src> --fork-session --session-id=<new>`, never with
+`resume`. Codex forks by `thread/fork`; an answer naming the source thread is refused. `agent:fork` answers only once
+the fork RUNS; one that ends first is stopped and leaves no tab (`ForkFailed` → `panes.close`), and until it has run
+every view starts it as the fork again (`ForkState`), never as a fresh session (a Codex reattach after a failed
+`thread/fork` started an empty thread under the "(fork)" tab); the intent goes only after the close completed. A fork
+counts as conversed (what restart and restore resume) from its OWN first turn's START, or once a view opened on its
+own session id shows a conversation (`talked`), never because its view shows the source's history (Claude writes the
+new transcript only with that turn). Gating on the turn's END lost work: a view gone mid-turn left it unconversed,
+so a restart re-forked the source and a restore forgot the tab. Until then a restart forks again from the source,
+only while that source is idle. The Claude adapter declares `perTaskStopAffordance` (Stop this subagent →
+`stopTask`); that makes the binary's Interrupt SPARE running background agents and workflows, so `interrupt()` must
+`stopTask` every `local_agent`/`local_workflow` of the last `background_tasks_changed` (not ambient) that the pane
+does not show running with its own Stop. One exception: in a view attached again to a running binary it skips a
+`local_agent` it did not see start (`seenStarted`; see "A Claude view attaching again trues up its replayed background
+subagents" below), which may still run behind a row that reads ended. Do not drop that loop or that skip, widen the
+loop to shell tasks, or stop a shown one. The
+first client to initialize a binary decides: a binary started by an older app keeps the old Interrupt, and an older
+app attached to a binary this app started spares background agents on Interrupt. **Regression check:**
+`env -u TMUX -u TMUX_PANE npx vitest run electron/main/agent/fork.test.ts electron/main/agent/host/claude
+electron/main/agent/host/codex electron/main/agent/host/broker/client.test.ts electron/main/agent/brokerManager.test.ts
+electron/main/agent/ipc.test.ts -t "fork|subagent|Interrupt"` and `src/renderer/agent/forkAndStop.test.tsx` (each
+rule mutation-verified). Design: docs/design/agent-pane-controls.md "Fork and stopping one subagent";
+docs/design/ui-subagents-area.md "Stopping one subagent".
+
+## A Claude view attaching again trues up its replayed background subagents; it never assumes the binary is gone
+
+**Invariant:** a view attaching to a Claude binary the helper still runs (`broker.fresh === false`) starts at the log
+tail and rebuilds the conversation from the stored history. With `resume` set, that replay goes through the adapter's
+OWN mapper (`historyEvents(..., { mapper })`) and `endReplay(true)` leaves a running background subagent with no stored
+end running; the first `background_tasks_changed` (the snapshot the CLI sends behind a repeated `initialize`) then runs
+`ClaudeMapper.trueUp`, once: a row stays running and stoppable only if its task is listed as a non-ambient
+`local_agent` (an id the set gives a shell or a workflow ends it); an absent task or an unknown task id becomes
+interrupted; a listed agent whose row a stored result completed (moved to the background mid-run) runs again; a listed
+`local_agent` with no row gets one keyed by its task id. No set within `TRUE_UP_WAIT_MS` (an older CLI) is
+`trueUp(null)`: interrupted, never left waiting. A replay that throws part way restarts the view's mapper (no rows or
+task ids it never showed). Task ids come from `task_started` and from a subagent's tool result: the structured
+`agentId` live, else a line STARTING `agentId: <id>` in the stored result's text (undocumented; newest row wins);
+`task_progress`/`task_notification` fall back to the task id when the tool use is unknown. In such a view Interrupt never `stopTask`s a `local_agent` it does not show
+running unless it saw it start (`seenStarted`). A fresh view and a fork's view (its source's tasks) keep the old
+interrupted-on-replay pass. Do not replay a reattach through a throwaway mapper, interrupt every replayed running
+subagent, or drop the wait. **Regression check:** the "a view attaching again trues up" block of `adapter.test.ts` and
+of `history.test.ts` (each rule mutation-verified). Design: docs/design/ui-subagents-area.md "A view that attaches
+again to a running binary".
+
+## Pi has no approval step: main decides only whether, where and with which tools it starts
+
+**Invariant:** Pi (`pi --mode rpc` under the helper's broker) asks before nothing and has no sandbox, so the
+cockpit's only levers are consent (`consentedRoot`, as for every harness) and the tool level. Every Pi start
+(new, restart, restore, level change, terminal view, a reattach) takes the level from the session's permission
+record through `BrokerAgentManager.piPermissions`: no entry is full (`tools-configured`), an entry or record file
+that cannot be read is read-only with a notice, and the renderer never names a level (`guardHarnessSpec` refuses
+one). A level change stops Pi and waits until the helper lists it gone BEFORE the record is written. A read-only
+session in which a tool outside `read`/`grep`/`find`/`ls` appears is stopped (`PiAdapter.watch`). The adapter sends
+only `PI_COMMANDS` (`prompt`, `steer`, `abort`, `clear_queue`, `get_state`, `set_session_name`,
+`get_available_models`, `set_model`, `set_thinking_level`, `get_commands`, `compact`, `extension_ui_response`,
+`get_session_stats`, `bash`, `abort_bash`), checked in `PiRpc.send`; never `new_session`, `switch_session`, `fork`, `clone`, `cycle_*` or a settings
+setter (`set_auto_compaction`, `set_auto_retry`, `set_steering_mode`, `set_follow_up_mode`). `bash` runs a command
+with no sandbox WHATEVER the tool level (probed: also with `--tools read,grep,find,ls`), so it is sent only by
+`PiAdapter.shell` for the user's own typed `!command`: confirmed per command in the pane (`ShellConfirm`), main's
+`agent:shell` requiring `confirmed: true`, `checkShellCommand` (one line, no control or invisible character) and
+`consentedRoot`, and refused at the read-only level (the adapter, the host via `capabilities.shell.refusal`, the
+pane) and while a run or a compaction goes; never from a model, the transcript or a queued message (the `send` op
+is text). `abort_bash` goes on every Interrupt (the host forwards an idle one: `interruptsWhenIdle`) and every
+Close tab (`stopSession`); the hour limit holds only while the view that started the command is attached, so a lost
+view's command runs until it ends or one of those reaches Pi. Send now (`steer`) is refused while it runs. `get_session_stats` (a
+read) feeds the usage meter; Pi's cost is drawn only when the host's `harness.yaml` has a `pi` section naming `cost`
+(`usageShownFor`), never by default (docs/reference/harness-yaml.md). `set_model` and
+`set_thinking_level` are session only (over RPC Pi writes no settings for them; it records the change in the session
+file); a typed `/model` or `/thinking` runs through the picker, never as text. Pi accepts ANY level and clamps it
+silently, so the adapter offers and accepts only the levels computed from the model object, and shows the level
+`get_state` reports after a pick. `compact` runs only while no run goes (Pi's `compact` aborts a running one first)
+and is a turn of its own until `compaction_end`; Pi answers it only after the summary (a model call, past main's
+15 s reply timeout), so the command returns at `compaction_start` and only `compaction_end` tells the outcome.
+`steer` (Send now) is refused during it, because Pi holds a steer sent outside a run until some later run. Pi
+echoes an accepted prompt or steer with templates and skills expanded, so the echo is matched by ORDER, never by
+text, and a handled or refused one expects none. Every start
+names the session with `--session-id <uuid>`, never `--session`. Starts of one Pi session id are serialized in main
+(`oneStart`) on top of the live-holder lookup, because Pi refuses nothing.
+
+**Regression check:** `env -u TMUX -u TMUX_PANE npx vitest run electron/main/agent/piManager.test.ts
+electron/main/agent/host/pi src/renderer/agent/piModel.test.tsx src/renderer/agent/piControls.test.tsx src/renderer/agent/piStatus.test.tsx src/shared/agent/limitItems.test.ts
+src/renderer/agent/shellEscape.test.tsx src/shared/agent/shell.test.ts electron/main/agent/ipc.test.ts` and `cd remote-helper && go test -run 'Pi' ./...`
+(each rule mutation-verified). Design: docs/design/agent-pane-controls.md "Pi tool access", "Pi model", "Pi thinking, commands, compact and
+Send now", "Shell escape"; the full Pi
+surface and what each excluded command would need: docs/design/agent-harness-inventory.md "Pi vs the cockpit
+invariants".
+
+## A Codex review is one run with an inner turn; its branch and commit are checked by us
+
+**Invariant:** a typed `/review` is a message to the host queue and a `review/start` in the Codex adapter (`send` →
+`startReview`), never a host op. Codex (probed, 0.178) runs the review as an INNER turn (`turn/started` with
+`rootTurnId` = the review's turn) while items and `turn/completed` name the review's turn: the adapter keeps ONE run
+under the review's turn id (`innerTurn`, no second `started`; only a `turn/started` whose `rootTurnId` is the running
+or starting review counts) and `turn/interrupt`s the INNER id (`activeInner`; codex refuses the outer one). BEFORE the
+inner turn starts codex refuses EVERY interrupt ("no active turn to interrupt"), so a Stop then stays latched
+(`interruptTurn` returns early) and the inner `turn/started` sends it; an approval of the inner turn is declined on
+Stop. Steering into a running review is refused. Codex accepts ANY branch text (`-x` probed), so
+`parseReviewCommand` refuses a branch that starts with `-` or is no ref name and a commit that is not hex, before
+anything is sent; a Permissions change still waiting that is stricter in policy, sandbox OR reviewer refuses the
+review (`review/start` takes no permissions). **Regression check:** `env -u TMUX -u TMUX_PANE npx vitest run
+electron/main/agent/host/codex` (each rule above mutation-verified, including each of the three permission
+comparisons). Design: docs/design/agent-pane-controls.md "Codex review, turn diff and reasoning summary".
+
+## Rewind: main dry-runs, confirms itself and re-checks; the adapter dry-runs again; points go by a per-send token
+
+**Invariant:** `agent:rewind` (`runRewind`, `electron/main/agent/rewind.ts`) names only the pane and a point, one
+rewind per pane at a time. Main checks its own view (attached, idle, nothing pending or queued, the point on a user
+row), consent and holders, then the host op `rewind` `preview`, then its own native dialog (`confirmRewindDialog`,
+Cancel the default and the dismiss), then all checks again, then `apply` with the preview as `expect`. Holders: any
+project's live broker, another view, a starting resume, a remembered tab of the session under ANOTHER agent id, and a
+cockpit-mux terminal tab started on it (`terminalSessions`, any project; unreadable refuses); the dialog carries the
+delete dialog's terminal-tab caveats (`caveatLines`), since session-per-tab and self-reached sessions are not seen.
+`agentWindowFacts.heldSessions()` lists a home-host tab twice (the store and its legacy mirror), so tabs are told
+apart by agent id, never counted (an entry with no agent id counts as another tab; unreadable refuses). Claude files
+must lie inside the consented root (this machine: through real paths; something at a path with no real path, such as
+a dangling link, refuses). The adapter's apply dry-runs again and refuses a different outcome before changing anything
+(Claude `rewindFiles` has no "apply what I previewed"; Codex has no dry run, so its preview is the session's own
+`TurnOrder`). The host refuses the op unless idle with nothing waiting or queued (codex's `thread/revert` interrupts a
+running turn, probed) and, during an apply, holds the queue and refuses compact and goal. The apply has its own
+120 s reply timeout; a sent apply with no answer (timeout or closed connection) is `REWIND_UNANSWERED`, reported as
+an unknown outcome, never as a refusal; so is a Codex `thread/revert` codex never answered (`CodexNoAnswer`: its 60 s
+request limit or a gone app-server, never "Codex did not rewind"), after which the adapter reads the thread's newest
+turn, reconciles `TurnOrder.afterUnanswered` and sends no other rewind until `thread/reverted` or a new view. A LIVE
+point reaches its row only through the token the host hands `send` (`at`, the sequence of that message's `user`
+event): the adapter reports `rewind-point` with that `at`, and the host publishes it only for an `at` still awaited,
+once. Never stamp "the last message sent": a Codex point arrives with the `turn/start` answer, after the next queued
+message may already have been sent. History rows carry their point on the `user` event itself (Claude's stored uuid,
+the Codex turn id of a row that starts its turn). Claude's point is the `uuid` on its `SDKUserMessage` (also the
+transcript uuid and checkpoint key; Send now gets none). Checkpointing is on at every Claude start, with no opt-out in
+the app (`enableFileCheckpointing`, and `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING` in the helper's `claudeFixedEnv`,
+pinned by `claude-broker-argv.json`): a user-level `fileCheckpointingEnabled: false` does NOT apply to an SDK session
+(only an administrator's does), and backups are written on remote hosts too. Checkpoints cover only edits made by
+Claude's file tools, never a shell command's change: the dialog must keep saying so. Do not add an opt-out or drop
+the variable without the owner's decision. **Regression check:** `env -u TMUX -u TMUX_PANE npx vitest run
+electron/main/agent/rewind.test.ts electron/main/agent/rewindFacts.test.ts electron/main/agent/rewindHold.test.ts
+electron/main/agent/ipc.test.ts electron/main/agent/host/sessionRewind.test.ts electron/main/agent/host/claude
+electron/main/agent/host/codex src/shared/agent/hostProtocol.test.ts src/renderer/agent/rewind.test.tsx` and
+`cd remote-helper && go test ./...` (each rule above mutation-verified). Design: docs/design/agent-pane-controls.md
+"Rewind".
+
+## Archive and delete of an earlier session: held means held by ANY project; main confirms a delete itself
+
+**Invariant:** `agent:session-action` (`runSessionAction`, `electron/main/agent/sessionActions.ts`) refuses any
+action on a session held anywhere in the profile, never only by the acting project. Holders: every broker the
+helper lists (`brokerSessions`), every remembered agent not closed of every project on every host
+(`agentWindowFacts.heldSessions`, wired as `agentHeldSessions`), every harness window of the local cockpit-mux daemon
+of every project (`muxHarnessSessions`, wired as `agentTerminalSessions`: the window's `resume_spec`, live or
+recovered, until its tab closes), and a resume starting (`resumeStarting`). Per project is wrong: Claude's SDK lists
+and deletes, with `{dir}`, the sessions of every git worktree of the directory's repository (probed).
+
+**Fail closed:** everything is refused when the helper cannot list, `heldSessions` throws, or the daemon answers but
+cannot be read (a reply error, a 5 s timeout, a missing or non-list `sessions`/`windows`/`panes`, a session without
+its project, a spec naming no harness and session, a socket error other than ENOENT/ECONNREFUSED). The daemon must
+prove it keeps specs (an empty `pane.respawn` refused "command is required"; "unknown mux operation" is
+`MuxSpecUnsupportedError`). Before handing off from a daemon it cannot prove, the app's live upgrade
+(`liveUpgradeLocalMux`) writes `spec-unproven-panes.json` (no marker written: no handoff), and the gate refuses
+(`MuxPreSpecWindowsError`) while a recorded pane remains; a reused pane id may over-refuse, never miss. A memory entry the
+store cannot read still counts when it names a harness and a session. The list says why (`actionsUnavailable`). A delete happens only after main's own native dialog (`confirmDeleteDialog`: Cancel the
+default and the dismiss, only "Delete permanently" deletes), then holders are checked again; the renderer has no
+`confirmed` flag. The dialog names what main cannot see (`TERMINAL_STANDING_CAVEAT` always, `terminalCaveats` per
+condition). Codex acts only on a thread `thread/list` returns for the directory; Pi's list is read only for a
+directory `consentedRoot` accepts. Do not let the gate start a daemon or read its `state.db`, skip the upgrade
+marker, or hand off without it.
+
+**Regression check:** `env -u TMUX -u TMUX_PANE npx vitest run electron/main/agent/sessionActions.test.ts
+electron/main/agent/sessionHold.test.ts electron/main/agent/ipc.test.ts electron/main/ipc/agentHoldWiring.test.ts
+electron/main/agent/terminalHolds.test.ts electron/main/providers/local/muxHarnessWindows.test.ts
+src/renderer/agent/AgentLauncher.test.tsx electron/main/providers/local/callbackInjection.test.ts
+electron/main/providers/local/openerArgv.test.ts electron/main/providers/local/terminalPaneState.test.ts
+electron/main/agent/host/codex electron/main/agent/host/claude/history.test.ts` and
+`cd remote-helper && go test -run 'Pi|Thread' ./...` (terminal-window rules over the real reader and a Unix-socket
+fake daemon, `providers/local/fakeMuxSocketDaemon.ts`; each rule mutation-verified). Design (every caveat, the
+residuals and why each source counts): docs/design/agent-pane-controls.md "Earlier sessions: archive, delete and
+Pi's list".
+
+## MCP input: the user sees the checked address apart from the server's text; `@` search is the helper's, never codex's
+
+**Invariant:** an MCP URL elicitation's address is checked by `checkExternalUrl` (`https:`, or loopback `http:` only
+for a session on this computer; no credentials; printable ASCII, punycode flagged) and travels as the approval's own
+`link` field, which `PendingCards` draws apart from and ABOVE the server's text (`detail` is only the server's
+words). Never put the address, or an "Opens:" line, back inside `detail`: a server can write a fake one and push the
+real one out of view. It opens only by main's `shell.openExternal`, on the user's click; the server hears `accept`
+only after the page opened. The address is never in a log line, notice, error or file (an origin at most,
+`withoutUrlDetails`). Every server string goes through `cleanServerText` (`\p{Cf}`, blank letters, surrogate-safe
+clip). An `@` mention is searched by the helper's `agent-files` (`remote-helper/agent_files.go`: never lists or
+follows a link, no dot-names except `filesDotAllowed`, no colon, VCS and `node_modules` skipped, bounded) and main
+re-checks every path (`checkMentionFiles`, `MENTION_DOT_ALLOWED`). Do not switch to codex's `fuzzyFileSearch`
+(probed on 0.178: follows a linked directory out of the root, lists `.git` internals). Claude's CLI EXPANDS a sent
+`@path` (reads the file) unless `client_composed`, so what the list offers is what the harness reads. Claude's
+`mcpAction` must refuse `sign-in` (an unknown action once fell through to Disable). **Regression check:**
+`env -u TMUX -u TMUX_PANE npx vitest run electron/main/agent/host/elicitation.test.ts electron/main/agent/host/claude
+electron/main/agent/host/codex electron/main/agent/host/broker/client.test.ts src/renderer/agent/mcpAndMentions.test.tsx`
+and `cd remote-helper && go test -run AgentFiles ./...` (the rules mutation-checked are listed in docs/TEST_PLAN.md
+"MCP sign-in and input"). Design: docs/design/agent-pane-controls.md "MCP sign-in and input", "File mentions".
+
+## A window move re-stamps the attach owner, never re-creates a moved key, and leaves the old file at the origin
+
+**Invariant:** the daemon's `window.move` clears the moved panes' attach owner (`clientID`/`clientKind` in
+`Operations`, and the server's owner table entries the SOURCE project stamped: `forgetMovedOwners`), or the target's
+first attach is a steal that closes the source project's whole connection (each local project has its own). The old
+project's `RemoteMuxTerminalManager` keeps a moved key in `movedAway` and refuses to create it again (a remount there
+would start a second shell under the same key in another project); its own inventory, read first, attaches it when it
+moves back. An agent window move writes only the record and the tab memory: the older builds'
+`agent-pane-resume.json` keeps the tab under its ORIGIN (`originProjectId`, the project its broker stores; an older
+build attaches only to a broker of the section's project), and facts an older build learns come in through that
+section. Do not mirror a moved entry under its current project, write anything on the host, or move a window's host.
+**A move never allocates a session id.** A target with no session gets one whose id a pane or catalog row already
+carries (a whole session keeps its own id and changes project; a split-off window takes its lowest pane's runtime id).
+An allocated `session-<next>` that no pane carries is handed out again by the next `session.create` after a live
+handoff into a binary that reseeds from pane ids: two projects then share a logical id and the catalog row is
+re-stamped to the other project. A JOIN can still leave a logical id above every pane id (the target's root pane
+closes later), so `PrepareHandoff` then sends manifest version 7, which every older binary rejects (fail closed: the
+running daemon keeps serving; an older app build cannot connect to that mux meanwhile). Do not drop that version
+selection or let an older version number carry that state. The Run panel's tty (key `run`) is never moved, listed for a delete or recorded (`private_keys`; a
+`movedIn` record of `run` would redirect every other project's Run `cockpit open`). **Regression check:** `go test
+-tags libghostty ./daemon -run TestWindowMove` in `cockpit-mux`, `env -u TMUX -u TMUX_PANE npx vitest run
+electron/main/agent/agentWindowMove.test.ts electron/main/providers/remote/muxTerminal.move.test.ts
+electron/main/windows` and `npm run test:compat` (each rule mutation-verified). Design: docs/ARCHITECTURE.md "Moving
+Windows Between Projects".
+
+## Mux legacy recovery record: every destroy path reaps it; a compatible one never blocks
+
+**Invariant:** the daemon's pre-catalog `keyframes` record is mirrored by logical `session-1` and is
+outside the catalog cascade, so every explicit destroy of that pane (`session.destroy` AND
+`window.destroy`, how a tab closes) reaps it in `destroyManagedSessionLocked`. A compatible leftover
+loads as read-only `recovered-session` and must NOT refuse creates (it once refused every terminal on
+the host with "mux session already exists"); the daemon reserves `session-1` while it is loaded so
+nothing new mirrors into or reaps it. A diagnostic record (forced boundary, other engine, bad catalog)
+still refuses every create (`ErrRecoveryConflict`), is listed with its diagnostic, and main maps the
+refusal to `MuxRecoveryConflictError`; it is cleared only by an explicit destroy of
+`recovered-session`, never automatically. A new destroy path must call `destroyManagedSessionLocked`.
+**Regression check:** `go test -tags libghostty ./daemon -run 'TestCompatibleLegacy|TestWindowDestroyOfPrimary|TestPersistentOperationsRejectsDiagnosticRecoveryRecords'`
+in `cockpit-mux` (each rule mutation-verified). Design: docs/ARCHITECTURE.md "Legacy single-pane
+recovery record".
+
+## Remote mux daemon start: a socket file is not a running daemon
+
+**Invariant:** `ensureDaemonCommand` (`providers/remote/mux.ts`) removes the mux socket only when `MUX_DAEMON_PGREP`
+positively finds no daemon (a failed or timed-out `pgrep` is unknown), a connect to it is refused (stderr only:
+zsh MULTIOS), and the home's `host-name` is absent or this machine's `uname -n` (a `$HOME` shared over NFS). It
+never starts a daemon while one is alive; with no socket it also starts when `pgrep` is unknown (the old fallback).
+A host reboot leaves the socket. The daemon guards itself too (`cockpit-mux/daemon/socket_guard.go`): under a `flock` on
+`<socket>.lock`, taken before any side effect on the home, it removes an existing socket only when a connect is refused
+(3 tries); a connect that answers exits 3 (`ErrDaemonRunning`), any other outcome exits 4 (`ErrSocketStateUnknown`), and
+neither removes nor writes anything. Do not move the guard after `recordDaemonSourceHash`/the store open, or drop the
+lock or the re-probe in `StartGuard.Listen`. The shell's own stale-socket `rm` runs outside that lock, so two app
+processes (dev and packaged) racing right after a host reboot can still orphan a daemon (narrow; documented, not
+closed). **Regression check:** `mux.test.ts` "ensureDaemonCommand (real shell)",
+`go test ./daemon -run 'Listen|StartGuard|ConcurrentStarts|SocketGuard'` and `go test ./cmd/cockpit-mux -run
+SecondDaemonStart` in `cockpit-mux` (each mutation-verified). Design: docs/ARCHITECTURE.md "Cockpit-mux backend
+(macOS/Linux)".
+
+## Host/project model tables: create-only, no foreign key to old tables, no flag in `config.json`
+
+**Invariant:** the host and project model migrations (`0015`..`0019`, `electron/main/store/migrations.ts`) only
+`CREATE TABLE/INDEX IF NOT EXISTS`; they never alter, copy into or delete from an existing table,
+and no new table has a foreign key to `agent_cockpit_projects` or `agent_cockpit_notes`. New flags
+go to `agent_cockpit_model_meta`, never `config.json`. `getDb()` takes the verified backup
+(`store/backup.ts`) BEFORE `runMigrations` when `0015` is not recorded; each attempt gets its own
+directory and a failed one is kept, never reused or deleted.
+
+**Why:** an older build opens the same profile. `foreign_keys` is ON, so an FK (with or without
+cascade) makes its project removal fail or delete window records; every older build's settings save
+drops `config.json` keys it does not know; `VACUUM INTO` refuses an existing target.
+
+**Regression check:** `env -u TMUX -u TMUX_PANE npx vitest run electron/main/store` (static
+create-only test, `step4Migration.test.ts` per older-build vintage, backup suite) and `npm run test:compat` (older builds' own
+store code on a migrated profile; each rule mutation-verified). Design: docs/DESIGN.md "Projects and
+windows (persisted data)".
+
+## A native listener on a controlled input must never set React state on `input`
+
+**Invariant:** the agent composer's textarea is controlled (`value={draft}`). A native `input` listener added to it
+that sets state (`useFileMentions` once did, for the caret) runs BEFORE React's root `onChange` dispatch; a real
+browser flushes that state in a microtask between the two, which re-renders the box with the OLD draft, so React sees no
+change and `onChange` never fires: typed keys and pastes were dropped on every pane with `fileMentions` (then Claude
+and Codex; agy has it too), while Pi and terminals worked. jsdom runs no microtask between listeners, so ordinary tests pass.
+Read the caret from the `[draft]` effect (already done) and from `select`/`keyup`/`click`/`focus`, never `input`.
+**Regression check:** the "not undone by a state flush" test in `mcpAndMentions.test.tsx` (an `act` listener stands in
+for the microtask; fails with `'input'` back in the list); live: type and paste fast in a Claude pane.
+
+## Pi lists only the models whose key the APP's environment has (not your shell's)
+
+**Invariant:** the Pi model picker shows `get_available_models`, and Pi hides a provider whose `models.json` `apiKey`
+does not resolve. A key written `$NAME` resolves from the environment of the process that starts Pi: the cockpit's own
+(local) or the remote account's non-interactive ssh environment (the helper's `piEnv` keeps it as it is). A variable
+exported only in `~/.zshrc` is therefore missing there although a terminal `pi` has it, so "the CLI shows both models
+and the pane shows one" is an environment difference, not a picker bug. The cockpit never reads or writes Pi's files.
+**Check first:** `env -i HOME="$HOME" PATH="$PATH" pi --list-models`; fix in the user's setup (literal `apiKey`, or the
+export in `~/.zshenv`, per host). Details: docs/design/agent-pane-controls.md "Pi model".
+
+## Terminal scopes: a scope id reaches only terminal and mux calls, never a project lookup
+
+**Invariant:** a project's attachment to a host other than its home is a `SessionManager` session keyed
+`projectId NUL hostId` (`src/shared/hostProject/scope.ts`; the home scope id IS the project id), built with
+the REAL project id and `attachment: true`. Only the terminal and mux channels resolve one
+(`terminalProviderFor`); `providerFor` and every `projects:*` call refuse it (`ScopeNotAProjectError`), so no
+read, tmux control call, agent call or project action reaches an attachment and none ever needs a tmux control
+session. `listOpen()` is home sessions only; `activate`/`navigate` refuse a scope. An attachment holds no home
+location and serves NO terminal callback, local or remote (`callbackHooksFor`: no socket bound or injected, no
+request handled as the home project); its status goes on `evt:scope-status`, never `evt:status` (the
+renderer's session store, `panelDataSync` and the inbox key by project id). The home's teardown never ends an
+attachment's panel hold or terminals, and the reverse. Its spec is resolved again from its host and directory
+whenever its provider is rebuilt (never a cached address), a host address edit disconnects and closes it
+(counted in the preview's `disconnects`; one that opens during the disconnect rounds refuses the edit), and
+`attach` returns only once it is `connected` (a connect in flight is waited for, never evicted; an attachment's
+wait ends when the session is closed or evicted, so a connect that never settles holds nothing). A host listed
+only for other projects' windows refuses an address edit (its address lives in their records). The Settings mux
+shutdown holds and latches attachments like home sessions. A
+terminal window off the home is made only under Cockpit mux (`second-tmux-host`); a harness terminal off the
+home is refused. A mux terminal record of an attachment is ONE record per window (matched by any of its pane
+keys, `backend_ref` follows the window), added on a listing, DELETED only after the daemon destroyed the window
+on a user close; `windows:forget-terminal` only marks it `closed_at`, only when the host is KNOWN unable to
+destroy the window (the attachment not connected, or a complete listing since it connected no longer shows it;
+not yet listed is `unknown`, refused), and a closed-marked record is never recorded again, rewritten, made a tab,
+attached by `nav:set` or counted as a host use (`hostUsesOn`). Pane keys seen together are memory only (see
+ARCHITECTURE.md for what a restart loses). Never persist a scope id, use it as a
+`localStorage` key or put it raw in a message (`describeScopeId`: no NUL); `scopeProjectId` is the only way
+back to the project.
+
+**Renderer:** an attachment's body (`ScopedTerminalPanel`) keys every terminal/mux call, store slice and
+mux tab-action registration by the scope id and takes `projectOfScope` for everything that means a project
+(projects store, strip registries, failure reports). Its teardown runs on ITS OWN `evt:scope-status` edges
+(`windows/scopeStatusStore.ts`), never through `panelDataSync`. A strip tab of a window off the home is
+`term:host:<hostId>:<recordId>` (the record id: never a scope id, which holds a NUL, in a key or the DOM),
+dropped only once main's records were read under Cockpit mux. A key belongs to the body it was typed in
+(`data-terminal-scope-body`), and a hidden body takes no automatic focus (`active`).
+
+**Regression check:** `env -u TMUX -u TMUX_PANE npx vitest run src/shared/hostProject/scope.test.ts
+electron/main/providers/sessionManager.scopes.test.ts electron/main/ipc/scopeWiring.test.ts
+electron/main/windows electron/main/providers/sessionReaper.test.ts electron/main/hosts
+electron/main/providers/attachmentCallback.test.ts electron/main/providers/registry.test.ts
+electron/main/store/hosts.test.ts
+src/renderer/windows src/renderer/terminal/scopedTerminalPanel.test.tsx
+src/renderer/workspace/offHomeStrip.test.tsx src/renderer/workspace/offHomeWorkspace.test.tsx` (each rule
+mutation-verified). Design: docs/ARCHITECTURE.md "Windows on Other Hosts".
+
+## agy: `session/set_config_option` sets only model and thinking; a mode inside `configOptions` is a mode report
+
+**Invariant:** agy changes its permission mode through `session/set_config_option` with `configId: mode` and sends
+no `current_mode_update` for it (probed). So the cockpit sends that method ONLY for `model` and `thought_level`, checked
+twice: the adapter's client (`acp/client.ts` `checkConfigParams`: exactly `sessionId`, `configId`, `value`, a string)
+and the helper proxy (`remote-helper/agent_acp.go` `acpConfigIDs`, params rebuilt, `mode` and every other id refused
+with -32014). The mode inside any `configOptions` (a `config_option_update`, a config answer, the state line's config)
+is a MODE REPORT under the unrequested-mode rule (`adoptConfig`): a looser one ends the session, a stricter one is
+adopted, a reflected or replayed one only sets the replay mode. A config ANSWER is adopted in `onSettled` (stream
+order, like `setMode`), never after the `await`: a level answer in the same chunk would otherwise move the applied
+mode first, so the pick's stale mode reads as looser (a false stop) or stricter (adopted, then the real report stops
+the session). The helper keeps its tracked mode and the config's
+mode as one (`takeConfigLocked`/`setConfigModeLocked`), and names the forwarded ids in the state line (`configIds`);
+the adapter counts the state's config mode only when `configIds` is present, since an older helper's config goes stale.
+The model and thinking chosen live in app memory (`userData/agy-session-choices.json`, by agy session id), never in
+agy's config, and are set again after every load. Do not add `mode` (or any id) to either allowlist, switch to
+`session/set_model`, drop the config-mode read, or adopt a config answer after its `await`. **Regression check:** `env -u TMUX -u TMUX_PANE npx vitest run
+electron/main/agent/host/agy electron/main/agent/host/acp` and `cd remote-helper && go test -run Agy ./...` (each rule
+mutation-verified). Design: docs/design/agent-pane-controls.md "Antigravity (agy) levels".
 
 ## Known upstream noise
 
@@ -1875,7 +1638,7 @@ keys its visible options. Treat it as upstream noise until Radix patches it.
 
 ## Known issue: control-mode tight-split ghost `%`
 
-Tracked as `local_repo_explorer-7ah9` (P4, won't-fix-for-now).
+Accepted as a known issue (not fixed for now).
 
 In the control-mode terminal panel, dragging a split separator small enough
 that one pane is roughly the width of the prompt produces zsh's `%`

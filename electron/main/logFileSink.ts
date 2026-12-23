@@ -7,7 +7,8 @@
  *
  * Design constraints (mirror logger.ts discipline):
  * - Consumes the existing logger.subscribe() seam; does NOT rewrite logger core.
- * - Writes one JSON-encoded LogEntry per line, append mode.
+ * - Writes one JSON-encoded LogEntry per line, append mode. Lines only ever gain
+ *   keys (src/shared/logs.ts), so a reader of older lines reads newer ones too.
  * - Every fs operation is wrapped so a write/rotate failure is SWALLOWED and
  *   never throws into the log path (a logger call must never fail because of us).
  * - Introduces no new log source: it writes whatever LogEntry.message already
@@ -19,6 +20,7 @@
 import { appendFileSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { subscribe as loggerSubscribe, getBuffer as loggerGetBuffer, type LogEntry } from './logger';
+import type { LogFileLocation } from './logFiles';
 
 /** Minimal fs surface the sink needs; injectable so tests avoid touching disk. */
 export interface SinkFs {
@@ -47,6 +49,8 @@ export interface LogFileSinkOptions {
 export interface LogFileSink {
   /** Stop receiving new entries (unsubscribe). Does not delete files. */
   stop(): void;
+  /** Where the file is, for reading it back (logFiles.ts) and revealing it. */
+  location: LogFileLocation;
 }
 
 const DEFAULT_MAX_BYTES = 5 * 1024 * 1024;
@@ -76,7 +80,7 @@ function serialize(entry: LogEntry): string {
     return JSON.stringify(entry) + '\n';
   } catch {
     return (
-      JSON.stringify({ ts: entry.ts, level: entry.level, message: '<unserializable log entry>' }) + '\n'
+      JSON.stringify({ ts: entry.ts, level: entry.level, source: entry.source, message: '<unserializable log entry>' }) + '\n'
     );
   }
 }
@@ -163,6 +167,7 @@ export function initLogFileSink(opts: LogFileSinkOptions): LogFileSink {
   const unsubscribe = subscribe(write);
 
   return {
+    location: { dir: opts.dir, fileName, maxFiles },
     stop: () => {
       try {
         unsubscribe();

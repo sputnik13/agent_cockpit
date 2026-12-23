@@ -69,6 +69,22 @@ function setup(source: string, props: Record<string, unknown> = {}) {
 
 afterEach(() => cleanup());
 
+describe('RenderedMarkdown — inheritFont', () => {
+  it('keeps its own sans 13px by default and takes the surrounding font when asked', async () => {
+    const own = setup('hello', { compact: true });
+    await waitFor(() => expect(own.container.querySelector('.agent-cockpit-markdown')).not.toBeNull());
+    const ownRoot = own.container.querySelector('.agent-cockpit-markdown') as HTMLElement;
+    expect(ownRoot.style.fontFamily).toContain('system-ui');
+    expect(ownRoot.style.fontSize).toBe('13px');
+    cleanup();
+    const inherited = setup('hello', { compact: true, inheritFont: true });
+    await waitFor(() => expect(inherited.container.querySelector('.agent-cockpit-markdown')).not.toBeNull());
+    const root = inherited.container.querySelector('.agent-cockpit-markdown') as HTMLElement;
+    expect(root.style.fontFamily).toBe('');
+    expect(root.style.fontSize).toBe('');
+  });
+});
+
 describe('RenderedMarkdown — structure (regression net)', () => {
   it('renders all six heading levels as distinct heading tags', async () => {
     const { container } = setup(CORPUS);

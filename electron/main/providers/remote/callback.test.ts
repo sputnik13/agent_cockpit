@@ -1,10 +1,11 @@
 /**
  * RemoteProvider wiring of the terminal callback socket (scenarios 8 and 13, TS
- * side): the handshake names the project, the helper's reported socket and CLI
- * become the project's injected environment (control-mode `set-environment` and
- * mux operands), forwarded `callback` events are answered through the project's
- * decision function, and everything is torn down with the helper on disconnect.
- * A fake transport and a fake helper process over real framing; no live SSH.
+ * side): the project binds its socket on its host's helper (`callback.bind`), the
+ * reported socket and CLI become the project's injected environment (control-mode
+ * `set-environment` and mux operands), forwarded `callback` events naming the
+ * project are answered through its decision function, and its socket is unbound
+ * (and, as the last project on the host, the helper ended) on disconnect. A fake
+ * transport and a fake helper process over real framing; no live SSH.
  */
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,11 +30,17 @@ const hoisted = vi.hoisted(() => ({
   /** Runs after the launcher's `onClient` hook and before `launch()` resolves, like
    *  the helper's handshake does: an event pushed here overtakes the handshake reply. */
   duringHandshake: null as null | ((helper: unknown) => void),
+  /** Runs when the fake helper receives `callback.bind`, BEFORE it answers (the
+   *  listener serves from the moment it is bound). */
+  duringBind: null as null | (() => void),
   /** Fails `launch()` after the hook ran (the handshake was refused). */
   failAfterHook: false,
 }));
 vi.mock('../../config', () => ({ loadSettings: () => hoisted.settings }));
-vi.mock('./transportFactory', () => ({ createRemoteTransport: () => hoisted.transport }));
+// A fresh fake per transport (the host's and the project's are separate, as in production).
+vi.mock('./transportFactory', () => ({
+  createRemoteTransport: () => (hoisted.transport as () => unknown)(),
+}));
 vi.mock('./helper', () => ({
   RemoteHelperLauncher: class {
     private readonly options: { onClient?: (client: unknown) => void };
@@ -81,7 +88,11 @@ interface FakeHelper {
   endStream: () => void;
 }
 
-/** A launched helper whose client speaks real framing to an in-memory helper. */
+/**
+ * A launched helper whose client speaks real framing to an in-memory helper. It
+ * answers `callback.bind` with the socket and CLI of `handshake` (what the helper
+ * can serve on this host), `callback.unbind`, and anything else as delivered.
+ */
 function fakeHelper(handshake: HandshakeResult): FakeHelper {
   const toClient = new PassThrough();
   const toServer = new PassThrough();
@@ -91,7 +102,17 @@ function fakeHelper(handshake: HandshakeResult): FakeHelper {
     for (const msg of decoder.push(chunk)) {
       const req = msg as FakeHelper['seen'][number];
       seen.push(req);
-      toClient.write(encodeFrame({ id: req.id, result: { delivered: true }, error: null }));
+      let result: unknown = { delivered: true };
+      if (req.method === 'callback.bind') {
+        hoisted.duringBind?.();
+        result = {
+          ...(handshake.callbackSock ? { callbackSock: handshake.callbackSock } : {}),
+          ...(handshake.cliPath ? { cliPath: handshake.cliPath } : {}),
+        };
+      } else if (req.method === 'callback.unbind') {
+        result = { unbound: true };
+      }
+      toClient.write(encodeFrame({ id: req.id, result, error: null }));
     }
   });
   const client = new HelperRpcClient({ stdin: toServer, stdout: toClient });
@@ -138,27 +159,30 @@ beforeEach(() => {
   hoisted.launcherCalls.length = 0;
   hoisted.nextHelper = null;
   hoisted.duringHandshake = null;
+  hoisted.duringBind = null;
   hoisted.failAfterHook = false;
   ptys = [];
-  let onState: ((state: string) => void) | null = null;
-  hoisted.transport = {
-    onStateChange: (handler: (state: string) => void) => {
-      onState = handler;
-      return () => undefined;
-    },
-    // Like the real transport: connecting, then socket-up (which the provider
-    // holds at `connecting` until the helper RPC is proven).
-    connect: vi.fn(async () => {
-      onState?.('connecting');
-      onState?.('connected');
-    }),
-    disconnect: vi.fn(async () => undefined),
-    openPty: vi.fn(async () => {
-      const pty = new FakePty();
-      ptys.push(pty);
-      return pty;
-    }),
-    exec: vi.fn(async () => ({ stdout: '', stderr: '', code: 0 })),
+  hoisted.transport = () => {
+    let onState: ((state: string) => void) | null = null;
+    return {
+      onStateChange: (handler: (state: string) => void) => {
+        onState = handler;
+        return () => undefined;
+      },
+      // Like the real transport: connecting, then socket-up (which the provider
+      // holds at `connecting` until the helper RPC is proven).
+      connect: vi.fn(async () => {
+        onState?.('connecting');
+        onState?.('connected');
+      }),
+      disconnect: vi.fn(async () => undefined),
+      openPty: vi.fn(async () => {
+        const pty = new FakePty();
+        ptys.push(pty);
+        return pty;
+      }),
+      exec: vi.fn(async () => ({ stdout: '', stderr: '', code: 0 })),
+    };
   };
   logs = [];
   unsubscribe = subscribe((e) => logs.push(e));
@@ -198,24 +222,39 @@ const muxArgs = (provider: RemoteProvider, key: string): string[] =>
     .muxTerminalManager()
     .shellArgs(key);
 
-describe('the handshake names the project only when something can answer it', () => {
-  it('sends the project id when a handler is configured', async () => {
-    await connected(GOOD);
+/** The callback-related requests the provider sent the helper, in order. */
+const callbackCalls = (
+  helper: FakeHelper,
+): Array<{ method: string; params: Record<string, unknown> }> =>
+  helper.seen
+    .filter((s) => s.method.startsWith('callback.'))
+    .map(({ method, params }) => ({ method, params }));
+
+describe('the project binds its socket on the host helper only when something can answer it', () => {
+  it('launches the host helper without naming a project and binds this project with callback.bind', async () => {
+    const { helper } = await connected(GOOD);
+    // The host's helper serves every project of the host: its handshake names none.
     expect(hoisted.launcherCalls).toEqual([
-      {
-        artifacts: undefined,
-        // The bridge is registered by the launcher's pre-handshake hook.
-        options: { projectId: 'proj-r', onClient: expect.any(Function) },
-      },
+      // The demultiplexer is registered by the launcher's pre-handshake hook.
+      { artifacts: undefined, options: { onClient: expect.any(Function) } },
+    ]);
+    expect(callbackCalls(helper)).toEqual([
+      { method: 'callback.bind', params: { projectId: 'proj-r' } },
     ]);
   });
 
-  it('sends no project id without a handler: the provider behaves exactly as before the feature', async () => {
+  it('binds nothing without a handler: the provider behaves exactly as before the feature', async () => {
     const { provider, helper } = await connected(GOOD, null);
-    expect(hoisted.launcherCalls).toEqual([{ artifacts: undefined, options: {} }]);
-    helper.pushEvent('callback', { connId: 1, request: {} });
+    expect(callbackCalls(helper)).toEqual([]);
+    helper.pushEvent('callback', { connId: 1, projectId: 'proj-r', request: {} });
     await tick();
-    expect(helper.seen).toEqual([]); // nothing answered
+    // Refused (the project is not bound here), never answered through a decision function.
+    expect(callbackCalls(helper)).toEqual([
+      {
+        method: 'callback.reply',
+        params: { connId: 1, reply: errorReply(0, 'not-connected', 'project is not connected') },
+      },
+    ]);
     expect(
       (provider.tmuxControl() as unknown as { injection?: unknown }).injection,
     ).toBeUndefined();
@@ -233,12 +272,11 @@ describe('forwarded callback requests', () => {
     const handle = vi.fn((): CallbackReply => okReply(7, { status: 'dispatched' }));
     const { helper } = await connected(GOOD, handle);
     const request = { v: 1, id: 7, op: 'open', args: { path: '/srv/repo/a.md' } };
-    helper.pushEvent('callback', { connId: 12, request });
+    helper.pushEvent('callback', { connId: 12, projectId: 'proj-r', request });
     await tick();
     expect(handle).toHaveBeenCalledWith(request);
-    expect(helper.seen).toEqual([
+    expect(callbackCalls(helper).slice(1)).toEqual([
       {
-        id: expect.any(Number),
         method: 'callback.reply',
         params: { connId: 12, reply: okReply(7, { status: 'dispatched' }) },
       },
@@ -249,47 +287,93 @@ describe('forwarded callback requests', () => {
     const { helper } = await connected(GOOD, () =>
       errorReply(3, 'not-connected', 'project is not connected'),
     );
-    helper.pushEvent('callback', { connId: 1, request: { v: 1, id: 3, op: 'open' } });
+    helper.pushEvent('callback', {
+      connId: 1,
+      projectId: 'proj-r',
+      request: { v: 1, id: 3, op: 'open' },
+    });
     await tick();
-    expect(helper.seen[0]!.params).toEqual({
+    expect(callbackCalls(helper)[1]!.params).toEqual({
       connId: 1,
       reply: errorReply(3, 'not-connected', 'project is not connected'),
     });
   });
 
-  it('stop being answered when the provider disconnects, which also ends the helper (releasing its socket)', async () => {
+  it('naming another project on the same helper are refused, never answered through this project', async () => {
+    const handle = vi.fn((): CallbackReply => okReply(1, { status: 'dispatched' }));
+    const { helper } = await connected(GOOD, handle);
+    helper.pushEvent('callback', {
+      connId: 2,
+      projectId: 'someone-else',
+      request: { v: 1, id: 4, op: 'open' },
+    });
+    await tick();
+    expect(handle).not.toHaveBeenCalled();
+    expect(callbackCalls(helper)[1]!.params).toEqual({
+      connId: 2,
+      reply: errorReply(4, 'not-connected', 'project is not connected'),
+    });
+  });
+
+  it('stop being answered when the provider disconnects: its socket is unbound, and the last project ends the helper', async () => {
     const handle = vi.fn((): CallbackReply => okReply(1, { status: 'dispatched' }));
     const { provider, helper } = await connected(GOOD, handle);
     await provider.disconnect();
+    expect(callbackCalls(helper)).toEqual([
+      { method: 'callback.bind', params: { projectId: 'proj-r' } },
+      { method: 'callback.unbind', params: { projectId: 'proj-r' } },
+    ]);
     expect(helper.launched.channel.close).toHaveBeenCalledTimes(1);
-    helper.pushEvent('callback', { connId: 1, request: {} });
+    helper.pushEvent('callback', { connId: 1, projectId: 'proj-r', request: {} });
     await tick();
     expect(handle).not.toHaveBeenCalled();
   });
 });
 
-describe('a request that arrives before the launcher returns', () => {
-  it('is answered: the bridge is registered before the handshake, not after launch() resolves', async () => {
+describe('a request that arrives before the bind answers', () => {
+  it('is answered: the handler is registered before the bind is sent, not after it resolves', async () => {
     const handle = vi.fn(
       (): CallbackReply => errorReply(1, 'not-connected', 'project is not connected'),
     );
     const helper = fakeHelper(GOOD);
     hoisted.nextHelper = () => helper.launched;
-    // The helper forwards a waiting CLI while its listener is still being started, so
-    // the event overtakes the handshake reply.
-    hoisted.duringHandshake = () =>
-      helper.pushEvent('callback', { connId: 3, request: { v: 1, id: 1, op: 'open' } });
+    // The helper serves the socket as soon as it is bound, so a waiting CLI's event
+    // overtakes the bind reply.
+    hoisted.duringBind = () =>
+      helper.pushEvent('callback', {
+        connId: 3,
+        projectId: 'proj-r',
+        request: { v: 1, id: 1, op: 'open' },
+      });
     const provider = make(handle);
     await provider.connect();
     await tick();
     expect(handle).toHaveBeenCalledTimes(1);
-    expect(helper.seen).toEqual([
+    expect(callbackCalls(helper).slice(1)).toEqual([
       {
-        id: expect.any(Number),
         method: 'callback.reply',
         params: { connId: 3, reply: errorReply(1, 'not-connected', 'project is not connected') },
       },
     ]);
+  });
+
+  it('is refused, not dropped, when it arrives during the handshake (nothing is bound yet)', async () => {
+    const handle = vi.fn((): CallbackReply => okReply(1, { status: 'dispatched' }));
+    const helper = fakeHelper(GOOD);
+    hoisted.nextHelper = () => helper.launched;
+    hoisted.duringHandshake = () =>
+      helper.pushEvent('callback', {
+        connId: 5,
+        projectId: 'proj-r',
+        request: { v: 1, id: 2, op: 'open' },
+      });
+    await make(handle).connect();
+    await tick();
+    expect(handle).not.toHaveBeenCalled();
+    expect(callbackCalls(helper)).toContainEqual({
+      method: 'callback.reply',
+      params: { connId: 5, reply: errorReply(2, 'not-connected', 'project is not connected') },
+    });
   });
 
   it('is not answered through a helper whose launch failed after the hook ran', async () => {
@@ -299,14 +383,18 @@ describe('a request that arrives before the launcher returns', () => {
     hoisted.failAfterHook = true;
     const provider = make(handle);
     await expect(provider.connect()).rejects.toThrow(/handshake refused/);
-    helper.pushEvent('callback', { connId: 1, request: { v: 1, id: 1, op: 'open' } });
+    helper.pushEvent('callback', {
+      connId: 1,
+      projectId: 'proj-r',
+      request: { v: 1, id: 1, op: 'open' },
+    });
     await tick();
     expect(handle).not.toHaveBeenCalled();
     expect(helper.seen).toEqual([]);
   });
 });
 
-describe('the helper handshake becomes the injected environment', () => {
+describe('the bind becomes the injected environment', () => {
   it('applies the helper-reported socket and CLI to the control session before attached', async () => {
     const { provider } = await connected(GOOD);
     await provider.tmuxControl().open();
@@ -330,7 +418,7 @@ describe('the helper handshake becomes the injected environment', () => {
     );
   });
 
-  it('supplies nothing before the helper is up', async () => {
+  it('supplies nothing before the project is bound', async () => {
     const provider = make(() => okReply(1, {}));
     await provider.tmuxControl().open();
     expect(ptys[0]!.written).toEqual([]);
@@ -384,13 +472,25 @@ describe('the helper handshake becomes the injected environment', () => {
 });
 
 describe('connection status', () => {
-  it('is connected only after the helper (and so its listener) is up, and the bridge is wired by then', async () => {
-    const { provider, helper } = await connected(GOOD);
+  it('is connected only after the host helper is up AND the bind settled, and the handler is wired by then', async () => {
+    let statusAtBind: string | null = null;
+    const helper = fakeHelper(GOOD);
+    hoisted.nextHelper = () => helper.launched;
+    const provider = make(() => okReply(1, { status: 'dispatched' }));
+    hoisted.duringBind = () => {
+      statusAtBind = provider.status().state;
+    };
+    await provider.connect();
+    expect(statusAtBind).toBe('connecting');
     expect(provider.status().state).toBe('connected');
     // An event that arrives the instant the status is connected is already answered.
-    helper.pushEvent('callback', { connId: 5, request: { v: 1, id: 1, op: 'open' } });
+    helper.pushEvent('callback', {
+      connId: 5,
+      projectId: 'proj-r',
+      request: { v: 1, id: 1, op: 'open' },
+    });
     await tick();
-    expect(helper.seen.map((s) => s.method)).toEqual(['callback.reply']);
+    expect(helper.seen.map((s) => s.method)).toEqual(['callback.bind', 'callback.reply']);
   });
 });
 
@@ -427,9 +527,15 @@ describe('teardown is the one SessionManager already performs for every session'
 
   const answered = async (helper: FakeHelper): Promise<boolean> => {
     const before = helper.seen.length;
-    helper.pushEvent('callback', { connId: 1, request: { v: 1, id: 1, op: 'open' } });
+    helper.pushEvent('callback', {
+      connId: 1,
+      projectId: 'proj-r',
+      request: { v: 1, id: 1, op: 'open' },
+    });
     await tick();
-    return helper.seen.length > before;
+    // Answered through the project's decision function (a dispatched reply), not refused.
+    const replies = helper.seen.slice(before).filter((s) => s.method === 'callback.reply');
+    return replies.some((r) => (r.params['reply'] as { ok?: boolean }).ok === true);
   };
 
   it('serves a connected session through its helper', async () => {

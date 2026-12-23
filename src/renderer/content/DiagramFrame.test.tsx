@@ -92,28 +92,28 @@ describe('DiagramFrame — content-based auto-sizing', () => {
   it('auto-sizes the viewport to the diagram’s own natural rendered height when no override is stored', async () => {
     stubHeight = 220;
     const { container } = frame();
-    await waitFor(() => expect(container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(container.querySelector('div.w-max svg')).not.toBeNull());
     await waitFor(() => expect(viewportHeight(container)).toBe(220));
   });
 
   it('caps auto-sizing at AUTO_MAX_HEIGHT for a diagram taller than the cap', async () => {
     stubHeight = 5000;
     const { container } = frame();
-    await waitFor(() => expect(container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(container.querySelector('div.w-max svg')).not.toBeNull());
     await waitFor(() => expect(viewportHeight(container)).toBe(600));
   });
 
   it('floors auto-sizing at MIN_HEIGHT for a tiny diagram', async () => {
     stubHeight = 40;
     const { container } = frame();
-    await waitFor(() => expect(container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(container.querySelector('div.w-max svg')).not.toBeNull());
     await waitFor(() => expect(viewportHeight(container)).toBe(160));
   });
 
   it('does NOT persist anything to localStorage merely from auto-sizing', async () => {
     stubHeight = 220;
     const { container } = frame();
-    await waitFor(() => expect(container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(container.querySelector('div.w-max svg')).not.toBeNull());
     await waitFor(() => expect(viewportHeight(container)).toBe(220));
     expect(localStorage.getItem(HEIGHT_KEY)).toBeNull();
   });
@@ -121,7 +121,7 @@ describe('DiagramFrame — content-based auto-sizing', () => {
   it('a manual resize establishes a persisted override that a freshly-mounted diagram picks up instead of auto-sizing', async () => {
     stubHeight = 220;
     const first = frame('Mermaid', 'k1');
-    await waitFor(() => expect(first.container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(first.container.querySelector('div.w-max svg')).not.toBeNull());
     await waitFor(() => expect(viewportHeight(first.container)).toBe(220));
 
     const handle = first.container.querySelector('[title="Drag to resize"]') as HTMLElement;
@@ -136,7 +136,7 @@ describe('DiagramFrame — content-based auto-sizing', () => {
     // not from auto-sizing to its own (much smaller) content.
     stubHeight = 40;
     const second = frame('Graphviz', 'k2');
-    await waitFor(() => expect(second.container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(second.container.querySelector('div.w-max svg')).not.toBeNull());
     expect(viewportHeight(second.container)).toBe(370);
   });
 
@@ -171,7 +171,7 @@ function wheel(el: HTMLElement, init: WheelEventInit): WheelEvent {
 describe('DiagramFrame — wheel zoom needs Ctrl/Cmd (TP3)', () => {
   async function ready() {
     const r = frame();
-    await waitFor(() => expect(r.container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(r.container.querySelector('div.w-max svg')).not.toBeNull());
     return r;
   }
 
@@ -235,7 +235,7 @@ describe('DiagramFrame — width mode (TP4)', () => {
     stubHeight = 220;
     stubWidth = 300;
     const r = frame('Mermaid', key);
-    await waitFor(() => expect(r.container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(r.container.querySelector('div.w-max svg')).not.toBeNull());
     return r;
   }
 
@@ -262,7 +262,7 @@ describe('DiagramFrame — width mode (TP4)', () => {
   it('the toolbar toggle overrides this instance only and resets on remount', async () => {
     const a = await ready('k1');
     const b = frame('Graphviz', 'k2');
-    await waitFor(() => expect(b.container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(b.container.querySelector('div.w-max svg')).not.toBeNull());
     expect(isNatural(a.container)).toBe(true);
 
     fireEvent.click(within(a.container).getByText('Fit width'));
@@ -294,7 +294,7 @@ describe('DiagramFrame — centered width mode', () => {
     stubWidth = opts.w ?? 400;
     stubViewportWidth = opts.vw ?? 800;
     const r = frame();
-    await waitFor(() => expect(r.container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(r.container.querySelector('div.w-max svg')).not.toBeNull());
     return r;
   }
 
@@ -304,7 +304,7 @@ describe('DiagramFrame — centered width mode', () => {
     stubWidth = 400;
     stubViewportWidth = 800;
     const { container } = frame();
-    await waitFor(() => expect(container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(container.querySelector('div.w-max svg')).not.toBeNull());
     const cls = outer(container).className;
     expect(cls).toContain('mx-auto');
     expect(cls).toContain('w-4/5');
@@ -372,8 +372,8 @@ describe('DiagramFrame — SVG intrinsic size normalization', () => {
     const r = render(
       <DiagramFrame label="Mermaid" source="s" render={async () => markup} renderKey="n" />,
     );
-    await waitFor(() => expect(r.container.querySelector('svg')).not.toBeNull());
-    return r.container.querySelector('svg') as SVGSVGElement;
+    await waitFor(() => expect(r.container.querySelector('div.w-max svg')).not.toBeNull());
+    return r.container.querySelector('div.w-max svg') as SVGSVGElement;
   }
 
   it('width=100% + inline max-width + viewBox => viewBox pixel size, max-width cleared', async () => {
@@ -400,5 +400,80 @@ describe('DiagramFrame — SVG intrinsic size normalization', () => {
     const px = await svgOf('<svg width="320" height="200" viewBox="0 0 9 9"><g/></svg>');
     expect(px.getAttribute('width')).toBe('320');
     expect(px.getAttribute('height')).toBe('200');
+  });
+});
+
+describe('DiagramFrame — what is shown while rendering again, a failed render, and the Source disclosure', () => {
+  /** A render the test settles by hand. */
+  function deferred(): { render: () => Promise<string>; resolve: (svg: string) => void; reject: (e: Error) => void } {
+    let resolve!: (svg: string) => void;
+    let reject!: (e: Error) => void;
+    const p = new Promise<string>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { render: () => p, resolve, reject };
+  }
+
+  it('keeps the drawn diagram on screen while it renders again (no "Rendering…" collapse), then shows the new one', async () => {
+    const first = deferred();
+    const { container, rerender } = render(
+      <DiagramFrame label="Mermaid" source="a --> b" render={first.render} renderKey="k1" />,
+    );
+    expect(container.textContent).toContain('Rendering…');
+    await act(async () => first.resolve('<svg><text>old</text></svg>'));
+    await waitFor(() => expect(container.querySelector('svg text')?.textContent).toBe('old'));
+
+    const second = deferred();
+    rerender(<DiagramFrame label="Mermaid" source="a --> c" render={second.render} renderKey="k2" />);
+    expect(container.textContent).not.toContain('Rendering…');
+    expect(container.querySelector('.cursor-grab svg text')?.textContent).toBe('old');
+    await act(async () => second.resolve('<svg><text>new</text></svg>'));
+    await waitFor(() => expect(container.querySelector('.cursor-grab svg text')?.textContent).toBe('new'));
+  });
+
+  it('keeps a failed render (its error and source) on screen while it renders again', async () => {
+    const first = deferred();
+    const { container, rerender } = render(
+      <DiagramFrame label="Mermaid" source="bad one" render={first.render} renderKey="k1" />,
+    );
+    await act(async () => first.reject(new Error('Parse error')));
+    await waitFor(() => expect(container.textContent).toContain('Mermaid render failed.'));
+
+    const second = deferred();
+    rerender(<DiagramFrame label="Mermaid" source="bad two" render={second.render} renderKey="k2" />);
+    expect(container.textContent).not.toContain('Rendering…');
+    expect(container.textContent).toContain('Mermaid render failed.');
+    await act(async () => second.reject(new Error('Still bad')));
+    await waitFor(() => expect(container.textContent).toContain('Still bad'));
+  });
+
+  it('a failed render shows the error and the diagram source, with no Source toggle', async () => {
+    const failing = async (): Promise<string> => {
+      throw new Error('syntax error in line 1');
+    };
+    const { container, queryByRole } = render(
+      <DiagramFrame label="Graphviz" source="digraph { a -> " render={failing} renderKey="k" />,
+    );
+    await waitFor(() => expect(container.textContent).toContain('Graphviz render failed.'));
+    expect(container.textContent).toContain('syntax error in line 1');
+    expect(container.querySelector('[data-diagram-source]')?.textContent).toBe('digraph { a -> ');
+    expect(queryByRole('button', { name: 'Source' })).toBeNull();
+  });
+
+  it('the Source toggle is a disclosure (aria-expanded follows it)', async () => {
+    const { getByRole, container } = frame();
+    await waitFor(() => expect(container.querySelector('.cursor-grab svg')).not.toBeNull());
+    const toggle = getByRole('button', { name: 'Source' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle);
+    expect(getByRole('button', { name: 'Hide source' })).toHaveAttribute('aria-expanded', 'true');
+    expect(container.querySelector('pre')?.textContent).toBe('a --> b');
+  });
+
+  it('the pan viewport does not start a text selection', async () => {
+    const { container } = frame();
+    await waitFor(() => expect(container.querySelector('.cursor-grab svg')).not.toBeNull());
+    expect(container.querySelector('.cursor-grab')).toHaveClass('select-none');
   });
 });

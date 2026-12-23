@@ -58,19 +58,22 @@ type peerUIDReader func(*net.UnixConn) (uint32, error)
 // correlation, so handlers only provide the result payload or an error.
 type RequestHandler func(context.Context, protocol.Request) ([]byte, error)
 
-// Listen opens the private Unix socket for one isolated mux home.
+// Listen opens the private Unix socket for one isolated mux home. It replaces
+// an existing socket only when a connect to it is refused (stale), and refuses
+// with a SocketGuardError when a daemon serves it or its state is unknown (see
+// socket_guard.go). A daemon entrypoint with side effects before listening uses
+// AcquireStartGuard and StartGuard.Listen instead, so it refuses before them.
 func Listen(home Home) (*Server, error) {
-	if info, err := os.Lstat(home.SocketPath); err == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return nil, fmt.Errorf("refuse to replace non-socket at mux path: %s", home.SocketPath)
-		}
-		if err := os.Remove(home.SocketPath); err != nil {
-			return nil, fmt.Errorf("remove stale mux socket: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("inspect mux socket: %w", err)
+	guard, err := AcquireStartGuard(home)
+	if err != nil {
+		return nil, err
 	}
+	defer guard.Release()
+	return guard.Listen()
+}
 
+// listenFresh binds the socket path, which the caller has verified is free.
+func listenFresh(home Home) (*Server, error) {
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: home.SocketPath, Net: "unix"})
 	if err != nil {
 		return nil, fmt.Errorf("listen on mux socket: %w", err)
@@ -264,6 +267,12 @@ func (server *Server) handleConnection(ctx context.Context, connection *net.Unix
 				server.claimAttach(input, connection, request.ProjectID)
 			}
 		}
+		if err == nil && request.Method == methodWindowMove {
+			var moved MoveWindowResponse
+			if decodeErr := decodeOperation(data, &moved); decodeErr == nil {
+				server.forgetMovedOwners(moved.MovedSessionIDs, request.ProjectID)
+			}
+		}
 		if server.afterResponse != nil {
 			server.afterResponse(request)
 		}
@@ -288,6 +297,21 @@ func (server *Server) claimAttach(input AttachSessionRequest, connection *net.Un
 		_ = protocol.Write(previous.connection, protocol.Event{Event: "session.stolen", SessionID: input.SessionID, ByKind: input.ClientKind})
 	}
 	_ = previous.connection.Close()
+}
+
+// forgetMovedOwners drops the attach owner, stamped in the SOURCE project, of each pane a window.move took to
+// another project. Without it the source connection stays their owner: a target attach over another connection
+// would be a steal that closes the source's whole connection (every other pane of that project on it), and the
+// source connection's later drop would send a detach in the source project, which the project boundary refuses,
+// leaving a stale owner. An owner the target stamped after the move (an attach racing this reply) is kept.
+func (server *Server) forgetMovedOwners(sessionIDs []string, sourceProjectID string) {
+	server.ownerMu.Lock()
+	defer server.ownerMu.Unlock()
+	for _, sessionID := range sessionIDs {
+		if owner, ok := server.owners[sessionID]; ok && owner.projectID == sourceProjectID {
+			delete(server.owners, sessionID)
+		}
+	}
 }
 
 func (server *Server) detachConnection(ctx context.Context, connection *net.UnixConn, handler RequestHandler) {

@@ -1,4 +1,7 @@
-import type { PanelId } from './panelIds';
+import type { AnyPanelId } from './panelIds';
+
+/** A project panel or an All projects panel: one registry for the whole window (ids are distinct). */
+type PanelId = AnyPanelId;
 
 /**
  * The single seam that routes KEYBOARD (DOM) focus to a panel by id.

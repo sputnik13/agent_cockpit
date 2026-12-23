@@ -1,5 +1,6 @@
 import type { MouseEvent } from 'react';
 import { cn } from '../ui';
+import { StarIcon } from '../ui/icons';
 
 interface PinButtonProps {
   pinned: boolean;
@@ -27,12 +28,12 @@ export function PinButton({ pinned, onToggle, label, className }: PinButtonProps
         onToggle();
       }}
       className={cn(
-        'w-4 shrink-0 text-[11px] leading-none',
+        'inline-flex w-4 shrink-0 items-center justify-center leading-none',
         pinned ? 'text-accent' : 'text-dim hover:text-fg',
         className,
       )}
     >
-      {pinned ? '★' : '☆'}
+      <StarIcon filled={pinned} size={12} />
     </button>
   );
 }

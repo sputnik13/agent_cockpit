@@ -4,7 +4,8 @@
  * (docs/design/terminal-callback-socket.md, "Environment injection").
  *
  * Unlike a local project (whose socket is the broker's own listener), a remote
- * project's values come from its helper's handshake answer:
+ * project's values come from its own `callback.bind` answer on its host's helper
+ * (one helper serves every project of a host; each project binds its own socket):
  *
  *  - `COCKPIT_CALLBACK_SOCK` is `callbackSock`, the socket the helper listens on
  *    ON THE HOST (its location, including the short `/tmp` fallback, never
@@ -23,7 +24,7 @@
 import { buildCallbackEnvironment, type CallbackEnvironmentSource } from '@shared/callback/env';
 import { logger } from '../logger';
 
-/** What the helper's handshake reported for a project. */
+/** What the host's helper reported when it bound this project's socket. */
 export interface HelperCallbackValues {
   callbackSock?: string | undefined;
   cliPath?: string | undefined;
@@ -31,10 +32,11 @@ export interface HelperCallbackValues {
 
 export interface RemoteEnvironmentDeps {
   /**
-   * The values from the project's CURRENT helper, or undefined when there is no
-   * live helper (not connected yet, disconnected, or its stream ended).
+   * The values the project's CURRENT bind reported, or undefined when there is
+   * none: the project is not bound (not connected yet, disconnected, its bind
+   * failed) or its host's helper is gone (its stream ended).
    */
-  helperValues: () => HelperCallbackValues | undefined;
+  boundValues: () => HelperCallbackValues | undefined;
 }
 
 export function remoteCallbackEnvironmentSource(
@@ -43,7 +45,7 @@ export function remoteCallbackEnvironmentSource(
 ): CallbackEnvironmentSource {
   let warned = false;
   return () => {
-    const values = deps.helperValues();
+    const values = deps.boundValues();
     if (!values?.callbackSock || !values.cliPath) return undefined;
     const environment = buildCallbackEnvironment({
       sock: values.callbackSock,

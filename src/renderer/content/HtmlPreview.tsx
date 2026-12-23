@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { ipcErrorText } from '../providerClient/ipcError';
+import { contentReads, useContentAddress } from './contentLocation';
 
 interface HtmlPreviewProps {
   worktreePath: string;
@@ -34,6 +36,7 @@ export function injectPreviewCsp(html: string): string {
 type LoadState =
   | { kind: 'loading' }
   | { kind: 'text'; content: string }
+  | { kind: 'error'; message: string }
   | { kind: 'binary'; sizeBytes: number }
   | { kind: 'too-large'; sizeBytes: number }
   | { kind: 'missing' };
@@ -54,20 +57,23 @@ type LoadState =
 export function HtmlPreview({ worktreePath, filePath }: HtmlPreviewProps): JSX.Element {
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
 
+  const readAt = useContentAddress();
   useEffect(() => {
     let active = true;
     setState({ kind: 'loading' });
-    void window.api.provider.readFile(filePath, { worktreePath }).then((r) => {
+    void contentReads.readFile(readAt, filePath, { worktreePath }).then((r) => {
       if (!active) return;
       if (r.content !== null) setState({ kind: 'text', content: r.content });
       else if (r.truncated) setState({ kind: 'too-large', sizeBytes: r.sizeBytes });
       else if (r.isBinary) setState({ kind: 'binary', sizeBytes: r.sizeBytes });
       else setState({ kind: 'missing' });
+    }).catch((err: unknown) => {
+      if (active) setState({ kind: 'error', message: ipcErrorText(err) });
     });
     return () => {
       active = false;
     };
-  }, [worktreePath, filePath]);
+  }, [worktreePath, filePath, readAt]);
 
   // Build a blob: URL from the CSP-injected document; revoke it on unmount or
   // whenever the source changes so object URLs do not leak.
@@ -85,6 +91,9 @@ export function HtmlPreview({ worktreePath, filePath }: HtmlPreviewProps): JSX.E
 
   if (state.kind === 'loading') {
     return <div style={{ padding: 12, color: 'var(--fg-dim)' }}>Loading…</div>;
+  }
+  if (state.kind === 'error') {
+    return <div role="alert" style={{ padding: 16, color: 'var(--fg-dim)' }}>Could not read the file: {state.message}</div>;
   }
   if (state.kind === 'binary') {
     return (

@@ -11,11 +11,18 @@
  * (`listWorktrees`), so it must not sit on the reply path. A classification
  * failure is logged and opens nothing.
  *
- * Trust model: the project is the one that owns the socket a request arrived on
- * (the listener is created per project and closes over its id); a request can
- * never name another. `pane` is attribution metadata main cannot verify.
- * Callback traffic never feeds the ConnectionMachine; the broker only READS the
- * session's status.
+ * Trust model: by default the project is the one that owns the socket a
+ * request arrived on (the listener is created per project and closes over its
+ * id); a request never names a project. One exception (step 4, P4.6): a request
+ * whose `pane` is a cockpit-mux pane key that main's window record now places in
+ * another project homed on the SAME host (its window moved there) is opened in
+ * that project (`setMuxPaneOwner`). `pane` is still metadata main cannot verify:
+ * a same-user shell that knows another pane's key (keys are random, never shown
+ * to other shells) could have a file opened in the project that pane's window
+ * moved to. That is the same user, the same host and a file path the user could
+ * open there anyway; the open is classified against that project's root and
+ * only while it is connected. Callback traffic never feeds the
+ * ConnectionMachine; the broker only READS the session's status.
  */
 import { realpath as fsRealpath } from 'node:fs/promises';
 import {
@@ -87,6 +94,8 @@ export class CallbackBroker {
   private readonly openListeners = new Set<(event: CallbackOpenEvent) => void>();
   private readonly now: () => number;
   private readonly realpath: (path: string) => Promise<string>;
+  /** Where a mux pane's window moved (step 4, P4.6); null: it did not move (see {@link setMuxPaneOwner}). */
+  private muxPaneOwner: ((projectId: string, paneKey: string) => string | null) | null = null;
 
   /** The allowlist, as data: adding an operation means adding a handler here (the
    *  compiler enforces one per `CallbackOp`). */
@@ -97,6 +106,26 @@ export class CallbackBroker {
   constructor(private readonly deps: CallbackBrokerDeps) {
     this.now = deps.now ?? Date.now;
     this.realpath = deps.realpath ?? ((path) => fsRealpath(path));
+  }
+
+  /**
+   * Install how a request from a mux pane whose window MOVED to another project is attributed (step 4, P4.6): the
+   * shells of a moved window keep the callback socket of the project they started in, so `owner(arrival, paneKey)`
+   * names the project main's window record now gives that pane (null: the arrival project's). The open then goes to
+   * that project, classified against ITS root and only while IT is connected; nothing else changes (the arrival
+   * project's rate limit and status still gate the request).
+   */
+  setMuxPaneOwner(owner: (projectId: string, paneKey: string) => string | null): void {
+    this.muxPaneOwner = owner;
+  }
+
+  private attributed(projectId: string, pane: CallbackPane | undefined): string {
+    if (pane?.kind !== 'mux' || !this.muxPaneOwner) return projectId;
+    try {
+      return this.muxPaneOwner(projectId, pane.id) ?? projectId;
+    } catch {
+      return projectId;
+    }
   }
 
   // ---- Decision function ------------------------------------------------------
@@ -122,7 +151,7 @@ export class CallbackBroker {
   private handleOpen(ctx: OpContext): CallbackReply {
     const parsed = parseOpenArgs(ctx.args);
     if (!parsed.ok) return errorReply(ctx.id, 'bad-request', parsed.message);
-    void this.dispatchOpen(ctx.projectId, parsed.args, ctx.pane);
+    void this.dispatchOpen(this.attributed(ctx.projectId, ctx.pane), parsed.args, ctx.pane);
     return okReply<OpenResult>(ctx.id, { status: 'dispatched' });
   }
 

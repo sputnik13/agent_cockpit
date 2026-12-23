@@ -25,16 +25,18 @@ import type {
   VerifyCallback,
 } from 'ssh2';
 import type { Readable } from 'node:stream';
+import { Socket } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ConnectionState, RemoteConnectionSpec, StatResult } from '../types';
-import { resolveSshConfig } from './sshConfigResolve';
+import { resolveSshTarget } from './sshConfigResolve';
 import { logger } from '../../logger';
 import { TERMINAL_TERM } from '@shared/tmux';
 import {
+  ChannelOpenRefusedError,
   RemoteTransportError,
   type DuplexChannel,
   type ExecOptions,
@@ -52,6 +54,44 @@ import {
 const DEFAULT_READY_TIMEOUT_MS = 20_000;
 
 /**
+ * Map a failed channel open to a typed error. ssh2 reports the server's
+ * SSH_MSG_CHANNEL_OPEN_FAILURE (and a CHANNEL_CLOSE answering an open) as an
+ * Error whose message starts with "(SSH) Channel open failure" and that carries
+ * `reason`; that is a refusal on a live connection (`ChannelOpenRefusedError`),
+ * which the shared host pool retries on another connection. Anything else keeps
+ * the generic `phase:'connect'` mapping.
+ */
+function channelOpenError(op: string, err: Error): RemoteTransportError {
+  if (/channel open failure/i.test(err.message)) {
+    const reason = (err as { reason?: unknown }).reason;
+    return new ChannelOpenRefusedError(
+      `${op} failed: ${err.message}`,
+      '',
+      typeof reason === 'number' ? reason : undefined,
+      err,
+    );
+  }
+  return new RemoteTransportError(`${op} failed: ${err.message}`, '', 'connect', err);
+}
+
+/**
+ * Close an ssh2 channel without throwing. On a connection that already died,
+ * ssh2's `Channel.close()` writes a CHANNEL_CLOSE through the torn-down protocol,
+ * which throws (`Invalid Zlib instance` once zlib compression was negotiated).
+ * The channel is gone either way, so a close is best-effort and never throws.
+ */
+function closeChannelQuietly(channel: ClientChannel): void {
+  try {
+    channel.close();
+  } catch (err) {
+    logger.debug(
+      `SSH channel close failed (connection already gone): ${err instanceof Error ? err.message : String(err)}`,
+      'remote-connect',
+    );
+  }
+}
+
+/**
  * Wrap an ssh2 `ClientChannel` (which is a PTY/exec stream) as a `PtyChannel`.
  * ssh2 yields raw `Buffer`s (no encoding set), preserving the raw-byte invariant.
  */
@@ -66,7 +106,7 @@ function asPtyChannel(channel: ClientChannel): PtyChannel {
     onClose: (cb: () => void) => {
       channel.on('close', cb);
     },
-    close: () => channel.close(),
+    close: () => closeChannelQuietly(channel),
     // ssh2's setWindow takes rows FIRST, then cols.
     resize: (cols: number, rows: number) => channel.setWindow(rows, cols, 0, 0),
   };
@@ -104,6 +144,35 @@ export class Ssh2Transport implements RemoteTransport {
   }
 
   /**
+   * Construct the (unconnected) TCP socket handed to ssh2 as `sock`. A protected
+   * seam so tests that stub `createClient` never open a real socket, and so a
+   * test can observe the socket's setup.
+   */
+  protected createSocket(): Socket {
+    return new Socket();
+  }
+
+  /**
+   * Open the TCP connection ssh2 runs over, with Nagle's algorithm off before a
+   * byte is sent. SSH is request/response over small packets (a channel open, an
+   * exec, an SFTP read request); with Nagle on, each small write waits for the
+   * peer's delayed ACK (measured ~85 ms per channel open/exec, and an 8 MiB SFTP
+   * read taking 3.2 s instead of 0.15 s). ssh2 does not expose the socket it
+   * creates, so we create it, set no-delay, connect it, and pass it as ssh2's
+   * documented `sock` option: ssh2 waits for its `connect` before writing. Node
+   * records a no-delay set before connect and applies it to the handle as the
+   * connection completes, before `connect` is emitted.
+   */
+  private openSocket(host: string, port: number): Socket {
+    const sock = this.createSocket();
+    sock.setNoDelay(true);
+    // What ssh2 does to the socket it creates itself.
+    sock.setMaxListeners(0);
+    sock.connect({ host, port });
+    return sock;
+  }
+
+  /**
    * The live, connected ssh2 client, or `null` after `reject`ing — so callers
    * inside a Promise executor surface a rejection (not a synchronous throw) when
    * not connected, satisfying the "exec rejects when not connected" contract.
@@ -138,6 +207,17 @@ export class Ssh2Transport implements RemoteTransport {
 
     const conn = this.createClient();
     this.conn = conn;
+    let sock: Socket;
+    try {
+      sock = this.openSocket(config.host ?? spec.host, config.port ?? spec.port);
+    } catch (err) {
+      // e.g. ERR_SOCKET_BAD_PORT for an out-of-range ~/.ssh/config Port.
+      this.conn = null;
+      this.setState('failed');
+      const message = err instanceof Error ? err.message : String(err);
+      throw new RemoteTransportError(message, spec.host, 'connect', err);
+    }
+    config.sock = sock;
 
     // Display target: show the alias AND what it resolved to, so a failure makes
     // it obvious whether ~/.ssh/config resolution happened.
@@ -179,6 +259,11 @@ export class Ssh2Transport implements RemoteTransport {
         } catch {
           // best-effort teardown; the connection already failed.
         }
+        // ssh2 may not have taken the socket (a synchronous throw from
+        // conn.connect): close it ourselves, and keep a late socket error from
+        // becoming an unhandled 'error' event.
+        sock.on('error', () => undefined);
+        sock.destroy();
         reject(new RemoteTransportError(message, spec.host, phase, cause));
       };
 
@@ -241,11 +326,34 @@ export class Ssh2Transport implements RemoteTransport {
     this.setState('disconnected');
   }
 
+  /** Destroy the socket without the graceful close `disconnect()` waits for. */
+  destroy(): void {
+    const conn = this.conn;
+    this.conn = null;
+    if (conn) {
+      try {
+        conn.destroy();
+      } catch {
+        // already destroyed
+      }
+    }
+    this.setState('disconnected');
+  }
+
   /**
    * Listeners that keep `stateValue` in sync after a successful connect. An
    * unexpected close transitions to `disconnected` (reconnect is a later task).
    */
   private attachLifecycleListeners(conn: Ssh2Client): void {
+    // After `ready`, ssh2 reports a socket error or a keepalive timeout as an
+    // 'error' event and then closes. Without a listener an EventEmitter 'error'
+    // throws; the 'close' below is what moves the state.
+    conn.on('error', (err: Error & { level?: string }) => {
+      logger.warn(`SSH connection error after ready: ${err.message}`, 'remote-connect');
+      // Make sure the 'close' that moves the state follows (ssh2 already destroys
+      // the socket on a keepalive timeout; this covers every other late error).
+      if (this.conn === conn) conn.destroy();
+    });
     conn.once('close', () => {
       if (this.conn === conn) {
         this.conn = null;
@@ -266,9 +374,10 @@ export class Ssh2Transport implements RemoteTransport {
       if (!conn) return;
       conn.exec(command, (err, channel) => {
         if (err) {
-          reject(new RemoteTransportError(`exec failed: ${err.message}`, '', 'connect', err));
+          reject(channelOpenError('exec', err));
           return;
         }
+        opts?.onChannelOpen?.();
         let out = '';
         let errOut = '';
         let settled = false;
@@ -281,7 +390,7 @@ export class Ssh2Transport implements RemoteTransport {
         };
         if (opts?.timeoutMs !== undefined) {
           timer = setTimeout(() => {
-            channel.close();
+            closeChannelQuietly(channel);
             finish(null);
           }, opts.timeoutMs);
           timer.unref?.();
@@ -308,13 +417,18 @@ export class Ssh2Transport implements RemoteTransport {
       if (!conn) return;
       conn.exec(command, (err, channel) => {
         if (err) {
-          reject(new RemoteTransportError(`execStream failed: ${err.message}`, '', 'connect', err));
+          reject(channelOpenError('execStream', err));
           return;
         }
         this.streams.add(channel);
         channel.once('close', () => this.streams.delete(channel));
         channel.once('error', () => this.streams.delete(channel));
-        resolve({ stdin: channel, stdout: channel, stderr: channel.stderr });
+        resolve({
+          stdin: channel,
+          stdout: channel,
+          stderr: channel.stderr,
+          close: () => closeChannelQuietly(channel),
+        });
       });
     });
   }
@@ -372,7 +486,7 @@ export class Ssh2Transport implements RemoteTransport {
         },
         (err, channel) => {
           if (err) {
-            reject(new RemoteTransportError(`openPty failed: ${err.message}`, '', 'connect', err));
+            reject(channelOpenError('openPty', err));
             return;
           }
           resolve(asPtyChannel(channel));
@@ -393,9 +507,7 @@ export class Ssh2Transport implements RemoteTransport {
         { term: opts.term ?? TERMINAL_TERM, cols: opts.cols, rows: opts.rows },
         (err, channel) => {
           if (err) {
-            reject(
-              new RemoteTransportError(`openShell failed: ${err.message}`, '', 'connect', err),
-            );
+            reject(channelOpenError('openShell', err));
             return;
           }
           resolve(asPtyChannel(channel));
@@ -414,9 +526,7 @@ export class Ssh2Transport implements RemoteTransport {
       if (!conn) return;
       conn.sftp((err, sftp) => {
         if (err) {
-          reject(
-            new RemoteTransportError(`failed to open SFTP: ${err.message}`, '', 'connect', err),
-          );
+          reject(channelOpenError('open SFTP', err));
           return;
         }
         resolve(new Ssh2ProvisionSession(sftp));
@@ -441,9 +551,7 @@ export class Ssh2Transport implements RemoteTransport {
       if (!conn) return;
       conn.sftp((err, sftp) => {
         if (err) {
-          reject(
-            new RemoteTransportError(`failed to open SFTP: ${err.message}`, '', 'connect', err),
-          );
+          reject(channelOpenError('open SFTP', err));
           return;
         }
         sftp.stat(remotePath, (statErr, stats) => {
@@ -484,9 +592,7 @@ export class Ssh2Transport implements RemoteTransport {
       if (!conn) return;
       conn.sftp((err, sftp) => {
         if (err) {
-          reject(
-            new RemoteTransportError(`failed to open SFTP: ${err.message}`, '', 'connect', err),
-          );
+          reject(channelOpenError('open SFTP', err));
           return;
         }
         const streamOpts: ReadStreamOptions = {};
@@ -526,11 +632,9 @@ export class Ssh2Transport implements RemoteTransport {
     spec: RemoteConnectionSpec,
     opts?: RemoteConnectOptions,
   ): Promise<ConnectConfig> {
-    const resolved = resolveSshConfig(spec.host);
-    const host = resolved.hostName ?? spec.host;
-    const port = spec.port === 22 ? (resolved.port ?? spec.port) : spec.port;
-    const username = spec.user || resolved.user || spec.user;
-    const identityPath = spec.identityPath ?? resolved.identityFile;
+    const target = opts?.target ?? resolveSshTarget(spec);
+    const { host, port, identityPath } = target;
+    const username = target.user;
 
     // Diagnostic: surface whether ~/.ssh/config resolved the host. A connect
     // failure otherwise can't be told apart from "resolution never ran". No
@@ -538,7 +642,7 @@ export class Ssh2Transport implements RemoteTransport {
     logger.info(
       `ssh-config resolve: "${spec.host}" -> host=${host} port=${port} user=${username} ` +
         `identity=${identityPath ? basename(identityPath) : 'agent'} ` +
-        (resolved.hostName
+        (target.resolvedHostName
           ? '(resolved from ~/.ssh/config)'
           : '(no HostName matched in ~/.ssh/config; using host as-is)'),
       'remote-connect',
@@ -559,6 +663,10 @@ export class Ssh2Transport implements RemoteTransport {
       // negotiates successfully — compression is best-effort, never required.
       algorithms: { compress: ['zlib@openssh.com', 'zlib', 'none'] },
     };
+    if (opts?.keepalive) {
+      config.keepaliveInterval = opts.keepalive.intervalMs;
+      config.keepaliveCountMax = opts.keepalive.countMax;
+    }
 
     const agentSock = process.env.SSH_AUTH_SOCK;
 

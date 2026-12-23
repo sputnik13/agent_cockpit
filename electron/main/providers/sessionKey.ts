@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
 
+/**
+ * Every session-per-tab terminal's tmux session name starts so (`agent-cockpit-terminal-<token>-<key>`), local and
+ * remote. The earlier-session gate's delete dialog looks for it on the local socket.
+ */
+export const TERMINAL_SESSION_PREFIX = 'agent-cockpit-terminal-';
+
 /** tmux session names cannot contain '.' or ':' (whitespace is also unsafe). */
 export function sanitizeSessionName(s: string): string {
   return s.replace(/[.:\s]/g, '-');

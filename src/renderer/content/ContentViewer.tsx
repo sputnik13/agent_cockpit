@@ -1,15 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Button,
-  Panel,
-  PanelHeader,
-  PanelBody,
-  EmptyState,
-  Spinner,
-  IconButton,
-  StatusDot,
-} from '../ui';
-import { agentCockpit, useProjectsStore } from '../providerClient';
+import { Panel, PanelHeaderActions, PanelBody, StateBlock, IconButton } from '../ui';
+import { selectActiveProject, useProjectsStore } from '../providerClient';
+import { ipcErrorText } from '../providerClient/ipcError';
+import type { Location } from '@shared/hostProject/keys';
+import { useHostsStore } from '@renderer/hosts/hostsStore';
+import { useContentSelection } from './selectionStore';
+import { tabIdFor } from './tabState';
+import { ContentLocationContext, ContentProjectContext, contentReads, useContentAddress } from './contentLocation';
+import { isLocationRefusal } from '@renderer/locations/refusal';
+import { homeOfProject, keyOfLocation } from '@renderer/workspace/navigationStore';
+import type { ProjectInfo } from '@shared/ipc/channels';
+
+/** The location key of a project's home (null: none). */
+function homeKeyOfProject(project: ProjectInfo): string | null {
+  const home = homeOfProject(project);
+  return home ? keyOfLocation(home) : null;
+}
+import { downloadWithFeedback, notifyRowAction } from '../files/rowMenu';
 import { useSettingsStore } from '@renderer/settings/settingsStore';
 import { structuredFoldReadMaxBytes } from '@shared/settings';
 import { subscribeWatch } from '../watch/hub';
@@ -38,35 +45,55 @@ import {
   type ContentMode,
 } from './modeSwitcher';
 import type { ContentSelection } from './selectionStore';
+import { DownloadIcon } from '../ui/icons';
+import { baselineLabel, followChangeIndex, summarizePatch, type Extent } from './changeNav';
+import { FileBar, ViewMenu, viewMenuEntries, type ZoomControl } from './ViewerChrome';
 
 const CONTENT_ZOOM_DEFAULT = 100;
 const CONTENT_ZOOM_MIN = 50;
 const CONTENT_ZOOM_MAX = 200;
 const CONTENT_ZOOM_STEP = 10;
 
-export function ContentViewer({ selection }: { selection: ContentSelection | null }): JSX.Element {
+export function ContentViewer({
+  selection,
+  projectId,
+}: {
+  selection: ContentSelection | null;
+  /** The project whose Content panel shows the tab (its reads address it); absent: the active project. */
+  projectId?: string;
+}): JSX.Element {
+  const activeId = useProjectsStore((s) => s.activeId);
   if (selection == null) {
     return (
       <Panel>
         <PanelBody>
-          <EmptyState
+          <StateBlock
+            kind="empty"
             title="No file selected"
-            hint="Select a file in Changes or Explorer to view it."
+            detail="Select a file in Changes or Explorer to view it."
           />
         </PanelBody>
       </Panel>
     );
   }
+  // A tab opened at a location other than the project's home reads there (step 4, P4.3).
   return (
-    <FileContent
-      key={`${selection.kind}:${selection.path}:${selection.baseline ?? ''}`}
-      selection={selection}
-    />
+    <ContentProjectContext.Provider value={projectId ?? activeId}>
+      <ContentLocationContext.Provider value={selection.location ?? null}>
+        <FileContent
+          key={`${selection.kind}:${selection.path}:${selection.baseline ?? ''}:${selection.location ? `${selection.location.hostId}|${selection.location.root}` : ''}`}
+          selection={selection}
+        />
+      </ContentLocationContext.Provider>
+    </ContentProjectContext.Provider>
   );
 }
 
 function FileContent({ selection }: { selection: ContentSelection }): JSX.Element {
   const { path, worktreePath, baseline, kind } = selection;
+  const location = selection.location ?? null;
+  // What this tab's reads name: its location, else its project's home (never main's ambient active project).
+  const readAt = useContentAddress();
   // An out-of-project file has no git baseline: skip the diff load entirely
   // (the provider resolves its absolute path directly). `modesFor`/
   // `defaultModeFor` fold this restriction into the one pure availability/
@@ -200,6 +227,8 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
     : defaultModeFor(path, kind, confirmedBinary);
   const [diff, setDiff] = useState<
     | { kind: 'loading' }
+    /** `refused`: main refused the tab's location (`isLocationRefusal`), not a failed diff there. */
+    | { kind: 'error'; message: string; refused: boolean }
     | { kind: 'ready'; patch: string; oldContent: string | null; newContent: string | null }
   >({ kind: 'loading' });
 
@@ -227,6 +256,11 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
   // otherwise-stable FileContent instance is not needed here: ContentViewer
   // remounts FileContent per selection (its own `key` above), so a fresh
   // mount always starts with `stale=false`.
+  // Which watch the tab's file is under: the tab's location, else the project's home (step 4, P4.3). An event names
+  // the location it was watched at; one for another location (the same relative path in another directory) is not
+  // this file. An event without a location (an older main) is the home's.
+  const homeProject = useProjectsStore(selectActiveProject);
+  const watchedAt = location ? keyOfLocation(location) : homeProject ? homeKeyOfProject(homeProject) : null;
   useEffect(() => {
     // An external (out-of-project) file has no git tree membership, so a
     // working-tree watch path can never match it — no subscription needed.
@@ -235,6 +269,11 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
     return subscribeWatch({
       interest: ['working-tree'],
       onEvent: (event) => {
+        if (event.hostId !== undefined && event.root !== undefined) {
+          if (watchedAt !== null && keyOfLocation({ hostId: event.hostId, root: event.root }) !== watchedAt) return;
+        } else if (location) {
+          return;
+        }
         // Mirrors FoldingView.tsx's invalidateForWatchPaths matching: an
         // untagged event is root-relative (this selection's own worktree is
         // ''/root), a worktreePath-tagged event must match this selection's
@@ -249,7 +288,7 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
         if (event.paths.some((p) => normalizeWatchPath(p) === targetPath)) setStale(true);
       },
     });
-  }, [external, worktreePath, path]);
+  }, [external, worktreePath, path, watchedAt, location]);
 
   // Load the diff BUNDLE once per file: the patch plus both sides' content for
   // highlighting, in ONE provider round trip (was getFileDiff + 2× readFile —
@@ -263,7 +302,7 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
     }
     let active = true;
     setDiff({ kind: 'loading' });
-    void agentCockpit.provider.getDiffBundle(worktreePath, path, baseline).then((b) => {
+    void contentReads.getDiffBundle(readAt, worktreePath, path, baseline).then((b) => {
       if (active)
         setDiff({
           kind: 'ready',
@@ -271,11 +310,15 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
           oldContent: b.oldContent,
           newContent: b.newContent,
         });
+    }).catch((err: unknown) => {
+      // Never a spinner for good: say it failed. Only main refusing the tab's location (typed) gets the unavailable
+      // state below; a diff that fails at a served location (not a git repository) leaves the other views reading.
+      if (active) setDiff({ kind: 'error', message: ipcErrorText(err), refused: location !== null && isLocationRefusal(err) });
     });
     return () => {
       active = false;
     };
-  }, [external, worktreePath, path, baseline, refreshToken]);
+  }, [external, worktreePath, path, baseline, refreshToken, location, readAt]);
 
   // Parsed once, for `changedLineSet` below. (DiffView separately parses the
   // raw `patch` string prop itself — see its own doc comment — so this is a
@@ -285,6 +328,12 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
     if (!parsedDiff) return undefined;
     return changedLinesFromPatch(parsedDiff);
   }, [parsedDiff]);
+  // The file bar's change state and counts, from the same parsed patch Diff renders, so the bar and the
+  // diff can never disagree. An out-of-project file has no baseline and says nothing.
+  const summary = useMemo(
+    () => (parsedDiff && !external ? summarizePatch(parsedDiff) : null),
+    [parsedDiff, external],
+  );
 
   // Diff mode's placeholder REASON, independent of size: git's own
   // "Binary files … differ" signal (parsed.binary, DiffView's own concern —
@@ -344,7 +393,9 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
       ? rawConfirmation.sizeBytes
       : undefined;
 
-  const [source, setSource] = useState<{ kind: 'loading' } | { kind: 'ready'; text: string }>({
+  const [source, setSource] = useState<
+    { kind: 'loading' } | { kind: 'error'; message: string; refused: boolean } | { kind: 'ready'; text: string }
+  >({
     kind: 'loading',
   });
 
@@ -357,13 +408,15 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
     if (mode !== 'rendered' || cls !== 'markdown') return;
     let active = true;
     setSource({ kind: 'loading' });
-    void agentCockpit.provider.readFile(path, { worktreePath }).then((r) => {
+    void contentReads.readFile(readAt, path, { worktreePath }).then((r) => {
       if (active) setSource({ kind: 'ready', text: r.content ?? '' });
+    }).catch((err: unknown) => {
+      if (active) setSource({ kind: 'error', message: ipcErrorText(err), refused: location !== null && isLocationRefusal(err) });
     });
     return () => {
       active = false;
     };
-  }, [mode, cls, path, worktreePath, refreshToken]);
+  }, [mode, cls, path, worktreePath, refreshToken, location, readAt]);
 
   // Which component actually renders the current (class, mode) pair — the
   // single value wrappable/findable/the render block all key off, so they
@@ -411,6 +464,82 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
     view === 'rendered-markdown' ||
     view === 'raw-file' ||
     view === 'folding-view';
+  // Previous/next change (Diff only): one stop per hunk, DiffView marks each with `data-change-index`.
+  // `changeIndex` is the change the count names: set by the buttons, and moved by `followChangeIndex`
+  // when the reader scrolls it out of view. DiffView mounts at its top whenever it is shown again (a
+  // reloaded diff, or a return from another mode), so the count starts again at the first change then.
+  const changeCount = view === 'diff-view' && summary ? summary.changes : 0;
+  const [changeIndex, setChangeIndex] = useState(0);
+  useEffect(() => {
+    setChangeIndex(0);
+  }, [parsedDiff, view]);
+  const goToChange = (index: number): void => {
+    const target = Math.max(0, Math.min(changeCount - 1, index));
+    setChangeIndex(target);
+    contentRef.current
+      ?.querySelector(`[data-change-index="${target}"]`)
+      ?.scrollIntoView?.({ block: 'start' });
+  };
+  useEffect(() => {
+    const root = contentRef.current;
+    if (!root || changeCount === 0) return;
+    let frame = 0;
+    const onScroll = (e: Event): void => {
+      const scroller = e.target;
+      if (!(scroller instanceof HTMLElement) || frame !== 0) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const hunks = scroller.querySelectorAll<HTMLElement>('[data-change-index]');
+        if (hunks.length === 0) return;
+        const extent = (el: Element): Extent => {
+          const r = el.getBoundingClientRect();
+          return { top: r.top, bottom: r.bottom };
+        };
+        const changes = Array.from(hunks, extent);
+        const viewport = extent(scroller);
+        setChangeIndex((current) => followChangeIndex(current, changes, viewport));
+      });
+    };
+    // Scroll does not bubble; listen in the capture phase for DiffView's own scroller.
+    root.addEventListener('scroll', onScroll, true);
+    return () => {
+      root.removeEventListener('scroll', onScroll, true);
+      if (frame !== 0) cancelAnimationFrame(frame);
+    };
+  }, [changeCount]);
+
+  const activeProject = useProjectsStore(selectActiveProject);
+  const host = activeProject?.connection.kind === 'remote' ? activeProject.connection.host : null;
+  // Download streams the file's bytes from where it lives (the export path, never the text read); a file the
+  // diff shows as deleted has nothing in the working tree to download. Until the diff has loaded, whether
+  // the file was deleted is not known, so Download waits for it.
+  const deleted = summary?.state === 'deleted';
+  // A diff that failed at a served location (a directory that is not a git repository) does not hold Download back:
+  // the file can still be there, and a failed export says so.
+  const downloadReady = (diff.kind === 'ready' && !deleted) || (diff.kind === 'error' && !diff.refused);
+  const download = (): void =>
+    downloadWithFeedback(
+      { relPath: path, worktreePath: worktreePath || null, isDir: false, downloadable: true, location },
+      { activeProject, onActionComplete: notifyRowAction },
+    );
+  const zoom: ZoomControl = {
+    value: contentZoom,
+    min: CONTENT_ZOOM_MIN,
+    max: CONTENT_ZOOM_MAX,
+    defaultValue: CONTENT_ZOOM_DEFAULT,
+    zoomIn: () => setContentZoom((z) => Math.min(CONTENT_ZOOM_MAX, z + CONTENT_ZOOM_STEP)),
+    zoomOut: () => setContentZoom((z) => Math.max(CONTENT_ZOOM_MIN, z - CONTENT_ZOOM_STEP)),
+    reset: () => setContentZoom(CONTENT_ZOOM_DEFAULT),
+  };
+  const viewEntries = viewMenuEntries({
+    wrap: wrappable ? { on: wrapLines, set: (on) => void setSettings({ wrapLines: on }) } : null,
+    highlight:
+      view === 'rendered-markdown'
+        ? { on: renderedDiffHighlighting, set: (on) => void setSettings({ renderedDiffHighlighting: on }) }
+        : null,
+    zoom,
+  });
+
   const revision = `${effectiveMode}|${path}|${diff.kind}|${source.kind}`;
   const find = useFindInContent(contentRef, findOpen && findable ? findQuery : '', revision);
 
@@ -432,88 +561,48 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
     return () => window.removeEventListener('keydown', onKey);
   }, [findable]);
 
+  // A tab opened at a location away from the project's home that main REFUSES (no record it owns names the location
+  // any more, or its host is down): one honest state with a way out, never a spinner (P4.3). Keyed on the typed
+  // refusal only; any other failed read shows that view's own error.
+  const refusal = diff.kind === 'error' && diff.refused ? diff : source.kind === 'error' && source.refused ? source : null;
+  if (location && refusal) {
+    return <LocationUnavailable selection={selection} location={location} reason={refusal.message} />;
+  }
+
   return (
     <Panel>
-      <PanelHeader
-        title={path}
-        actions={
-          <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-            <div
-              role="group"
-              aria-label="Content zoom"
-              style={{ display: 'flex', gap: 2, alignItems: 'center' }}
-            >
-              <IconButton
-                label="Decrease content zoom"
-                size="sm"
-                disabled={contentZoom <= CONTENT_ZOOM_MIN}
-                onClick={() =>
-                  setContentZoom((zoom) => Math.max(CONTENT_ZOOM_MIN, zoom - CONTENT_ZOOM_STEP))
-                }
-              >
-                −
-              </IconButton>
-              <Button
-                size="sm"
-                aria-label="Reset content zoom to 100%"
-                title="Reset content zoom to 100%"
-                disabled={contentZoom === CONTENT_ZOOM_DEFAULT}
-                onClick={() => setContentZoom(CONTENT_ZOOM_DEFAULT)}
-              >
-                {contentZoom}%
-              </Button>
-              <IconButton
-                label="Increase content zoom"
-                size="sm"
-                disabled={contentZoom >= CONTENT_ZOOM_MAX}
-                onClick={() =>
-                  setContentZoom((zoom) => Math.min(CONTENT_ZOOM_MAX, zoom + CONTENT_ZOOM_STEP))
-                }
-              >
-                +
-              </IconButton>
-            </div>
-            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-              {stale && <StatusDot tone="warn" title="Changed on disk — click Refresh to reload" />}
-              <IconButton
-                label={stale ? 'File changed on disk — click to refresh' : 'Refresh from disk'}
-                size="sm"
-                onClick={refresh}
-              >
-                ⟳
-              </IconButton>
-            </div>
-            {view === 'rendered-markdown' && (
-              <HeaderCheckbox
-                checked={renderedDiffHighlighting}
-                onChange={(checked) => void setSettings({ renderedDiffHighlighting: checked })}
-                label="Diff"
-                title={
-                  renderedDiffHighlighting
-                    ? 'Highlighting changes — uncheck to hide diff highlighting'
-                    : 'Diff highlighting hidden — check to highlight changes'
-                }
-              />
-            )}
-            {wrappable && (
-              <HeaderCheckbox
-                checked={wrapLines}
-                onChange={(checked) => void setSettings({ wrapLines: checked })}
-                label="Wrap"
-                title={
-                  wrapLines
-                    ? 'Wrapping long lines — uncheck to scroll instead'
-                    : 'Scrolling long lines — check to wrap'
-                }
-              />
-            )}
-            <ModeSwitcher
-              available={available}
-              active={effectiveMode}
-              onChange={handleModeChange}
-            />
-          </div>
+      {/* The group header holds the mode switch (never shrinks), the View menu and Download; the file bar under it
+          says what the file is and steps through its changes (docs/design/ui-ux-revamp.md, "Content viewer" and
+          "Panel groups"). */}
+      <PanelHeaderActions label="Content actions">
+        <ModeSwitcher available={available} active={effectiveMode} onChange={handleModeChange} />
+        <ViewMenu entries={viewEntries} zoom={zoom} />
+        <IconButton
+          label={deleted ? 'Nothing to download: the file was deleted' : 'Download file…'}
+          size="sm"
+          disabled={!downloadReady}
+          onClick={download}
+        >
+          <DownloadIcon />
+        </IconButton>
+      </PanelHeaderActions>
+      <FileBar
+        path={path}
+        host={host}
+        summary={summary}
+        comparedWith={baselineLabel(baseline)}
+        navigation={
+          changeCount > 0
+            ? {
+                index: Math.min(changeIndex, changeCount - 1),
+                count: changeCount,
+                onPrevious: () => goToChange(changeIndex - 1),
+                onNext: () => goToChange(changeIndex + 1),
+              }
+            : null
         }
+        stale={stale}
+        onRefresh={refresh}
       />
       <PanelBody>
         <div ref={panelRef} className="relative h-full">
@@ -540,9 +629,9 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
           >
             {view === 'diff-view' &&
               (diff.kind === 'loading' ? (
-                <Centered>
-                  <Spinner />
-                </Centered>
+                <StateBlock kind="loading" title="Reading the diff…" />
+              ) : diff.kind === 'error' ? (
+                <StateBlock kind="error" title="Could not read the diff" detail={diff.message} />
               ) : (
                 <DiffView
                   patch={diff.patch}
@@ -560,9 +649,9 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
 
             {view === 'rendered-markdown' &&
               (source.kind === 'loading' ? (
-                <Centered>
-                  <Spinner />
-                </Centered>
+                <StateBlock kind="loading" title="Reading the file…" />
+              ) : source.kind === 'error' ? (
+                <StateBlock kind="error" title="Could not read the file" detail={source.message} />
               ) : (
                 <RenderedMarkdown
                   source={source.text}
@@ -669,45 +758,48 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
   );
 }
 
-/** Panel-header toggle for a persisted boolean setting (Wrap, Diff, …) — a
- *  native checkbox + label rather than a colored button, matching the
- *  Preferences dialog's own `<input type="checkbox">` convention. */
-function HeaderCheckbox({
-  checked,
-  onChange,
-  label,
-  title,
+/**
+ * A Content tab whose location (a directory away from the project's home) cannot be read: says which directory on
+ * which host and why, and offers to close the tab or to open the same path in the project's own directory.
+ */
+function LocationUnavailable({
+  selection,
+  location,
+  reason,
 }: {
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-  label: string;
-  title: string;
+  selection: ContentSelection;
+  location: Location;
+  reason: string;
 }): JSX.Element {
-  return (
-    <label
-      title={title}
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        gap: 4,
-        fontSize: 12,
-        color: 'var(--fg)',
-        cursor: 'pointer',
-        userSelect: 'none',
-      }}
-    >
-      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
-      {label}
-    </label>
+  const projectId = useProjectsStore((s) => s.activeId);
+  const project = useProjectsStore(selectActiveProject);
+  const hostName = useHostsStore(
+    (s) => s.hosts.find((h) => h.hostId === location.hostId)?.name ?? (location.hostId === 'local' ? 'this computer' : location.hostId),
   );
-}
-
-function Centered({ children }: { children: React.ReactNode }): JSX.Element {
+  const close = (): void => {
+    if (projectId) useContentSelection.getState().close(projectId, tabIdFor(selection, project));
+  };
+  const openAtHome = (): void => {
+    if (!projectId) return;
+    const id = tabIdFor(selection, project);
+    const { location: _away, ...atHome } = selection;
+    void _away;
+    useContentSelection.getState().select(projectId, { ...atHome, worktreePath: '' });
+    useContentSelection.getState().close(projectId, id);
+  };
   return (
-    <div
-      style={{ display: 'flex', height: '100%', alignItems: 'center', justifyContent: 'center' }}
-    >
-      {children}
-    </div>
+    <Panel>
+      <PanelBody>
+        <StateBlock
+          kind="error"
+          title="This file's directory is not available"
+          detail={`${selection.path} in ${location.root} on ${hostName}: ${reason}`}
+          actions={[
+            { label: 'Open in the project directory', onAction: openAtHome, primary: true },
+            { label: 'Close tab', onAction: close },
+          ]}
+        />
+      </PanelBody>
+    </Panel>
   );
 }

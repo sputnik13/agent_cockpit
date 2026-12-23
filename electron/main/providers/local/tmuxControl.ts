@@ -28,6 +28,7 @@ import {
   capturePane as capturePaneCmd,
   classifyResponsiveness,
   killPane as killPaneCmd,
+  escapeFormat,
   killWindow as killWindowCmd,
   newWindow as newWindowCmd,
   refreshClientSize,
@@ -238,7 +239,8 @@ export class LocalTmuxControlManager {
       '-s',
       this.sessionName(),
       '-c',
-      this.rootPath,
+      // tmux format-expands -c: a literal '#' must be escaped (the pty cwd below stays raw).
+      escapeFormat(this.rootPath),
     ]);
     this.proc = pty.spawn(
       ctl.file,

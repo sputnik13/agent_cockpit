@@ -109,6 +109,40 @@ export function resolveSshConfig(alias: string, opts?: ResolveSshConfigOptions):
   return result;
 }
 
+/** The connection target a remote spec names once `~/.ssh/config` is applied. */
+export interface ResolvedSshTarget {
+  /** The real host (`HostName`, else the spec's host). */
+  host: string;
+  port: number;
+  user: string;
+  /** The identity file, or undefined when only the SSH agent is used. */
+  identityPath: string | undefined;
+  /** Whether a `HostName` was found for the spec's host. */
+  resolvedHostName: boolean;
+}
+
+/**
+ * Apply `~/.ssh/config` to a spec's `host`/`port`/`user`/`identityPath`. Precedence
+ * is spec-explicit > config > default: the resolved `HostName` always replaces the
+ * alias; config `User`/`IdentityFile` apply only when the spec leaves them empty;
+ * config `Port` applies only when the spec port is the default (22). The SSH
+ * transport connects to this target, and the shared host pool keys connections on
+ * it, so two aliases of one account share one connection. Never throws.
+ */
+export function resolveSshTarget(
+  spec: { host: string; port: number; user: string; identityPath?: string },
+  opts?: ResolveSshConfigOptions,
+): ResolvedSshTarget {
+  const resolved = resolveSshConfig(spec.host, opts);
+  return {
+    host: resolved.hostName ?? spec.host,
+    port: spec.port === 22 ? (resolved.port ?? spec.port) : spec.port,
+    user: spec.user || resolved.user || spec.user,
+    identityPath: spec.identityPath ?? resolved.identityFile,
+    resolvedHostName: resolved.hostName !== undefined,
+  };
+}
+
 /** Strip a trailing `#`-comment. ssh_config comments run to end of line. */
 function stripComment(line: string): string {
   const hash = line.indexOf('#');

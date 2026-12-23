@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 
 import type { TerminalDataEvent, TerminalExitEvent } from '@shared/ipc/channels';
@@ -32,6 +32,7 @@ const api = vi.hoisted(() => {
     terminal,
     events,
     emitData: (e: TerminalDataEvent) => dataHandlers.forEach((h) => h(e)),
+    emitExit: (e: TerminalExitEvent) => exitHandlers.forEach((h) => h(e)),
     dataHandlerCount: () => dataHandlers.size,
   };
   const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
@@ -57,8 +58,10 @@ const api = vi.hoisted(() => {
 
 import * as registry from './terminalRegistry';
 import { XtermView } from './XtermView';
+import { useTerminalEpochStore } from './terminalEpochStore';
 import { useSettingsStore } from '../settings';
 import { XtermPaneRenderer } from '../tmux/paneRenderer/xtermAdapter';
+import { registerHandoffHost, useAskAgentStore } from '../workspace/handoff';
 import { muxWindowCloseTarget, orderedMuxWindows } from './TerminalPanel';
 
 beforeEach(() => {
@@ -124,6 +127,57 @@ describe('terminalRegistry', () => {
     await settleRendererOpen();
     expect(api.terminal.open).toHaveBeenCalledTimes(1);
     registry.dispose('projA', 'terminal', 'idem1');
+  });
+
+  it('opens a session-per-tab harness terminal with its spec once, never inheriting it under a reused key', async () => {
+    const spec = { harness: 'claude' as const, cwd: '/repo', resume: 'sess-1' };
+    registry.setTerminalHarness('projH', 'h1', spec);
+    registry.acquire('projH', 'terminal', 'h1');
+    await vi.waitFor(() => expect(api.terminal.open).toHaveBeenCalledTimes(1));
+    expect(api.terminal.open.mock.calls[0]![0]).toMatchObject({ key: 'h1', harness: spec });
+    expect(registry.pendingTerminalHarness('projH', 'h1')).toBeUndefined();
+    registry.dispose('projH', 'terminal', 'h1');
+    // A later tab under the same key opens as a plain terminal.
+    api.terminal.open.mockClear();
+    registry.acquire('projH', 'terminal', 'h1');
+    await vi.waitFor(() => expect(api.terminal.open).toHaveBeenCalledTimes(1));
+    expect(api.terminal.open.mock.calls[0]![0]).not.toHaveProperty('harness');
+    registry.dispose('projH', 'terminal', 'h1');
+  });
+
+  it('records how a harness terminal opened: opening, open, failed with why, ended; reset when the key is reused', async () => {
+    const spec = { harness: 'claude' as const, cwd: '/repo', resume: 'sess-1' };
+    registry.setTerminalHarness('projO', 'o1', spec);
+    expect(registry.openOutcome('projO', 'terminal', 'o1')).toBeUndefined();
+    registry.acquire('projO', 'terminal', 'o1');
+    expect(registry.openOutcome('projO', 'terminal', 'o1')).toEqual({ state: 'opening' });
+    await vi.waitFor(() => expect(registry.openOutcome('projO', 'terminal', 'o1')).toEqual({ state: 'open' }));
+    api.emitExit({ projectId: 'projO', terminalId: 'o1', info: { exitCode: 0, signal: null } } as never);
+    expect(registry.openOutcome('projO', 'terminal', 'o1')).toEqual({ state: 'ended' });
+    registry.dispose('projO', 'terminal', 'o1');
+    expect(registry.openOutcome('projO', 'terminal', 'o1')).toBeUndefined(); // disposed: nothing is kept for the key
+    // A refused open (the main-side gate rejects) is recorded with its reason, not only drawn into the terminal.
+    api.terminal.open.mockRejectedValueOnce(new Error('agent-consent-required: not approved'));
+    registry.setTerminalHarness('projO', 'o2', spec);
+    registry.acquire('projO', 'terminal', 'o2');
+    await vi.waitFor(() => expect(registry.openOutcome('projO', 'terminal', 'o2')?.state).toBe('failed'));
+    expect(registry.openOutcome('projO', 'terminal', 'o2')?.detail).toContain('agent-consent-required');
+    registry.dispose('projO', 'terminal', 'o2');
+    // A new tab under the same key starts clean: it never inherits the earlier failure.
+    registry.setTerminalHarness('projO', 'o2', spec);
+    expect(registry.openOutcome('projO', 'terminal', 'o2')).toBeUndefined();
+    registry.clearTerminalHarness('projO', 'o2');
+  });
+
+  it('numbers each creation of a reusable key, so a reused key is told apart from the tab that held it', () => {
+    const spec = { harness: 'claude' as const, cwd: '/repo', resume: 'sess-1' };
+    registry.setTerminalHarness('projG', 'g1', spec);
+    const first = registry.openGeneration('projG', 'g1');
+    expect(first).toBeDefined();
+    registry.clearTerminalHarness('projG', 'g1'); // closed
+    registry.setTerminalHarness('projG', 'g1', spec); // a new tab reuses the key
+    expect(registry.openGeneration('projG', 'g1')).not.toBe(first);
+    registry.clearTerminalHarness('projG', 'g1');
   });
 
   it('announces provider-open completion with its terminal identity', async () => {
@@ -361,5 +415,158 @@ describe('XtermView', () => {
     expect(api.terminal.open).toHaveBeenCalledTimes(2); // reopened -> reattached
 
     registry.dispose('projT', 'terminal', 'rtok');
+  });
+});
+
+describe('XtermView failed open (shared state blocks)', () => {
+  it('shows why the terminal could not start, over the host, and Retry opens it again', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    (api as unknown as { openDiagnostics: () => Promise<void> }).openDiagnostics = vi.fn().mockResolvedValue(undefined);
+    api.terminal.open.mockRejectedValueOnce(
+      new Error("Error invoking remote method 'terminal:open': Error: cockpit-mux could not start"),
+    );
+    const { container } = render(<XtermView projectId="projF" terminalKey="f1" visible />);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The terminal could not start');
+    expect(alert).toHaveTextContent('cockpit-mux could not start');
+    expect(alert).not.toHaveTextContent('invoking remote method');
+    // The host stays mounted under the overlay: nothing about its size changes.
+    expect(container.querySelector('[data-terminal-key="f1"]')).toContainElement(alert);
+    fireEvent.click(screen.getByRole('button', { name: 'Show in Logs' }));
+    expect((api as unknown as { openDiagnostics: ReturnType<typeof vi.fn> }).openDiagnostics).toHaveBeenCalled();
+
+    const opens = api.terminal.open.mock.calls.length;
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    });
+    await vi.waitFor(() => expect(api.terminal.open.mock.calls.length).toBe(opens + 1));
+    await vi.waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    registry.dispose('projF', 'terminal', 'f1');
+  });
+
+  it('does not draw the failure over a hidden terminal', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    api.terminal.open.mockRejectedValueOnce(new Error('no tmux'));
+    render(<XtermView projectId="projF" terminalKey="f2" visible={false} />);
+    await vi.waitFor(() => expect(registry.openOutcome('projF', 'terminal', 'f2')?.state).toBe('failed'));
+    // The open reached main, which logs every open it refuses: the failure counts as logged.
+    expect(registry.openOutcome('projF', 'terminal', 'f2')?.logged).toBe(true);
+    expect(screen.queryByRole('alert')).toBeNull();
+    registry.dispose('projF', 'terminal', 'f2');
+  });
+});
+
+describe('XtermView after a disconnect (UT17)', () => {
+  it('re-acquires and reopens when its project was retired by a disconnect and is connected again', async () => {
+    useTerminalEpochStore.setState({ epochs: {}, retired: {} });
+    const props = { projectId: 'projE', terminalKey: 'ep1', visible: true } as const;
+    render(<XtermView {...props} />);
+    await settleRendererOpen();
+    const before = registry.peek('projE', 'terminal', 'ep1');
+    expect(api.terminal.open).toHaveBeenCalledTimes(1);
+
+    // Disconnect edge: main closed the terminal, the renderer side is retired; nothing reopens yet.
+    act(() => useTerminalEpochStore.getState().retire('projE'));
+    expect(registry.peek('projE', 'terminal', 'ep1')).toBeUndefined();
+    expect(api.terminal.open).toHaveBeenCalledTimes(1);
+
+    // Connected again: the mounted view acquires a fresh entry, which opens (attaches) in main again.
+    act(() => useTerminalEpochStore.getState().reconnected('projE'));
+    await vi.waitFor(() => expect(api.terminal.open).toHaveBeenCalledTimes(2));
+    const after = registry.peek('projE', 'terminal', 'ep1');
+    expect(after).toBeDefined();
+    expect(after).not.toBe(before);
+
+    // A project that was not retired is never re-acquired.
+    act(() => useTerminalEpochStore.getState().reconnected('projE'));
+    expect(api.terminal.open).toHaveBeenCalledTimes(2);
+    registry.dispose('projE', 'terminal', 'ep1');
+  });
+
+  it('a view mounted while the project is still retired (open failed) is given a fresh entry once it is connected again', async () => {
+    useTerminalEpochStore.setState({ epochs: {}, retired: {} });
+    act(() => useTerminalEpochStore.getState().retire('projR'));
+    api.terminal.open.mockRejectedValueOnce(new Error('project is disconnected'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    render(<XtermView projectId="projR" terminalKey="k1" visible />);
+    await vi.waitFor(() => expect(registry.openOutcome('projR', 'terminal', 'k1')?.state).toBe('failed'));
+    const failed = registry.peek('projR', 'terminal', 'k1');
+    const opens = api.terminal.open.mock.calls.length;
+    act(() => useTerminalEpochStore.getState().reconnected('projR'));
+    await vi.waitFor(() => expect(api.terminal.open.mock.calls.length).toBe(opens + 1));
+    expect(registry.peek('projR', 'terminal', 'k1')).not.toBe(failed);
+    expect(registry.openOutcome('projR', 'terminal', 'k1')?.state).not.toBe('failed');
+    registry.dispose('projR', 'terminal', 'k1');
+  });
+
+  it('disposeProject retires only that project\'s terminals', () => {
+    registry.acquire('projP1', 'terminal', 'a');
+    registry.acquire('projP1', 'run', 'run');
+    registry.acquire('projP2', 'terminal', 'a');
+    registry.disposeProject('projP1');
+    expect(registry.peek('projP1', 'terminal', 'a')).toBeUndefined();
+    expect(registry.peek('projP1', 'run', 'run')).toBeUndefined();
+    expect(registry.peek('projP2', 'terminal', 'a')).toBeDefined();
+    registry.dispose('projP2', 'terminal', 'a');
+  });
+});
+
+describe('terminal geometry pushes (UT13)', () => {
+  it('sends a size once: refitting at an unchanged size (a tab switch, an agent tab hiding and showing the body) pushes nothing', async () => {
+    api.terminal.resize.mockClear();
+    const entry = registry.acquire('projG', 'terminal', 'geo1');
+    await settleRendererOpen();
+    await vi.waitFor(() => expect(entry.opened).toBe(true));
+    api.terminal.resize.mockClear();
+    entry.syncGeometry();
+    entry.syncGeometry();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.terminal.resize.mock.calls.length).toBeLessThanOrEqual(1);
+    const sent = api.terminal.resize.mock.calls.length;
+    entry.syncGeometry();
+    entry.syncGeometry();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.terminal.resize.mock.calls.length).toBe(sent);
+    // A real change still goes out.
+    (entry.renderer as unknown as { term: { resize(c: number, r: number): void } }).term.resize(100, 30);
+    entry.syncGeometry();
+    await vi.waitFor(() => expect(api.terminal.resize).toHaveBeenLastCalledWith('geo1', 100, 30, 'projG'));
+    registry.dispose('projG', 'terminal', 'geo1');
+  });
+});
+
+describe('XtermView hand-off entry (UT9, session-per-tab and mux terminals)', () => {
+  const host = {
+    terminalTabs: () => [],
+    agentTabs: () => [],
+    activeTerminalLabel: () => 'tab one',
+    canStartAgent: () => true,
+    typeInTerminal: async () => ({ ok: true as const }),
+    attachToAgent: async () => ({ ok: true as const }),
+    subscribe: () => () => {},
+  };
+
+  it('a right-click on a terminal with a selection offers Ask an agent with that selection; without one it leaves the click alone', async () => {
+    const off = registerHandoffHost('projA', host);
+    useAskAgentStore.setState({ request: null });
+    const view = render(<XtermView projectId="projA" terminalKey="ask1" visible />);
+    await settleRendererOpen();
+    const entry = registry.peek('projA', 'terminal', 'ask1')!;
+    const hostEl = view.container.querySelector('[data-terminal-key="ask1"]')!;
+    entry.renderer.write(new TextEncoder().encode('echo hi'));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(fireEvent.contextMenu(hostEl)).toBe(true); // nothing selected: untouched
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    (entry.renderer as unknown as { term: { selectAll(): void } }).term.selectAll();
+    expect(fireEvent.contextMenu(hostEl, { clientX: 5, clientY: 5 })).toBe(false);
+    fireEvent.click(await screen.findByRole('menuitem', { name: /Ask an agent/ }));
+    expect(useAskAgentStore.getState().request).toMatchObject({ projectId: 'projA', sourceLabel: 'tab one' });
+    expect(useAskAgentStore.getState().request!.text).toContain('echo hi');
+
+    useAskAgentStore.setState({ request: null });
+    registry.dispose('projA', 'terminal', 'ask1');
+    off();
   });
 });

@@ -28,6 +28,13 @@ export interface HubWatchEvent {
    * category classification is unaffected by it.
    */
   worktreePath?: string;
+  /**
+   * The location the batch was watched at (step 4: a project's home, or the location its panels show), passed
+   * through from main. One location held by several projects arrives once per project, each with the same
+   * location. Absent from a sender that predates it.
+   */
+  hostId?: string;
+  root?: string;
   /** Distinct categories present in this event. */
   categories: WatchCategory[];
   /** Repo-relative (or, when `worktreePath` is set, worktree-relative) POSIX
@@ -53,6 +60,8 @@ let detach: (() => void) | null = null;
 function handleRaw(e: {
   projectId?: string;
   worktreePath?: string;
+  hostId?: string;
+  root?: string;
   event?: { paths?: string[]; at?: string };
 }): void {
   const rawPaths = e.event?.paths ?? [];
@@ -68,6 +77,7 @@ function handleRaw(e: {
   const event: HubWatchEvent = {
     projectId: e.projectId ?? '',
     worktreePath: e.worktreePath,
+    ...(e.hostId !== undefined && e.root !== undefined ? { hostId: e.hostId, root: e.root } : {}),
     categories: [...categories],
     paths,
     at: e.event?.at ?? '',

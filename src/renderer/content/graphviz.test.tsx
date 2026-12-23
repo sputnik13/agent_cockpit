@@ -24,13 +24,13 @@ describe('RenderedMarkdown — graphviz', () => {
     // The fence must NOT fall through to a highlighted code block.
     expect(container.querySelector('pre code.language-dot')).toBeNull();
     // The mocked layout output lands as sanitized SVG.
-    await waitFor(() => expect(container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(container.querySelector('div.w-max svg')).not.toBeNull());
   });
 
   it('also accepts the ```graphviz fence alias', async () => {
     const src = ['```graphviz', 'graph { a -- b }', '```', ''].join('\n');
     const { container } = render(<RenderedMarkdown source={src} />);
     await waitFor(() => expect(container.textContent).toContain('Graphviz'));
-    await waitFor(() => expect(container.querySelector('svg')).not.toBeNull());
+    await waitFor(() => expect(container.querySelector('div.w-max svg')).not.toBeNull());
   });
 });

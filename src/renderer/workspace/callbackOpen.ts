@@ -83,7 +83,16 @@ export function handleCallbackOpen(raw: unknown): void {
   const { projectId, selection } = request;
 
   useContentSelection.getState().select(projectId, selection);
+  showOpenedContent(projectId, selection.path);
+}
 
+/**
+ * Show the Content panel for a tab that was just recorded in `projectId`'s slice,
+ * without moving keyboard focus: a no-op for a non-active project; a declined
+ * reveal raises the status-bar cue. Shared by `cockpit open` and agent-transcript
+ * file links.
+ */
+export function showOpenedContent(projectId: string, path: string): void {
   // A non-active project only records the tab in its own slice.
   if (projectId !== useProjectsStore.getState().activeId) return;
 
@@ -104,7 +113,7 @@ export function handleCallbackOpen(raw: unknown): void {
     logDiagnostic(
       'info',
       LOG_CONTEXT,
-      `opened ${selection.path} in the Content panel but did not show it: ${reason}`,
+      `opened ${path} in the Content panel but did not show it: ${reason}`,
     );
   }
   // The log line is for developers; the user gets a visible cue (status bar, with a
@@ -113,7 +122,7 @@ export function handleCallbackOpen(raw: unknown): void {
   if (isDeclinedReveal(outcome) && reason) {
     useOpenCueStore
       .getState()
-      .show({ projectId, name: cueFileName(selection.path), path: selection.path, reason });
+      .show({ projectId, name: cueFileName(path), path, reason });
   } else if (outcome === 'already-visible' || outcome === 'revealed' || outcome === 'added') {
     useOpenCueStore.getState().clear();
   }

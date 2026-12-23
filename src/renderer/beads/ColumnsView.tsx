@@ -1,7 +1,9 @@
-import { Badge, EmptyState, IconButton } from '../ui';
+import { IconButton, StateBlock } from '../ui';
 import { TreeView } from './TreeView';
-import { deriveState, priorityLabel, STATE_TONE, type WorkgraphState } from './graphSelectors';
+import { ShortId, StateBadge, TypeTag } from './StateBadge';
+import type { WorkgraphState } from './graphSelectors';
 import type { BeadsTaskGraph } from '@shared/ipc/channels';
+import { CloseIcon } from '../ui/icons';
 
 interface ColumnsViewProps {
   graph: BeadsTaskGraph;
@@ -46,9 +48,10 @@ export function ColumnsView({
 
   if (epics.length === 0) {
     return (
-      <EmptyState
+      <StateBlock
+        kind="empty"
         title="No epics pinned"
-        hint="Pin epics (★) in the List, Tree, or Graph view to compare them side by side here."
+        detail="Pin epics (★) in the List, Tree, or Graph view to compare them side by side here."
       />
     );
   }
@@ -82,23 +85,14 @@ export function ColumnsView({
           className="flex h-full min-h-0 min-w-[80px] flex-1 flex-col bg-panel"
         >
           <header className="flex items-center gap-1.5 border-b border-edge px-2 py-1">
-            <Badge
-              tone={STATE_TONE[deriveState(graph, epic)]}
-              title={`epic · ${priorityLabel(epic.priority)}`}
-            >
-              {priorityLabel(epic.priority)} epic
-            </Badge>
-            <code
-              className="shrink-0 rounded bg-elev px-0.5 font-mono text-[9px] text-dim"
-              title={epic.id}
-            >
-              {epic.id.split('-').pop() ?? epic.id}
-            </code>
-            <span className="min-w-0 flex-1 truncate text-[13px] font-medium" title={epic.title}>
+            <TypeTag type="epic" />
+            <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg-strong" title={epic.title}>
               {epic.title}
             </span>
+            <ShortId id={epic.id} />
+            <StateBadge graph={graph} issue={epic} />
             <IconButton label={`Unpin ${epic.title}`} size="sm" onClick={() => onUnpin(epic.id)}>
-              ×
+              <CloseIcon />
             </IconButton>
           </header>
           <div className="min-h-0 flex-1 overflow-y-auto">

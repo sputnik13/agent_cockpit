@@ -1,0 +1,2 @@
+{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"in_progress"}}
+{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed","rawOutput":{"output":"placeholder\n"},"content":[{"type":"content","content":{"type":"text","text":"placeholder\n"}}]}}

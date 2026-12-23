@@ -92,6 +92,10 @@ describe('LocalProvider reads (temp git repo + jsonl beads)', () => {
     expect(paths).toContain('new.txt');
     const readme = cs.files.find((f) => f.newPath === 'README.md');
     expect(readme?.status).toBe('modified');
+    // The size of the change comes with it (one line replaced); an untracked file has none.
+    expect(readme?.linesAdded).toBe(1);
+    expect(readme?.linesRemoved).toBe(1);
+    expect(cs.files.find((f) => f.newPath === 'new.txt')?.linesAdded).toBeUndefined();
   });
 
   it('reads file content and a file diff', async () => {
@@ -432,6 +436,37 @@ describe('LocalProvider reads (temp git repo + jsonl beads)', () => {
     const graph = await p.getTaskGraph();
     expect(graph.issues.map((i) => i.id)).toContain('demo-1');
     expect((await p.getTask('demo-1'))?.title).toBe('first task');
+  });
+
+  it('reads and writes beads in a given directory (an agent tab\'s), not the project root', async () => {
+    const elsewhere = mkdtempSync(join(tmpdir(), 'ac-beads-base-'));
+    try {
+      mkdirSync(join(elsewhere, '.beads'), { recursive: true });
+      const rec = (id: string) => ({ id, title: `task ${id}`, description: '', status: 'open', priority: 2, issue_type: 'task', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' });
+      writeFileSync(join(elsewhere, '.beads', 'issues.jsonl'), JSON.stringify(rec('other-1')) + '\n');
+      mkdirSync(join(repo, '.beads'), { recursive: true });
+      writeFileSync(join(repo, '.beads', 'issues.jsonl'), JSON.stringify(rec('root-1')) + '\n');
+
+      const p = new LocalProvider('proj', repo);
+      expect((await p.getTaskGraph()).issues.map((i) => i.id)).toEqual(['root-1']);
+      expect((await p.getTaskGraph(elsewhere)).issues.map((i) => i.id)).toEqual(['other-1']);
+      expect((await p.getTask('other-1', elsewhere))?.title).toBe('task other-1');
+      expect(await p.getTask('other-1')).toBeNull();
+      expect(await p.detectBeads(elsewhere)).toBe(true);
+      // A directory without .beads reports none (not the root's).
+      const empty = mkdtempSync(join(tmpdir(), 'ac-beads-empty-'));
+      try {
+        expect(await p.detectBeads(empty)).toBe(false);
+      } finally {
+        rmSync(empty, { recursive: true, force: true });
+      }
+      // A base that is relative, missing, or a file is refused, never read as the root.
+      await expect(p.getTaskGraph('relative/dir')).rejects.toThrow(/absolute/);
+      await expect(p.detectBeads(join(elsewhere, 'nope'))).rejects.toThrow(/does not exist/);
+      await expect(p.detectBeads(join(elsewhere, '.beads', 'issues.jsonl'))).rejects.toThrow(/does not exist/);
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
   });
 
   it('reports no beads when .beads is absent', async () => {

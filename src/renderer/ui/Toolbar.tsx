@@ -5,7 +5,7 @@ import { cn } from './cn';
 export function Toolbar({ className, ...rest }: HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn('flex items-center gap-1.5 border-b border-edge bg-panel px-2 py-1.5', className)}
+      className={cn('flex min-h-[32px] shrink-0 flex-wrap items-center gap-x-[8px] gap-y-[4px] border-b border-edge bg-panel px-[8px] py-[4px]', className)}
       role="toolbar"
       {...rest}
     />

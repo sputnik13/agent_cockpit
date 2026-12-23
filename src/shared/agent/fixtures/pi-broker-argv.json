@@ -1,0 +1,26 @@
+{
+  "cases": [
+    {
+      "name": "full: Pi's configured tools",
+      "toolAccess": "tools-configured",
+      "sessionId": "0b6f4d2e-1a3c-4e5f-8a9b-0c1d2e3f4a5b",
+      "argv": ["--mode", "rpc", "--session-id", "0b6f4d2e-1a3c-4e5f-8a9b-0c1d2e3f4a5b"]
+    },
+    {
+      "name": "read-only tools",
+      "toolAccess": "tools-read-only",
+      "sessionId": "0b6f4d2e-1a3c-4e5f-8a9b-0c1d2e3f4a5b",
+      "argv": [
+        "--mode",
+        "rpc",
+        "--session-id",
+        "0b6f4d2e-1a3c-4e5f-8a9b-0c1d2e3f4a5b",
+        "--tools",
+        "read,grep,find,ls",
+        "--no-mcp",
+        "--exclude-tools",
+        "bash,edit,write"
+      ]
+    }
+  ]
+}

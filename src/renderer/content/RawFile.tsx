@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useSettingsStore } from '@renderer/settings/settingsStore';
 import { useProjectsStore } from '../providerClient';
+import { ipcErrorText } from '../providerClient/ipcError';
 import { resolveLanguage } from './highlight/languages';
 import { useHighlightedTokens } from './highlight/useHighlightedTokens';
 import { CodeLineTokens } from './highlight/CodeTokens';
 import { lineNotesByLine, useNotesStore } from '../notes';
 import { BinaryPlaceholder } from './BinaryPlaceholder';
 import { CodeRow } from './CodeRow';
+import { contentReads, useContentAddress, useContentLocation } from './contentLocation';
 
 /**
  * RawFile's classification of a path's bytes once its ONE `readFile` call
@@ -113,17 +114,19 @@ export function RawFile({
   const [state, setState] = useState<
     | { kind: 'loading' }
     | { kind: 'text'; content: string }
+    | { kind: 'error'; message: string }
     | { kind: 'binary'; sizeBytes: number }
     | { kind: 'too-large'; sizeBytes: number }
     | { kind: 'missing' }
   >({ kind: 'loading' });
 
+  const readAt = useContentAddress();
   useEffect(() => {
     let active = true;
     const opts: { ref?: string; worktreePath?: string; maxBytes?: number } = { worktreePath };
     if (gitRef !== undefined) opts.ref = gitRef;
     if (maxBytes !== undefined) opts.maxBytes = maxBytes;
-    void window.api.provider.readFile(filePath, opts).then((r) => {
+    void contentReads.readFile(readAt, filePath, opts).then((r) => {
       if (!active) return;
       // Each branch reports the SAME classification via both the local
       // `state` (this component's own rendering) and `onBinaryConfirmed`
@@ -143,6 +146,9 @@ export function RawFile({
         setState({ kind: 'missing' });
         onBinaryConfirmed?.({ kind: 'missing' });
       }
+    }).catch((err: unknown) => {
+      // A read that fails (a location no longer served, a host gone) says so instead of loading forever.
+      if (active) setState({ kind: 'error', message: ipcErrorText(err) });
     });
     return () => {
       active = false;
@@ -157,11 +163,13 @@ export function RawFile({
     // `structuredFoldMaxMb`) can turn a previously-refused read into a
     // successful one (or vice versa), so this must re-read rather than keep
     // serving an outcome computed under the old cap.
-  }, [worktreePath, filePath, gitRef, maxBytes, onBinaryConfirmed]);
+  }, [worktreePath, filePath, gitRef, maxBytes, onBinaryConfirmed, readAt]);
 
   switch (state.kind) {
     case 'loading':
       return <div style={{ padding: 12, color: 'var(--fg-dim)' }}>Loading…</div>;
+    case 'error':
+      return <div role="alert" style={{ padding: 16, color: 'var(--fg-dim)' }}>Could not read the file: {state.message}</div>;
     case 'binary':
       // Rendered (highlight=true) gets the graceful, Download-pointing
       // placeholder; Raw keeps its original terse message unchanged —
@@ -228,13 +236,14 @@ function RawText({
   wrap: boolean;
   highlight: boolean;
 }): JSX.Element {
-  const theme = useSettingsStore((s) => s.settings.theme);
   const lang = resolveLanguage(filePath);
   // Passing `null` when `highlight` is false is the load-bearing line: it hits
   // useHighlightedTokens's own early-return branch, so Raw skips tokenization
   // entirely rather than computing and discarding it.
-  const hl = useHighlightedTokens(content, highlight ? lang : null, theme);
+  const hl = useHighlightedTokens(content, highlight ? lang : null);
 
+  // Line notes are those taken at this tab's location (step 4, P4.3; null: the project's home).
+  const location = useContentLocation();
   const notes = useNotesStore((s) => s.notes);
   const load = useNotesStore((s) => s.load);
   const addLineNote = useNotesStore((s) => s.addLineNote);
@@ -249,7 +258,7 @@ function RawText({
   }, [activeId, load]);
 
   const textLines = useMemo(() => content.split('\n'), [content]);
-  const notesByLine = useMemo(() => lineNotesByLine(notes, filePath), [notes, filePath]);
+  const notesByLine = useMemo(() => lineNotesByLine(notes, filePath, location), [notes, filePath, location]);
   // Re-check `highlight` here too, not just via the hook's own lang===null
   // gate: if `highlight` flips true→false, `hl` can still read a stale
   // 'ready' state for one render until the hook's effect catches up. Gating
@@ -285,7 +294,7 @@ function RawText({
             liveText={text}
             onAddNote={setComposing}
             onSubmitNote={(body) => {
-              void addLineNote(filePath, lineNo, text, body);
+              void addLineNote(filePath, lineNo, text, body, location);
               setComposing(null);
             }}
             onCancelNote={() => setComposing(null)}

@@ -9,11 +9,21 @@
  */
 import { chunkBytesForSendKeys, fromHex, MAX_SEND_KEYS_CHUNK_BYTES, toHex } from './codec';
 
+/**
+ * tmux format-expands the value of `-c` (start directory) in new-window, split-window and
+ * new-session, so a literal `#` in a directory ('C#', 'issue#12', '#S', '#(cmd)') is read as
+ * a directive (a run command, or an empty expansion that falls back to $HOME). `##` is the
+ * literal. Quote for the shell AFTER escaping.
+ */
+export function escapeFormat(value: string): string {
+  return value.replace(/#/g, '##');
+}
+
 /** `new-window` in the current session (optionally named, optional cwd). */
 export function newWindow(opts?: { name?: string; cwd?: string }): string {
   let cmd = 'new-window';
   if (opts?.name) cmd += ` -n ${shellQuote(opts.name)}`;
-  if (opts?.cwd) cmd += ` -c ${shellQuote(opts.cwd)}`;
+  if (opts?.cwd) cmd += ` -c ${shellQuote(escapeFormat(opts.cwd))}`;
   return cmd;
 }
 
@@ -21,7 +31,7 @@ export function newWindow(opts?: { name?: string; cwd?: string }): string {
 export function splitWindow(paneId: string, dir: 'lr' | 'tb', opts?: { cwd?: string }): string {
   const flag = dir === 'lr' ? '-h' : '-v';
   let cmd = `split-window ${flag} -t ${paneId}`;
-  if (opts?.cwd) cmd += ` -c ${shellQuote(opts.cwd)}`;
+  if (opts?.cwd) cmd += ` -c ${shellQuote(escapeFormat(opts.cwd))}`;
   return cmd;
 }
 

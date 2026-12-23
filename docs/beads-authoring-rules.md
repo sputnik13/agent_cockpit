@@ -1,3 +1,5 @@
+<!-- AI NOTE: doc_standard=engineering-docs-standards; version=2; doc_kind=standards -->
+
 # Beads authoring rules (for agents operating `br`)
 
 Drop-in guidance for any agent that creates, claims, defers, or closes beads

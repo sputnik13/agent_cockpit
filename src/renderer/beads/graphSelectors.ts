@@ -299,17 +299,24 @@ export const WG_STATES = [
 ] as const;
 export type WorkgraphState = (typeof WG_STATES)[number];
 
+/** The name of a state as a whole: a filter chip, a List group heading. A single bead's state reads with its own
+ *  count or value ({@link stateWord}). */
 export const WG_STATE_LABEL: Record<WorkgraphState, string> = {
   blocked: 'Blocked',
   in_progress: 'In progress',
   ready: 'Ready',
-  dep_blocked: 'Blocked by deps',
-  child_blocked: 'Blocked by children',
+  dep_blocked: 'Waiting',
+  child_blocked: 'Open children',
   draft: 'Draft',
   deferred: 'Deferred',
   unknown: 'Other status',
   done: 'Done',
 };
+
+/** The states the Workgraph filter shows as chips in its one row; the rest sit under "More"
+ *  (docs/design/ui-ux-revamp.md, "Workgraph and task detail"). */
+export const WG_PRIMARY_STATES: readonly WorkgraphState[] = ['ready', 'in_progress', 'dep_blocked', 'blocked', 'done'];
+export const WG_MORE_STATES: readonly WorkgraphState[] = WG_STATES.filter((s) => !WG_PRIMARY_STATES.includes(s));
 
 /** Badge/StatusDot tone per state — the existing Solarized tones already cover
  *  the four colors: red=removed, green=added, blue=accent, yellow=warn. */
@@ -401,6 +408,30 @@ export function deriveState(graph: BeadsTaskGraph, issue: BeadsIssue): Workgraph
     return 'ready';
   }
   return 'unknown'; // pinned + any non-canonical/free-text status — visible, not ready
+}
+
+/**
+ * One bead's state in words, as every view shows it: "Ready", "In progress", "Waiting on 2", "Blocked",
+ * "3 open children", "Draft", "Deferred", "Done", and "Other: <stored status>" for a status the tracker's
+ * canonical set does not know. Reads {@link deriveState}; it never maps a status itself.
+ */
+export function stateWord(graph: BeadsTaskGraph, issue: BeadsIssue, state = deriveState(graph, issue)): string {
+  if (state === 'dep_blocked') return `Waiting on ${openBlockerCount(graph, issue)}`;
+  if (state === 'child_blocked') return openChildrenWord(openChildCount(graph, issue));
+  if (state === 'unknown') return `Other: ${issue.status}`;
+  return WG_STATE_LABEL[state];
+}
+
+/** "1 open child" / "N open children". */
+export function openChildrenWord(n: number): string {
+  return `${n} open ${n === 1 ? 'child' : 'children'}`;
+}
+
+/** How many beads are in each derived state (every bead, before the search). */
+export function stateCounts(graph: BeadsTaskGraph): Record<WorkgraphState, number> {
+  const counts = Object.fromEntries(WG_STATES.map((s) => [s, 0])) as Record<WorkgraphState, number>;
+  for (const issue of graph.issues) counts[deriveState(graph, issue)] += 1;
+  return counts;
 }
 
 /** Stable order key for the six-state model: state order, then priority asc,

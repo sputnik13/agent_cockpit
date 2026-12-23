@@ -6,6 +6,7 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { cleanupPersist, preparePersist } from './dev-persist.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -13,9 +14,47 @@ const guardianMode = args[0] === '--guardian';
 const selfTest = args.includes('--self-test-supervisor');
 const selfTestAppExit = args.includes('--self-test-app-exit');
 const isolatedMode = args.includes('--isolated');
+// Anything not understood would be ignored, and the run would use the real profile.
+if (!guardianMode) {
+  const refuse = (what) => {
+    console.error(
+      `${what}\nUsage: npm run dev | npm run dev:isolated [-- --persist <dir> | --cleanup <dir>]` +
+        ' (--persist and --cleanup need --isolated and a directory argument)',
+    );
+    process.exit(2);
+  };
+  // `npm run dev --persist <dir>` (no `--`): npm takes the flag and only sets this.
+  const swallowed = ['persist', 'cleanup', 'isolated'].find((n) => process.env[`npm_config_${n}`] !== undefined);
+  if (swallowed) refuse(`npm took --${swallowed} for itself; put \`--\` before the script's own arguments.`);
+  const flags = ['--isolated', '--self-test-supervisor', '--self-test-app-exit'];
+  for (let i = 0; i < args.length; i += 1) {
+    if (flags.includes(args[i])) continue;
+    if (isolatedMode && (args[i] === '--persist' || args[i] === '--cleanup')) {
+      // Its directory; a missing one is reported by valueOf.
+      if (args[i + 1] && !args[i + 1].startsWith('-')) i += 1;
+      continue;
+    }
+    refuse(`unknown argument: ${args[i]}`);
+  }
+}
+const valueOf = (flag) => {
+  const at = args.indexOf(flag);
+  if (at < 0) return null;
+  const value = args[at + 1];
+  if (!value || value.startsWith('--')) throw new Error(`${flag} needs a directory`);
+  return value;
+};
+// The guardian receives the already resolved directory through the same flag.
+const persistDir = isolatedMode ? valueOf('--persist') : null;
+if (!guardianMode && isolatedMode && args.includes('--cleanup')) {
+  await cleanupPersist(valueOf('--cleanup'));
+  process.exit(0);
+}
+const persist = persistDir ? preparePersist(persistDir) : null;
 const runRoot = guardianMode ? '' : mkdtempSync(join(tmpdir(), 'agent-cockpit-dev-run-'));
 const ownerSocket = join(runRoot, 'owner.sock');
-const tmuxSocket = isolatedMode ? `ac-dev-${process.pid}-${randomBytes(4).toString('hex')}` : '';
+// A persistent run's tmux server is not the guardian's to kill.
+const tmuxSocket = isolatedMode && !persist ? `ac-dev-${process.pid}-${randomBytes(4).toString('hex')}` : '';
 const readyFile = process.env.AC_DEV_TEST_READY_FILE;
 if (selfTest && !guardianMode && process.env.AC_DEV_TEST_ROOT_FILE)
   writeFileSync(process.env.AC_DEV_TEST_ROOT_FILE, runRoot);
@@ -70,6 +109,7 @@ function runGuardian() {
       tmuxSocket,
       join(runRoot, 'electron-main-exited'),
       ...(isolatedMode ? ['--isolated'] : []),
+      ...(persist ? ['--persist', persist.root] : []),
       ...(selfTest ? ['--self-test-supervisor'] : []),
       ...(selfTestAppExit ? ['--self-test-app-exit'] : []),
     ],
@@ -82,14 +122,33 @@ function runGuardian() {
   );
 }
 
+// The Chromium remote-debugging port (CDP) of the dev app, on the loopback address only. Normal
+// `npm run dev` opens DEFAULT_DEBUG_PORT so a developer or an agent can inspect the live renderer
+// and main process; an isolated run opens none unless asked (two apps cannot share one port).
+// AC_DEV_DEBUG_PORT=<port> picks the port for either; `off` (or `0`) opens none.
+const DEFAULT_DEBUG_PORT = 9222;
+function debugPortFor(isIsolated, env = process.env) {
+  const raw = env.AC_DEV_DEBUG_PORT;
+  if (raw === undefined || raw === '') return isIsolated ? null : DEFAULT_DEBUG_PORT;
+  if (raw === 'off' || raw === '0') return null;
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    console.error(`AC_DEV_DEBUG_PORT must be a port from 1024 to 65535, or "off" (got "${raw}")`);
+    process.exit(2);
+  }
+  return port;
+}
+
 function runDevCommand(guardianRoot, isIsolated) {
   const vite = join(root, 'node_modules', 'electron-vite', 'bin', 'electron-vite.js');
+  const debugPort = debugPortFor(isIsolated);
   return {
     command: process.execPath,
     commandArgs: [
       vite,
       'dev',
-      ...(isIsolated ? ['--', `--user-data-dir=${join(guardianRoot, 'profile')}`] : []),
+      ...(debugPort ? ['--remoteDebuggingPort', String(debugPort)] : []),
+      ...(isIsolated ? ['--', `--user-data-dir=${persist?.profile ?? join(guardianRoot, 'profile')}`] : []),
     ],
   };
 }
@@ -200,7 +259,11 @@ async function runGuardianProcess() {
   const commandInfo = runDevCommand(guardianRoot, isIsolated);
   const childEnv = { ...process.env };
   childEnv.AC_DEV_APP_EXIT_FILE = appExitFile;
-  if (isIsolated) {
+  if (persist) {
+    delete childEnv.AC_TMUX_EPHEMERAL;
+    delete childEnv.COCKPIT_MUX_EPHEMERAL;
+    Object.assign(childEnv, { AC_TMUX_SOCKET: persist.tmuxSocket, COCKPIT_MUX_HOME: persist.muxHome });
+  } else if (isIsolated) {
     Object.assign(childEnv, {
       AC_TMUX_SOCKET: guardianTmuxSocket,
       AC_TMUX_EPHEMERAL: '1',
@@ -218,7 +281,7 @@ async function runGuardianProcess() {
             (key) => [key, childEnv[key] ?? null],
           ),
         ),
-        cleanupSocket: isIsolated ? guardianTmuxSocket : null,
+        cleanupSocket: guardianTmuxSocket || null,
       }),
     );
   }

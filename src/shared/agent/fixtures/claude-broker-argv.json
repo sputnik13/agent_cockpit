@@ -1,0 +1,72 @@
+{
+  "sessionId": "11111111-2222-3333-4444-555555555555",
+  "forkFrom": "66666666-7777-4888-9999-000000000000",
+  "new": [
+    "--output-format", "stream-json",
+    "--verbose",
+    "--input-format", "stream-json",
+    "--permission-prompt-tool=stdio",
+    "--disallowedTools=EnterPlanMode",
+    "--setting-sources=user,project,local",
+    "--permission-mode=default",
+    "--include-partial-messages",
+    "--session-id=11111111-2222-3333-4444-555555555555"
+  ],
+  "bypass": [
+    "--output-format", "stream-json",
+    "--verbose",
+    "--input-format", "stream-json",
+    "--permission-prompt-tool=stdio",
+    "--disallowedTools=EnterPlanMode",
+    "--setting-sources=user,project,local",
+    "--permission-mode=default",
+    "--allow-dangerously-skip-permissions",
+    "--include-partial-messages",
+    "--session-id=11111111-2222-3333-4444-555555555555"
+  ],
+  "resume": [
+    "--output-format", "stream-json",
+    "--verbose",
+    "--input-format", "stream-json",
+    "--permission-prompt-tool=stdio",
+    "--resume=11111111-2222-3333-4444-555555555555",
+    "--disallowedTools=EnterPlanMode",
+    "--setting-sources=user,project,local",
+    "--permission-mode=default",
+    "--include-partial-messages"
+  ],
+  "fork": [
+    "--output-format", "stream-json",
+    "--verbose",
+    "--input-format", "stream-json",
+    "--permission-prompt-tool=stdio",
+    "--resume=66666666-7777-4888-9999-000000000000",
+    "--disallowedTools=EnterPlanMode",
+    "--setting-sources=user,project,local",
+    "--permission-mode=default",
+    "--include-partial-messages",
+    "--fork-session",
+    "--session-id=11111111-2222-3333-4444-555555555555"
+  ],
+  "forkBypass": [
+    "--output-format", "stream-json",
+    "--verbose",
+    "--input-format", "stream-json",
+    "--permission-prompt-tool=stdio",
+    "--resume=66666666-7777-4888-9999-000000000000",
+    "--disallowedTools=EnterPlanMode",
+    "--setting-sources=user,project,local",
+    "--permission-mode=default",
+    "--allow-dangerously-skip-permissions",
+    "--include-partial-messages",
+    "--fork-session",
+    "--session-id=11111111-2222-3333-4444-555555555555"
+  ],
+  "env": {
+    "BUN_ENABLE_CRASH_REPORTING": "0",
+    "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1",
+    "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING": "true",
+    "CLAUDE_CODE_ENTRYPOINT": "cli",
+    "CLAUDE_CODE_SDK_READS_SESSION_STATE": "1"
+  }
+}

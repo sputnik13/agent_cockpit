@@ -17,7 +17,7 @@ export function Tooltip({ content, children }: { content: ReactNode; children: R
       <RTooltip.Portal>
         <RTooltip.Content
           sideOffset={4}
-          className="z-50 rounded border border-edge bg-panel-2 px-2 py-1 text-xs text-fg shadow-lg"
+          className="z-50 rounded border border-edge-strong bg-panel-2 px-[8px] py-[4px] text-[11px] text-fg elevation-menu"
         >
           {content}
           <RTooltip.Arrow className="fill-[var(--color-panel-2)]" />

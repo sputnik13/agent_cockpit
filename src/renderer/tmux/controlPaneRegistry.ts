@@ -23,6 +23,7 @@ import {
 } from '@shared/tmux';
 import { agentCockpit } from '../providerClient';
 import { useSettingsStore } from '../settings';
+import { activeSchemeKey } from '../settings/scheme';
 import { createPaneRenderer, type PaneRenderer } from './paneRenderer';
 import { useTmuxStore } from './tmuxStore';
 import { whenReady } from './controlSession';
@@ -42,16 +43,19 @@ export interface PaneEntry {
   /** Last time the user accessed this pane (acquire/attach); background output
    *  does not count, so an idle pane is still eligible for reaping. */
   lastTouched: number;
-  /** Key of the font/theme last applied to this entry's renderer; lets a
+  /** Key of the scheme/font last applied to this entry's renderer; lets a
    *  re-mounting view skip a redundant {@link applyAppearance} (which drops the
    *  shared cell-size cache and would trigger a client-size push). */
   appearanceKey: string;
   dispose: () => void;
 }
 
-/** Identity of the settings that affect a renderer's appearance. */
-export function appearanceKeyOf(s: Pick<AppSettings, 'theme' | 'fontFamily' | 'fontSize'>): string {
-  return `${s.theme}|${s.fontFamily}|${s.fontSize}`;
+/** Identity of the settings that affect a renderer's appearance: the scheme in force (which can follow the
+ *  system), the font and its size. */
+export function appearanceKeyOf(
+  s: Pick<AppSettings, 'colorScheme' | 'matchSystemScheme' | 'lightScheme' | 'darkScheme' | 'fontFamily' | 'fontSize'>,
+): string {
+  return `${activeSchemeKey(s)}|${s.fontFamily}|${s.fontSize}`;
 }
 
 const entries = new Map<string, PaneEntry>();
@@ -60,6 +64,11 @@ const entries = new Map<string, PaneEntry>();
  *  projects' sessions, which would otherwise cross-wire output. */
 function compositeId(projectId: string, paneId: string): string {
   return `${projectId} ${paneId}`;
+}
+
+/** The live pane terminal if one exists; never creates one (a hand-off must not seed a pane on a guess). */
+export function peek(projectId: string, paneId: string): PaneEntry | undefined {
+  return entries.get(compositeId(projectId, paneId));
 }
 
 /**

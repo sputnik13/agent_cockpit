@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/local-repo-explorer/cockpit-mux/persistence"
 )
 
 // NewHandoffOperations deliberately neither loads nor opens state.db: the
@@ -71,6 +73,25 @@ func (operations *Operations) AdoptHandoff(manifest HandoffManifest, descriptors
 		return err
 	}
 	for _, state := range manifest.Panes {
+		if state.isAgent() {
+			session := &managedSession{
+				id: state.SessionID, paneID: state.PaneID, key: state.Key, projectID: state.ProjectID, broadcastGroup: state.BroadcastGroup,
+				logicalSessionID: state.LogicalSessionID, windowID: state.WindowID, broadcastScope: state.BroadcastScope,
+				broadcast: state.Broadcast, pinned: state.Pinned, cols: 80, rows: 24, kind: persistence.KindAgent, hostRef: state.HostRef,
+			}
+			if session.projectID == "" {
+				session.projectID = "standalone"
+			}
+			operations.sessions[session.id] = session
+			operations.panes[session.paneID] = session
+			operations.nextSession = maxIdentifierSuffix(operations.nextSession, session.id, "session-")
+			operations.nextSession = maxIdentifierSuffix(operations.nextSession, session.paneID, "pane-")
+			// A logical id need not be any pane's runtime id (its root pane closed): a create must not take it.
+			operations.nextSession = maxIdentifierSuffix(operations.nextSession, session.logicalSessionID, "session-")
+			operations.nextWindow = maxIdentifierSuffix(operations.nextWindow, session.windowID, "window-")
+			adopted = append(adopted, session)
+			continue
+		}
 		master := descriptors[state.MasterIndex]
 		if master == nil {
 			return fail(fmt.Errorf("mux handoff missing pane descriptor %d", state.MasterIndex))
@@ -82,7 +103,7 @@ func (operations *Operations) AdoptHandoff(manifest HandoffManifest, descriptors
 		session := &managedSession{
 			id: state.SessionID, paneID: state.PaneID, key: state.Key, projectID: state.ProjectID, broadcastGroup: state.BroadcastGroup,
 			logicalSessionID: state.LogicalSessionID, windowID: state.WindowID, broadcastScope: state.BroadcastScope,
-			pane: pane, broadcast: state.Broadcast, pinned: state.Pinned,
+			pane: pane, broadcast: state.Broadcast, pinned: state.Pinned, resumeSpec: state.ResumeSpec,
 		}
 		if session.projectID == "" {
 			session.projectID = "standalone"
@@ -102,6 +123,7 @@ func (operations *Operations) AdoptHandoff(manifest HandoffManifest, descriptors
 		operations.panes[session.paneID] = session
 		operations.nextSession = maxIdentifierSuffix(operations.nextSession, session.id, "session-")
 		operations.nextSession = maxIdentifierSuffix(operations.nextSession, session.paneID, "pane-")
+		operations.nextSession = maxIdentifierSuffix(operations.nextSession, session.logicalSessionID, "session-")
 		operations.nextWindow = maxIdentifierSuffix(operations.nextWindow, session.windowID, "window-")
 		adopted = append(adopted, session)
 	}

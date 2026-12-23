@@ -7,7 +7,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import type { ProjectInfo } from '@shared/ipc/channels';
 import { useContentSelection } from '../content/selectionStore';
-import { useLogsStore, useProjectsStore } from '../providerClient';
+import { useProjectsStore } from '../providerClient';
+import { captureRendererLogs } from '../testing/logCapture';
 import { handleCallbackOpen, initCallbackOpenSync, parseCallbackOpenEvent } from './callbackOpen';
 import { installFakeLocalStorage, removeFakeLocalStorage } from '../testing/dockviewHarness';
 import { useOpenCueStore } from './openCueStore';
@@ -29,7 +30,7 @@ const tabsOf = (projectId: string): string[] =>
 const activeTabOf = (projectId: string): string | null =>
   useContentSelection.getState().slices[projectId]?.activeId ?? null;
 
-const logMessages = (): string[] => useLogsStore.getState().entries.map((e) => e.message);
+let logMessages: () => string[];
 
 let revealContent: Mock<() => RevealOutcome>;
 let activate: Mock<(id: string) => Promise<void>>;
@@ -39,7 +40,7 @@ beforeEach(() => {
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   useContentSelection.getState().resetAll();
-  useLogsStore.getState().clearEntries();
+  logMessages = captureRendererLogs().messages;
   useOpenCueStore.getState().clear();
   revealContent = vi.fn<() => RevealOutcome>(() => 'already-visible');
   activate = vi.fn<(id: string) => Promise<void>>(async () => undefined);

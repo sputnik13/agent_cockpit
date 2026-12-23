@@ -617,6 +617,97 @@ func TestGitStatus(t *testing.T) {
 	}
 }
 
+// Each entry the diff covers carries the size of its change; an untracked or binary file carries none.
+func TestGitStatusLineCounts(t *testing.T) {
+	dir := initRepo(t)
+	// tracked.txt was "hello\n": one line replaced, two added.
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("changed\nmore\nlines\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "new.txt"), []byte("new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "blob.bin"), []byte{0, 1, 2, 0}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	// old-name.txt is committed, then renamed (staged) and given one more line.
+	if err := os.WriteFile(filepath.Join(dir, "old-name.txt"), []byte("a\nb\nc\nd\ne\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "old-name.txt")
+	git("commit", "-m", "add old-name")
+	git("mv", "old-name.txt", "new-name.txt")
+	if err := os.WriteFile(filepath.Join(dir, "new-name.txt"), []byte("a\nb\nc\nd\ne\nf\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "blob.bin", "new-name.txt")
+
+	res, err := handleGitStatus(json.RawMessage(`{"cwd":` + jstr(dir) + `}`))
+	if err != nil {
+		t.Fatalf("gitStatus: %v", err)
+	}
+	byPath := map[string]statusEntry{}
+	for _, e := range res.([]statusEntry) {
+		byPath[e.Path] = e
+	}
+	tracked := byPath["tracked.txt"]
+	if tracked.Added == nil || tracked.Removed == nil || *tracked.Added != 3 || *tracked.Removed != 1 {
+		t.Fatalf("tracked.txt: want +3 -1, got %+v", tracked)
+	}
+	if e := byPath["new.txt"]; e.Added != nil || e.Removed != nil {
+		t.Fatalf("untracked new.txt should carry no size, got %+v", e)
+	}
+	if e, ok := byPath["blob.bin"]; !ok || e.Added != nil || e.Removed != nil {
+		t.Fatalf("binary blob.bin should be listed without a size, got %+v (listed %v)", e, ok)
+	}
+	// A staged rename (numstat -z writes "A\tR\t\0old\0new\0") is keyed by its new path.
+	renamed := byPath["new-name.txt"]
+	if renamed.Added == nil || renamed.Removed == nil || *renamed.Added != 1 || *renamed.Removed != 0 {
+		t.Fatalf("renamed new-name.txt: want +1 -0, got %+v (entries %+v)", renamed, byPath)
+	}
+	// The wire shape: an entry without a size has no added/removed keys.
+	raw, _ := json.Marshal(byPath["new.txt"])
+	if strings.Contains(string(raw), "added") {
+		t.Fatalf("an entry without a size must omit the keys, got %s", raw)
+	}
+}
+
+// A repository with no commit has no HEAD to measure against: the entries still come back, without sizes.
+func TestGitStatusLineCountsWithoutHead(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init", "-b", "main")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := handleGitStatus(json.RawMessage(`{"cwd":` + jstr(dir) + `}`))
+	if err != nil {
+		t.Fatalf("gitStatus: %v", err)
+	}
+	entries := res.([]statusEntry)
+	if len(entries) != 1 || entries[0].Path != "a.txt" || entries[0].Added != nil {
+		t.Fatalf("want a.txt without a size, got %+v", entries)
+	}
+}
+
 // An untracked directory with content must be expanded to its individual files
 // (not collapsed to a single "notes/" entry), while .gitignore is still honored.
 func TestGitStatusUntrackedDir(t *testing.T) {

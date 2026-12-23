@@ -68,10 +68,23 @@ export class ConnectionMachine {
    *  for coalescing concurrent requests. */
   private inFlight: Promise<void> | null = null;
   private readonly context: string;
+  private readonly projectId: string;
 
   constructor(projectId: string, initialState: ConnectionState = 'disconnected') {
     this.state = initialState;
+    this.projectId = projectId;
     this.context = `conn-machine[${projectId}]`;
+  }
+
+  /** Log as the connection source about this project (the message no longer repeats the context). */
+  private log(level: 'info' | 'warn', message: string, event: string, fields?: Record<string, string>): void {
+    logger[level](message, {
+      context: this.context,
+      source: 'connection',
+      event,
+      scope: { project: this.projectId },
+      ...(fields ? { fields } : {}),
+    });
   }
 
   // ---- Public read API -------------------------------------------------------
@@ -94,7 +107,7 @@ export class ConnectionMachine {
    */
   toConnecting(detail?: string): void {
     if (this.state === 'connecting') {
-      logger.info(`${this.context}: already connecting — coalescing`, this.context);
+      this.log('info', 'already connecting — coalescing', 'connection.coalesced');
       return;
     }
     this.apply('connecting', detail);
@@ -118,7 +131,7 @@ export class ConnectionMachine {
    */
   toReconnecting(detail?: string): void {
     if (this.state === 'reconnecting') {
-      logger.info(`${this.context}: already reconnecting — coalescing`, this.context);
+      this.log('info', 'already reconnecting — coalescing', 'connection.coalesced');
       return;
     }
     this.apply('reconnecting', detail);
@@ -136,7 +149,7 @@ export class ConnectionMachine {
     this.detail = undefined;
     const status: ConnectionStatus = { state: 'connected', since: now() };
     for (const h of this.handlers) h(status);
-    logger.info(`${this.context}: short-circuit → connected (local)`, this.context);
+    this.log('info', 'short-circuit → connected (local)', 'connection.state', { to: 'connected' });
   }
 
   // ---- In-flight coalescing (promise-level) ---------------------------------
@@ -166,19 +179,13 @@ export class ConnectionMachine {
   private apply(to: ConnectionState, detail?: string): void {
     const from = this.state;
     if (!isLegal(from, to)) {
-      logger.warn(
-        `${this.context}: illegal transition ${from}->${to} rejected`,
-        this.context,
-      );
+      this.log('warn', `illegal transition ${from}->${to} rejected`, 'connection.state.rejected', { from, to });
       return;
     }
     this.state = to;
     this.detail = detail;
     const status: ConnectionStatus = { state: to, detail, since: now() };
-    logger.info(
-      `${this.context}: ${from} → ${to}${detail ? ` (${detail})` : ''}`,
-      this.context,
-    );
+    this.log('info', `${from} → ${to}${detail ? ` (${detail})` : ''}`, 'connection.state', { from, to });
     for (const h of this.handlers) h(status);
   }
 }

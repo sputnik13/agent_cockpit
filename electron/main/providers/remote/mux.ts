@@ -8,7 +8,8 @@ import {
   verifyMuxArtifact,
   type MuxArtifactManifest,
 } from '../muxArtifacts';
-import { MUX_REMOTE_HOME, MUX_REMOTE_SOCKET } from './hostBackend';
+import { logger } from '../../logger';
+import { MUX_DAEMON_PGREP, MUX_REMOTE_HOME, MUX_REMOTE_SOCKET } from './hostBackend';
 import { MuxClient, MuxClientError } from './muxClient';
 import type { DuplexChannel, ProvisionSession, RemoteTransport } from './transportTypes';
 
@@ -16,6 +17,12 @@ const REMOTE_HOME = MUX_REMOTE_HOME;
 const REMOTE_SOCKET = MUX_REMOTE_SOCKET;
 const UPGRADE_TIMEOUT_MS = 12_000;
 const IDLE_HANDOFF_ERROR = 'mux handoff requires at least one live pane';
+/** Printed by `ensureDaemonCommand` when it removed a stale socket. */
+export const MUX_STALE_SOCKET_MARKER = 'cockpit-mux-stale-socket-removed';
+/** Printed (with the recorded machine name) by `ensureDaemonCommand` before exit 44. */
+export const MUX_FOREIGN_HOST_MARKER = 'cockpit-mux-home-of-other-host';
+/** The tail of each host's daemon check in this process (see `ensureDaemon`). */
+const daemonChecks = new Map<string, Promise<void>>();
 
 export class MuxLaunchError extends Error {
   constructor(
@@ -66,6 +73,8 @@ export class RemoteMuxLauncher {
     /** Wraps the bare daemon start command (identity when uncapped); evaluated
      *  on every launch so a reconnect re-enters the dev-env cap scope. */
     private readonly wrapDaemonStart: (command: string) => string = (c) => c,
+    /** `user@host` for log lines and the per-host daemon-start serialization. */
+    private readonly hostLabel?: string,
   ) {}
 
   async launch(socketPath?: string): Promise<{ channel: DuplexChannel; remotePath: string }> {
@@ -264,46 +273,66 @@ export class RemoteMuxLauncher {
   }
 
   /**
-   * Start the daemon only when its private socket is absent, then wait a bounded
-   * interval for readiness. The daemon owns stale-socket cleanup on startup; a
-   * healthy existing daemon is never replaced by this operation.
+   * Make sure exactly one daemon serves this host's mux home, then wait a bounded
+   * interval for readiness (see `ensureDaemonCommand`). A healthy running daemon
+   * is never replaced, restarted or signalled here. Serialized per host within
+   * this app process, so projects reconnecting together after a host reboot do
+   * not both find "no daemon" and start two.
    */
   private async ensureDaemon(
     remotePath: string,
     sourceHash?: string,
   ): Promise<'ready' | 'upgrade-required'> {
-    const executable = `"$HOME/${remotePath.slice(2)}"`;
-    const home = `"$HOME/${REMOTE_HOME}"`;
-    const parent = '"$HOME/.agent-cockpit"';
-    const socket = `"$HOME/${REMOTE_SOCKET}"`;
-    const recordedHash = `"$HOME/${REMOTE_HOME}/daemon-source-hash"`;
-    const runningHashCheck = sourceHash
-      ? `if test -r ${recordedHash} && test "$(cat ${recordedHash})" != ${shellQuote(sourceHash)}; then exit 42; fi;`
-      : '';
-    const command = [
-      `if test -S ${socket}; then`,
-      runningHashCheck,
-      '  exit 0',
-      'fi',
-      `mkdir -p ${parent} ${home}`,
-      `chmod 700 ${parent} ${home}`,
-      `nohup ${this.wrapDaemonStart(`${executable} --home ${home}`)} > ${home}/mux.log 2>&1 < /dev/null &`,
-      'for attempt in 1 2 3 4 5 6 7 8 9 10; do',
-      `  if test -S ${socket}; then exit 0; fi`,
-      '  sleep 0.1',
-      'done',
-      'exit 1',
-    ]
-      .filter(Boolean)
-      .join('\n');
+    if (!this.hostLabel) return this.ensureDaemonNow(remotePath, sourceHash);
+    const key = this.hostLabel;
+    const previous = daemonChecks.get(key) ?? Promise.resolve();
+    const run = previous.then(
+      () => this.ensureDaemonNow(remotePath, sourceHash),
+      () => this.ensureDaemonNow(remotePath, sourceHash),
+    );
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    daemonChecks.set(key, settled);
+    void settled.then(() => {
+      if (daemonChecks.get(key) === settled) daemonChecks.delete(key);
+    });
+    return run;
+  }
+
+  private async ensureDaemonNow(
+    remotePath: string,
+    sourceHash?: string,
+  ): Promise<'ready' | 'upgrade-required'> {
+    const command = ensureDaemonCommand(remotePath, sourceHash, this.wrapDaemonStart);
     let result;
     try {
       result = await this.transport.exec(command, { timeoutMs: 2_000 });
     } catch (cause) {
       throw new MuxLaunchError('launch', 'start remote mux daemon', cause);
     }
+    if (result.stdout.split('\n').some((line) => line.trim() === MUX_STALE_SOCKET_MARKER)) {
+      logger.warn(
+        `mux: removed a stale daemon socket on ${this.hostLabel ?? 'remote host'} (no daemon was running, ` +
+          'e.g. after a host restart); starting the daemon',
+        'mux',
+      );
+    }
     if (result.code === 42) {
       return 'upgrade-required';
+    }
+    if (result.code === 44) {
+      const line = result.stdout
+        .split('\n')
+        .find((l) => l.startsWith(`${MUX_FOREIGN_HOST_MARKER} `));
+      const owner = line ? line.slice(MUX_FOREIGN_HOST_MARKER.length + 1).trim() : 'unknown';
+      throw new MuxLaunchError(
+        'launch',
+        `mux home ~/${REMOTE_HOME} on ${this.hostLabel ?? 'the remote host'} belongs to another host (${owner}): ` +
+          `its daemon socket was left in place and no daemon was started. If no Cockpit mux daemon runs on ` +
+          `${owner}, remove ~/${REMOTE_SOCKET} there.`,
+      );
     }
     if (result.code !== 0) {
       throw new MuxLaunchError(
@@ -358,6 +387,113 @@ export class RemoteMuxLauncher {
       throw new MuxLaunchError('detect', 'invalid uname result for mux');
     return { os: platformToken(os), arch: archToken(arch) };
   }
+}
+
+/**
+ * The one remote shell command that brings the host's mux daemon up. Exit 0:
+ * ready; 42: a running daemon recorded a different build (`upgrade-required`);
+ * 44: the socket is left by a daemon of ANOTHER machine sharing this `$HOME`
+ * (prints `MUX_FOREIGN_HOST_MARKER <name>`); anything else: not ready. Each case
+ * keys on whether a daemon PROCESS of this user and home runs
+ * (`MUX_DAEMON_PGREP`, the backend probe's own definition, bounded to ~1 s; a
+ * failure or timeout counts as unknown), not only on the socket file, which a
+ * host crash or reboot leaves behind:
+ *
+ * - socket present and a daemon process runs (or unknown): the daemon is
+ *   running; only the recorded-build check applies (unchanged behaviour).
+ * - socket present, `pgrep` positively finds no daemon AND a connect to the
+ *   socket file is refused (the binary's own `ls` client, reading only its
+ *   stderr, reports ECONNREFUSED): the socket is stale, IF it belongs to this
+ *   machine. The start path records `uname -n` in the home's `host-name`; when
+ *   that file names another machine (a `$HOME` shared over NFS, where the other
+ *   machine's daemon is invisible to `pgrep` and refuses a connect from here),
+ *   nothing is removed or started (exit 44). Absent file (a daemon started by an
+ *   older build): removal is allowed. Otherwise remove that socket path only,
+ *   print `MUX_STALE_SOCKET_MARKER` (only if the removal succeeded) and start the
+ *   daemon as on a fresh host. Any other probe answer keeps the socket and
+ *   treats the daemon as running.
+ * - socket absent and a daemon process runs: it is starting (or exiting after an
+ *   idle restart). Wait for its socket and never start a second one; start only
+ *   once `pgrep` positively reports that it has gone.
+ * - socket absent and no daemon (or unknown, as before): start it.
+ *
+ * A daemon of a build before the live-socket guard removes any existing socket
+ * when it starts listening, so a second start would orphan a live daemon; with a
+ * daemon process alive nothing starts. A guarded daemon refuses a socket that
+ * still answers (cockpit-mux/daemon/socket_guard.go), but this script's own `rm`
+ * runs outside the daemon's start lock, so two app processes racing after a host
+ * reboot can still orphan one (docs/ARCHITECTURE.md "Cockpit-mux backend").
+ */
+export function ensureDaemonCommand(
+  remotePath: string,
+  sourceHash: string | undefined,
+  wrapDaemonStart: (command: string) => string = (c) => c,
+): string {
+  const executable = `"$HOME/${remotePath.slice(2)}"`;
+  const home = `"$HOME/${REMOTE_HOME}"`;
+  const parent = '"$HOME/.agent-cockpit"';
+  const socket = `"$HOME/${REMOTE_SOCKET}"`;
+  const recordedHash = `"$HOME/${REMOTE_HOME}/daemon-source-hash"`;
+  const hostName = `"$HOME/${REMOTE_HOME}/host-name"`;
+  const runningHashCheck = sourceHash
+    ? `if test -r ${recordedHash} && test "$(cat ${recordedHash})" != ${shellQuote(sourceHash)}; then exit 42; fi;`
+    : '';
+  return [
+    // `alive`: 0 a daemon runs, 1 none, anything else unknown (pgrep failed or
+    // took over a second: the watchdog kills it, so a slow pgrep cannot hang this).
+    'probe_daemon() {',
+    `  ${MUX_DAEMON_PGREP} >/dev/null 2>&1 < /dev/null &`,
+    '  pg=$!',
+    '  ( sleep 1; kill "$pg" ) >/dev/null 2>&1 < /dev/null &',
+    '  wd=$!',
+    '  wait "$pg"; alive=$?',
+    '  kill "$wd" >/dev/null 2>&1',
+    '}',
+    'probe_daemon',
+    `if test -S ${socket}; then`,
+    // Only the probe's stderr: never a pipe after `>/dev/null`, which zsh (MULTIOS)
+    // would also feed the client's stdout (pane and session names).
+    '  refused=0',
+    '  if test "$alive" -eq 1; then',
+    `    case "$(${executable} --socket ${socket} ls < /dev/null 2>&1 >/dev/null)" in`,
+    "      *'connect: connection refused'*) refused=1 ;;",
+    '    esac',
+    '  fi',
+    '  if test "$refused" -eq 1; then',
+    `    if test -e ${hostName}; then`,
+    `      owner=$(cat ${hostName} 2>/dev/null)`,
+    '      if test "$owner" != "$(uname -n)"; then',
+    `        echo "${MUX_FOREIGN_HOST_MARKER} $owner"`,
+    '        exit 44',
+    '      fi',
+    '    fi',
+    `    rm -f ${socket} || exit 1`,
+    `    echo ${MUX_STALE_SOCKET_MARKER}`,
+    '  else',
+    `    ${runningHashCheck}`,
+    '    exit 0',
+    '  fi',
+    'fi',
+    // pgrep unknown on the first probe: start when the socket is absent, as before.
+    'if test "$alive" -ne 0 && test "$alive" -ne 1; then alive=1; fi',
+    `mkdir -p ${parent} ${home}`,
+    `chmod 700 ${parent} ${home}`,
+    'started=0',
+    'for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do',
+    `  if test -S ${socket}; then`,
+    `    if test "$started" -eq 0; then ${runningHashCheck} :; fi`,
+    '    exit 0',
+    '  fi',
+    '  if test "$started" -eq 0 && test "$alive" -eq 1; then',
+    `    uname -n > ${home}/host-name.next && mv -f ${home}/host-name.next ${hostName}`,
+    `    nohup ${wrapDaemonStart(`${executable} --home ${home}`)} > ${home}/mux.log 2>&1 < /dev/null &`,
+    '    started=1',
+    '  fi',
+    '  sleep 0.1',
+    '  if test "$started" -eq 0; then probe_daemon; fi',
+    'done',
+    'exit 1',
+  ].join('\n');
 }
 
 function requestWithin<T>(request: Promise<T>, timeoutMs: number, label: string): Promise<T> {

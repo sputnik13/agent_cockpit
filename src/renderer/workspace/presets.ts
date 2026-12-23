@@ -23,8 +23,9 @@ function addPanel(
   api: DockviewApi,
   id: PanelId,
   position?: Parameters<DockviewApi['addPanel']>[0]['position'],
+  inactive = false,
 ): void {
-  api.addPanel({ ...panelOptions(id), ...(position ? { position } : {}) });
+  api.addPanel({ ...panelOptions(id), ...(position ? { position } : {}), ...(inactive ? { inactive } : {}) });
 }
 
 /**

@@ -27,12 +27,26 @@ const (
 	busyTimeoutMillis = 5_000
 )
 
+const (
+	// SchemaVersion is the schema every catalog is created and kept at. Agent panes raise it to
+	// AgentSchemaVersion, which a daemon of SchemaVersion refuses, so it cannot drop or rewrite them.
+	SchemaVersion      = 6
+	AgentSchemaVersion = 7
+	// KindTerminal and KindAgent are the pane kinds; an empty kind is a terminal pane.
+	KindTerminal = "terminal"
+	KindAgent    = "agent"
+	// MaxHostRef bounds the opaque host reference stored for an agent pane.
+	MaxHostRef = 1024
+)
+
 type Store struct {
 	mu       sync.Mutex
 	database *sql.DB
 	encode   *zstd.Encoder
 	decode   *zstd.Decoder
 	tailCap  int
+	// maxSchema is the newest user_version this handle accepts; a newer catalog is refused unchanged.
+	maxSchema int
 }
 
 type Keyframe struct {
@@ -82,6 +96,13 @@ type PaneRecord struct {
 	Rows      int
 	Broadcast bool
 	Title     string
+	// Key is the pane's own caller key. It is per pane: sessions.name is one
+	// row per logical session and cannot hold a key for each window.
+	Key string
+	// Kind is "terminal" (the default, also for an empty value) or "agent". An agent pane has a HostRef and no
+	// pty, screen or keyframe; the daemon stores both verbatim.
+	Kind    string
+	HostRef string
 }
 
 // CatalogPane identifies a pane that has a recoverable per-pane keyframe.
@@ -93,6 +114,8 @@ type CatalogPane struct {
 	Key       string
 	Broadcast bool
 	Pinned    bool
+	Kind      string
+	HostRef   string
 }
 
 // CatalogWindow is the non-content layout metadata needed to restore a mux
@@ -105,6 +128,12 @@ type CatalogWindow struct {
 }
 
 func Open(path string, tailCap int) (*Store, error) {
+	return open(path, tailCap, AgentSchemaVersion)
+}
+
+// open is Open with the newest schema this binary claims to understand; a test lowers it to play an older
+// daemon.
+func open(path string, tailCap int, maxSchema int) (*Store, error) {
 	if tailCap <= 0 {
 		tailCap = DefaultTailCap
 	}
@@ -135,7 +164,7 @@ func Open(path string, tailCap int) (*Store, error) {
 		database.Close()
 		return nil, fmt.Errorf("create snapshot decoder: %w", err)
 	}
-	store := &Store{database: database, encode: encoder, decode: decoder, tailCap: tailCap}
+	store := &Store{database: database, encode: encoder, decode: decoder, tailCap: tailCap, maxSchema: maxSchema}
 	if err := store.migrate(); err != nil {
 		store.Close()
 		return nil, err
@@ -153,23 +182,41 @@ func (store *Store) Close() error {
 	return store.database.Close()
 }
 
+// MaxResumeSpec bounds the opaque resume spec stored for a pane. The daemon never parses it.
+const MaxResumeSpec = 4096
+
+// resumeTableSQL creates the pane resume side table. It is additive and does NOT change user_version, so a
+// daemon of the previous schema still opens the database (it ignores the table, and the foreign key removes
+// a row with its pane). A database already at the current version never reaches the full migration, so this
+// also runs on that path.
+const resumeTableSQL = `CREATE TABLE IF NOT EXISTS pane_resume (
+	pane_id TEXT PRIMARY KEY REFERENCES panes(id) ON DELETE CASCADE,
+	spec BLOB NOT NULL
+);`
+
 func (store *Store) migrate() error {
 	var schemaVersion int
 	if err := store.database.QueryRow(`PRAGMA user_version`).Scan(&schemaVersion); err != nil {
 		return fmt.Errorf("read mux schema version: %w", err)
 	}
-	if schemaVersion > 6 {
-		return fmt.Errorf("mux persistence schema %d is newer than supported schema 6", schemaVersion)
+	if schemaVersion > store.maxSchema {
+		return fmt.Errorf("mux persistence schema %d is newer than supported schema %d", schemaVersion, store.maxSchema)
 	}
 	// Journal mode is durable database state. Repeating it for every short-lived
 	// catalog handle takes an unnecessary writer lock, while normal mux activity
 	// already has one recorder connection per live pane. A current schema only
 	// needs its connection-scoped safety settings.
-	if schemaVersion == 6 {
+	if schemaVersion >= SchemaVersion {
 		if _, err := store.database.Exec(`PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;`); err != nil {
 			return fmt.Errorf("configure mux persistence connection: %w", err)
 		}
-		return nil
+		if _, err := store.database.Exec(resumeTableSQL); err != nil {
+			return fmt.Errorf("migrate mux pane resume: %w", err)
+		}
+		if err := ensurePaneKeyColumn(store.database); err != nil {
+			return err
+		}
+		return ensurePaneKindColumns(store.database)
 	}
 	if _, err := store.database.Exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;`); err != nil {
 		return fmt.Errorf("configure mux persistence: %w", err)
@@ -279,11 +326,89 @@ func (store *Store) migrate() error {
 		);`); err != nil {
 		return fmt.Errorf("migrate mux active logical session: %w", err)
 	}
+	if _, err := transaction.Exec(resumeTableSQL); err != nil {
+		return fmt.Errorf("migrate mux pane resume: %w", err)
+	}
+	if err := ensurePaneKeyColumn(transaction); err != nil {
+		return err
+	}
+	if err := ensurePaneKindColumns(transaction); err != nil {
+		return err
+	}
 	if _, err := transaction.Exec(`PRAGMA user_version = 6`); err != nil {
 		return fmt.Errorf("set mux schema version: %w", err)
 	}
 	if err := transaction.Commit(); err != nil {
 		return fmt.Errorf("commit mux migration: %w", err)
+	}
+	return nil
+}
+
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// ensurePaneKeyColumn adds panes.key to a catalog created before panes carried
+// their own key. Like the resume table it is additive and does not bump the
+// schema version, so a daemon of the previous schema still opens the database
+// (it ignores the column). Rows written before it have an empty key and recall
+// falls back to sessions.name, the old single-key-per-session behaviour.
+func ensurePaneKeyColumn(db sqlExecer) error {
+	var present int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('panes') WHERE name='key'`).Scan(&present); err != nil {
+		return fmt.Errorf("inspect mux pane key column: %w", err)
+	}
+	if present > 0 {
+		return nil
+	}
+	if _, err := db.Exec(`ALTER TABLE panes ADD COLUMN key TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+		return fmt.Errorf("add mux pane key column: %w", err)
+	}
+	return nil
+}
+
+// ensurePaneKindColumns adds panes.kind and panes.host_ref. They are additive and do not change the schema
+// version: a daemon of the previous schema ignores them, and every row written before them is a terminal pane.
+// The version is raised only when an agent pane is first written (RaiseSchemaForAgentPanes).
+func ensurePaneKindColumns(db sqlExecer) error {
+	for _, column := range []struct{ name, definition string }{
+		{"kind", `TEXT NOT NULL DEFAULT 'terminal'`},
+		{"host_ref", `TEXT NOT NULL DEFAULT ''`},
+	} {
+		var present int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('panes') WHERE name=?`, column.name).Scan(&present); err != nil {
+			return fmt.Errorf("inspect mux pane %s column: %w", column.name, err)
+		}
+		if present > 0 {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE panes ADD COLUMN ` + column.name + ` ` + column.definition); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("add mux pane %s column: %w", column.name, err)
+		}
+	}
+	return nil
+}
+
+// RaiseSchemaForAgentPanes raises the catalog schema to AgentSchemaVersion. It is called before the first agent
+// pane's rows are written so a daemon of the previous schema refuses the home instead of dropping the pane. It
+// is idempotent and never lowers the version, so a catalog that has held an agent pane stays refused.
+func (store *Store) RaiseSchemaForAgentPanes() error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	return store.raiseSchemaForAgentPanesLocked(store.database)
+}
+
+func (store *Store) raiseSchemaForAgentPanesLocked(db sqlExecer) error {
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return fmt.Errorf("read mux schema version: %w", err)
+	}
+	if version >= AgentSchemaVersion {
+		return nil
+	}
+	if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, AgentSchemaVersion)); err != nil {
+		return fmt.Errorf("raise mux schema version for agent panes: %w", err)
 	}
 	return nil
 }
@@ -295,6 +420,14 @@ func (store *Store) SetActiveLogicalSession(projectID, sessionID string) error {
 	defer store.mu.Unlock()
 	_, err := store.database.Exec(`INSERT INTO active_logical_sessions (project_id, session_id) VALUES (?, ?)
 		ON CONFLICT(project_id) DO UPDATE SET session_id=excluded.session_id`, projectID, sessionID)
+	return err
+}
+
+// ClearActiveLogicalSession removes a project's selected-session row.
+func (store *Store) ClearActiveLogicalSession(projectID string) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	_, err := store.database.Exec(`DELETE FROM active_logical_sessions WHERE project_id=?`, projectID)
 	return err
 }
 
@@ -352,7 +485,8 @@ func (store *Store) Append(sequence uint64, data []byte) error {
 }
 
 // Clear removes the recoverable record without removing the private database.
-// Callers use it only after an explicit session.destroy, so a newly created
+// Callers use it only after an explicit destroy (session.destroy, or
+// window.destroy of the primary session), so a newly created
 // session can never silently overwrite a recovered or diagnostic record.
 func (store *Store) Clear() error {
 	store.mu.Lock()
@@ -590,9 +724,12 @@ func (store *Store) LoadPane(paneID, engineVersion string) (Keyframe, [][]byte, 
 func (store *Store) CatalogPanes() ([]CatalogPane, error) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	rows, err := store.database.Query(`SELECT panes.id, panes.session_id, sessions.project_id, panes.window_id, sessions.name, panes.broadcast, sessions.pinned
+	// A terminal pane is recoverable only with a keyframe; an agent pane has no screen content and is
+	// recoverable without one.
+	rows, err := store.database.Query(`SELECT panes.id, panes.session_id, sessions.project_id, panes.window_id, COALESCE(NULLIF(panes.key, ''), sessions.name), panes.broadcast, sessions.pinned, panes.kind, panes.host_ref
 		FROM panes JOIN sessions ON sessions.id=panes.session_id
-		JOIN session_keyframes ON session_keyframes.pane_id=panes.id
+		LEFT JOIN session_keyframes ON session_keyframes.pane_id=panes.id
+		WHERE session_keyframes.pane_id IS NOT NULL OR panes.kind='agent'
 		ORDER BY panes.session_id, panes.id`)
 	if err != nil {
 		return nil, err
@@ -601,7 +738,7 @@ func (store *Store) CatalogPanes() ([]CatalogPane, error) {
 	var panes []CatalogPane
 	for rows.Next() {
 		var pane CatalogPane
-		if err := rows.Scan(&pane.PaneID, &pane.SessionID, &pane.ProjectID, &pane.WindowID, &pane.Key, &pane.Broadcast, &pane.Pinned); err != nil {
+		if err := rows.Scan(&pane.PaneID, &pane.SessionID, &pane.ProjectID, &pane.WindowID, &pane.Key, &pane.Broadcast, &pane.Pinned, &pane.Kind, &pane.HostRef); err != nil {
 			return nil, err
 		}
 		panes = append(panes, pane)
@@ -664,19 +801,91 @@ func (store *Store) UpsertWindow(record WindowRecord) error {
 	return err
 }
 
+// EnsureWindow writes a window's identity (session, name, index) and never replaces a layout it already has:
+// record.LayoutJSON is written only for a new row. The saved layout, active pane, zoom and active-window flag are
+// written by the topology interaction path; a pane lifecycle write (create, attach, resize, respawn) must not reset
+// them, or a later crash restores the wrong active window and pane.
+func (store *Store) EnsureWindow(record WindowRecord) error {
+	if record.ID == "" || record.SessionID == "" || record.Name == "" || record.LayoutJSON == "" {
+		return fmt.Errorf("invalid mux window record")
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	_, err := store.database.Exec(`INSERT INTO windows (id, session_id, name, idx, layout_json) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, name=excluded.name, idx=excluded.idx`,
+		record.ID, record.SessionID, record.Name, record.Index, record.LayoutJSON)
+	return err
+}
+
 func (store *Store) UpsertPane(record PaneRecord) error {
 	if record.ID == "" || record.WindowID == "" || record.SessionID == "" {
 		return fmt.Errorf("invalid mux pane record")
 	}
+	kind := record.Kind
+	if kind == "" {
+		kind = KindTerminal
+	}
+	if (kind != KindTerminal && kind != KindAgent) || len(record.HostRef) > MaxHostRef || (kind == KindAgent && record.HostRef == "") || (kind == KindTerminal && record.HostRef != "") {
+		return fmt.Errorf("invalid mux pane kind or host reference")
+	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	_, err := store.database.Exec(`INSERT INTO panes (id, window_id, session_id, cwd, command, cols, rows, broadcast, title)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	transaction, err := store.database.Begin()
+	if err != nil {
+		return err
+	}
+	defer transaction.Rollback()
+	if kind == KindAgent {
+		if err := store.raiseSchemaForAgentPanesLocked(transaction); err != nil {
+			return err
+		}
+	}
+	if _, err := transaction.Exec(`INSERT INTO panes (id, window_id, session_id, cwd, command, cols, rows, broadcast, title, key, kind, host_ref)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET window_id=excluded.window_id, session_id=excluded.session_id,
 		cwd=excluded.cwd, command=excluded.command, cols=excluded.cols, rows=excluded.rows,
-		broadcast=excluded.broadcast, title=excluded.title`, record.ID, record.WindowID, record.SessionID,
-		record.Cwd, record.Command, record.Cols, record.Rows, record.Broadcast, record.Title)
+		broadcast=excluded.broadcast, title=excluded.title, key=excluded.key, kind=excluded.kind, host_ref=excluded.host_ref`, record.ID, record.WindowID, record.SessionID,
+		record.Cwd, record.Command, record.Cols, record.Rows, record.Broadcast, record.Title, record.Key, kind, record.HostRef); err != nil {
+		return err
+	}
+	return transaction.Commit()
+}
+
+// SetPaneResume stores the opaque resume spec of an existing pane; an empty spec removes it.
+func (store *Store) SetPaneResume(paneID string, spec []byte) error {
+	if paneID == "" || len(spec) > MaxResumeSpec {
+		return fmt.Errorf("invalid mux pane resume spec")
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(spec) == 0 {
+		_, err := store.database.Exec(`DELETE FROM pane_resume WHERE pane_id=?`, paneID)
+		return err
+	}
+	_, err := store.database.Exec(`INSERT INTO pane_resume (pane_id, spec) VALUES (?, ?)
+		ON CONFLICT(pane_id) DO UPDATE SET spec=excluded.spec`, paneID, spec)
 	return err
+}
+
+// PaneResumes returns every stored resume spec by pane id.
+func (store *Store) PaneResumes() (map[string][]byte, error) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	rows, err := store.database.Query(`SELECT pane_id, spec FROM pane_resume`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make(map[string][]byte)
+	for rows.Next() {
+		var paneID string
+		var spec []byte
+		if err := rows.Scan(&paneID, &spec); err != nil {
+			return nil, err
+		}
+		result[paneID] = spec
+	}
+	return result, rows.Err()
 }
 
 func (store *Store) SetSessionPinned(id string, pinned bool) error {
@@ -741,6 +950,170 @@ func (store *Store) DestroyPane(id string) error {
 	}
 	if _, err := transaction.Exec(`DELETE FROM sessions WHERE NOT EXISTS (SELECT 1 FROM panes WHERE panes.session_id=sessions.id)`); err != nil {
 		return err
+	}
+	return transaction.Commit()
+}
+
+// WindowMove re-parents one window (and every pane in it) from its logical session to another logical session,
+// which may belong to another project (window.move): rows only, no schema change.
+type WindowMove struct {
+	WindowID string
+	// SourceSessionID is the window's current logical session; it is deleted only if the move leaves it empty.
+	SourceSessionID string
+	// SourceProjectID is the project the source session belongs to (checked when set).
+	SourceProjectID string
+	// Target is the destination logical session. When CreateTarget is set the row is inserted (it must not exist).
+	Target       SessionRecord
+	CreateTarget bool
+	// Reproject moves the whole source session (Target.ID == SourceSessionID, the window is its only window): the
+	// session row changes project and keeps its id, and the source project's active row naming it goes.
+	Reproject bool
+	// Index is the window's placement index in the target session.
+	Index int
+	// TargetActive makes Target the target project's active logical session in the same transaction.
+	TargetActive bool
+	// Fault, when set, is consulted after each statement ("target", "window", "panes", "source"); a non-nil
+	// result aborts the transaction (tests only: plays a daemon death between statements).
+	Fault func(step string) error
+}
+
+// MoveWindow performs the whole re-parent in ONE transaction. Statement order matters: windows and panes cascade
+// from sessions (ON DELETE CASCADE), so the source session is deleted only after the window and its panes point at
+// the target; deleting it first would delete the window, its panes, keyframes and tails.
+func (store *Store) MoveWindow(move WindowMove) error {
+	if move.WindowID == "" || move.SourceSessionID == "" || move.Target.ID == "" || (move.Target.ID == move.SourceSessionID) != move.Reproject ||
+		(move.Reproject && move.CreateTarget) || move.Target.ProjectID == "" {
+		return fmt.Errorf("invalid mux window move")
+	}
+	fault := func(step string) error {
+		if move.Fault == nil {
+			return nil
+		}
+		return move.Fault(step)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	transaction, err := store.database.Begin()
+	if err != nil {
+		return err
+	}
+	defer transaction.Rollback()
+	if move.SourceProjectID != "" {
+		var projectID string
+		if err := transaction.QueryRow(`SELECT project_id FROM sessions WHERE id=?`, move.SourceSessionID).Scan(&projectID); err != nil {
+			return fmt.Errorf("read mux move source session: %w", err)
+		}
+		if projectID != move.SourceProjectID {
+			return fmt.Errorf("mux move source session %q belongs to project %q, not %q", move.SourceSessionID, projectID, move.SourceProjectID)
+		}
+	}
+	if move.Reproject {
+		return store.reprojectSessionLocked(transaction, move, fault)
+	}
+	if move.CreateTarget {
+		record := move.Target
+		if record.Name == "" || record.ProjectID == "" || (record.Kind != "local" && record.Kind != "remote") || (record.Status != "live" && record.Status != "dead") {
+			return fmt.Errorf("invalid mux move target session record")
+		}
+		if record.CreatedAt.IsZero() {
+			record.CreatedAt = time.Now()
+		}
+		if record.LastAttachedAt.IsZero() {
+			record.LastAttachedAt = record.CreatedAt
+		}
+		if _, err := transaction.Exec(`INSERT INTO sessions (id, name, project_id, kind, status, pinned, created_at, last_attached_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, record.ID, record.Name, record.ProjectID, record.Kind, record.Status, record.Pinned,
+			record.CreatedAt.UnixMilli(), record.LastAttachedAt.UnixMilli()); err != nil {
+			return fmt.Errorf("create mux move target session: %w", err)
+		}
+	} else {
+		var projectID string
+		if err := transaction.QueryRow(`SELECT project_id FROM sessions WHERE id=?`, move.Target.ID).Scan(&projectID); err != nil {
+			return fmt.Errorf("read mux move target session: %w", err)
+		}
+		if projectID != move.Target.ProjectID {
+			return fmt.Errorf("mux move target session %q belongs to project %q, not %q", move.Target.ID, projectID, move.Target.ProjectID)
+		}
+	}
+	if err := fault("target"); err != nil {
+		return err
+	}
+	result, err := transaction.Exec(`UPDATE windows SET session_id=?, idx=? WHERE id=? AND session_id=?`, move.Target.ID, move.Index, move.WindowID, move.SourceSessionID)
+	if err != nil {
+		return fmt.Errorf("re-parent mux window: %w", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil {
+		return err
+	} else if changed != 1 {
+		return fmt.Errorf("mux window %q is not in session %q", move.WindowID, move.SourceSessionID)
+	}
+	if err := fault("window"); err != nil {
+		return err
+	}
+	if _, err := transaction.Exec(`UPDATE panes SET session_id=? WHERE window_id=?`, move.Target.ID, move.WindowID); err != nil {
+		return fmt.Errorf("re-parent mux panes: %w", err)
+	}
+	if err := fault("panes"); err != nil {
+		return err
+	}
+	// Last: an emptied source session goes (its active_logical_sessions row cascades with it).
+	if _, err := transaction.Exec(`DELETE FROM sessions WHERE id=? AND NOT EXISTS (SELECT 1 FROM panes WHERE panes.session_id=?)`, move.SourceSessionID, move.SourceSessionID); err != nil {
+		return fmt.Errorf("reap emptied mux move source session: %w", err)
+	}
+	if err := fault("source"); err != nil {
+		return err
+	}
+	if move.TargetActive {
+		if _, err := transaction.Exec(`INSERT INTO active_logical_sessions (project_id, session_id) VALUES (?, ?)
+			ON CONFLICT(project_id) DO UPDATE SET session_id=excluded.session_id`, move.Target.ProjectID, move.Target.ID); err != nil {
+			return fmt.Errorf("select mux move target session: %w", err)
+		}
+	}
+	return transaction.Commit()
+}
+
+func (store *Store) reprojectSessionLocked(transaction *sql.Tx, move WindowMove, fault func(string) error) error {
+	var others int
+	if err := transaction.QueryRow(`SELECT COUNT(*) FROM windows WHERE session_id=? AND id<>?`, move.SourceSessionID, move.WindowID).Scan(&others); err != nil {
+		return fmt.Errorf("count mux move source windows: %w", err)
+	}
+	if others != 0 {
+		return fmt.Errorf("mux session %q keeps other windows and cannot change project", move.SourceSessionID)
+	}
+	lastAttached := move.Target.LastAttachedAt
+	if lastAttached.IsZero() {
+		lastAttached = time.Now()
+	}
+	if _, err := transaction.Exec(`UPDATE sessions SET project_id=?, last_attached_at=? WHERE id=?`, move.Target.ProjectID, lastAttached.UnixMilli(), move.SourceSessionID); err != nil {
+		return fmt.Errorf("re-project mux session: %w", err)
+	}
+	if err := fault("target"); err != nil {
+		return err
+	}
+	result, err := transaction.Exec(`UPDATE windows SET idx=? WHERE id=? AND session_id=?`, move.Index, move.WindowID, move.SourceSessionID)
+	if err != nil {
+		return fmt.Errorf("re-place mux window: %w", err)
+	}
+	if changed, err := result.RowsAffected(); err != nil {
+		return err
+	} else if changed != 1 {
+		return fmt.Errorf("mux window %q is not in session %q", move.WindowID, move.SourceSessionID)
+	}
+	if err := fault("window"); err != nil {
+		return err
+	}
+	// The source project's active row naming this session would otherwise point into another project.
+	if _, err := transaction.Exec(`DELETE FROM active_logical_sessions WHERE session_id=? AND project_id<>?`, move.SourceSessionID, move.Target.ProjectID); err != nil {
+		return fmt.Errorf("clear mux move source active session: %w", err)
+	}
+	if err := fault("source"); err != nil {
+		return err
+	}
+	if move.TargetActive {
+		if _, err := transaction.Exec(`INSERT INTO active_logical_sessions (project_id, session_id) VALUES (?, ?)
+			ON CONFLICT(project_id) DO UPDATE SET session_id=excluded.session_id`, move.Target.ProjectID, move.Target.ID); err != nil {
+			return fmt.Errorf("select mux move target session: %w", err)
+		}
 	}
 	return transaction.Commit()
 }

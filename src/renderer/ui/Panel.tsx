@@ -2,6 +2,7 @@ import type { HTMLAttributes, ReactNode } from 'react';
 import { cn } from './cn';
 import { IconButton } from './Button';
 import { usePanelFullscreen } from './panelFullscreenContext';
+import { MaximizeIcon, RestoreIcon } from './icons';
 
 /** Panel fills its Dockview/host cell as a column: header + scrollable body. */
 export function Panel({ className, children, ...rest }: HTMLAttributes<HTMLDivElement>) {
@@ -27,7 +28,7 @@ export function PanelFullscreenButton() {
       label={fullscreen.isMaximized ? 'Restore panel' : 'Maximize panel'}
       onClick={fullscreen.toggle}
     >
-      {fullscreen.isMaximized ? '❐' : '⛶'}
+      {fullscreen.isMaximized ? <RestoreIcon /> : <MaximizeIcon />}
     </IconButton>
   );
 }
@@ -73,7 +74,7 @@ export interface PanelHeaderProps extends Omit<HTMLAttributes<HTMLDivElement>, '
 export function PanelHeader({ title, actions, ...rest }: PanelHeaderProps) {
   return (
     <PanelHeaderShell
-      leading={<span className="truncate font-semibold text-fg">{title}</span>}
+      leading={<span className="truncate font-semibold text-fg-strong">{title}</span>}
       actions={actions}
       {...rest}
     />

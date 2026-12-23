@@ -1,0 +1,2 @@
+{"update":{"sessionUpdate":"tool_call","toolCallId":"tc-4","name":"ask_question","kind":"other","title":"Ask a question","status":"in_progress","rawInput":{"Question":"Placeholder question?"}}}
+{"request":"elicitation/create","params":{"toolCallId":"tc-4","mode":"form","message":"Placeholder question?","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Pick one","oneOf":[{"const":"1","title":"First"},{"const":"2","title":"Second"}]},"q1_other":{"type":"string","title":"Other","description":"Your own answer"}}}}}

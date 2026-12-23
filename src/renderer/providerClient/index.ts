@@ -6,3 +6,4 @@ export {
 } from './projectsStore';
 export { useSessionStore, initSessionSync, selectStatus, isConnected, isDisconnected } from './sessionStore';
 export { useLogsStore, initLogsSync, logDiagnostic } from './logsStore';
+export { projectLogScope, projectProblemsFilter, hostProblemsFilter, windowLogScope } from './logScope';

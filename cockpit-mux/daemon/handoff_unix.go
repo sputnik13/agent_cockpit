@@ -9,6 +9,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/local-repo-explorer/cockpit-mux/persistence"
 	"github.com/local-repo-explorer/cockpit-mux/protocol"
 	"github.com/vmihailenco/msgpack/v5"
 	"golang.org/x/sys/unix"
@@ -16,8 +17,22 @@ import (
 
 const (
 	handoffManifestVersion uint16 = 5
-	handoffControlTag             = "CMUXH1"
+	// handoffAgentManifestVersion is the version of a manifest that carries an agent pane. A daemon that does
+	// not know agent panes rejects it, so a live upgrade into an older binary fails closed instead of dropping
+	// them. A manifest without an agent pane stays at handoffManifestVersion and both directions keep working.
+	handoffAgentManifestVersion uint16 = 6
+	// handoffLogicalIDManifestVersion is the version of a manifest in which a logical session id is above every
+	// runtime session and pane id (a window moved into another session whose own root pane has since closed). A
+	// daemon built before the adopter reseeded its next id from logical ids would hand that id to the next
+	// session.create of any project, so every older binary must reject it: the handoff fails closed and the running
+	// daemon keeps serving. It may also carry agent panes.
+	handoffLogicalIDManifestVersion uint16 = 7
+	handoffControlTag                      = "CMUXH1"
 )
+
+// newestAcceptedHandoffVersion is the newest manifest version this binary adopts. Tests lower it to stand in for
+// an older binary (one that accepts only up to handoffAgentManifestVersion).
+var newestAcceptedHandoffVersion = handoffLogicalIDManifestVersion
 
 // HandoffManifest is the versioned state contract exchanged by two daemon
 // processes. The descriptor order is explicit rather than inferred from map
@@ -73,6 +88,25 @@ type HandoffPane struct {
 	Snapshot         []byte `msgpack:"snapshot"`
 	PrimarySnapshot  []byte `msgpack:"primary_snapshot"`
 	Metadata         []byte `msgpack:"metadata"`
+	// Kind is persistence.KindAgent for an agent pane, which has no descriptor (MasterIndex -1), no process and
+	// no snapshot; HostRef is its opaque host reference. Both are absent for a terminal pane.
+	Kind    string `msgpack:"kind,omitempty"`
+	HostRef string `msgpack:"host_ref,omitempty"`
+	// ResumeSpec is the pane's opaque resume record (see CreateSessionRequest); carried so a handed-off pane keeps it.
+	ResumeSpec []byte `msgpack:"resume_spec,omitempty"`
+}
+
+func (pane HandoffPane) isAgent() bool { return pane.Kind == persistence.KindAgent }
+
+// PlaceListenerFirst records that the listener descriptor is sent first (index 0), so every
+// pty master moves up one. An agent pane has no descriptor (MasterIndex -1) and stays at -1.
+func (manifest *HandoffManifest) PlaceListenerFirst() {
+	manifest.ListenerIndex = 0
+	for index := range manifest.Panes {
+		if !manifest.Panes[index].isAgent() {
+			manifest.Panes[index].MasterIndex++
+		}
+	}
 }
 
 // HandoffResult is the explicit child-to-parent acknowledgement. A failed
@@ -117,7 +151,7 @@ func (prepared *PreparedHandoff) Release() {
 }
 
 func (manifest HandoffManifest) validate() error {
-	if manifest.Version != handoffManifestVersion {
+	if manifest.Version < handoffManifestVersion || manifest.Version > newestAcceptedHandoffVersion {
 		return fmt.Errorf("unsupported mux handoff manifest version %d", manifest.Version)
 	}
 	if manifest.EngineVersion == "" {
@@ -131,16 +165,25 @@ func (manifest HandoffManifest) validate() error {
 	seenPanes := make(map[string]struct{}, len(manifest.Panes))
 	logicalWindows := make(map[string]map[string]map[string]struct{})
 	for _, pane := range manifest.Panes {
-		if pane.SessionID == "" || pane.PaneID == "" || pane.LogicalSessionID == "" || pane.WindowID == "" || pane.MasterIndex < 0 || pane.ProcessGroupID <= 0 || pane.LeaderStartToken == "" || pane.Boundary != "grounded" || len(pane.Snapshot) == 0 {
+		if len(pane.ResumeSpec) > persistence.MaxResumeSpec {
+			return fmt.Errorf("invalid mux handoff pane %q resume spec", pane.PaneID)
+		}
+		if pane.isAgent() {
+			if manifest.Version < handoffAgentManifestVersion || pane.SessionID == "" || pane.PaneID == "" || pane.LogicalSessionID == "" || pane.WindowID == "" || pane.MasterIndex != -1 || pane.HostRef == "" || len(pane.HostRef) > persistence.MaxHostRef {
+				return fmt.Errorf("invalid mux handoff agent pane %q", pane.PaneID)
+			}
+		} else if pane.SessionID == "" || pane.PaneID == "" || pane.LogicalSessionID == "" || pane.WindowID == "" || pane.MasterIndex < 0 || pane.ProcessGroupID <= 0 || pane.LeaderStartToken == "" || pane.Boundary != "grounded" || len(pane.Snapshot) == 0 {
 			return fmt.Errorf("invalid mux handoff pane %q", pane.PaneID)
 		}
-		if pane.MasterIndex == manifest.ListenerIndex {
-			return fmt.Errorf("mux handoff pane %q overlaps the listener descriptor", pane.PaneID)
+		if !pane.isAgent() {
+			if pane.MasterIndex == manifest.ListenerIndex {
+				return fmt.Errorf("mux handoff pane %q overlaps the listener descriptor", pane.PaneID)
+			}
+			if _, exists := seenDescriptors[pane.MasterIndex]; exists {
+				return fmt.Errorf("duplicate mux handoff descriptor index %d", pane.MasterIndex)
+			}
+			seenDescriptors[pane.MasterIndex] = struct{}{}
 		}
-		if _, exists := seenDescriptors[pane.MasterIndex]; exists {
-			return fmt.Errorf("duplicate mux handoff descriptor index %d", pane.MasterIndex)
-		}
-		seenDescriptors[pane.MasterIndex] = struct{}{}
 		if _, exists := seenSessions[pane.SessionID]; exists {
 			return fmt.Errorf("duplicate mux handoff session %q", pane.SessionID)
 		}
@@ -264,7 +307,12 @@ func validateHandoffLayout(layout *TopologyLayoutNode, expected map[string]struc
 }
 
 func (manifest HandoffManifest) validateDescriptors(descriptorCount int) error {
-	expected := len(manifest.Panes)
+	expected := 0
+	for _, pane := range manifest.Panes {
+		if !pane.isAgent() {
+			expected++
+		}
+	}
 	if manifest.ListenerIndex >= 0 {
 		expected++
 	}
@@ -275,7 +323,7 @@ func (manifest HandoffManifest) validateDescriptors(descriptorCount int) error {
 		return fmt.Errorf("mux handoff listener descriptor index %d is out of range", manifest.ListenerIndex)
 	}
 	for _, pane := range manifest.Panes {
-		if pane.MasterIndex >= descriptorCount {
+		if !pane.isAgent() && pane.MasterIndex >= descriptorCount {
 			return fmt.Errorf("mux handoff master descriptor index %d is out of range", pane.MasterIndex)
 		}
 	}
@@ -416,4 +464,24 @@ func receiveHandoffControl(connection *net.UnixConn, tag []byte) ([]int, error) 
 		return nil, fmt.Errorf("read mux handoff descriptors: %w", err)
 	}
 	return received, receiveErr
+}
+
+// logicalIDAboveRuntimeIDs reports whether the manifest carries a logical session id whose number is above every
+// runtime session and pane id in it. A binary that reseeds its next session id from runtime ids only (every build
+// before the adopter's logical reseed) would then allocate that id again, to whichever project creates next. The
+// rule mirrors that older reseed exactly; an id at or below the highest runtime id is safe for it.
+func (manifest HandoffManifest) logicalIDAboveRuntimeIDs() bool {
+	var runtime uint64
+	for _, pane := range manifest.Panes {
+		runtime = maxIdentifierSuffix(runtime, pane.SessionID, "session-")
+		runtime = maxIdentifierSuffix(runtime, pane.PaneID, "pane-")
+	}
+	// Only a pane's logical id matters: the topology lists exactly those, and an adopter drops an active entry that
+	// names no adopted session.
+	for _, pane := range manifest.Panes {
+		if maxIdentifierSuffix(0, pane.LogicalSessionID, "session-") > runtime {
+			return true
+		}
+	}
+	return false
 }

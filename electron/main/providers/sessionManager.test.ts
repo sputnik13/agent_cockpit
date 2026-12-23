@@ -1,8 +1,11 @@
+import { tmpdir } from 'node:os';
 import { describe, it, expect, vi } from 'vitest';
 import { FakeProvider } from '@shared/providers/fakeProvider';
 import type { ConnectionSpec, WatchSubscription } from './types';
 import { ProviderRegistry } from './registry';
 import { SessionManager } from './sessionManager';
+import { LocalProvider } from './local';
+import { ConnectionMachine } from './connectionMachine';
 
 function setupClock(now: () => number) {
   const registry = new ProviderRegistry();
@@ -68,6 +71,100 @@ describe('SessionManager background-live lifecycle', () => {
     expect(states.lastIndexOf('connected')).toBeGreaterThan(states.indexOf('disconnected'));
   });
 
+  it('reconnect() of a live local session reports the drop before the new connected', async () => {
+    // The real LocalProvider: its disconnect() never changes its status, so the
+    // eviction itself has to say that the session ended.
+    const registry = new ProviderRegistry();
+    registry.register('local', ({ projectId }) => new LocalProvider(projectId, tmpdir()));
+    const seen: string[] = [];
+    const sm = new SessionManager(registry, {
+      loadSpec: () => ({ kind: 'local', rootPath: tmpdir() }),
+      persistActive: vi.fn(),
+      onStatus: (_projectId, status) => seen.push(status.state),
+    });
+    sm.onEviction(() => seen.push('evicted'));
+    await sm.activate('a');
+    await sm.disconnect('a');
+    seen.length = 0;
+    await sm.reconnect('a');
+    // The renderer acts on edges only; main detaches before it is told to rebuild.
+    expect(seen.slice(0, 3)).toEqual(['disconnected', 'evicted', 'connected']);
+    await sm.closeAll();
+  });
+
+  it('statusOf agrees with the pushed status for a soft-disconnected local session, and activation restores both (single truth)', async () => {
+    const registry = new ProviderRegistry();
+    let provider!: LocalProvider;
+    registry.register('local', ({ projectId }) => (provider = new LocalProvider(projectId, tmpdir())));
+    const seen: string[] = [];
+    const sm = new SessionManager(registry, {
+      loadSpec: () => ({ kind: 'local', rootPath: tmpdir() }),
+      persistActive: vi.fn(),
+      onStatus: (_p, s) => seen.push(s.state),
+    });
+    await sm.activate('a');
+    expect(sm.statusOf('a')?.state).toBe('connected');
+    await sm.disconnect('a');
+    expect(seen.at(-1)).toBe('disconnected');
+    // What providerGetStatuses hands a reloaded renderer, the reaper and the agent/callback gates read:
+    expect(provider.status().state).toBe('connected'); // the local machine itself never leaves connected
+    expect(sm.statusOf('a')?.state).toBe('disconnected');
+    expect(sm.watchSubCount()).toBe(0);
+    await sm.activate('a');
+    expect(sm.statusOf('a')?.state).toBe('connected');
+    expect(sm.watchSubCount()).toBe(1);
+    // An eviction forgets the soft state too: a fresh session is simply connected.
+    await sm.disconnect('a');
+    await sm.reconnect('a');
+    expect(sm.statusOf('a')?.state).toBe('connected');
+    await sm.closeAll();
+  });
+
+  it('a soft-disconnected session is reconnected by open() whatever state its machine reports (not only connected)', async () => {
+    const registry = new ProviderRegistry();
+    let provider!: LocalProvider;
+    registry.register('local', ({ projectId }) => (provider = new LocalProvider(projectId, tmpdir())));
+    const sm = new SessionManager(registry, {
+      loadSpec: () => ({ kind: 'local', rootPath: tmpdir() }),
+      persistActive: vi.fn(),
+    });
+    await sm.activate('a');
+    await sm.disconnect('a');
+    vi.spyOn(provider, 'status').mockReturnValue({ state: 'reconnecting', since: new Date().toISOString() } as never);
+    const connect = vi.spyOn(provider, 'connect');
+    await sm.open('a');
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(sm.statusOf('a')?.state).toBe('reconnecting'); // the machine's own truth once the soft flag is cleared
+    await sm.closeAll();
+  });
+
+  it('disconnect() of a live local session reports the drop, and the next activation reports connected again (UT17)', async () => {
+    // The real LocalProvider never leaves `connected` itself, yet it frees its terminals on disconnect(): the
+    // renderer must hear the edge (it retires its panes on it) and again when the session is back.
+    const registry = new ProviderRegistry();
+    registry.register('local', ({ projectId }) => new LocalProvider(projectId, tmpdir()));
+    const seen: string[] = [];
+    const sm = new SessionManager(registry, {
+      loadSpec: () => ({ kind: 'local', rootPath: tmpdir() }),
+      persistActive: vi.fn(),
+      onStatus: (_projectId, status) => seen.push(status.state),
+    });
+    await sm.activate('a');
+    seen.length = 0;
+    await sm.disconnect('a');
+    expect(seen).toEqual(['disconnected']);
+    expect(sm.watchSubCount()).toBe(0);
+    await sm.activate('a');
+    expect(seen).toContain('connected');
+    expect(seen.lastIndexOf('connected')).toBeGreaterThan(seen.indexOf('disconnected'));
+    expect(sm.watchSubCount()).toBe(1);
+    // Activating again changes nothing.
+    seen.length = 0;
+    await sm.activate('a');
+    expect(seen).toEqual([]);
+    await sm.closeAll();
+  });
+
   it('does not cache a provider whose connect() fails; a retry reconnects', async () => {
     // First-created provider fails its connect; later ones succeed. Mirrors a
     // remote SSH connect that fails (e.g. bad host) then succeeds after an edit.
@@ -90,6 +187,92 @@ describe('SessionManager background-live lifecycle', () => {
     expect(createdAll.length).toBe(2);
     expect(createdAll[0]!.connectAttempts).toBe(1); // failed once, evicted
     expect(createdAll[1]!.connectAttempts).toBe(1); // fresh provider connected
+  });
+
+  it('a connect that fails after its session was closed and reopened leaves the new session alone', async () => {
+    // An unreachable address holds the first connect (an SSH ready timeout); the user changes the
+    // address (close) and activates the project again; only then does the old connect fail.
+    let release!: (err: Error) => void;
+    let first = true;
+    const { sm, createdAll, statusEvents } = setup((p) => {
+      if (!first) return;
+      first = false;
+      p.connect = () => new Promise<void>((_resolve, reject) => (release = reject));
+    });
+    const evicted: string[] = [];
+    sm.onEviction((id) => evicted.push(id));
+    const stale = sm.open('a');
+    await Promise.resolve();
+    await sm.close('a');
+    const fresh = await sm.activate('a');
+    expect(createdAll).toHaveLength(2);
+    expect(fresh).toBe(createdAll[1]);
+    evicted.length = 0;
+    const seen = statusEvents.length;
+
+    release(new Error('ssh: ready timeout'));
+    await expect(stale).rejects.toThrow('ready timeout');
+    // The new session is still the project's: in the map, active, wired for status, not evicted.
+    expect(sm.get('a')).toBe(fresh);
+    expect(sm.activeProjectId()).toBe('a');
+    expect(evicted).toEqual([]);
+    expect(statusEvents.slice(seen)).toEqual([]);
+    await sm.disconnect('a');
+    expect(statusEvents.at(-1)).toEqual({ projectId: 'a', state: 'disconnected' });
+  });
+
+  it('an activate whose session was closed while it connected is refused: nothing active, nothing persisted', async () => {
+    // A cold-boot restore (projects:get-active) still connecting when an address edit closes the session; the old
+    // connect then succeeds. Making it active would hand out a provider no longer in the map and persist the id.
+    let release!: () => void;
+    const { sm, persistActive } = setup((p) => {
+      p.connect = () => new Promise<void>((resolve) => (release = resolve));
+    });
+    const activating = sm.activate('a');
+    await Promise.resolve();
+    await sm.close('a');
+    release();
+    await expect(activating).rejects.toThrow(/closed while it connected/);
+    expect(sm.activeProjectId()).toBeNull();
+    expect(sm.get('a')).toBeUndefined();
+    expect(persistActive).not.toHaveBeenCalledWith('a');
+  });
+
+  it('a soft-disconnected session that reconnects after it was closed and replaced is not reported over its successor', async () => {
+    // A local session disconnected in place (its machine still says connected), reopened with a held connect.
+    let release!: () => void;
+    let first = true;
+    const { sm, createdAll, statusEvents } = setup((p) => {
+      if (!first) return;
+      first = false;
+      let opened = false;
+      const connect = p.connect.bind(p);
+      p.connect = async () => {
+        if (!opened) {
+          opened = true;
+          return connect();
+        }
+        await new Promise<void>((resolve) => (release = resolve));
+      };
+      p.disconnect = async () => undefined; // a local disconnect frees resources but keeps `connected`
+    });
+    await sm.open('a');
+    await sm.disconnect('a');
+    expect(sm.statusOf('a')?.state).toBe('disconnected');
+    const stale = sm.open('a');
+    await Promise.resolve();
+    await sm.close('a');
+    const fresh = await sm.open('a');
+    await sm.disconnect('a'); // the successor is now soft-disconnected too
+    const seen = statusEvents.length;
+
+    release();
+    await stale;
+    expect(sm.get('a')).toBe(fresh);
+    expect(fresh).toBe(createdAll[1]);
+    // The successor stays as the renderer was last told; the stale reconnect pushed nothing.
+    expect(sm.statusOf('a')?.state).toBe('disconnected');
+    expect(statusEvents.slice(seen)).toEqual([]);
   });
 
   it('activate() records the active project and keeps backgrounded ones live', async () => {
@@ -174,6 +357,45 @@ describe('SessionManager background-live lifecycle', () => {
     expect(sm.get('a')).toBe(newProvider);
   });
 
+  it('connect() rebuilds a cached session that dropped, without making it the active project', async () => {
+    const { sm, createdAll, persistActive } = setup();
+    await sm.activate('b');
+    await sm.open('a');
+    await sm.disconnect('a'); // the provider's own machine now reports disconnected; it stays cached
+    expect(sm.statusOf('a')?.state).toBe('disconnected');
+    // open() alone hands back the dead cached provider: the bug connect() exists to avoid.
+    expect(await sm.open('a')).toBe(createdAll[1]);
+    expect(sm.statusOf('a')?.state).toBe('disconnected');
+    const fresh = await sm.connect('a');
+    expect(createdAll).toHaveLength(3);
+    expect(fresh).toBe(createdAll[2]);
+    expect(sm.statusOf('a')?.state).toBe('connected');
+    expect(sm.activeProjectId()).toBe('b');
+    expect(persistActive).toHaveBeenLastCalledWith('b');
+  });
+
+  it('connect() leaves a connected session as it is, and opens an uncached one without activating it', async () => {
+    const { sm, createdAll } = setup();
+    const p = await sm.open('a');
+    expect(await sm.connect('a')).toBe(p);
+    await sm.connect('c');
+    expect(createdAll).toHaveLength(2);
+    expect(sm.statusOf('c')?.state).toBe('connected');
+    expect(sm.activeProjectId()).toBeNull();
+  });
+
+  it('connect() of a failed cached session that fails again throws and caches nothing', async () => {
+    let made = 0;
+    const { sm } = setup((p) => {
+      if ((made += 1) > 1) vi.spyOn(p, 'connect').mockRejectedValue(new Error('host down'));
+    });
+    await sm.open('a');
+    await sm.disconnect('a');
+    await expect(sm.connect('a')).rejects.toThrow('host down');
+    expect(sm.get('a')).toBeUndefined();
+    expect(sm.activeProjectId()).toBeNull();
+  });
+
   it('reconnect() on a disconnected (no cached) session still connects fresh', async () => {
     const { sm, createdAll } = setup();
     // No prior activate — sessions map is empty
@@ -194,13 +416,14 @@ describe('SessionManager session-owned watch lifecycle (FR7/NFR1)', () => {
       return p;
     });
     const watchEvents: Array<{ projectId: string; paths: string[] }> = [];
-    const spec: ConnectionSpec = { kind: 'local', rootPath: '/repo' };
+    // Each project on its own root unless `roots` says otherwise (P4.2: one watch per LOCATION).
+    const roots: Record<string, string> = {};
     const sm = new SessionManager(registry, {
-      loadSpec: () => spec,
+      loadSpec: (projectId): ConnectionSpec => ({ kind: 'local', rootPath: roots[projectId] ?? `/repo/${projectId}` }),
       persistActive: vi.fn(),
       onWatch: (projectId, event) => watchEvents.push({ projectId, paths: event.paths }),
     });
-    return { sm, created, watchEvents };
+    return { sm, created, watchEvents, roots };
   }
 
   it('starts one watch per live session on connect and forwards tagged events', async () => {
@@ -238,7 +461,138 @@ describe('SessionManager session-owned watch lifecycle (FR7/NFR1)', () => {
     await sm.reconnect('a');
     expect(sm.watchSubCount()).toBe(1);
   });
+
+  describe('two projects on one root share one watch (P4.2, T12 through the session edges)', () => {
+    it('one watch for both; each project hears each batch once; it survives one close and ends with both', async () => {
+      const { sm, created, watchEvents, roots } = setupWatch();
+      roots.a = '/shared';
+      roots.b = '/shared/';
+      await sm.open('a');
+      await sm.open('b');
+      expect(sm.watchSubCount()).toBe(1);
+      created.get('a')!.emitWatch(['x.ts']);
+      expect(watchEvents).toEqual([
+        { projectId: 'a', paths: ['x.ts'] },
+        { projectId: 'b', paths: ['x.ts'] },
+      ]);
+      await sm.close('a');
+      expect(sm.watchSubCount()).toBe(1);
+      await sm.close('b');
+      expect(sm.watchSubCount()).toBe(0);
+    });
+
+    it('a plain disconnect releases only its own hold; the other project keeps the watch, and hears it', async () => {
+      const { sm, created, watchEvents, roots } = setupWatch();
+      roots.a = '/shared';
+      roots.b = '/shared';
+      await sm.open('a');
+      await sm.open('b');
+      await sm.disconnect('a');
+      expect(sm.watchSubCount()).toBe(1);
+      // The watch was carried by a's provider: it moved to b's.
+      watchEvents.length = 0;
+      created.get('b')!.emitWatch(['y.ts']);
+      expect(watchEvents).toEqual([{ projectId: 'b', paths: ['y.ts'] }]);
+      await sm.disconnect('b');
+      expect(sm.watchSubCount()).toBe(0);
+    });
+
+    it('a failed hand-off is retried on the remaining project\'s next edge into connected', async () => {
+      const { sm, created, watchEvents, roots } = setupWatch();
+      roots.a = '/shared';
+      roots.b = '/shared';
+      await sm.open('a');
+      await sm.open('b');
+      const b = created.get('b')!;
+      failNextSubscribes(b, 1);
+      await sm.disconnect('a');
+      await flush();
+      expect(sm.watchSubCount()).toBe(0); // the hand-off to b failed
+      emitStatus(b, 'reconnecting');
+      emitStatus(b, 'connected');
+      await flush();
+      expect(sm.watchSubCount()).toBe(1);
+      watchEvents.length = 0;
+      b.emitWatch(['w.ts']);
+      expect(watchEvents).toEqual([{ projectId: 'b', paths: ['w.ts'] }]);
+    });
+
+    it('closeAll ends a shared location without handing its watch to the next holder (no subscribe at quit)', async () => {
+      const { sm, created, roots } = setupWatch();
+      roots.a = '/shared';
+      roots.b = '/shared';
+      await sm.open('a');
+      await sm.open('b');
+      const subscribes = [vi.spyOn(created.get('a')!, 'subscribeWatch'), vi.spyOn(created.get('b')!, 'subscribeWatch')];
+      await sm.closeAll();
+      await flush();
+      expect(sm.watchSubCount()).toBe(0);
+      for (const s of subscribes) expect(s).not.toHaveBeenCalled();
+    });
+  });
+
+  it('a failed first subscribe is retried on the next edge into connected: one live watch after two attempts', async () => {
+    const { sm, created } = setupWatchFailingFirst();
+    await sm.open('a');
+    const p = created.get('a')!;
+    await flush();
+    expect(sm.watchSubCount()).toBe(0);
+    // A control/mux reconnect cycle: the session leaves and re-enters connected without a disconnect.
+    emitStatus(p, 'reconnecting');
+    emitStatus(p, 'connected');
+    await flush();
+    expect(sm.watchSubCount()).toBe(1);
+    expect(p.subscribeAttempts).toBe(2);
+  });
 });
+
+/** A watch-lifecycle SessionManager whose providers fail their FIRST primary subscribe. */
+function setupWatchFailingFirst() {
+  const created = new Map<string, FakeProvider & { subscribeAttempts: number }>();
+  const registry = new ProviderRegistry();
+  registry.register('local', ({ projectId }) => {
+    const p = Object.assign(new FakeProvider(projectId, 'local'), { subscribeAttempts: 0 });
+    const real = p.subscribeWatch.bind(p);
+    p.subscribeWatch = async (globs, handler) => {
+      p.subscribeAttempts += 1;
+      if (p.subscribeAttempts === 1) throw new Error('boom: first subscribe failed');
+      return real(globs, handler);
+    };
+    created.set(projectId, p);
+    return p;
+  });
+  const sm = new SessionManager(registry, {
+    loadSpec: (projectId): ConnectionSpec => ({ kind: 'local', rootPath: `/repo/${projectId}` }),
+    persistActive: vi.fn(),
+  });
+  return { sm, created };
+}
+
+/** Make the provider's next `n` primary subscribes throw. */
+function failNextSubscribes(p: FakeProvider, n: number): void {
+  const real = p.subscribeWatch.bind(p);
+  let left = n;
+  p.subscribeWatch = async (globs, handler) => {
+    if (left > 0) {
+      left -= 1;
+      throw new Error('boom: subscribe failed');
+    }
+    return real(globs, handler);
+  };
+}
+
+/** Push a status through the fake provider's own status handlers (a control/mux reconnect cycle, say). */
+function emitStatus(p: FakeProvider, state: 'reconnecting' | 'connected'): void {
+  (p as unknown as { setStatus(s: { state: string; since: string }): void }).setStatus({
+    state,
+    since: new Date().toISOString(),
+  });
+}
+
+/** Let the `void`ed hold/release work settle. */
+function flush(): Promise<void> {
+  return new Promise((r) => setTimeout(r, 0));
+}
 
 describe('SessionManager active-external-worktree watch lifecycle (local_repo_explorer-g1je)', () => {
   function setupWorktreeWatch(rootPath = '/repo', onCreate?: (p: FakeProvider) => void) {
@@ -303,6 +657,27 @@ describe('SessionManager active-external-worktree watch lifecycle (local_repo_ex
       await sm.activate('a');
       await sm.setActiveWorktree('a', '/repo/');
       expect(sm.worktreeWatchSubCount()).toBe(0);
+    });
+  });
+
+  describe('selections too broad to watch', () => {
+    it('refuses `/`, the home directory (local) and an ancestor of the project root; a narrower sibling still gets one', async () => {
+      vi.stubEnv('HOME', '/home/u');
+      try {
+        const { sm } = setupWorktreeWatch('/home/u/work/repo');
+        await sm.activate('a');
+        for (const broad of ['/', '/home/u', '/home/u/', '/home/u/work']) {
+          await sm.setActiveWorktree('a', broad);
+          expect(sm.worktreeWatchSubCount(), broad).toBe(0);
+        }
+        await sm.setActiveWorktree('a', '/home/u/other');
+        expect(sm.worktreeWatchSubCount()).toBe(1);
+        // A refused selection also drops the previous extra watch.
+        await sm.setActiveWorktree('a', '/');
+        expect(sm.worktreeWatchSubCount()).toBe(0);
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
   });
 
@@ -500,6 +875,141 @@ describe('SessionManager active-external-worktree watch lifecycle (local_repo_ex
   });
 });
 
+describe('SessionManager panel location hold (step 4, P4.3)', () => {
+  function setup() {
+    const created = new Map<string, FakeProvider>();
+    const registry = new ProviderRegistry();
+    registry.register('local', ({ projectId }) => {
+      const p = new FakeProvider(projectId, 'local');
+      created.set(projectId, p);
+      return p;
+    });
+    const events: Array<{ projectId: string; paths: string[]; location?: { hostId: string; root: string } }> = [];
+    const sm = new SessionManager(registry, {
+      loadSpec: () => ({ kind: 'local', rootPath: '/repo' }),
+      persistActive: vi.fn(),
+      onWatch: (projectId, event, _wt, location) => events.push({ projectId, paths: event.paths, location }),
+    });
+    return { sm, created, events };
+  }
+  const agentDir = { hostId: 'local', root: '/agent-dir' };
+
+  it('holds a shown location on the home\'s host with a watch rooted at it, and routes its events with the location', async () => {
+    const { sm, created, events } = setup();
+    await sm.activate('a');
+    const provider = created.get('a')!;
+    const spy = vi.spyOn(provider, 'subscribeWorktreeWatch');
+    await sm.holdPanelLocation('a', agentDir);
+    expect(sm.heldPanelLocation('a')).toEqual(agentDir);
+    expect(sm.watchSubCount()).toBe(2); // the home's and the shown location's
+    expect(spy).toHaveBeenCalledWith('/agent-dir', expect.any(Function));
+    provider.emitWatch(['x.ts']);
+    expect(events.some((e) => e.location?.root === '/agent-dir' && e.paths.includes('x.ts'))).toBe(true);
+  });
+
+  it('holds nothing for the home, null, another host, or a session that is not connected', async () => {
+    const { sm } = setup();
+    await sm.holdPanelLocation('a', agentDir); // no session yet
+    expect(sm.heldPanelLocation('a')).toBeUndefined();
+    await sm.activate('a');
+    for (const loc of [null, { hostId: 'local', root: '/repo' }, { hostId: 'h-other', root: '/agent-dir' }]) {
+      await sm.holdPanelLocation('a', loc);
+      expect(sm.heldPanelLocation('a'), JSON.stringify(loc)).toBeUndefined();
+      expect(sm.watchSubCount()).toBe(1);
+    }
+  });
+
+  it('replacing the shown location releases the previous hold; null releases it', async () => {
+    const { sm } = setup();
+    await sm.activate('a');
+    await sm.holdPanelLocation('a', agentDir);
+    await sm.holdPanelLocation('a', { hostId: 'local', root: '/other' });
+    expect(sm.heldPanelLocation('a')).toEqual({ hostId: 'local', root: '/other' });
+    expect(sm.watchSubCount()).toBe(2);
+    await sm.holdPanelLocation('a', agentDir); // held again (same location twice is one reference)
+    await sm.holdPanelLocation('a', agentDir);
+    expect(sm.watchSubCount()).toBe(2);
+    await sm.holdPanelLocation('a', null);
+    expect(sm.heldPanelLocation('a')).toBeUndefined();
+    expect(sm.watchSubCount()).toBe(1);
+  });
+
+  for (const [edge, run] of [
+    ['a plain disconnect (status edge, no eviction)', (sm: SessionManager) => sm.disconnect('a')],
+    ['close() (eviction)', (sm: SessionManager) => sm.close('a')],
+    ['reconnect() (eviction)', (sm: SessionManager) => sm.reconnect('a')],
+    ['closeAll()', (sm: SessionManager) => sm.closeAll()],
+  ] as const) {
+    it(`releases the panel hold with the home on ${edge}`, async () => {
+      const { sm } = setup();
+      await sm.activate('a');
+      await sm.holdPanelLocation('a', agentDir);
+      expect(sm.watchSubCount()).toBe(2);
+      await run(sm);
+      expect(sm.heldPanelLocation('a')).toBeUndefined();
+      // reconnect() brings the home back; nothing re-holds the panel location until the renderer sends it again.
+      expect(sm.watchSubCount()).toBe(edge.startsWith('reconnect') ? 1 : 0);
+    });
+  }
+
+  describe('a panel hold on another project\'s home never leaves that home without its full watch', () => {
+    function setupTwo() {
+      const created = new Map<string, FakeProvider>();
+      const registry = new ProviderRegistry();
+      registry.register('local', ({ projectId }) => {
+        const p = new FakeProvider(projectId, 'local');
+        vi.spyOn(p, 'subscribeWatch');
+        created.set(projectId, p);
+        return p;
+      });
+      const roots: Record<string, string> = { a: '/repo-a', b: '/repo-b' };
+      const sm = new SessionManager(registry, {
+        loadSpec: (id) => ({ kind: 'local', rootPath: roots[id]! }),
+        persistActive: vi.fn(),
+      });
+      return { sm, created };
+    }
+    const B_HOME = { hostId: 'local', root: '/repo-b' };
+
+    it('A shows B\'s home first, then B connects: B\'s primary is its full watch', async () => {
+      const { sm, created } = setupTwo();
+      await sm.activate('a');
+      await sm.holdPanelLocation('a', B_HOME);
+      expect(sm.locationManager().primaryIsFull(B_HOME)).toBe(false);
+      await sm.activate('b');
+      const b = created.get('b')!;
+      expect(sm.locationManager().primaryIsFull(B_HOME)).toBe(true);
+      // b's own subscribeWatch carries it (git state and .beads signals included).
+      expect(b.subscribeWatch).toHaveBeenCalledTimes(1);
+      expect(sm.watchSubCount()).toBe(2); // a's home and b's home
+    });
+
+    it('B connected, A shows B\'s home, B reconnects: B\'s primary is full again', async () => {
+      const { sm } = setupTwo();
+      await sm.activate('b');
+      await sm.activate('a');
+      await sm.holdPanelLocation('a', B_HOME);
+      expect(sm.locationManager().primaryIsFull(B_HOME)).toBe(true);
+      await sm.reconnect('b');
+      expect(sm.locationManager().primaryIsFull(B_HOME)).toBe(true);
+      expect(sm.watchSubCount()).toBe(2);
+    });
+  });
+
+  it('a location two projects show is one watch, ending with its last holder', async () => {
+    const { sm } = setup();
+    await sm.activate('a');
+    await sm.activate('b');
+    await sm.holdPanelLocation('a', agentDir);
+    await sm.holdPanelLocation('b', agentDir);
+    expect(sm.watchSubCount()).toBe(2); // the shared home and the shared agent directory
+    await sm.disconnect('a');
+    expect(sm.watchSubCount()).toBe(2);
+    await sm.disconnect('b');
+    expect(sm.watchSubCount()).toBe(0);
+  });
+});
+
 describe('SessionManager activity tracker (idle aging-out)', () => {
   it('open() seeds the activity clock with the injected now()', async () => {
     let t = 1000;
@@ -644,5 +1154,93 @@ describe('SessionManager eviction lifecycle (D2 / FR5)', () => {
 
     // New provider exists and is fresh.
     expect(createdAll.length).toBe(2);
+  });
+
+  describe('soft-disconnect bookkeeping (UT17 repair)', () => {
+    const localSetup = () => {
+      const registry = new ProviderRegistry();
+      let provider!: LocalProvider;
+      registry.register('local', ({ projectId }) => (provider = new LocalProvider(projectId, tmpdir())));
+      const pushed: string[] = [];
+      const sm = new SessionManager(registry, {
+        loadSpec: () => ({ kind: 'local', rootPath: tmpdir() }),
+        persistActive: vi.fn(),
+        onStatus: (_p, st) => pushed.push(st.state),
+      });
+      return { sm, pushed, provider: () => provider };
+    };
+
+    it('closeAll forgets soft-disconnected sessions: a later session for the project is not reported disconnected', async () => {
+      const { sm, pushed } = localSetup();
+      await sm.activate('a');
+      await sm.disconnect('a');
+      await sm.closeAll();
+      expect(sm.statusOf('a')).toBeUndefined();
+      await sm.activate('a');
+      expect(pushed.at(-1)).toBe('connected');
+      expect(sm.statusOf('a')?.state).toBe('connected');
+      await sm.closeAll();
+    });
+
+    it('a reconnect whose connect() throws keeps the session disconnected, as the renderer was last told', async () => {
+      const { sm, pushed, provider } = localSetup();
+      await sm.activate('a');
+      await sm.disconnect('a');
+      vi.spyOn(provider(), 'connect').mockRejectedValueOnce(new Error('boom'));
+      await expect(sm.open('a')).rejects.toThrow('boom');
+      expect(pushed.at(-1)).toBe('disconnected');
+      expect(sm.statusOf('a')?.state).toBe('disconnected');
+      // A retry still finds the soft state and brings the session back.
+      await sm.open('a');
+      expect(pushed.at(-1)).toBe('connected');
+      expect(sm.statusOf('a')?.state).toBe('connected');
+      await sm.closeAll();
+    });
+
+    /** A remote-shaped provider whose status is the real ConnectionMachine (legal edges only, like RemoteProvider). */
+    class MachineRemote extends FakeProvider {
+      readonly machine = new ConnectionMachine('r', 'disconnected');
+      connectCalls = 0;
+      constructor(projectId: string) {
+        super(projectId, 'remote');
+      }
+      override async connect(): Promise<void> {
+        this.connectCalls += 1;
+        this.machine.toConnecting();
+        this.machine.toConnected();
+      }
+      override async disconnect(): Promise<void> {
+        this.machine.toDisconnected();
+      }
+      override status() {
+        return this.machine.current();
+      }
+      override onStatusChange(handler: Parameters<FakeProvider['onStatusChange']>[0]) {
+        return this.machine.subscribe(handler);
+      }
+    }
+
+    it('a remote session dropped into reconnecting is not soft-disconnected (its machine owns the status)', async () => {
+      const registry = new ProviderRegistry();
+      let remote!: MachineRemote;
+      registry.register('remote', ({ projectId }) => (remote = new MachineRemote(projectId)));
+      const pushed: string[] = [];
+      const sm = new SessionManager(registry, {
+        loadSpec: () => ({ kind: 'remote', host: 'h', user: 'u', remotePath: '/r' }) as never,
+        persistActive: vi.fn(),
+        onStatus: (_p, st) => pushed.push(st.state),
+      });
+      await sm.activate('r');
+      remote.machine.toReconnecting(); // connected -> reconnecting is legal; reconnecting -> disconnected is not
+      pushed.length = 0;
+      await sm.disconnect('r');
+      expect(remote.status().state).toBe('reconnecting');
+      expect(pushed).not.toContain('disconnected');
+      expect(sm.statusOf('r')?.state).toBe('reconnecting');
+      const calls = remote.connectCalls;
+      await sm.open('r');
+      expect(remote.connectCalls).toBe(calls); // never revived by connect() on the old session
+      await sm.closeAll();
+    });
   });
 });

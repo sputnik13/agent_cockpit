@@ -1,6 +1,6 @@
 /**
  * The whole remote chain from a PANE (scenarios 8 and 13, joined): the values the
- * helper reports at the handshake are applied to a tmux session exactly as the
+ * helper reports for the project bind are applied to a tmux session exactly as the
  * remote control-mode manager does (`set-environment -t '=<session>'`, built by the
  * shared builders), a window created afterwards runs the documented form
  * `"$COCKPIT_CLI" open <path>` in a REAL tmux pane, and the REAL Go CLI reaches the
@@ -19,7 +19,7 @@ import { setSessionEnvironment } from '@shared/tmux';
 import { createTmuxSandbox, tmuxInstalled, type TmuxSandbox } from '../providers/local/tmuxTestKit';
 import { HelperRpcClient } from '../providers/remote/rpcClient';
 import { CallbackBroker, type CallbackOpenEvent } from './broker';
-import { bridgeRemoteCallbacks } from './remoteBridge';
+import { demuxRemoteCallbacks } from './remoteBridge';
 
 const HELPER_SRC = fileURLToPath(new URL('../../../remote-helper', import.meta.url));
 
@@ -93,8 +93,12 @@ describe.skipIf(!RUNNABLE)('a real tmux pane reaches the real helper through $CO
       userDataDir: () => '/unused',
     });
     broker.onOpen((event) => opens.push(event));
-    bridgeRemoteCallbacks({ client, projectId: 'live', handle: (r) => broker.handle('live', r) });
-    handshake = await client.handshake('live');
+    // As the host connection does: demultiplexer before the handshake, then the
+    // project's handler, then its bind.
+    const demux = demuxRemoteCallbacks(client);
+    await client.handshake();
+    demux.register('live', (r) => broker.handle('live', r));
+    handshake = await client.callbackBind('live');
 
     sandbox = createTmuxSandbox('cliPane');
     sandbox.tmux('-f', '/dev/null', 'new-session', '-d', '-s', session, '-c', home, 'sleep 120');

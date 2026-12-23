@@ -1,3 +1,4 @@
+import type { Location } from '@shared/hostProject/keys';
 import { create } from 'zustand';
 import { useProjectsStore } from '../providerClient';
 import {
@@ -29,6 +30,12 @@ export interface ContentSelection {
   kind: ContentKind;
   /** Previous path for renames (image-compare). */
   oldPath?: string | null;
+  /**
+   * The location the file is read at (step 4, P4.3), when the panels that opened it showed a location other than
+   * the project's home (an agent window's directory, or a pin). Absent: the project's home, as before step 4. An
+   * older build ignores the field and reads the tab through the project.
+   */
+  location?: Location;
 }
 
 interface ContentSelectionState {

@@ -19,12 +19,32 @@ export function backendForSetting(terminalBackend: string): HostBackend {
 }
 
 /**
+ * `$HOME` as an ERE, expanded by the remote shell: a backslash and every ERE
+ * metacharacter escaped (`[` last in the bracket: `[.` would open a collating
+ * symbol), trailing slashes dropped (the regex follows it with `/+`,
+ * so a daemon started under `HOME=/h/` and a probe under `HOME=/h` still agree).
+ */
+const HOME_ERE =
+  `$(printf '%s' "$HOME" | sed -e 's#/*$##' -e 's/\\\\/\\\\\\\\/g' ` +
+  `-e 's/[]*.^$+?(){}|[]/\\\\&/g')`;
+
+/**
  * ERE matching the mux DAEMON (and its handoff child, which appends
  * `--persist-scrollback=…`), never a short-lived `… bridge` client. The leading
  * `[c]` keeps the probing shell's own command line (which contains this text)
  * from matching itself under `pgrep -f`.
  */
-const MUX_DAEMON_REGEX = `[c]ockpit-mux[^ ]* --home $HOME/${MUX_REMOTE_HOME}( --persist-scrollback.*)?\\$`;
+const MUX_DAEMON_REGEX =
+  `[c]ockpit-mux[^ ]* --home ${HOME_ERE}/+${MUX_REMOTE_HOME.replace(/\./g, '\\.')}` +
+  `( --persist-scrollback.*)?\\$`;
+
+/**
+ * The ONE shell test for "a mux daemon of this user and home is running": exit 0
+ * when one is, 1 when none is, any other status when `pgrep` itself failed (the
+ * caller must then not act as if no daemon ran). Shared by the backend probe, the
+ * backend kill and the launcher's stale-socket check (mux.ts `ensureDaemonCommand`).
+ */
+export const MUX_DAEMON_PGREP = `pgrep -u "$(id -u)" -f "${MUX_DAEMON_REGEX}"`;
 
 export interface HostBackendState {
   tmux: boolean;
@@ -37,7 +57,7 @@ export interface HostBackendState {
 export function backendProbeCommand(opts: { tmuxSocket: string; scopeUnit: string }): string {
   return [
     `tmux -L ${opts.tmuxSocket} show-options -g >/dev/null 2>&1 && echo tmux=1 || echo tmux=0`,
-    `pgrep -u "$(id -u)" -f "${MUX_DAEMON_REGEX}" >/dev/null 2>&1 && echo mux=1 || echo mux=0`,
+    `${MUX_DAEMON_PGREP} >/dev/null 2>&1 && echo mux=1 || echo mux=0`,
     `systemctl --user is-active ${opts.scopeUnit}.scope >/dev/null 2>&1 && echo scope=1 || echo scope=0`,
   ].join('; ');
 }
@@ -76,12 +96,13 @@ export function killBackendCommand(backend: HostBackend, tmuxSocket: string): st
   if (backend === 'tmux') return `tmux -L ${tmuxSocket} kill-server 2>/dev/null; true`;
   // No pidfile exists and `mux.shutdown` refuses while panes are live, so signal
   // the daemon by command line, escalate if it lingers, then remove the stale
-  // socket (the launcher treats an existing socket as "daemon running").
+  // socket (the launcher also checks that no daemon process remains before it
+  // treats a leftover socket as stale).
   const pat = `"${MUX_DAEMON_REGEX}"`;
   return [
     `pkill -TERM -u "$(id -u)" -f ${pat}`,
     'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do',
-    `  pgrep -u "$(id -u)" -f ${pat} >/dev/null 2>&1 || break`,
+    `  ${MUX_DAEMON_PGREP} >/dev/null 2>&1 || break`,
     '  sleep 0.1',
     'done',
     `pkill -KILL -u "$(id -u)" -f ${pat}`,

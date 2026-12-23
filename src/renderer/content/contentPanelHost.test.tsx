@@ -111,7 +111,7 @@ describe('ContentPanelHost (store -> panel reactivity)', () => {
     select('p1', 'a.ts', 'change', 'HEAD');
 
     await waitFor(() => expect(screen.queryByText('No file selected')).not.toBeInTheDocument());
-    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'a.ts', 'HEAD'));
+    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'a.ts', 'HEAD', 'p1'));
   });
 
   it('shows each project its own selection and restores on switch-back', async () => {
@@ -120,7 +120,7 @@ describe('ContentPanelHost (store -> panel reactivity)', () => {
 
     setActive('p1');
     render(<ContentPanelHost />);
-    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'p1-file.ts', 'HEAD'));
+    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'p1-file.ts', 'HEAD', 'p1'));
 
     // Switch to p2 -> p2's own selection (markdown renders the working-tree
     // source, so readFile is called for the p2 path). The diff is also fetched
@@ -130,25 +130,26 @@ describe('ContentPanelHost (store -> panel reactivity)', () => {
     readFile.mockClear();
     setActive('p2');
     await waitFor(() =>
-      expect(readFile.mock.calls.some((c) => c[0] === 'p2-readme.md')).toBe(true),
+      // Read at p2's home, named in the request (never main's ambient project).
+      expect(readFile.mock.calls.some((c) => c[0] === 'p2-readme.md' && c[2] === 'p2')).toBe(true),
     );
-    expect(getDiffBundle).not.toHaveBeenCalledWith('', 'p1-file.ts', 'HEAD');
+    expect(getDiffBundle).not.toHaveBeenCalledWith('', 'p1-file.ts', 'HEAD', 'p1');
 
     // Switch back to p1 -> p1's selection is restored.
     getDiffBundle.mockClear();
     setActive('p1');
-    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'p1-file.ts', 'HEAD'));
+    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'p1-file.ts', 'HEAD', 'p1'));
   });
 
   it('updates the view when a different file is selected under the same project', async () => {
     select('p1', 'first.ts', 'change', 'HEAD');
     setActive('p1');
     render(<ContentPanelHost />);
-    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'first.ts', 'HEAD'));
+    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'first.ts', 'HEAD', 'p1'));
 
     getDiffBundle.mockClear();
     select('p1', 'second.ts', 'change', 'HEAD');
-    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'second.ts', 'HEAD'));
+    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'second.ts', 'HEAD', 'p1'));
   });
 
   it('opens each file in its own tab and reuses the tab for a file already open', async () => {
@@ -171,9 +172,9 @@ describe('ContentPanelHost (store -> panel reactivity)', () => {
     setActive('p1');
     render(<ContentPanelHost />);
     select('p1', 'a.ts', 'change', 'HEAD');
-    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'a.ts', 'HEAD'));
+    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'a.ts', 'HEAD', 'p1'));
     select('p1', 'b.ts', 'change', 'HEAD');
-    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'b.ts', 'HEAD'));
+    await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('', 'b.ts', 'HEAD', 'p1'));
     getDiffBundle.mockClear();
     act(() => {
       fileTabs()[0]!.click();

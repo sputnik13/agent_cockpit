@@ -27,7 +27,7 @@ export const Row = forwardRef<HTMLDivElement, RowProps>(function Row(
       ref={ref}
       className={cn(
         'flex items-center gap-2 px-2 py-1 text-[13px] border-l-2',
-        active ? 'border-accent bg-accent/15' : 'border-transparent',
+        active ? 'border-accent bg-accent/15 text-fg-strong' : 'border-transparent',
         interactive && 'cursor-pointer hover:bg-elev',
         className,
       )}

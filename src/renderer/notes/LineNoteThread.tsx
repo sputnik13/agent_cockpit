@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { NoteRecord } from '@shared/ipc/channels';
 import { Badge, Button, IconButton } from '../ui';
 import { isOutdated } from './anchor';
+import { CloseIcon } from '../ui/icons';
 
 interface LineNoteThreadProps {
   /** Notes anchored to this line (may be empty when only composing). */
@@ -60,7 +61,7 @@ export function LineNoteThread({
             )}
             <span className="flex-1 truncate text-[10px] text-dim">{n.updatedAt}</span>
             <IconButton label="Delete note" size="sm" onClick={() => onDelete(n.id)}>
-              ×
+              <CloseIcon />
             </IconButton>
           </div>
           <div className="mt-0.5 whitespace-pre-wrap text-fg">{n.body}</div>
@@ -71,7 +72,7 @@ export function LineNoteThread({
         <div className="flex flex-col gap-1 py-1">
           <textarea
             ref={taRef}
-            className="w-full resize-y rounded border border-edge bg-bg px-2 py-1 text-[13px] text-fg outline-none focus-visible:border-accent"
+            className="w-full resize-y rounded border border-control-edge bg-bg px-2 py-1 text-[13px] text-fg outline-none focus-ring"
             rows={2}
             placeholder="Add a note for this line…"
             value={draft}

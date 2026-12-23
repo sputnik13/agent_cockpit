@@ -54,15 +54,31 @@ func loadRecoveredCatalog(path string) ([]*managedSession, error) {
 	if err != nil {
 		return nil, err
 	}
+	panes, duplicates := dedupeAgentPanes(panes)
+	for _, duplicate := range duplicates {
+		// Best effort and silent: a failure is retried by the next recovery.
+		_ = store.DestroyPane(duplicate.PaneID)
+	}
+	resumes, err := store.PaneResumes()
+	if err != nil {
+		return nil, err
+	}
 	recovered := make([]*managedSession, 0, len(panes))
 	for _, pane := range panes {
 		session := &managedSession{
 			id: "recovered-" + pane.PaneID, paneID: pane.PaneID, key: pane.Key, projectID: pane.ProjectID,
 			logicalSessionID: pane.SessionID, windowID: pane.WindowID,
-			broadcast: pane.Broadcast, pinned: pane.Pinned,
+			broadcast: pane.Broadcast, pinned: pane.Pinned, resumeSpec: resumes[pane.PaneID],
 		}
 		if session.projectID == "" {
 			session.projectID = "standalone"
+		}
+		if pane.Kind == persistence.KindAgent {
+			// An agent pane has no screen content: no keyframe, no attachment, and nothing to diagnose.
+			session.kind, session.hostRef = persistence.KindAgent, pane.HostRef
+			session.cols, session.rows = 80, 24
+			recovered = append(recovered, session)
+			continue
 		}
 		keyframe, tail, err := store.LoadPane(pane.PaneID, version)
 		if err != nil {

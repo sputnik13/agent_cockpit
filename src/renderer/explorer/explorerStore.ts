@@ -13,51 +13,51 @@ export function ancestorDirs(relPath: string): string[] {
 }
 
 interface ExplorerState {
-  /** Expanded directory paths per project. */
+  /** Expanded directory paths per location (key). */
   expanded: Record<string, Set<string>>;
-  /** The file path the tree should scroll to, per project (cleared by the
+  /** The file path the tree should scroll to, per location (key) (cleared by the
    *  FileNode once it scrolls into view). */
   revealTarget: Record<string, string | null>;
   /** Whether the Explorer is browsing the filesystem root (`/`) instead of a
-   *  worktree, per project. Explorer-local (NOT the shared worktree selection),
+   *  worktree, per location (key). Explorer-local (NOT the shared worktree selection),
    *  so it never affects the Changes panel. */
   rootBrowse: Record<string, boolean>;
-  isExpanded: (projectId: string, dirPath: string) => boolean;
-  setExpanded: (projectId: string, dirPath: string, open: boolean) => void;
-  toggle: (projectId: string, dirPath: string) => void;
+  isExpanded: (key: string, dirPath: string) => boolean;
+  setExpanded: (key: string, dirPath: string, open: boolean) => void;
+  toggle: (key: string, dirPath: string) => void;
   /** Expand every ancestor of `relPath` and mark it as the scroll target. */
-  reveal: (projectId: string, relPath: string) => void;
-  consumeRevealTarget: (projectId: string) => void;
-  isRootBrowse: (projectId: string) => boolean;
-  setRootBrowse: (projectId: string, on: boolean) => void;
+  reveal: (key: string, relPath: string) => void;
+  consumeRevealTarget: (key: string) => void;
+  isRootBrowse: (key: string) => boolean;
+  setRootBrowse: (key: string, on: boolean) => void;
 }
 
 export const useExplorerStore = create<ExplorerState>((set, get) => ({
   expanded: {},
   revealTarget: {},
   rootBrowse: {},
-  isExpanded: (projectId, dirPath) => get().expanded[projectId]?.has(dirPath) ?? false,
-  setExpanded: (projectId, dirPath, open) =>
+  isExpanded: (key, dirPath) => get().expanded[key]?.has(dirPath) ?? false,
+  setExpanded: (key, dirPath, open) =>
     set((s) => {
-      const next = new Set(s.expanded[projectId] ?? []);
+      const next = new Set(s.expanded[key] ?? []);
       if (open) next.add(dirPath);
       else next.delete(dirPath);
-      return { expanded: { ...s.expanded, [projectId]: next } };
+      return { expanded: { ...s.expanded, [key]: next } };
     }),
-  toggle: (projectId, dirPath) =>
-    get().setExpanded(projectId, dirPath, !get().isExpanded(projectId, dirPath)),
-  reveal: (projectId, relPath) =>
+  toggle: (key, dirPath) =>
+    get().setExpanded(key, dirPath, !get().isExpanded(key, dirPath)),
+  reveal: (key, relPath) =>
     set((s) => {
-      const next = new Set(s.expanded[projectId] ?? []);
+      const next = new Set(s.expanded[key] ?? []);
       for (const dir of ancestorDirs(relPath)) next.add(dir);
       return {
-        expanded: { ...s.expanded, [projectId]: next },
-        revealTarget: { ...s.revealTarget, [projectId]: relPath },
+        expanded: { ...s.expanded, [key]: next },
+        revealTarget: { ...s.revealTarget, [key]: relPath },
       };
     }),
-  consumeRevealTarget: (projectId) =>
-    set((s) => ({ revealTarget: { ...s.revealTarget, [projectId]: null } })),
-  isRootBrowse: (projectId) => get().rootBrowse[projectId] ?? false,
-  setRootBrowse: (projectId, on) =>
-    set((s) => ({ rootBrowse: { ...s.rootBrowse, [projectId]: on } })),
+  consumeRevealTarget: (key) =>
+    set((s) => ({ revealTarget: { ...s.revealTarget, [key]: null } })),
+  isRootBrowse: (key) => get().rootBrowse[key] ?? false,
+  setRootBrowse: (key, on) =>
+    set((s) => ({ rootBrowse: { ...s.rootBrowse, [key]: on } })),
 }));

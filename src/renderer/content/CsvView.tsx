@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { EmptyState, Spinner } from '../ui';
+import { StateBlock } from '../ui';
 import { BinaryPlaceholder } from './BinaryPlaceholder';
 import type { RawFileConfirmation } from './RawFile';
 import { openTabular, type TabularSession } from './tabular/tabularClient';
 import type { Delimiter, TabularInfo, TabularRow } from './tabular/tabularCore';
+import { ChevronDownIcon, ChevronUpIcon } from '../ui/icons';
+import { contentReads, useContentAddress } from './contentLocation';
 
 const ROW_H = 24;
 const HEADER_H = 28;
@@ -65,6 +67,7 @@ export function CsvView({
 }: CsvViewProps): JSX.Element {
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
 
+  const readAt = useContentAddress();
   useEffect(() => {
     let active = true;
     let session: TabularSession | null = null;
@@ -73,8 +76,8 @@ export function CsvView({
       maxBytes,
     };
     if (gitRef !== undefined) opts.ref = gitRef;
-    void window.api.provider
-      .readFile(filePath, opts)
+    void contentReads
+      .readFile(readAt, filePath, opts)
       .then(async (r) => {
         if (!active) return;
         if (r.content !== null) {
@@ -104,27 +107,17 @@ export function CsvView({
       active = false;
       session?.dispose();
     };
-  }, [worktreePath, filePath, gitRef, delimiter, maxBytes, onBinaryConfirmed]);
+  }, [worktreePath, filePath, gitRef, delimiter, maxBytes, onBinaryConfirmed, readAt]);
 
   switch (state.kind) {
     case 'loading':
-      return (
-        <div
-          style={{
-            display: 'flex',
-            height: '100%',
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <Spinner />
-        </div>
-      );
+      return <StateBlock kind="loading" title="Reading the table…" />;
     case 'over-budget':
       return (
-        <EmptyState
+        <StateBlock
+          kind="empty"
           title="Too large for the table view"
-          hint={`This file is ${fmtSize(state.sizeBytes)}; the table view loads up to ${fmtSize(maxBytes)} (based on available memory). Use Raw or Diff to view it.`}
+          detail={`This file is ${fmtSize(state.sizeBytes)}; the table view loads up to ${fmtSize(maxBytes)} (based on available memory). Use Raw or Diff to view it.`}
         />
       );
     case 'binary':
@@ -132,7 +125,7 @@ export function CsvView({
     case 'missing':
       return <BinaryPlaceholder mode="rendered" reason="missing" />;
     case 'error':
-      return <EmptyState title="Couldn't open this file as a table" hint={state.message} />;
+      return <StateBlock kind="error" title="Couldn't open this file as a table" detail={state.message} />;
     case 'ready':
       return <Table session={state.session} info={state.info} />;
   }
@@ -300,7 +293,11 @@ function Table({ session, info }: { session: TabularSession; info: TabularInfo }
                   }}
                 >
                   {name === '' ? `Column ${c + 1}` : name}
-                  {dir === 'asc' ? ' ▲' : dir === 'desc' ? ' ▼' : ''}
+                  {dir === 'asc' ? (
+                    <ChevronUpIcon size={10} className="ml-1 inline-block align-middle" />
+                  ) : dir === 'desc' ? (
+                    <ChevronDownIcon size={10} className="ml-1 inline-block align-middle" />
+                  ) : null}
                 </button>
               );
             })}

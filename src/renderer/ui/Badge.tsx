@@ -3,12 +3,19 @@ import { cn } from './cn';
 
 type Tone = 'neutral' | 'accent' | 'added' | 'removed' | 'warn';
 
-const TONE: Record<Tone, string> = {
-  neutral: 'bg-panel-2 text-dim border-edge',
-  accent: 'bg-accent/15 text-accent border-accent/40',
-  added: 'bg-added/15 text-added border-added/40',
-  removed: 'bg-removed/15 text-removed border-removed/40',
-  warn: 'bg-warn/15 text-warn border-warn/40',
+/**
+ * Opacity of a toned badge's fill; styles.contrast.test.ts checks the word on it. The accent
+ * tone writes its word in the foreground colour: accent text on an accent wash is under 4.5:1.
+ */
+export const BADGE_WASH_PERCENT = 12;
+
+/** Literal class strings (Tailwind scans them); the wash percent matches {@link BADGE_WASH_PERCENT}. */
+export const BADGE_TONE_CLASSES: Record<Tone, string> = {
+  neutral: 'bg-panel-2 text-dim border-edge-strong',
+  accent: 'bg-accent/12 text-fg border-accent/45',
+  added: 'bg-added/12 text-added border-added/45',
+  removed: 'bg-removed/12 text-removed border-removed/45',
+  warn: 'bg-warn/12 text-warn border-warn/45',
 };
 
 export interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {
@@ -19,8 +26,8 @@ export function Badge({ tone = 'neutral', className, ...rest }: BadgeProps) {
   return (
     <span
       className={cn(
-        'inline-flex items-center rounded border px-1.5 py-px text-[10px] font-medium leading-none',
-        TONE[tone],
+        'inline-flex h-[16px] items-center rounded-sm border px-[4px] text-[10px] font-medium leading-none',
+        BADGE_TONE_CLASSES[tone],
         className,
       )}
       {...rest}

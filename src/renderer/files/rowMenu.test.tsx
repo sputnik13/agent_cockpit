@@ -1,16 +1,18 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import { render, screen, fireEvent, act, renderHook } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import type { ProjectInfo } from '@shared/ipc/channels';
-import { ContextMenu, Row } from '../ui';
+import { ContextMenu, Row, useToastStore } from '../ui';
 
 const mockSaveAs = vi.fn<(path: string, opts?: unknown) => Promise<string | null>>();
 const mockLogDiagnostic = vi.fn();
 
 vi.mock('@renderer/providerClient', () => ({
   agentCockpit: { files: { saveAs: (...args: [string, unknown?]) => mockSaveAs(...args) } },
-  logDiagnostic: (...args: [string, string, string]) => mockLogDiagnostic(...args),
+  logDiagnostic: (...args: [string, string, string, unknown?]) => mockLogDiagnostic(...args),
+  projectLogScope: (id: string | null) => (id ? { project: id } : undefined),
+  projectProblemsFilter: (id: string | null) => (id ? { levels: ['error', 'warn'], project: { id } } : undefined),
 }));
 
 import {
@@ -19,7 +21,7 @@ import {
   buildFileRowMenuItems,
   copyToClipboard,
   downloadRow,
-  useRowMenuFeedback,
+  notifyRowAction,
   COPY_ABSOLUTE_LABEL,
   COPY_RELATIVE_LABEL,
   COPY_RELATIVE_UNAVAILABLE_TITLE,
@@ -251,11 +253,19 @@ describe('downloadRow', () => {
 
   it('passes worktreePath as undefined (project-root fallback) when the descriptor has none', async () => {
     mockSaveAs.mockResolvedValue(null);
-    await downloadRow(descriptor({ relPath: 'a.ts', worktreePath: null }), null);
+    await downloadRow(descriptor({ relPath: 'a.ts', worktreePath: null }), localProject('/repo/main', 'proj-1'));
     expect(mockSaveAs).toHaveBeenCalledWith(
       'a.ts',
-      expect.objectContaining({ worktreePath: undefined, projectId: undefined }),
+      expect.objectContaining({ worktreePath: undefined, projectId: 'proj-1' }),
     );
+  });
+
+  it('refuses a home download with no project to name, sending nothing (no ambient Download)', async () => {
+    mockSaveAs.mockResolvedValue(null);
+    await expect(downloadRow(descriptor({ relPath: 'a.ts', worktreePath: null }), null)).rejects.toThrow(
+      'no project to download from',
+    );
+    expect(mockSaveAs).not.toHaveBeenCalled();
   });
 });
 
@@ -310,25 +320,32 @@ describe('buildFileRowMenuItems download action (wired onSelect)', () => {
       'error',
       'rowMenu',
       expect.stringContaining('src/foo.ts'),
+      expect.objectContaining({ event: 'files.download.failed' }),
     );
   });
 });
 
-describe('useRowMenuFeedback (D3)', () => {
-  it('sets a transient message via notify() and clears it after the timeout', () => {
-    vi.useFakeTimers();
-    const { result } = renderHook(() => useRowMenuFeedback(1000));
-    expect(result.current.message).toBeNull();
+describe('notifyRowAction (D3)', () => {
+  beforeEach(() => useToastStore.setState({ toasts: [] }));
 
-    act(() => {
-      result.current.notify('Downloaded');
-    });
-    expect(result.current.message).toBe('Downloaded');
+  it('confirms a finished row action with a success toast', () => {
+    notifyRowAction('Downloaded');
+    const toasts = useToastStore.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toMatchObject({ tone: 'success', message: 'Downloaded' });
+  });
 
-    act(() => {
-      vi.advanceTimersByTime(1000);
-    });
-    expect(result.current.message).toBeNull();
+  it('says why a download failed in a lasting toast, without the IPC wrapper', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockSaveAs.mockRejectedValue(
+      new Error("Error invoking remote method 'files:save-as': Error: permission denied"),
+    );
+    const items = buildFileRowMenuItems(descriptor(), { activeProject: localProject('/repo') });
+    items[2]!.onSelect?.();
+    await flush();
+    const toasts = useToastStore.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toMatchObject({ tone: 'error', message: 'Could not download foo.ts', detail: 'permission denied' });
   });
 });
 
@@ -346,9 +363,9 @@ describe('Row as a ContextMenu trigger (D1 + the shared menu items)', () => {
     );
     fireEvent.contextMenu(screen.getByTestId('file-row'));
 
-    expect(screen.getByText(COPY_ABSOLUTE_LABEL)).toBeInTheDocument();
-    expect(screen.getByText(COPY_RELATIVE_LABEL)).toBeInTheDocument();
-    expect(screen.getByText(DOWNLOAD_LABEL)).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: COPY_ABSOLUTE_LABEL })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: COPY_RELATIVE_LABEL })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: DOWNLOAD_LABEL })).toBeInTheDocument();
     // The regression this substrate leaf exists to fix: Row must forward its
     // ref so Radix's `Trigger asChild` (Slot) can attach to it without React
     // logging "Function components cannot be given refs.".

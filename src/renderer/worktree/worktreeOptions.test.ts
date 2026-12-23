@@ -51,3 +51,19 @@ describe('worktreeSelectOptions', () => {
     expect(worktreeSelectOptions([])).toEqual([]);
   });
 });
+
+describe('worktreeSelectOptions ad-hoc selection', () => {
+  const wts = [
+    { path: '/repo', branch: 'main', head: 'abc', locked: false, prunable: false, detached: false },
+  ];
+  it('adds the ad-hoc directory last, labelled by name, so the select value is always an option', () => {
+    expect(worktreeSelectOptions(wts, '/elsewhere/scratch')).toEqual([
+      { value: '/repo', label: 'repo - main' },
+      { value: '/elsewhere/scratch', label: 'scratch (agent)' },
+    ]);
+  });
+  it('adds nothing when there is no ad-hoc directory or it is already a listed worktree', () => {
+    expect(worktreeSelectOptions(wts, null)).toHaveLength(1);
+    expect(worktreeSelectOptions(wts, '/repo')).toHaveLength(1);
+  });
+});

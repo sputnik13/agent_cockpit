@@ -8,6 +8,8 @@ const api = vi.hoisted(() => {
     open: vi.fn().mockResolvedValue('agent-cockpit-proj'),
     close: vi.fn().mockResolvedValue(undefined),
     command: vi.fn().mockResolvedValue({ num: 1, error: false, lines: [] }),
+    // The one ambient seam: nothing in a project-scoped sequence may reach it.
+    commandOnScreen: vi.fn().mockResolvedValue({ num: 1, error: false, lines: [] }),
     input: vi.fn().mockResolvedValue(undefined),
     resize: vi.fn().mockResolvedValue(undefined),
     capturePane: vi.fn().mockResolvedValue([]),
@@ -46,6 +48,8 @@ function listWindowsCount(): number {
 
 import {
   acquireControlSession,
+  isControlSessionInitialized,
+  createTerminalWindow,
   ensureWindows,
   nudgeClientSize,
   pushClientSize,
@@ -659,6 +663,57 @@ describe('explicit projectId addressing (local_repo_explorer-0255)', () => {
   });
 });
 
+describe('no project-scoped sequence uses the on-screen seam', () => {
+  beforeEach(() => {
+    useTmuxStore.getState().reset();
+    useTmuxStore.getState().setActiveProject(PROJ);
+    useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS, showRunPanel: true } });
+    api.tmuxControl.command.mockReset();
+    api.tmuxControl.commandOnScreen.mockClear();
+    api.tmuxControl.resize.mockClear();
+  });
+  afterEach(() => {
+    resetControlSession();
+    useSettingsStore.setState({ settings: DEFAULT_SETTINGS });
+    vi.unstubAllGlobals();
+  });
+
+  it('ensureWindows creates the reserved windows and the first terminal by its own project', async () => {
+    // Only hidden windows, none reserved yet: persistent and run-1 are created, then the first terminal.
+    api.tmuxControl.command.mockImplementation(async (args: string) => {
+      if (args.startsWith('list-windows')) return lw([['@1', 'hidden-x']]);
+      if (args.startsWith('new-window')) return { num: 1, error: false, lines: ['@9'] };
+      return { num: 1, error: false, lines: [] };
+    });
+    api.tmuxControl.command.mockImplementationOnce(async () => lw([['@1', 'persistent']]));
+
+    await ensureWindows(PROJ);
+
+    const calls = api.tmuxControl.command.mock.calls as [string, string][];
+    expect(calls.some(([a]) => a.startsWith('new-window') && !a.includes('-n '))).toBe(true); // the first terminal
+    expect(calls.some(([a]) => a.startsWith('set-window-option'))).toBe(true); // a reserved window
+    for (const [, projectId] of calls) expect(projectId).toBe(PROJ);
+    expect(api.tmuxControl.commandOnScreen).not.toHaveBeenCalled();
+  });
+
+  it('syncFromTmux and restoreActiveWindow never use it', async () => {
+    withWindows([['@1', 'zsh']]);
+    await syncFromTmux(PROJ);
+    await restoreActiveWindow(PROJ);
+    expect(api.tmuxControl.commandOnScreen).not.toHaveBeenCalled();
+  });
+
+  it('with no control session on screen, no client size is sent at all', () => {
+    useTmuxStore.getState().reset(); // activeProjectId null
+    const raf = stubRaf();
+    const host = document.createElement('div');
+    pushClientSize(host);
+    nudgeClientSize(host);
+    raf.flush();
+    expect(api.tmuxControl.resize).not.toHaveBeenCalled();
+  });
+});
+
 describe('acquireControlSession single-flight', () => {
   beforeEach(() => {
     useTmuxStore.getState().reset();
@@ -701,6 +756,18 @@ describe('acquireControlSession single-flight', () => {
     expect(listWindowsCount()).toBe(3);
   });
 
+  it('initializes a manager that was already open (no attached ever arrives, e.g. a window reload)', async () => {
+    useTmuxStore.getState().setActiveProject(PROJ);
+    acquireControlSession(PROJ); // open() resolves; main announces nothing
+    await whenReady(PROJ);
+    await vi.waitFor(() => expect(isControlSessionInitialized(PROJ)).toBe(true));
+    const view = useTmuxStore.getState().byProject[PROJ];
+    expect(view?.windows['@3']?.name).toBe('zsh'); // names read from tmux, not left as the id
+    // A later real attach (epoch >= 1) still re-inits.
+    emitAttached(PROJ, 1);
+    await vi.waitFor(() => expect(isControlSessionInitialized(PROJ)).toBe(true));
+  });
+
   it('re-runs ensure on a channel reattach (higher epoch) — the reconnect fix', async () => {
     acquireControlSession(PROJ);
     await whenReady(PROJ);
@@ -711,6 +778,15 @@ describe('acquireControlSession single-flight', () => {
     // A new epoch must re-run the authoritative window sync with no re-acquire.
     emitAttached(PROJ, 2);
     await vi.waitFor(() => expect(listWindowsCount()).toBe(6));
+  });
+
+  it('a reattach clears the error an earlier %exit recorded', async () => {
+    acquireControlSession(PROJ);
+    await whenReady(PROJ);
+    useTmuxStore.getState().applyNotification(PROJ, { type: 'exit', reason: 'detached' });
+    expect(useTmuxStore.getState().byProject[PROJ]?.openError).toBe('The tmux control session ended: detached.');
+    emitAttached(PROJ, 1);
+    expect(useTmuxStore.getState().byProject[PROJ]?.openError).toBeNull();
   });
 
   it('does NOT re-run ensure for a repeated (same) epoch', async () => {
@@ -1364,5 +1440,41 @@ describe('zoom-safe sync and client-size dedupe (local_repo_explorer-6ywh)', () 
     // The restore is recorded, so a following identical push is deduped.
     pushClientSize(host);
     expect(api.tmuxControl.resize).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('createTerminalWindow (directory-aware creation seam)', () => {
+  beforeEach(() => {
+    useTmuxStore.getState().reset();
+    useTmuxStore.getState().setActiveProject(PROJ);
+    api.tmuxControl.command.mockReset();
+    api.tmuxControl.command.mockResolvedValue({ num: 1, error: false, lines: ['@7'] });
+  });
+  afterEach(() => resetControlSession());
+
+  const cmds = (): string[] => api.tmuxControl.command.mock.calls.map((c) => c[0] as string);
+
+  it('without a directory sends exactly the historical new-window command', async () => {
+    await expect(createTerminalWindow(PROJ)).resolves.toBe('@7');
+    expect(cmds()).toEqual(['new-window -P -F "#{window_id}"', "rename-window -t @7 '#{b:pane_current_path}'"]);
+  });
+
+  it('with a directory starts the window there (new-window -c) and still names it from its cwd basename', async () => {
+    await createTerminalWindow(PROJ, "/home/u/it's here");
+    expect(cmds()[0]).toBe(`new-window -c '/home/u/it'\\''s here' -P -F "#{window_id}"`);
+    // The naming invariant: automatic-rename is off, so the name is the created cwd's basename.
+    expect(cmds()[1]).toBe("rename-window -t @7 '#{b:pane_current_path}'");
+    for (const call of api.tmuxControl.command.mock.calls) expect(call[1]).toBe(PROJ);
+  });
+
+  it.each([
+    ['/w/C#', "new-window -c '/w/C##' -P"],
+    ['/w/issue#12', "new-window -c '/w/issue##12' -P"],
+    ['/w/#S', "new-window -c '/w/##S' -P"],
+    ['/w/#(touch x)', "new-window -c '/w/##(touch x)' -P"],
+    ['/w/a b/"q"', `new-window -c '/w/a b/"q"' -P`],
+  ])("escapes '#' (tmux format-expands -c): %s", async (dir, prefix) => {
+    await createTerminalWindow(PROJ, dir);
+    expect(cmds()[0]!.startsWith(prefix)).toBe(true);
   });
 });

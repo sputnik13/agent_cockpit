@@ -1,11 +1,16 @@
 import { describe, it, expect } from 'vitest';
 import {
+  AGENT_IDLE_DEFAULT,
+  AGENT_IDLE_MAX_MIN,
+  AGENT_IDLE_NEVER,
+  AGENT_IDLE_OPTIONS,
   DEFAULT_SETTINGS,
   MUX_SCROLLBACK_LINES_MAX,
   SESSION_IDLE_TIMEOUT_MAX_MIN,
   STRUCTURED_FOLD_MAX_MB_MAX,
   STRUCTURED_FOLD_MAX_MB_MIN,
   WORKGRAPH_COLUMNS_SOFT_CAP_MAX,
+  legacyThemeFor,
   normalizeSettings,
   structuredFoldReadMaxBytes,
 } from './settings';
@@ -274,15 +279,16 @@ describe('normalizeSettings — byobuKeybindings', () => {
 });
 
 describe('normalizeSettings — devEnv', () => {
-  it('defaults to systemd-scope at 16384 MB when absent', () => {
-    expect(normalizeSettings({}).devEnv).toEqual({ mode: 'systemd-scope', memoryMaxMb: 16384 });
-    expect(DEFAULT_SETTINGS.devEnv).toEqual({ mode: 'systemd-scope', memoryMaxMb: 16384 });
+  it('defaults to systemd-scope at 32768 MB when absent', () => {
+    expect(normalizeSettings({}).devEnv).toEqual({ mode: 'systemd-scope', memoryMaxMb: 32768, tasksMax: 4096 });
+    expect(DEFAULT_SETTINGS.devEnv).toEqual({ mode: 'systemd-scope', memoryMaxMb: 32768, tasksMax: 4096 });
   });
 
   it('keeps a valid mode + memory', () => {
     expect(normalizeSettings({ devEnv: { mode: 'tmux', memoryMaxMb: 8192 } }).devEnv).toEqual({
       mode: 'tmux',
       memoryMaxMb: 8192,
+      tasksMax: 4096,
     });
   });
 
@@ -296,15 +302,15 @@ describe('normalizeSettings — devEnv', () => {
   it('rejects an out-of-range / non-numeric memory cap and floors fractions', () => {
     expect(
       normalizeSettings({ devEnv: { mode: 'systemd-scope', memoryMaxMb: 0 } }).devEnv.memoryMaxMb,
-    ).toBe(16384);
+    ).toBe(32768);
     expect(
       normalizeSettings({ devEnv: { mode: 'systemd-scope', memoryMaxMb: 10 } }).devEnv.memoryMaxMb,
-    ).toBe(16384);
+    ).toBe(32768);
     expect(
       normalizeSettings({
         devEnv: { mode: 'systemd-scope', memoryMaxMb: 'lots' as unknown as number },
       }).devEnv.memoryMaxMb,
-    ).toBe(16384);
+    ).toBe(32768);
     expect(
       normalizeSettings({ devEnv: { mode: 'systemd-scope', memoryMaxMb: 4096.7 } }).devEnv
         .memoryMaxMb,
@@ -405,5 +411,104 @@ describe('normalizeSettings — followTerminalCwd', () => {
     expect(
       normalizeSettings({ followTerminalCwd: 'yes' as unknown as boolean }).followTerminalCwd,
     ).toBe(false);
+  });
+});
+
+describe('devEnv.tasksMax', () => {
+  it('accepts a valid value, floors it, and falls back otherwise', () => {
+    const t = (v: unknown) =>
+      normalizeSettings({ devEnv: { mode: 'systemd-scope', memoryMaxMb: 32768, tasksMax: v } }).devEnv.tasksMax;
+    expect(t(8192.7)).toBe(8192);
+    expect(t(10)).toBe(4096);
+    expect(t('x')).toBe(4096);
+    expect(t(undefined)).toBe(4096);
+  });
+});
+
+describe('agentNotify', () => {
+  it('is off by default and for an older settings file (additive key)', () => {
+    expect(DEFAULT_SETTINGS.agentNotify).toBe(false);
+    expect(normalizeSettings({}).agentNotify).toBe(false);
+    expect(normalizeSettings({ theme: 'solarized-dark' }).agentNotify).toBe(false);
+  });
+
+  it('keeps true verbatim; anything else is off', () => {
+    expect(normalizeSettings({ agentNotify: true }).agentNotify).toBe(true);
+    expect(normalizeSettings({ agentNotify: 1 as unknown as boolean }).agentNotify).toBe(false);
+    expect(normalizeSettings({ agentNotify: 'true' as unknown as boolean }).agentNotify).toBe(false);
+  });
+});
+
+describe('normalizeSettings — agentIdleMinutes (how long an idle agent session is kept)', () => {
+  it("defaults to the helper's own period: a profile saved before the setting behaves as before", () => {
+    expect(DEFAULT_SETTINGS.agentIdleMinutes).toBe(AGENT_IDLE_DEFAULT);
+    expect(normalizeSettings({}).agentIdleMinutes).toBe(AGENT_IDLE_DEFAULT);
+    expect(AGENT_IDLE_DEFAULT).toBe(0); // never sent to the helper
+  });
+
+  it('keeps never and a whole number of minutes in bounds', () => {
+    for (const v of [AGENT_IDLE_NEVER, 1, 120, AGENT_IDLE_MAX_MIN]) expect(normalizeSettings({ agentIdleMinutes: v }).agentIdleMinutes).toBe(v);
+  });
+
+  it('reads anything else as the default: never a value the helper would refuse a start for', () => {
+    for (const v of [-2, 0.5, 90.5, AGENT_IDLE_MAX_MIN + 1, Number.NaN, Number.POSITIVE_INFINITY, '120', null, true, {}]) {
+      expect(normalizeSettings({ agentIdleMinutes: v as never }).agentIdleMinutes).toBe(AGENT_IDLE_DEFAULT);
+    }
+  });
+
+  it('every Preferences choice is a value the setting keeps, and both the default and never are offered', () => {
+    const values = AGENT_IDLE_OPTIONS.map((o) => Number(o.value));
+    for (const v of values) expect(normalizeSettings({ agentIdleMinutes: v }).agentIdleMinutes).toBe(v);
+    expect(values).toContain(AGENT_IDLE_DEFAULT);
+    expect(values).toContain(AGENT_IDLE_NEVER);
+    expect(new Set(values).size).toBe(values.length);
+  });
+});
+
+describe('normalizeSettings — colour scheme (additive keys beside the legacy theme)', () => {
+  it('defaults to the tuned Solarized Dark with "Match the system" off', () => {
+    expect(normalizeSettings({})).toMatchObject({
+      theme: 'solarized-dark',
+      colorScheme: 'solarized-dark',
+      matchSystemScheme: false,
+      lightScheme: 'solarized-light',
+      darkScheme: 'solarized-dark',
+    });
+  });
+
+  it("takes an older build's file (theme only) to the scheme of the same name", () => {
+    expect(normalizeSettings({ theme: 'solarized-light' }).colorScheme).toBe('solarized-light');
+    expect(normalizeSettings({ theme: 'solarized-dark' }).colorScheme).toBe('solarized-dark');
+    expect(normalizeSettings({ theme: 'nonsense' as never }).colorScheme).toBe('solarized-dark');
+  });
+
+  it('prefers a known colorScheme over the legacy theme, and falls back to theme for an unknown one', () => {
+    expect(normalizeSettings({ theme: 'solarized-light', colorScheme: 'nord' }).colorScheme).toBe('nord');
+    expect(
+      normalizeSettings({ theme: 'solarized-light', colorScheme: 'user-made' as never }).colorScheme,
+    ).toBe('solarized-light');
+  });
+
+  it('rewrites the legacy theme as the kind of the scheme, so an older build reads the nearest of its two', () => {
+    expect(normalizeSettings({ colorScheme: 'github-light' }).theme).toBe('solarized-light');
+    expect(normalizeSettings({ colorScheme: 'high-contrast' }).theme).toBe('solarized-dark');
+    expect(normalizeSettings({ theme: 'solarized-light', colorScheme: 'gruvbox-dark' }).theme).toBe(
+      'solarized-dark',
+    );
+    expect(legacyThemeFor('solarized-dark-classic')).toBe('solarized-dark');
+    expect(legacyThemeFor('solarized-light')).toBe('solarized-light');
+  });
+
+  it('keeps only true for matchSystemScheme and only known ids for the light and dark choices', () => {
+    expect(normalizeSettings({ matchSystemScheme: 'yes' as never }).matchSystemScheme).toBe(false);
+    expect(normalizeSettings({ matchSystemScheme: true }).matchSystemScheme).toBe(true);
+    expect(normalizeSettings({ lightScheme: 'github-light', darkScheme: 'nord' })).toMatchObject({
+      lightScheme: 'github-light',
+      darkScheme: 'nord',
+    });
+    expect(normalizeSettings({ lightScheme: 'x' as never, darkScheme: 7 as never })).toMatchObject({
+      lightScheme: 'solarized-light',
+      darkScheme: 'solarized-dark',
+    });
   });
 });

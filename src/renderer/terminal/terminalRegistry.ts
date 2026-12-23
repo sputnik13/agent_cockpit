@@ -1,9 +1,14 @@
+import type { HarnessTerminalSpec } from '@shared/agent/terminalCommand';
 import { agentCockpit } from '../providerClient';
+import { logDiagnostic } from '../providerClient/logsStore';
+import { projectLogScope, windowLogScope } from '../providerClient/logScope';
 import { useSettingsStore } from '../settings';
 import { type AppSettings } from '@shared/settings';
 import type { TerminalKind, TerminalWriteKind } from '@shared/providers/types';
 import type { TerminalScrollbackLine } from '@shared/providers/types';
 import { createPaneRenderer, type PaneRenderer } from '../tmux/paneRenderer';
+import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
+import { projectOfScope } from '../windows/scopes';
 export { XTERM_THEMES } from './xtermThemes';
 
 /** Window event asking the mounted terminal panel to move keyboard focus into
@@ -22,6 +27,15 @@ export interface TerminalOpenedDetail {
   projectId: string;
   kind: TerminalKind;
   key: string;
+}
+
+/** The open of a terminal failed (the provider refused it or crashed); `message` says why. */
+export const TERMINAL_OPEN_FAILED_EVENT = 'ac:terminal-open-failed';
+
+export interface TerminalOpenFailedDetail extends TerminalOpenedDetail {
+  message: string;
+  /** The failure is in the app log (main logged the refusal, or the renderer wrote a failure that never reached main). */
+  logged: boolean;
 }
 
 // xterm needs concrete colors (not CSS vars). Solarized Dark/Light ANSI palettes.
@@ -54,6 +68,26 @@ export interface TerminalEntry {
 
 const entries = new Map<string, TerminalEntry>();
 const explicitMuxCreates = new Set<string>();
+/** Directory chosen for a session-per-tab terminal that is about to open (consumed by its first open). */
+const pendingDirectories = new Map<string, string>();
+/** A harness session chosen for a session-per-tab terminal that is about to open (consumed by its first open). */
+const pendingHarnesses = new Map<string, HarnessTerminalSpec>();
+/**
+ * How each terminal's open went, by composite id: what a caller that must know (a hand-off to the harness TUI) reads
+ * instead of scraping the terminal's text. Reset when a key is (re)used by `add` (set/clearTerminalHarness).
+ */
+export type OpenOutcome = { state: 'opening' | 'open' | 'failed' | 'ended'; detail?: string; logged?: boolean };
+const openOutcomes = new Map<string, OpenOutcome>();
+/** Which creation of a (reusable) session-per-tab key this is: `add` sets/clears the harness for the key, bumping it. */
+const generations = new Map<string, number>();
+let generationSeq = 0;
+export function openGeneration(projectId: string, key: string): number | undefined {
+  return generations.get(compositeId(projectId, 'terminal', key));
+}
+/** The recorded outcome of this terminal's open, undefined before it was ever acquired. */
+export function openOutcome(projectId: string, kind: TerminalKind, key: string): OpenOutcome | undefined {
+  return openOutcomes.get(compositeId(projectId, kind, key));
+}
 const hydrationInFlight = new WeakMap<TerminalEntry, Promise<void>>();
 const encoder = new TextEncoder();
 const CLEAR_BEFORE_REHYDRATE = encoder.encode('\x1b[3J\x1b[2J\x1b[H');
@@ -66,6 +100,11 @@ function asBytes(data: string | Uint8Array): Uint8Array {
  *  not unique across projects, which is what caused cross-project output bleed. */
 function compositeId(projectId: string, kind: TerminalKind, key: string): string {
   return `${projectId} ${kind} ${key}`;
+}
+
+/** The live terminal if one exists; never creates one (a hand-off must not open a session on a guess). */
+export function peek(projectId: string, kind: TerminalKind, key: string): TerminalEntry | undefined {
+  return entries.get(compositeId(projectId, kind, key));
 }
 
 /**
@@ -98,6 +137,7 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
   });
   const offExit = agentCockpit.events.onTerminalExit((e) => {
     if (e.projectId === projectId && e.terminalId === key) {
+      openOutcomes.set(id, { state: 'ended' });
       renderer.write(encoder.encode('\r\n[session ended]\r\n'));
     }
   });
@@ -132,7 +172,12 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
   let pendingGeometry: { cols: number; rows: number } | null = null;
   let geometryGeneration = 0;
   let geometryChain: Promise<void> = Promise.resolve();
+  // The size last sent (or in flight) to the provider. A same-size push is never sent: it changes nothing in the
+  // PTY, and showing a tab (a tab switch, an agent tab hiding and showing the body) refits every mounted pane.
+  let lastGeometry: { cols: number; rows: number } | null = null;
   const commitGeometry = (cols: number, rows: number): void => {
+    if (lastGeometry && lastGeometry.cols === cols && lastGeometry.rows === rows) return;
+    lastGeometry = { cols, rows };
     const generation = ++geometryGeneration;
     geometryChain = geometryChain
       .catch(() => {
@@ -149,6 +194,8 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
       // A geometry failure must be visible during diagnosis; silently keeping
       // the renderer grid while the PTY retains stale dimensions breaks TUI
       // applications without any actionable signal.
+      // A failed push is not "sent": the next fit tries again.
+      if (generation === geometryGeneration) lastGeometry = null;
       console.error('Failed to resize terminal', { key, cols, rows, error });
     });
   };
@@ -186,9 +233,13 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
       replySub.dispose();
       renderer.dispose();
       entries.delete(id);
+      pendingDirectories.delete(id);
+      pendingHarnesses.delete(id);
+      openOutcomes.delete(id);
     },
   };
   entries.set(id, entry);
+  openOutcomes.set(id, { state: 'opening' });
   startReaper();
 
   const openTerminal = () => {
@@ -204,10 +255,16 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
     // A zero value deliberately denotes a terminal without usable pixel data.
     const cellWidth = Number.isFinite(cell.w) && cell.w > 0 ? Math.max(1, Math.round(cell.w)) : 0;
     const cellHeight = Number.isFinite(cell.h) && cell.h > 0 ? Math.max(1, Math.round(cell.h)) : 0;
+    const cwd = pendingDirectories.get(compositeId(projectId, kind, key));
+    pendingDirectories.delete(compositeId(projectId, kind, key));
+    const harness = pendingHarnesses.get(compositeId(projectId, kind, key));
+    pendingHarnesses.delete(compositeId(projectId, kind, key));
     return agentCockpit.terminal.open(
       {
         key,
         kind,
+        ...(cwd ? { cwd } : {}),
+        ...(harness ? { harness } : {}),
         cols: geometry.cols,
         rows: geometry.rows,
         hydrateScrollback,
@@ -229,6 +286,7 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
     }
     entry.opened = true;
     opened = true;
+    if (openOutcomes.get(id)?.state === 'opening') openOutcomes.set(id, { state: 'open' });
     if (pendingGeometry) {
       commitGeometry(pendingGeometry.cols, pendingGeometry.rows);
       pendingGeometry = null;
@@ -240,16 +298,42 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
       }),
     );
     // XtermView/control selection owns focus. A slower sibling must not steal
-    // keyboard input merely because its renderer became ready last.
-    if (container.classList.contains('focused')) renderer.focus();
+    // keyboard input merely because its renderer became ready last, and no
+    // renderer takes it from the All projects area.
+    if (container.classList.contains('focused') && mayTakeFocusAutomatically()) renderer.focus();
   };
+  // Set once the open request is on its way to main, which logs every open it refuses.
+  let askedMain = false;
   const failedTerminal = (err: unknown) => {
     // A late failure from an entry that has already been replaced must not
     // render into the disposed terminal (or into a same-key successor).
     if (disposed) return;
+    // The open that would have consumed the directory is over: a reused key must not inherit it.
+    pendingDirectories.delete(compositeId(projectId, kind, key));
+    pendingHarnesses.delete(compositeId(projectId, kind, key));
+    const reason = err instanceof Error ? err.message : String(err);
+    // Main logs every open it refuses; one that failed before reaching main is written here, so "Show in Logs"
+    // finds it either way.
+    if (!askedMain) {
+      logDiagnostic('error', 'terminal', `Terminal could not start: ${reason}`, {
+        event: 'terminal.start.failed',
+        // A log names the project, never a terminal scope id (P4.5: an attachment's terminal is keyed by one).
+        scope:
+          kind === 'terminal'
+            ? windowLogScope(projectOfScope(projectId), { id: key, kind: 'terminal' })
+            : projectLogScope(projectOfScope(projectId)),
+        fields: { kind },
+      });
+    }
+    openOutcomes.set(id, { state: 'failed', detail: reason, logged: true });
     const message = `\r\n[failed to start terminal: ${String(err)}]\r\n`;
     renderer.write(encoder.encode(message));
     console.error('Failed to start terminal', err);
+    window.dispatchEvent(
+      new CustomEvent<TerminalOpenFailedDetail>(TERMINAL_OPEN_FAILED_EVENT, {
+        detail: { projectId, kind, key, message: reason, logged: true },
+      }),
+    );
   };
   // Every renderer crosses the same readiness boundary. xterm resolves on the
   // next microtask; WTerm waits for Ghostty WASM + its DOM grid. The mux never
@@ -259,6 +343,7 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
     .then(async () => {
       if (disposed) return false;
       fitTerminal(entry);
+      askedMain = true;
       await openTerminal();
       return true;
     })
@@ -268,6 +353,40 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
     .catch(failedTerminal);
 
   return entry;
+}
+
+/** The next open of this session-per-tab terminal starts in `directory` (a new tmux session only). */
+export function setTerminalDirectory(projectId: string, key: string, directory: string): void {
+  pendingDirectories.set(compositeId(projectId, 'terminal', key), directory);
+}
+
+/** The next open of this session-per-tab terminal runs this harness session instead of the shell (main validates it). */
+export function setTerminalHarness(projectId: string, key: string, harness: HarnessTerminalSpec): void {
+  openOutcomes.delete(compositeId(projectId, 'terminal', key));
+  generations.set(compositeId(projectId, 'terminal', key), ++generationSeq);
+  pendingHarnesses.set(compositeId(projectId, 'terminal', key), harness);
+}
+
+/** Forget a harness chosen for a terminal that will not open (closed, or replaced under a reused key). */
+export function clearTerminalHarness(projectId: string, key: string): void {
+  openOutcomes.delete(compositeId(projectId, 'terminal', key));
+  generations.set(compositeId(projectId, 'terminal', key), ++generationSeq);
+  pendingHarnesses.delete(compositeId(projectId, 'terminal', key));
+}
+
+/** The harness waiting for this terminal's first open, if any (tests and diagnostics). */
+export function pendingTerminalHarness(projectId: string, key: string): HarnessTerminalSpec | undefined {
+  return pendingHarnesses.get(compositeId(projectId, 'terminal', key));
+}
+
+/** The directory waiting for this terminal's first open, if any (tests and diagnostics). */
+export function pendingTerminalDirectory(projectId: string, key: string): string | undefined {
+  return pendingDirectories.get(compositeId(projectId, 'terminal', key));
+}
+
+/** Forget a directory chosen for a terminal that will not open (closed, or replaced under a reused key). */
+export function clearTerminalDirectory(projectId: string, key: string): void {
+  pendingDirectories.delete(compositeId(projectId, 'terminal', key));
 }
 
 /** Authorize the next renderer open for this key to start a new mux session. */
@@ -441,6 +560,11 @@ export async function setBroadcastScope(
 /** Dispose the terminal for `(projectId, kind, key)` if present (explicit close). */
 export function dispose(projectId: string, kind: TerminalKind, key: string): void {
   entries.get(compositeId(projectId, kind, key))?.dispose();
+}
+
+/** Dispose every terminal instance of one project (its connection ended and main closed them). */
+export function disposeProject(projectId: string): void {
+  for (const e of [...entries.values()]) if (e.projectId === projectId) e.dispose();
 }
 
 /** Dispose every live terminal instance (renderer-side teardown). Used when

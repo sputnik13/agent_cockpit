@@ -11,17 +11,17 @@ import rehypeStringify from 'rehype-stringify';
 import DOMPurify from 'dompurify';
 import { visit } from 'unist-util-visit';
 import type { Root as HastRoot, Element as HastElement } from 'hast';
-// Solarized base16 hljs theme — token colors (yellow/orange/red/magenta/violet/
-// blue/cyan/green) are theme-invariant and work in both Solarized light/dark.
-// Base bg/fg is overridden in styles.css to track --color-panel/--color-fg.
-import 'highlight.js/styles/base16/solarized-dark.css';
+// Code-block token colours (the hljs-* classes rehype-highlight emits) come from
+// the scheme's --syn-* tokens in styles.css, not from a fixed hljs stylesheet.
 import type { Root, RootContent, Code } from 'mdast';
 import { MermaidFrame } from './mermaid';
 import { GraphvizFrame } from './graphviz';
 import { openLinkTarget, type LinkContext } from '../links/openLinkTarget';
 import { useProjectsStore } from '../providerClient';
 import { LineNoteThread, lineNotesByLine, useNotesStore } from '../notes';
-import { EmptyState } from '../ui';
+import { useContentLocation } from './contentLocation';
+import { StateBlock } from '../ui';
+import { roleWash } from '../ui/wash';
 import {
   blockquoteChildKeyOf,
   classifyItems,
@@ -111,6 +111,10 @@ interface RenderMarkdownProps {
   onBlockClick?: (block: RenderedBlock) => void;
   /** Tighter padding/margins/font for embedding in a panel (e.g. TaskDetail). */
   compact?: boolean;
+  /** Take the font family and size from the surrounding pane (the native agent pane's `agent-font`, the
+   *  Preferences terminal font) instead of the document's own sans 13px: the heading, code and table sizes are
+   *  already relative to it. */
+  inheritFont?: boolean;
   /** When set, local-path links are routed through the shared link router
    *  (Explorer/content panel) instead of being inert. */
   linkContext?: LinkContext;
@@ -126,6 +130,25 @@ interface RenderMarkdownProps {
    *  today's exact whole-block behavior for those nodes too — see
    *  docs/design/ui-rendered-markdown-diff.md, "State Ownership". */
   oldSource?: string | null;
+  /** The source may still grow at its end (an agent message streaming in): a mermaid/dot/graphviz fence whose closing
+   *  fence has not arrived yet is drawn as a code block, not handed to the diagram renderer, which would fail on every
+   *  partial source. It is drawn as a diagram once its closing fence arrives. */
+  streaming?: boolean;
+}
+
+/**
+ * Whether a top-level fenced code node of `source` ends with its closing fence. CommonMark runs an unclosed fence
+ * to the end of the document, so mdast alone cannot tell a finished diagram from one still arriving: the node's last
+ * source line must be a fence of the opening's character, at least as long.
+ */
+export function fenceClosed(source: string, node: Code): boolean {
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (start === undefined || end === undefined) return false;
+  const lines = source.slice(start, end).split('\n');
+  const open = /^ {0,3}(`{3,}|~{3,})/.exec(lines[0] ?? '');
+  const close = lines.length > 1 ? /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[lines.length - 1]!) : null;
+  return !!open && !!close && close[1]![0] === open[1]![0] && close[1]!.length >= open[1]!.length;
 }
 
 /**
@@ -401,7 +424,7 @@ function applyTrustedAnnotations(annotations: Map<string, TrustedAnnotation>) {
   };
 }
 
-async function renderDoc(source: string): Promise<PreparedDoc> {
+async function renderDoc(source: string, streaming = false): Promise<PreparedDoc> {
   const tree = unified().use(remarkParse).use(remarkGfm).parse(source) as Root;
 
   // Record (never write to the tree) every block-level node's source line
@@ -458,7 +481,10 @@ async function renderDoc(source: string): Promise<PreparedDoc> {
     const startLine = node.position?.start.line ?? 0;
     const endLine = node.position?.end.line ?? 0;
 
-    if (node.type === 'code' && (node as Code).lang === 'mermaid') {
+    // A diagram fence still arriving stays a code block (see `streaming`).
+    const drawable = node.type === 'code' && (!streaming || fenceClosed(source, node as Code));
+
+    if (drawable && (node as Code).lang === 'mermaid') {
       const id = `m${mid++}`;
       mermaidById.set(id, { source: (node as Code).value, startLine, endLine });
       const key = node.position && positionKey(node.position);
@@ -471,10 +497,7 @@ async function renderDoc(source: string): Promise<PreparedDoc> {
       } as RootContent;
     }
 
-    if (
-      node.type === 'code' &&
-      ((node as Code).lang === 'dot' || (node as Code).lang === 'graphviz')
-    ) {
+    if (drawable && ((node as Code).lang === 'dot' || (node as Code).lang === 'graphviz')) {
       const id = `g${gid++}`;
       graphvizById.set(id, { source: (node as Code).value, startLine, endLine });
       const key = node.position && positionKey(node.position);
@@ -720,6 +743,8 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
   // TaskDetail/compact uses). A note anchors to a block's source start line;
   // existing notes whose line falls within a block render inline beneath it.
   const notesEnabled = props.filePath != null;
+  // Line notes are those taken at this tab's location (step 4, P4.3; null: the project's home).
+  const location = useContentLocation();
   const allNotes = useNotesStore((s) => s.notes);
   const loadNotes = useNotesStore((s) => s.load);
   const addLineNote = useNotesStore((s) => s.addLineNote);
@@ -731,15 +756,15 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
   }, [notesEnabled, activeId, loadNotes]);
   const sourceLines = useMemo(() => props.source.split('\n'), [props.source]);
   const notesByLine = useMemo(
-    () => lineNotesByLine(props.filePath ? allNotes : [], props.filePath ?? ''),
-    [allNotes, props.filePath],
+    () => lineNotesByLine(props.filePath ? allNotes : [], props.filePath ?? '', location),
+    [allNotes, props.filePath, location],
   );
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
-        const next = await renderDoc(props.source);
+        const next = await renderDoc(props.source, props.streaming === true);
         if (!cancelled) {
           setDoc(next);
           setRenderError(null);
@@ -761,7 +786,7 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
     return () => {
       cancelled = true;
     };
-  }, [props.source]);
+  }, [props.source, props.streaming]);
 
   const topLevel = useMemo<HTMLElement[]>(() => {
     if (!doc) return [];
@@ -1330,7 +1355,7 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
 
   const compact = props.compact ?? false;
   if (renderError) {
-    return <EmptyState title="Could not render this document" hint={renderError} />;
+    return <StateBlock kind="error" title="Could not render this document" detail={renderError} />;
   }
   return (
     <div
@@ -1339,9 +1364,9 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
       onClick={handleRootClick}
       style={{
         padding: compact ? '4px 8px' : 16,
-        fontFamily: 'system-ui, sans-serif',
+        ...(props.inheritFont ? {} : { fontFamily: 'system-ui, sans-serif' }),
         lineHeight: compact ? 1.5 : 1.55,
-        ...(compact ? { fontSize: 13 } : {}),
+        ...(compact && !props.inheritFont ? { fontSize: 13 } : {}),
       }}
     >
       {topLevel.map((el, i) => {
@@ -1424,7 +1449,7 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
           margin: compact ? '4px 0' : '8px 0',
           padding: blockChanged ? 8 : 0,
           borderLeft: blockChanged ? '2px solid var(--accent)' : '2px solid transparent',
-          background: blockChanged ? 'rgba(91, 141, 239, 0.06)' : 'transparent',
+          background: blockChanged ? roleWash('accent', 6) : 'transparent',
           cursor: changed && hasClickHandler ? 'pointer' : 'default',
           position: 'relative',
         };
@@ -1453,7 +1478,7 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
             composing={composing}
             setComposing={setComposing}
             onAdd={(line, anchorText, body) => {
-              if (props.filePath) void addLineNote(props.filePath, line, anchorText, body);
+              if (props.filePath) void addLineNote(props.filePath, line, anchorText, body, location);
             }}
             onDelete={(noteId) => void removeNote(noteId)}
           />

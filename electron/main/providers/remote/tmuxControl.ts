@@ -183,6 +183,25 @@ function within<T>(promise: Promise<T>, ms: number): Promise<Within<T>> {
   });
 }
 
+export interface RemoteTmuxControlOptions {
+  /**
+   * Whether a tmux control channel may be opened now. Checked before every attach
+   * (first open AND each reattach); false makes `open()` reject with
+   * {@link TmuxControlNotAllowedError} and stops a pending or scheduled reattach.
+   * The provider answers from the terminal backend setting: Cockpit mux never runs
+   * tmux control mode (docs/ARCHITECTURE.md "Terminal backend switch").
+   */
+  canAttach?: () => boolean;
+}
+
+/** `open()` while attaching is not allowed (the terminal backend is Cockpit mux, which never runs tmux control mode). */
+export class TmuxControlNotAllowedError extends Error {
+  constructor() {
+    super('tmux control mode is not available under the current terminal backend (Cockpit mux)');
+    this.name = 'TmuxControlNotAllowedError';
+  }
+}
+
 export class RemoteTmuxControlManager {
   private channel: ControlChannel | null = null;
   private parser = new TmuxControlParser();
@@ -257,13 +276,48 @@ export class RemoteTmuxControlManager {
   /** True once the current stall episode has fired onUnresponsive (warn-once). */
   private unresponsiveWarned = false;
 
+  /**
+   * Fired when the manager stops a reattach because attaching is no longer allowed
+   * ({@link RemoteTmuxControlOptions.canAttach}): the owner may have surfaced
+   * `reconnecting` for the drop and nothing will ever reattach.
+   */
+  onAbandoned?: () => void;
+
   constructor(
     private readonly openChannel: ControlChannelOpener,
     private readonly injection?: SessionEnvironmentInjection,
+    private readonly options: RemoteTmuxControlOptions = {},
   ) {}
 
   isOpen(): boolean {
     return this.channel != null && !this.closed;
+  }
+
+  /** A reattach is scheduled (the channel dropped and the timer has not fired yet). */
+  reattachPending(): boolean {
+    return this.reattachTimer != null && !this.closed;
+  }
+
+  private attachAllowed(): boolean {
+    return this.options.canAttach?.() ?? true;
+  }
+
+  /**
+   * Stop for good because attaching is no longer allowed: no channel, no timer, and
+   * no reattach. Running the opener here would start a tmux server and session on
+   * the host under a backend that does not use them.
+   */
+  private abandon(): void {
+    logger.warn(
+      'tmux control-mode reattach stopped: the terminal backend is now Cockpit mux',
+      'remote-tmux-control',
+    );
+    this.close();
+    try {
+      this.onAbandoned?.();
+    } catch (e) {
+      console.error('[remote-tmux-control] onAbandoned hook threw', e);
+    }
   }
 
   /**
@@ -281,6 +335,9 @@ export class RemoteTmuxControlManager {
     // `set-environment` replies, and every caller must return only after the
     // channel was announced (`attached`).
     if (this.channel && !this.opening) return;
+    // Never start tmux on the host for a backend that does not use it (the opener
+    // runs `start-server` + `new-session -A`).
+    if (!this.attachAllowed()) throw new TmuxControlNotAllowedError();
     this.closed = false;
     // A reattach is already pending: let it do the work. Without this, a caller
     // that re-acquires during the brief drop→reattach gap (the renderer retries
@@ -331,6 +388,7 @@ export class RemoteTmuxControlManager {
     // A fresh parser per attach: tmux replays full state on reattach, so a
     // clean parser avoids carrying a half-buffered line across the drop.
     this.parser = new TmuxControlParser();
+    if (!this.attachAllowed()) throw new TmuxControlNotAllowedError();
     logger.info('tmux control-mode channel opening', 'remote-tmux-control');
     const channel = await this.openChannel();
     // close() may have run while the channel was being opened: don't keep a
@@ -405,6 +463,13 @@ export class RemoteTmuxControlManager {
           `tmux control-mode channel dropped ${aliveMs}ms after open` +
             (this.lastExitReason ? ` — tmux %exit reason: ${this.lastExitReason}` : ' — no %exit reason received') +
             (preview ? ` — remote output: ${JSON.stringify(preview)}` : ' — remote emitted no output (command likely exited before tmux ran)'),
+          'remote-tmux-control',
+        );
+      } else if (this.lastExitReason && !this.closed) {
+        // A long-lived channel that tmux ended itself: the renderer is not told (main does not forward a remote
+        // `exit`), so the reason is kept here for Logs.
+        logger.warn(
+          `tmux control-mode channel ended after ${aliveMs}ms — tmux %exit reason: ${this.lastExitReason}`,
           'remote-tmux-control',
         );
       }
@@ -529,6 +594,10 @@ export class RemoteTmuxControlManager {
   }
 
   private scheduleReattach(): void {
+    if (!this.attachAllowed()) {
+      this.abandon();
+      return;
+    }
     if (this.reattachAttempt >= MAX_REATTACH) {
       // Exhausted the backoff schedule without a stable channel: stop looping
       // and surface the failure so the UI shows disconnected rather than the
@@ -562,9 +631,17 @@ export class RemoteTmuxControlManager {
     this.reattachTimer = setTimeout(() => {
       this.reattachTimer = null;
       if (this.closed) return;
+      if (!this.attachAllowed()) {
+        this.abandon();
+        return;
+      }
       // Route through the single-flight ensureOpen so a racing open() cannot
       // start a second channel.
       this.ensureOpen().catch((err: unknown) => {
+        if (err instanceof TmuxControlNotAllowedError) {
+          this.abandon();
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         logger.error(`tmux control-mode reattach failed (attempt ${attempt}): ${msg}`, 'remote-tmux-control');
         if (!this.closed) this.scheduleReattach();

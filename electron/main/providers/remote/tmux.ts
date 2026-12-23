@@ -24,7 +24,8 @@ import type {
 } from '../types';
 import type { PtyChannel, RemoteTransport } from './transportTypes';
 import { tmuxSocket } from '../../instanceConfig';
-import { TERMINAL_TERM, TERMINAL_COLORTERM, tmuxServerOptionShell } from '@shared/tmux';
+import { TERMINAL_SESSION_PREFIX } from '../sessionKey';
+import { TERMINAL_TERM, TERMINAL_COLORTERM, escapeFormat, tmuxServerOptionShell } from '@shared/tmux';
 
 /** Backoff schedule (ms) for re-attaching after a transport drop. */
 const REATTACH_BACKOFF_MS = [500, 1_000, 2_000, 5_000];
@@ -49,7 +50,7 @@ interface RemoteTerminal {
 }
 
 /** Build the attach-or-create tmux command for a project session. */
-function tmuxCommand(sessionName: string, cwd: string | undefined): string {
+export function tmuxCommand(sessionName: string, cwd: string | undefined): string {
   const session = shellQuote(sessionName);
   // Apply the shared server options before the session (single source, so the
   // session-per-tab backend gets history-limit/mouse/color too); COLORTERM lets
@@ -58,7 +59,7 @@ function tmuxCommand(sessionName: string, cwd: string | undefined): string {
   // a dedicated socket so cockpit sessions never mix with the user's tmux/byobu.
   const prefix = `COLORTERM=${TERMINAL_COLORTERM} tmux -L ${SOCKET} start-server \\; ${tmuxServerOptionShell()} \\; new-session -A -s ${session}`;
   if (cwd) {
-    return `${prefix} -c ${shellQuote(cwd)}`;
+    return `${prefix} -c ${shellQuote(escapeFormat(cwd))}`;
   }
   return prefix;
 }
@@ -85,7 +86,7 @@ export class RemoteTerminalManager {
 
   /** Prefix for the `terminal` namespace (used to list/restore terminal tabs). */
   private terminalPrefix(): string {
-    return `agent-cockpit-terminal-${sanitize(this.sessionToken)}-`;
+    return `${TERMINAL_SESSION_PREFIX}${sanitize(this.sessionToken)}-`;
   }
   /**
    * tmux session name for a given kind/key. `run` is a single per-project

@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import type { Changeset, FileChange, WorktreeRecord } from '@shared/ipc/channels';
+import { locationKey } from '@shared/hostProject/keys';
 import {
   COPY_ABSOLUTE_LABEL,
   COPY_RELATIVE_LABEL,
@@ -14,6 +15,8 @@ import {
 // be installed before the panel/store modules are dynamically imported.
 
 const PROJECT = 'test-project';
+/** The project's home location key (step 4, P4.3): the panel stores are keyed by it. */
+const K = locationKey('local', '/repo/main');
 
 function makeWorktree(over: Partial<WorktreeRecord> = {}): WorktreeRecord {
   return {
@@ -52,7 +55,7 @@ function makeLargeChangeset(count: number): Changeset {
   return makeChangeset(
     Array.from({ length: count }, (_, index) =>
       makeFile({
-        status: index % 2 === 0 ? 'modified' : 'untracked',
+        status: 'modified',
         newPath: `src/${index.toString().padStart(5, '0')}.ts`,
       }),
     ),
@@ -86,10 +89,18 @@ function installApi(overrides: {
     files: {
       saveAs: overrides.saveAs ?? vi.fn().mockResolvedValue(null),
     },
+    logs: { append: vi.fn().mockResolvedValue(undefined) },
+    openDiagnostics: vi.fn().mockResolvedValue(undefined),
   };
   (globalThis as unknown as { window: { api: unknown } }).window.api = api;
   return api;
 }
+
+/** A row's path: the name and its directory are drawn apart, so match the path element itself. */
+const atPath =
+  (path: string) =>
+  (_: string, el: Element | null): boolean =>
+    el?.getAttribute('data-path') === path;
 
 /** Stub `navigator.clipboard.writeText`; returns the spy. */
 function installClipboard() {
@@ -107,10 +118,11 @@ async function loadModules() {
   vi.resetModules();
   const mod = await import('./ChangesPanel');
   const store = await import('./changesStore');
-  const { useProjectsStore } = await import('@renderer/providerClient');
-  // The active slice selector reads byProject[activeId]; tests need an active id.
-  useProjectsStore.setState({ activeId: PROJECT });
-  return { ...mod, ...store };
+  const { Toaster } = await import('@renderer/ui');
+  // The active slice is the one of the location the active project's panels show (its home here).
+  const { localProject, seedProjects } = await import('@renderer/testing/locationFixtures');
+  seedProjects([localProject(PROJECT, '/repo/main')], PROJECT);
+  return { ...mod, ...store, Toaster };
 }
 
 /** panelDataSync drives loads from connection status; tests drive the addressed
@@ -120,8 +132,8 @@ async function loadSlice(): Promise<void> {
   const { useChangesStore } = await import('./changesStore');
   const { useWorktreeStore } = await import('@renderer/worktree/worktreeStore');
   await act(async () => {
-    await useWorktreeStore.getState().loadWorktrees(PROJECT);
-    await useChangesStore.getState().refresh(PROJECT);
+    await useWorktreeStore.getState().loadWorktrees(K);
+    await useChangesStore.getState().refresh(K);
   });
 }
 
@@ -141,18 +153,19 @@ describe('ChangesPanel', () => {
     render(<ChangesPanel />);
     await loadSlice();
 
-    await screen.findByText('src/new.ts');
-    expect(screen.getByText('src/edit.ts')).toBeInTheDocument();
-    expect(screen.getByText('src/gone.ts')).toBeInTheDocument();
-    expect(screen.getByText('tmp/scratch.log')).toBeInTheDocument();
+    await screen.findByText(atPath('src/new.ts'));
+    expect(screen.getByText(atPath('src/edit.ts'))).toBeInTheDocument();
+    expect(screen.getByText(atPath('src/gone.ts'))).toBeInTheDocument();
+    expect(screen.getByText(atPath('tmp/scratch.log'))).toBeInTheDocument();
 
-    expect(screen.getByText('A')).toBeInTheDocument();
-    expect(screen.getByText('M')).toBeInTheDocument();
-    expect(screen.getByText('D')).toBeInTheDocument();
-    expect(screen.getByText('?')).toBeInTheDocument();
+    // Each status is a letter named by its word, never colour alone.
+    expect(screen.getByLabelText('Added')).toHaveTextContent('A');
+    expect(screen.getByLabelText('Modified')).toHaveTextContent('M');
+    expect(screen.getByLabelText('Deleted')).toHaveTextContent('D');
+    expect(screen.getByLabelText('Untracked')).toHaveTextContent('U');
 
-    expect(screen.getByTitle('staged')).toBeInTheDocument();
-    expect(screen.getByText('4/4')).toBeInTheDocument();
+    expect(screen.getByText('staged')).toBeInTheDocument();
+    expect(screen.getByTestId('list-footer')).toHaveTextContent('4 files');
   });
 
   it('narrows the list via the text filter', async () => {
@@ -161,13 +174,17 @@ describe('ChangesPanel', () => {
     render(<ChangesPanel />);
     await loadSlice();
 
-    await screen.findByText('src/new.ts');
+    await screen.findByText(atPath('src/new.ts'));
     fireEvent.change(screen.getByLabelText('Filter files'), { target: { value: 'edit' } });
 
-    expect(screen.getByText('src/edit.ts')).toBeInTheDocument();
-    expect(screen.queryByText('src/new.ts')).not.toBeInTheDocument();
-    expect(screen.queryByText('tmp/scratch.log')).not.toBeInTheDocument();
-    expect(screen.getByText('1/4')).toBeInTheDocument();
+    expect(screen.getByText(atPath('src/edit.ts'))).toBeInTheDocument();
+    expect(screen.queryByText(atPath('src/new.ts'))).not.toBeInTheDocument();
+    expect(screen.queryByText(atPath('tmp/scratch.log'))).not.toBeInTheDocument();
+    expect(screen.getByTestId('list-footer')).toHaveTextContent('1 of 4 files');
+    // Each chip counts what it would show with the text as typed.
+    expect(screen.getByRole('button', { name: 'All 1' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Changed 1' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Untracked 0' })).toBeInTheDocument();
   });
 
   it('narrows the list via the untracked filter pill', async () => {
@@ -176,12 +193,12 @@ describe('ChangesPanel', () => {
     render(<ChangesPanel />);
     await loadSlice();
 
-    await screen.findByText('src/new.ts');
-    fireEvent.click(screen.getByRole('button', { name: 'untracked' }));
+    await screen.findByText(atPath('src/new.ts'));
+    fireEvent.click(screen.getByRole('button', { name: 'Untracked 1' }));
 
-    expect(screen.getByText('tmp/scratch.log')).toBeInTheDocument();
-    expect(screen.queryByText('src/new.ts')).not.toBeInTheDocument();
-    expect(screen.getByText('1/4')).toBeInTheDocument();
+    expect(screen.getByText(atPath('tmp/scratch.log'))).toBeInTheDocument();
+    expect(screen.queryByText(atPath('src/new.ts'))).not.toBeInTheDocument();
+    expect(screen.getByTestId('list-footer')).toHaveTextContent('1 of 4 files');
   });
 
   it('marks a row active when selected', async () => {
@@ -191,11 +208,11 @@ describe('ChangesPanel', () => {
     render(<ChangesPanel />);
     await loadSlice();
 
-    const row = await screen.findByText('src/new.ts');
+    const row = await screen.findByText(atPath('src/new.ts'));
     fireEvent.click(row);
 
     await waitFor(() => {
-      expect(useChangesStore.getState().byProject[PROJECT]!.selectedPath).toBe('src/new.ts');
+      expect(useChangesStore.getState().byLocation[K]!.selectedPath).toBe('src/new.ts');
     });
   });
 
@@ -206,6 +223,26 @@ describe('ChangesPanel', () => {
     await loadSlice();
 
     expect(await screen.findByText('No worktree available')).toBeInTheDocument();
+  });
+
+  it('says a followed directory is not a git repository, and offers it in the worktree picker as the agent\'s', async () => {
+    installApi({
+      getChangeset: vi.fn().mockRejectedValue(new Error("Error invoking remote method 'provider:get-changeset': Error: fatal: not a git repository (or any of the parent directories): .git")),
+    });
+    const { ChangesPanel } = await loadModules();
+    render(<ChangesPanel />);
+    await loadSlice();
+    const { useWorktreeStore } = await import('@renderer/worktree/worktreeStore');
+    const { useChangesStore } = await import('./changesStore');
+    await act(async () => {
+      useWorktreeStore.getState().setWorktree(K, '/elsewhere/scratch');
+      await useChangesStore.getState().refresh(K);
+    });
+
+    expect(await screen.findByText('Not a git repository')).toBeInTheDocument();
+    expect(screen.getByText(/\/elsewhere\/scratch has no git repository/)).toBeInTheDocument();
+    expect(screen.queryByText('No changes')).toBeNull();
+    expect(screen.getByRole('combobox', { name: 'Worktree' }).textContent).toContain('scratch (agent)');
   });
 
   it('hides .beads rows by default and reveals them when showAllChanges is on', async () => {
@@ -223,15 +260,15 @@ describe('ChangesPanel', () => {
     render(<ChangesPanel />);
     await loadSlice();
 
-    await screen.findByText('src/edit.ts');
-    expect(screen.queryByText('.beads/issues.jsonl')).not.toBeInTheDocument();
-    expect(screen.getByText('1/1')).toBeInTheDocument();
+    await screen.findByText(atPath('src/edit.ts'));
+    expect(screen.queryByText(atPath('.beads/issues.jsonl'))).not.toBeInTheDocument();
+    expect(screen.getByTestId('list-footer')).toHaveTextContent('1 file');
 
     await act(async () => {
       useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS, showAllChanges: true } });
     });
-    await screen.findByText('.beads/issues.jsonl');
-    expect(screen.getByText('2/2')).toBeInTheDocument();
+    await screen.findByText(atPath('.beads/issues.jsonl'));
+    expect(screen.getByTestId('list-footer')).toHaveTextContent('2 files');
   });
 
   it('virtualizes a 10,000-row list while preserving scroll, selection, and context menus', async () => {
@@ -240,28 +277,30 @@ describe('ChangesPanel', () => {
     render(<ChangesPanel />);
     await loadSlice();
 
-    await screen.findByText('src/00000.ts');
+    await screen.findByText(atPath('src/00000.ts'));
     // jsdom has no layout, so ChangesPanel's documented 400 px viewport fallback
     // mounts at most 31 rows: ceil(400 / 28) visible + 8-row overscan per side.
-    expect(screen.getAllByTestId('change-file-row')).toHaveLength(23);
+    // The first is the "Changed" group heading, one row high like the files.
+    expect(screen.getAllByTestId('change-file-row')).toHaveLength(22);
+    expect(screen.getByRole('heading', { name: /Changed/ })).toHaveTextContent('Changed10,000');
 
     const list = screen.getByTestId('changes-virtual-list');
-    expect(list).toHaveStyle({ height: '280000px' });
+    expect(list).toHaveStyle({ height: `${28 * 10_001}px` });
     const scroller = list.parentElement!;
     scroller.scrollTop = 28 * 9_000;
     fireEvent.scroll(scroller);
 
-    const laterRow = await screen.findByText('src/09000.ts');
-    expect(screen.queryByText('src/00000.ts')).not.toBeInTheDocument();
+    const laterRow = await screen.findByText(atPath('src/09000.ts'));
+    expect(screen.queryByText(atPath('src/00000.ts'))).not.toBeInTheDocument();
     expect(screen.getAllByTestId('change-file-row').length).toBeLessThanOrEqual(31);
 
     fireEvent.click(laterRow);
     await waitFor(() => {
-      expect(useChangesStore.getState().byProject[PROJECT]!.selectedPath).toBe('src/09000.ts');
+      expect(useChangesStore.getState().byLocation[K]!.selectedPath).toBe('src/09000.ts');
     });
 
     fireEvent.contextMenu(laterRow);
-    expect(await screen.findByText(COPY_RELATIVE_LABEL)).toBeInTheDocument();
+    expect(await screen.findByRole('menuitem', { name: COPY_RELATIVE_LABEL })).toBeInTheDocument();
   });
 
   it('clamps virtual scrolling when a text filter or refreshed changeset shrinks the list', async () => {
@@ -278,20 +317,206 @@ describe('ChangesPanel', () => {
     const scroller = list.parentElement!;
     scroller.scrollTop = 28 * 9_000;
     fireEvent.scroll(scroller);
-    await screen.findByText('src/09000.ts');
+    await screen.findByText(atPath('src/09000.ts'));
 
     fireEvent.change(screen.getByLabelText('Filter files'), { target: { value: '09999' } });
-    expect(await screen.findByText('src/09999.ts')).toBeInTheDocument();
+    expect(await screen.findByText(atPath('src/09999.ts'))).toBeInTheDocument();
     expect(scroller.scrollTop).toBe(0);
 
     fireEvent.change(screen.getByLabelText('Filter files'), { target: { value: '' } });
     scroller.scrollTop = 28 * 9_000;
     fireEvent.scroll(scroller);
-    await screen.findByText('src/09000.ts');
+    await screen.findByText(atPath('src/09000.ts'));
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh changes' }));
-    expect(await screen.findByText('src/after.ts')).toBeInTheDocument();
+    expect(await screen.findByText(atPath('src/after.ts'))).toBeInTheDocument();
     expect(scroller.scrollTop).toBe(0);
+  });
+});
+
+describe('ChangesPanel rows, groups and footer (UX revamp package 13)', () => {
+  function sizedApi() {
+    return installApi({
+      getChangeset: vi.fn().mockResolvedValue(
+        makeChangeset([
+          makeFile({ status: 'modified', newPath: 'src/api/routes.ts', staged: true, linesAdded: 12, linesRemoved: 30 }),
+          makeFile({ status: 'deleted', newPath: 'src/api/legacy.ts', linesAdded: 0, linesRemoved: 140 }),
+          makeFile({ status: 'added', newPath: 'src/api/refund.ts', linesAdded: 58, linesRemoved: 0 }),
+          makeFile({ status: 'untracked', newPath: 'notes/refund-plan.md' }),
+        ]),
+      ),
+    });
+  }
+
+  it('labels the selects inside the control: "Worktree main" and "Compare with HEAD"', async () => {
+    sizedApi();
+    const { ChangesPanel } = await loadModules();
+    render(<ChangesPanel />);
+    await loadSlice();
+    await screen.findByText(atPath('src/api/routes.ts'));
+    expect(screen.getByRole('combobox', { name: 'Worktree' }).textContent).toMatch(/^Worktree.*main/);
+    expect(screen.getByRole('combobox', { name: 'Compare with' }).textContent).toBe('Compare withHEAD');
+  });
+
+  it('groups the rows under Changed and Untracked headings with counts', async () => {
+    sizedApi();
+    const { ChangesPanel } = await loadModules();
+    render(<ChangesPanel />);
+    await loadSlice();
+    await screen.findByText(atPath('src/api/routes.ts'));
+    const list = screen.getByTestId('changes-virtual-list');
+    // Headings and rows in list order: each group under its heading, in the changeset's order.
+    const order = Array.from(list.children).map((el) =>
+      el.getAttribute('role') === 'heading' ? `# ${el.textContent}` : el.querySelector('[data-path]')?.getAttribute('data-path'),
+    );
+    expect(order).toEqual([
+      '# Changed3',
+      'src/api/routes.ts',
+      'src/api/legacy.ts',
+      'src/api/refund.ts',
+      '# Untracked1',
+      'notes/refund-plan.md',
+    ]);
+    // The Untracked chip leaves one group.
+    fireEvent.click(screen.getByRole('button', { name: 'Untracked 1' }));
+    expect(screen.queryByRole('heading', { name: /Changed/ })).toBeNull();
+    expect(screen.getByRole('heading', { name: /Untracked/ })).toBeInTheDocument();
+  });
+
+  it('draws the name brighter than its directory, and strong on the selected row', async () => {
+    sizedApi();
+    const { ChangesPanel } = await loadModules();
+    render(<ChangesPanel />);
+    await loadSlice();
+    const path = await screen.findByText(atPath('src/api/routes.ts'));
+    const [dir, name] = Array.from(path.children) as HTMLElement[];
+    expect(dir).toHaveTextContent('src/api/');
+    expect(dir!.className).toContain('text-dim');
+    expect(name).toHaveTextContent('routes.ts');
+    expect(name!.className).toContain('text-fg');
+    expect(name!.className).not.toContain('text-dim');
+    fireEvent.click(path);
+    await waitFor(() => expect(name!.className).toContain('text-fg-strong'));
+  });
+
+  it('shows the size of each change, a staged tag, and the totals in the footer', async () => {
+    sizedApi();
+    const { ChangesPanel } = await loadModules();
+    render(<ChangesPanel />);
+    await loadSlice();
+    const row = (p: string): HTMLElement =>
+      screen.getByText(atPath(p)).closest('[data-testid="change-file-row"]') as HTMLElement;
+    await screen.findByText(atPath('src/api/routes.ts'));
+    expect(row('src/api/routes.ts')).toHaveTextContent('staged+12 −30');
+    expect(row('src/api/refund.ts')).toHaveTextContent(/\+58$/);
+    expect(row('src/api/legacy.ts')).toHaveTextContent(/−140$/);
+    // An untracked file has no size.
+    expect(row('notes/refund-plan.md').textContent).not.toMatch(/[+−]\d/);
+    const footer = screen.getByTestId('list-footer');
+    expect(footer).toHaveTextContent('4 files · +70 −170');
+    expect(footer).toHaveTextContent(/updated (just now|\d+ min ago|at )/);
+    // Totals follow what the list shows.
+    fireEvent.change(screen.getByLabelText('Filter files'), { target: { value: 'refund' } });
+    expect(footer).toHaveTextContent('2 of 4 files · +58 −0');
+  });
+
+  it('Escape in the filter field clears it', async () => {
+    sizedApi();
+    const { ChangesPanel } = await loadModules();
+    render(<ChangesPanel />);
+    await loadSlice();
+    await screen.findByText(atPath('src/api/routes.ts'));
+    const field = screen.getByLabelText('Filter files');
+    fireEvent.change(field, { target: { value: 'refund' } });
+    expect(screen.queryByText(atPath('src/api/routes.ts'))).toBeNull();
+    fireEvent.keyDown(field, { key: 'Escape' });
+    expect(field).toHaveValue('');
+    expect(screen.getByText(atPath('src/api/routes.ts'))).toBeInTheDocument();
+  });
+});
+
+describe('ChangesPanel states (shared state blocks)', () => {
+  it('a filter that hides every file says so and Clear filters brings them back', async () => {
+    installApi();
+    const { ChangesPanel } = await loadModules();
+    render(<ChangesPanel />);
+    await loadSlice();
+    await screen.findByText(atPath('src/new.ts'));
+
+    fireEvent.click(screen.getByRole('button', { name: /^Changed/ }));
+    // The chosen status chip is marked by a check, not only by colour.
+    expect(screen.getByRole('button', { name: /^Changed/ })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: /^Changed/ }).querySelector('svg')).not.toBeNull();
+    expect(screen.getByRole('button', { name: /^All/ }).querySelector('svg')).toBeNull();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Filter files' }), { target: { value: 'nothing-matches' } });
+
+    const block = screen.getByRole('status');
+    expect(block).toHaveTextContent('No file matches the filter');
+    expect(block).toHaveTextContent('4 changed files are hidden by the filter.');
+    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+    expect(screen.getByRole('textbox', { name: 'Filter files' })).toHaveValue('');
+    expect(screen.getByRole('button', { name: /^All/ })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText(atPath('src/new.ts'))).toBeInTheDocument();
+  });
+
+  it('an empty change set is "No changes", not a filter miss', async () => {
+    installApi({ getChangeset: vi.fn().mockResolvedValue(makeChangeset([])) });
+    const { ChangesPanel } = await loadModules();
+    render(<ChangesPanel />);
+    await loadSlice();
+    expect(await screen.findByText('No changes')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull();
+  });
+
+  it('a failed read is an error with its reason and Retry', async () => {
+    const getChangeset = vi.fn().mockRejectedValueOnce(new Error('git exited 128')).mockResolvedValue(makeChangeset([]));
+    installApi({ getChangeset });
+    const { ChangesPanel } = await loadModules();
+    render(<ChangesPanel />);
+    await loadSlice();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Could not read changes');
+    expect(alert).toHaveTextContent('git exited 128');
+    // The renderer wrote the failure to the app log, so the block offers Show in Logs, filtered to this project.
+    const api = (window as unknown as { api: { logs: { append: ReturnType<typeof vi.fn> }; openDiagnostics: ReturnType<typeof vi.fn> } }).api;
+    expect(api.logs.append).toHaveBeenCalledWith(
+      expect.objectContaining({ level: 'error', event: 'changes.read.failed', scope: expect.objectContaining({ project: PROJECT }) }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Show in Logs' }));
+    expect(api.openDiagnostics).toHaveBeenCalledWith({ levels: ['error', 'warn'], project: { id: PROJECT, name: PROJECT } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    });
+    await waitFor(() => expect(getChangeset).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('No changes')).toBeInTheDocument();
+  });
+
+  it('writes a failed read to the app log once per distinct reason, and not for a folder that is not a repository', async () => {
+    let reason = 'git exited 128';
+    const getChangeset = vi.fn(() => Promise.reject(new Error(reason)));
+    installApi({ getChangeset });
+    const { ChangesPanel } = await loadModules();
+    render(<ChangesPanel />);
+    await loadSlice();
+    await screen.findByRole('alert');
+    const api = (window as unknown as { api: { logs: { append: ReturnType<typeof vi.fn> } } }).api;
+    const logged = () => api.logs.append.mock.calls.filter(([e]) => (e as { event?: string }).event === 'changes.read.failed');
+    expect(logged()).toHaveLength(1);
+    const retry = async (): Promise<void> => {
+      const calls = getChangeset.mock.calls.length;
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      });
+      await waitFor(() => expect(getChangeset.mock.calls.length).toBeGreaterThan(calls));
+    };
+    await retry();
+    expect(logged()).toHaveLength(1);
+    reason = 'git exited 129';
+    await retry();
+    await waitFor(() => expect(logged()).toHaveLength(2));
+    reason = 'fatal: not a git repository (or any of the parent directories)';
+    await retry();
+    expect(logged()).toHaveLength(2);
   });
 });
 
@@ -302,12 +527,20 @@ describe('row context menu', () => {
     render(<ChangesPanel />);
     await loadSlice();
 
-    const row = await screen.findByText('src/new.ts');
+    const row = await screen.findByText(atPath('src/new.ts'));
     fireEvent.contextMenu(row);
 
-    expect(await screen.findByText(COPY_ABSOLUTE_LABEL)).toBeInTheDocument();
-    expect(screen.getByText(COPY_RELATIVE_LABEL)).toBeInTheDocument();
-    expect(screen.getByText(DOWNLOAD_LABEL)).toBeInTheDocument();
+    expect(await screen.findByRole('menuitem', { name: COPY_ABSOLUTE_LABEL })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: COPY_RELATIVE_LABEL })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: DOWNLOAD_LABEL })).toBeInTheDocument();
+    // The copy actions and Download are separate sections.
+    const menu = screen.getByRole('menu');
+    expect(Array.from(menu.querySelectorAll('[role="menuitem"], [role="separator"]')).map((el) => el.getAttribute('role'))).toEqual([
+      'menuitem',
+      'menuitem',
+      'separator',
+      'menuitem',
+    ]);
   });
 
   it('Copy path (relative) copies file.newPath verbatim', async () => {
@@ -317,9 +550,9 @@ describe('row context menu', () => {
     render(<ChangesPanel />);
     await loadSlice();
 
-    const row = await screen.findByText('src/new.ts');
+    const row = await screen.findByText(atPath('src/new.ts'));
     fireEvent.contextMenu(row);
-    fireEvent.click(await screen.findByText(COPY_RELATIVE_LABEL));
+    fireEvent.click(await screen.findByRole('menuitem', { name: COPY_RELATIVE_LABEL }));
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('src/new.ts'));
   });
@@ -331,9 +564,9 @@ describe('row context menu', () => {
     render(<ChangesPanel />);
     await loadSlice(); // default worktree is '/repo/main' (makeWorktree())
 
-    const row = await screen.findByText('src/new.ts');
+    const row = await screen.findByText(atPath('src/new.ts'));
     fireEvent.contextMenu(row);
-    fireEvent.click(await screen.findByText(COPY_ABSOLUTE_LABEL));
+    fireEvent.click(await screen.findByRole('menuitem', { name: COPY_ABSOLUTE_LABEL }));
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('/repo/main/src/new.ts'));
   });
@@ -345,14 +578,14 @@ describe('row context menu', () => {
     render(<ChangesPanel />);
     await loadSlice();
 
-    const row = await screen.findByText('src/new.ts');
+    const row = await screen.findByText(atPath('src/new.ts'));
     fireEvent.contextMenu(row);
-    fireEvent.click(await screen.findByText(DOWNLOAD_LABEL));
+    fireEvent.click(await screen.findByRole('menuitem', { name: DOWNLOAD_LABEL }));
 
     await waitFor(() =>
       expect(saveAs).toHaveBeenCalledWith('src/new.ts', {
         worktreePath: '/repo/main',
-        projectId: undefined,
+        projectId: PROJECT,
         suggestedName: 'new.ts',
       }),
     );
@@ -364,15 +597,16 @@ describe('row context menu', () => {
     render(<ChangesPanel />);
     await loadSlice();
 
-    const row = await screen.findByText('src/gone.ts');
+    const row = await screen.findByText(atPath('src/gone.ts'));
     fireEvent.contextMenu(row);
 
-    const download = await screen.findByText(DOWNLOAD_LABEL);
+    const download = await screen.findByRole('menuitem', { name: DOWNLOAD_LABEL });
     expect(download).toHaveAttribute('aria-disabled', 'true');
     expect(download).toHaveAttribute('title', DOWNLOAD_UNAVAILABLE_TITLE);
+    expect(download).toHaveAccessibleDescription(DOWNLOAD_UNAVAILABLE_TITLE);
 
-    const copyAbsolute = screen.getByText(COPY_ABSOLUTE_LABEL);
-    const copyRelative = screen.getByText(COPY_RELATIVE_LABEL);
+    const copyAbsolute = screen.getByRole('menuitem', { name: COPY_ABSOLUTE_LABEL });
+    const copyRelative = screen.getByRole('menuitem', { name: COPY_RELATIVE_LABEL });
     expect(copyAbsolute).not.toHaveAttribute('aria-disabled', 'true');
     expect(copyRelative).not.toHaveAttribute('aria-disabled', 'true');
   });
@@ -384,84 +618,106 @@ describe('row context menu', () => {
     render(<ChangesPanel />);
     await loadSlice();
 
-    const row = await screen.findByText('src/new.ts');
+    const row = await screen.findByText(atPath('src/new.ts'));
     const rowEl = row.closest('div')!;
     const classNameBefore = rowEl.className;
-    expect(useChangesStore.getState().byProject[PROJECT]!.selectedPath).toBeNull();
+    expect(useChangesStore.getState().byLocation[K]!.selectedPath).toBeNull();
     expect(useContentSelection.getState().selectionFor(PROJECT)).toBeNull();
 
     fireEvent.contextMenu(row);
     // Let the menu open (and any microtasks settle) before asserting nothing moved.
-    await screen.findByText(DOWNLOAD_LABEL);
+    await screen.findByRole('menuitem', { name: DOWNLOAD_LABEL });
 
-    expect(useChangesStore.getState().byProject[PROJECT]!.selectedPath).toBeNull();
+    expect(useChangesStore.getState().byLocation[K]!.selectedPath).toBeNull();
     expect(useContentSelection.getState().selectionFor(PROJECT)).toBeNull();
     expect(rowEl.className).toBe(classNameBefore);
     expect(rowEl.className).not.toMatch(/border-accent/);
   });
 });
 
-describe('row menu feedback (D3, wired per local_repo_explorer-dpqo)', () => {
-  it('shows a transient confirmation in the toolbar after a successful copy', async () => {
+describe('row menu feedback (D3, a toast since the shared-states package)', () => {
+  const toasts = (): HTMLElement => screen.getByRole('region', { name: 'Notifications' });
+
+  it('confirms a successful copy with a toast', async () => {
     installApi();
     const writeText = installClipboard();
-    const { ChangesPanel } = await loadModules();
-    render(<ChangesPanel />);
+    const { ChangesPanel, Toaster } = await loadModules();
+    render(
+      <>
+        <ChangesPanel />
+        <Toaster />
+      </>,
+    );
     await loadSlice();
 
-    const row = await screen.findByText('src/new.ts');
+    const row = await screen.findByText(atPath('src/new.ts'));
     fireEvent.contextMenu(row);
-    fireEvent.click(await screen.findByText(COPY_RELATIVE_LABEL));
+    fireEvent.click(await screen.findByRole('menuitem', { name: COPY_RELATIVE_LABEL }));
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('src/new.ts'));
-    expect(await screen.findByRole('status')).toHaveTextContent('Copied relative path');
+    expect(await within(toasts()).findByRole('status')).toHaveTextContent('Copied relative path');
   });
 
-  it('shows a transient confirmation after a completed download', async () => {
+  it('confirms a completed download with a toast', async () => {
     const saveAs = vi.fn().mockResolvedValue('/Users/me/Downloads/new.ts');
     installApi({ saveAs });
-    const { ChangesPanel } = await loadModules();
-    render(<ChangesPanel />);
+    const { ChangesPanel, Toaster } = await loadModules();
+    render(
+      <>
+        <ChangesPanel />
+        <Toaster />
+      </>,
+    );
     await loadSlice();
 
-    const row = await screen.findByText('src/new.ts');
+    const row = await screen.findByText(atPath('src/new.ts'));
     fireEvent.contextMenu(row);
-    fireEvent.click(await screen.findByText(DOWNLOAD_LABEL));
+    fireEvent.click(await screen.findByRole('menuitem', { name: DOWNLOAD_LABEL }));
 
-    expect(await screen.findByRole('status')).toHaveTextContent('Downloaded');
+    expect(await within(toasts()).findByRole('status')).toHaveTextContent('Downloaded');
   });
 
   it('stays silent on a canceled download (saveAs resolves null)', async () => {
     const saveAs = vi.fn().mockResolvedValue(null);
     installApi({ saveAs });
-    const { ChangesPanel } = await loadModules();
-    render(<ChangesPanel />);
+    const { ChangesPanel, Toaster } = await loadModules();
+    render(
+      <>
+        <ChangesPanel />
+        <Toaster />
+      </>,
+    );
     await loadSlice();
 
-    const row = await screen.findByText('src/new.ts');
+    const row = await screen.findByText(atPath('src/new.ts'));
     fireEvent.contextMenu(row);
-    fireEvent.click(await screen.findByText(DOWNLOAD_LABEL));
+    fireEvent.click(await screen.findByRole('menuitem', { name: DOWNLOAD_LABEL }));
 
     await waitFor(() => expect(saveAs).toHaveBeenCalled());
     await flush();
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(within(toasts()).queryByRole('status')).not.toBeInTheDocument();
   });
 
   it('stays silent on a failed copy (clipboard write rejects)', async () => {
     installApi();
     const writeText = vi.fn().mockRejectedValue(new Error('denied'));
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-    const { ChangesPanel } = await loadModules();
-    render(<ChangesPanel />);
+    const { ChangesPanel, Toaster } = await loadModules();
+    render(
+      <>
+        <ChangesPanel />
+        <Toaster />
+      </>,
+    );
     await loadSlice();
 
-    const row = await screen.findByText('src/new.ts');
+    const row = await screen.findByText(atPath('src/new.ts'));
     fireEvent.contextMenu(row);
-    fireEvent.click(await screen.findByText(COPY_RELATIVE_LABEL));
+    fireEvent.click(await screen.findByRole('menuitem', { name: COPY_RELATIVE_LABEL }));
 
     await waitFor(() => expect(writeText).toHaveBeenCalledWith('src/new.ts'));
     await flush();
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(within(toasts()).queryByRole('status')).not.toBeInTheDocument();
   });
 });
 
@@ -479,15 +735,15 @@ describe('worktree selection drives the changeset reload', () => {
     const { useChangesStore } = await loadModules();
     const { useWorktreeStore } = await import('@renderer/worktree/worktreeStore');
 
-    await useWorktreeStore.getState().loadWorktrees(PROJECT);
-    await useChangesStore.getState().refresh(PROJECT);
-    expect(useWorktreeStore.getState().byProject[PROJECT]!.activeWorktree).toBe('/repo/A');
-    useChangesStore.getState().select(PROJECT, 'src/old.ts');
+    await useWorktreeStore.getState().loadWorktrees(K);
+    await useChangesStore.getState().refresh(K);
+    expect(useWorktreeStore.getState().byLocation[K]!.activeWorktree).toBe('/repo/A');
+    useChangesStore.getState().select(K, 'src/old.ts');
 
-    await useWorktreeStore.getState().loadWorktrees(PROJECT); // reload; A gone → B
-    await useChangesStore.getState().refresh(PROJECT);
-    expect(useWorktreeStore.getState().byProject[PROJECT]!.activeWorktree).toBe('/repo/B');
-    expect(useChangesStore.getState().byProject[PROJECT]!.selectedPath).toBeNull();
+    await useWorktreeStore.getState().loadWorktrees(K); // reload; A gone → B
+    await useChangesStore.getState().refresh(K);
+    expect(useWorktreeStore.getState().byLocation[K]!.activeWorktree).toBe('/repo/B');
+    expect(useChangesStore.getState().byLocation[K]!.selectedPath).toBeNull();
     expect(getChangeset).toHaveBeenLastCalledWith('/repo/B', undefined, PROJECT);
   });
 
@@ -499,9 +755,9 @@ describe('worktree selection drives the changeset reload', () => {
     await loadModules();
     const { useWorktreeStore } = await import('@renderer/worktree/worktreeStore');
 
-    useWorktreeStore.getState().setWorktree(PROJECT, '/repo/B');
-    await useWorktreeStore.getState().loadWorktrees(PROJECT);
-    expect(useWorktreeStore.getState().byProject[PROJECT]!.activeWorktree).toBe('/repo/B');
+    useWorktreeStore.getState().setWorktree(K, '/repo/B');
+    await useWorktreeStore.getState().loadWorktrees(K);
+    expect(useWorktreeStore.getState().byLocation[K]!.activeWorktree).toBe('/repo/B');
   });
 });
 
@@ -517,9 +773,10 @@ describe('manual refresh (vqyh)', () => {
     expect(getChangeset).toHaveBeenCalledTimes(1);
 
     const refresh = screen.getByRole('button', { name: 'Refresh changes' });
-    // Byte-consistent with the TerminalPanel/RunPanel/ControlTerminalPanel
-    // precedent: an IconButton whose only child is the '⟳' glyph.
-    expect(refresh).toHaveTextContent('⟳');
+    // Consistent with the TerminalPanel/RunPanel/ControlTerminalPanel
+    // precedent: an IconButton whose only child is the shared refresh icon.
+    expect(refresh.querySelector('svg[aria-hidden]')).not.toBeNull();
+    expect(refresh.textContent).toBe('');
     expect(refresh).toHaveAttribute('title', 'Refresh changes');
 
     await act(async () => {
@@ -559,7 +816,7 @@ describe('manual refresh (vqyh)', () => {
     render(<ChangesPanel />);
     await loadSlice();
 
-    await screen.findByText('src/edit.ts');
+    await screen.findByText(atPath('src/edit.ts'));
 
     // Defer the next read so the click's loading:true window is actually
     // observable while the previous changeset is still held.
@@ -577,15 +834,15 @@ describe('manual refresh (vqyh)', () => {
     // here, not assumed. The row must stay visible the whole time, never a
     // blank frame.
     await waitFor(() => {
-      expect(useChangesStore.getState().byProject[PROJECT]!.loading).toBe(true);
+      expect(useChangesStore.getState().byLocation[K]!.loading).toBe(true);
     });
-    expect(screen.getByText('src/edit.ts')).toBeInTheDocument();
+    expect(screen.getByText(atPath('src/edit.ts'))).toBeInTheDocument();
 
     resolveChangeset(makeChangeset([row]));
 
     await waitFor(() => {
-      expect(useChangesStore.getState().byProject[PROJECT]!.loading).toBe(false);
+      expect(useChangesStore.getState().byLocation[K]!.loading).toBe(false);
     });
-    expect(screen.getByText('src/edit.ts')).toBeInTheDocument();
+    expect(screen.getByText(atPath('src/edit.ts'))).toBeInTheDocument();
   });
 });

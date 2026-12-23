@@ -2,8 +2,9 @@
  * End to end with the REAL Go helper (scenarios 7 Go side, 13 and 14, wired to
  * main's side): the helper binary is built from remote-helper/ into a temp
  * directory and run as a child process whose stdio is the RPC stream; a real
- * HelperRpcClient handshakes with a project id, a real CallbackBroker decides each
- * forwarded request (bridged exactly as RemoteProvider does), and the REAL `cockpit`
+ * HelperRpcClient handshakes as a host connection does (no project), binds each
+ * project's socket with `callback.bind`, a real CallbackBroker decides each forwarded
+ * request (demultiplexed by project exactly as the host connection does), and the REAL `cockpit`
  * CLI — invoked through the link the helper made — talks to the helper's real unix
  * socket. Only the SSH hop is absent. Skipped, with a stated reason, when no Go
  * toolchain is available.
@@ -17,7 +18,7 @@ import type { WorktreeRecord } from '@shared/ipc/channels';
 import type { ConnectionState } from '@shared/providers/types';
 import { HelperRpcClient } from '../providers/remote/rpcClient';
 import { CallbackBroker, type CallbackOpenEvent } from './broker';
-import { bridgeRemoteCallbacks } from './remoteBridge';
+import { demuxRemoteCallbacks, type RemoteCallbackDemux } from './remoteBridge';
 import { callbackRequest } from './testClient';
 
 const HELPER_SRC = fileURLToPath(new URL('../../../remote-helper', import.meta.url));
@@ -81,7 +82,7 @@ describe.skipIf(!HAVE_GO)('real Go helper, real cockpit CLI, real broker', () =>
   let opens: CallbackOpenEvent[];
   let handled: unknown[];
   let broker: CallbackBroker;
-  let stopBridge: () => void;
+  let demux: RemoteCallbackDemux;
   let helperStderr = '';
   const children: ChildProcess[] = [];
 
@@ -131,23 +132,24 @@ describe.skipIf(!HAVE_GO)('real Go helper, real cockpit CLI, real broker', () =>
       userDataDir: () => '/unused',
     });
     broker.onOpen((event) => opens.push(event));
-    stopBridge = bridgeRemoteCallbacks({
-      client,
-      projectId: 'proj-int',
-      handle: (request) => {
-        handled.push(request);
-        return broker.handle('proj-int', request);
-      },
+    // As the host connection does: the demultiplexer exists before the handshake,
+    // the handshake names no project, and the project's handler is registered
+    // before its bind is sent.
+    demux = demuxRemoteCallbacks(client);
+    const handshake = await client.handshake();
+    expect(handshake.callbackSock).toBeUndefined();
+    demux.register('proj-int', (request) => {
+      handled.push(request);
+      return broker.handle('proj-int', request);
     });
-
-    const handshake = await client.handshake('proj-int');
-    expect(handshake.callbackSock, `helper stderr:\n${helperStderr}`).toBeTruthy();
-    sock = handshake.callbackSock!;
-    cli = handshake.cliPath!;
+    const bound = await client.callbackBind('proj-int');
+    expect(bound.callbackSock, `helper stderr:\n${helperStderr}`).toBeTruthy();
+    sock = bound.callbackSock!;
+    cli = bound.cliPath!;
   }, 30_000);
 
   afterEach(async () => {
-    stopBridge();
+    demux.stop();
     for (const proc of children.splice(0)) {
       if (proc.exitCode === null && proc.signalCode === null) {
         proc.stdin?.end();
@@ -309,8 +311,8 @@ describe.skipIf(!HAVE_GO)('real Go helper, real cockpit CLI, real broker', () =>
   });
 
   it('a newer helper for the same project takes the path over; the stale one cannot hold it or delete the new socket', async () => {
-    // A second helper process (a reconnect) handshakes for the SAME project on the
-    // SAME host: the newest listener wins the path.
+    // A second helper process (a host reconnect) binds the SAME project on the SAME
+    // host: the newest listener wins the path.
     const second = spawn(helperBin, [], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { PATH: process.env['PATH'] ?? '/usr/bin:/bin', HOME: home, SHELL: '/usr/bin/true' },
@@ -318,16 +320,14 @@ describe.skipIf(!HAVE_GO)('real Go helper, real cockpit CLI, real broker', () =>
     children.push(second);
     const secondClient = new HelperRpcClient({ stdin: second.stdin!, stdout: second.stdout! });
     const secondOpens: unknown[] = [];
-    bridgeRemoteCallbacks({
-      client: secondClient,
-      projectId: 'proj-int',
-      handle: (request) => {
-        secondOpens.push(request);
-        return broker.handle('proj-int', request);
-      },
+    const secondDemux = demuxRemoteCallbacks(secondClient);
+    await secondClient.handshake();
+    secondDemux.register('proj-int', (request) => {
+      secondOpens.push(request);
+      return broker.handle('proj-int', request);
     });
-    const handshake = await secondClient.handshake('proj-int');
-    expect(handshake.callbackSock).toBe(sock); // the path is stable per (host, project)
+    const bound = await secondClient.callbackBind('proj-int');
+    expect(bound.callbackSock).toBe(sock); // the path is stable per (host, project)
 
     const result = await runCli(cli, ['open', '/srv/repo/src/b.ts'], cliEnv(), home);
     expect(result.code).toBe(0);
@@ -341,5 +341,65 @@ describe.skipIf(!HAVE_GO)('real Go helper, real cockpit CLI, real broker', () =>
     const again = await runCli(cli, ['open', '/srv/repo/src/c.ts'], cliEnv(), home);
     expect(again.code).toBe(0);
     await vi.waitFor(() => expect(secondOpens).toHaveLength(2));
+    secondDemux.stop();
   }, 30_000);
+
+  describe('two projects on one host helper', () => {
+    let otherSock: string;
+    let otherHandled: unknown[];
+    let unregisterOther: () => void;
+
+    beforeEach(async () => {
+      otherHandled = [];
+      unregisterOther = demux.register('proj-two', (request) => {
+        otherHandled.push(request);
+        return broker.handle('proj-two', request);
+      });
+      const bound = await client.callbackBind('proj-two');
+      otherSock = bound.callbackSock!;
+    });
+
+    it('each project has its own socket, and a CLI call reaches only its own project', async () => {
+      expect(otherSock).toBeTruthy();
+      expect(otherSock).not.toBe(sock);
+      expect(lstatSync(otherSock).isSocket()).toBe(true);
+
+      const mine = await runCli(cli, ['open', '/srv/repo/src/a.ts'], cliEnv(), home);
+      expect(mine.code).toBe(0);
+      await vi.waitFor(() => expect(opens).toHaveLength(1));
+      expect(opens[0]!.projectId).toBe('proj-int');
+
+      const theirs = await runCli(
+        cli,
+        ['open', '/srv/repo/src/b.ts'],
+        cliEnv({ COCKPIT_CALLBACK_SOCK: otherSock }),
+        home,
+      );
+      expect(theirs.code).toBe(0);
+      await vi.waitFor(() => expect(opens).toHaveLength(2));
+      expect(opens[1]!.projectId).toBe('proj-two');
+      expect(handled).toHaveLength(1);
+      expect(otherHandled).toHaveLength(1);
+    });
+
+    it('unbinding one project removes only its socket; the other keeps answering', async () => {
+      // As a project disconnect does: stop answering, then unbind.
+      unregisterOther();
+      await client.callbackUnbind('proj-two');
+      expect(existsSync(otherSock)).toBe(false);
+      expect(existsSync(sock)).toBe(true);
+
+      const stale = await runCli(
+        cli,
+        ['open', '/srv/repo/src/b.ts'],
+        cliEnv({ COCKPIT_CALLBACK_SOCK: otherSock }),
+        home,
+      );
+      expect(stale.code).toBe(3);
+      const mine = await runCli(cli, ['open', '/srv/repo/src/a.ts'], cliEnv(), home);
+      expect(mine.code).toBe(0);
+      await vi.waitFor(() => expect(opens).toHaveLength(1));
+      expect(opens[0]!.projectId).toBe('proj-int');
+    });
+  });
 });

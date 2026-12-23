@@ -1,5 +1,6 @@
 import * as RSelect from '@radix-ui/react-select';
 import { cn } from './cn';
+import { CheckIcon, ChevronDownIcon } from './icons';
 
 export interface SelectOption {
   value: string;
@@ -13,10 +14,12 @@ export interface SelectProps {
   placeholder?: string;
   className?: string;
   'aria-label'?: string;
+  /** A word shown inside the control before the value, in the secondary colour ("Worktree main"). */
+  label?: string;
 }
 
 /** Compact select. Radix owns keyboard/typeahead/focus/ARIA. */
-export function Select({ value, onValueChange, options, placeholder, className, ...rest }: SelectProps) {
+export function Select({ value, onValueChange, options, placeholder, className, label, ...rest }: SelectProps) {
   // De-dupe by value: callers can pass lists with repeats (e.g. system fonts
   // that report the same family twice), which would collide React keys and let
   // Radix churn the selected item between renders.
@@ -27,33 +30,44 @@ export function Select({ value, onValueChange, options, placeholder, className, 
       <RSelect.Trigger
         aria-label={rest['aria-label']}
         className={cn(
-          'inline-flex h-7 min-w-0 max-w-full items-center gap-1 overflow-hidden rounded border border-edge bg-panel px-2 text-[13px] text-fg',
-          'outline-none hover:border-accent focus-visible:ring-2 focus-visible:ring-accent/60',
+          'inline-flex h-[28px] min-w-0 max-w-full items-center gap-[4px] overflow-hidden rounded border border-control-edge bg-panel px-[8px] text-[12px] text-fg',
+          'outline-none hover:border-accent focus-ring',
           className,
         )}
       >
+        {label ? <span className="min-w-0 truncate text-dim">{label}</span> : null}
         <span className="min-w-0 flex-1 truncate text-left">
           <RSelect.Value placeholder={placeholder} />
         </span>
-        <RSelect.Icon className="shrink-0 text-dim">▾</RSelect.Icon>
+        <RSelect.Icon className="shrink-0 text-dim">
+          <ChevronDownIcon size={12} />
+        </RSelect.Icon>
       </RSelect.Trigger>
       <RSelect.Portal>
         <RSelect.Content
           position="popper"
           sideOffset={4}
-          className="z-50 max-h-[min(60vh,320px)] max-w-[min(90vw,420px)] overflow-hidden rounded-md border border-edge bg-panel text-[13px] text-fg shadow-xl"
+          className="z-50 max-h-[min(60vh,320px)] max-w-[min(90vw,420px)] overflow-hidden rounded-lg border border-edge-strong bg-panel text-[12px] text-fg elevation-menu"
         >
-          <RSelect.Viewport className="p-1">
+          <RSelect.Viewport className="p-[4px]">
             {uniqueOptions.map((o) => (
               <RSelect.Item
                 key={o.value}
                 value={o.value}
                 className={cn(
-                  'flex max-w-full cursor-pointer select-none items-center truncate rounded px-2 py-1 outline-none',
-                  'data-[highlighted]:bg-accent/20 data-[state=checked]:text-accent',
+                  'flex min-h-[26px] max-w-full cursor-pointer select-none items-center gap-[8px] rounded-sm px-[8px] py-[4px] outline-none',
+                  'data-[highlighted]:bg-elev data-[highlighted]:text-fg-strong data-[state=checked]:text-fg-strong',
                 )}
               >
-                <RSelect.ItemText>{o.label}</RSelect.ItemText>
+                {/* The chosen option is marked by a check, not by colour alone. */}
+                <span className="flex w-[14px] shrink-0 justify-center">
+                  <RSelect.ItemIndicator>
+                    <CheckIcon size={12} />
+                  </RSelect.ItemIndicator>
+                </span>
+                <span className="min-w-0 flex-1 truncate">
+                  <RSelect.ItemText>{o.label}</RSelect.ItemText>
+                </span>
               </RSelect.Item>
             ))}
           </RSelect.Viewport>

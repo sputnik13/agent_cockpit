@@ -17,9 +17,8 @@
  */
 import { createHighlighterCore, type HighlighterCore } from 'shiki/core';
 import { createJavaScriptRegexEngine } from 'shiki/engine/javascript';
-import type { ThemeId } from '@shared/settings';
 import { grammarLoader, type LangId } from './languages';
-import { shikiThemeFor } from './themeForApp';
+import { SCHEME_SHIKI_THEME, SCHEME_SHIKI_THEME_NAME } from './themeForApp';
 
 export interface ThemedToken {
   content: string;
@@ -30,7 +29,7 @@ export type TokenLine = ThemedToken[];
 export interface TokenizeResult {
   /** One entry per source line; each is the line's colored tokens. */
   lines: TokenLine[];
-  /** Theme default foreground / background (hex), for the container surface. */
+  /** Theme default foreground / background (CSS variables of the scheme), for the container surface. */
   fg: string;
   bg: string;
 }
@@ -41,7 +40,7 @@ const langPromises = new Map<LangId, Promise<void>>();
 function getCore(): Promise<HighlighterCore> {
   if (!corePromise) {
     corePromise = createHighlighterCore({
-      themes: [import('@shikijs/themes/solarized-dark'), import('@shikijs/themes/solarized-light')],
+      themes: [SCHEME_SHIKI_THEME],
       langs: [],
       engine: createJavaScriptRegexEngine(),
     });
@@ -59,18 +58,15 @@ async function ensureLanguage(core: HighlighterCore, lang: LangId): Promise<void
 }
 
 /**
- * Tokenize `code` for `lang` under the app `theme`. Resolves after the core and
- * the language grammar are ready. Throws only on genuinely unexpected engine
- * failures — callers fall back to plain text.
+ * Tokenize `code` for `lang`. Token colours are the scheme's CSS variables
+ * ({@link SCHEME_SHIKI_THEME}), so the result does not depend on the scheme in
+ * force. Resolves after the core and the language grammar are ready. Throws only
+ * on genuinely unexpected engine failures — callers fall back to plain text.
  */
-export async function tokenizeInline(
-  code: string,
-  lang: LangId,
-  theme: ThemeId,
-): Promise<TokenizeResult> {
+export async function tokenizeInline(code: string, lang: LangId): Promise<TokenizeResult> {
   const core = await getCore();
   await ensureLanguage(core, lang);
-  const result = core.codeToTokens(code, { lang, theme: shikiThemeFor(theme) });
+  const result = core.codeToTokens(code, { lang, theme: SCHEME_SHIKI_THEME_NAME });
   return {
     lines: result.tokens.map((line) => line.map((t) => ({ content: t.content, color: t.color }))),
     fg: result.fg ?? '',

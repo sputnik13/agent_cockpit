@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 import { render, screen, waitFor, fireEvent, cleanup } from '@testing-library/react';
 import { CsvView } from './CsvView';
+import { ContentProjectContext } from './contentLocation';
 
 const readFile = vi.fn();
 (window as unknown as { api: unknown }).api = { provider: { readFile } };
@@ -22,7 +23,9 @@ function renderView(
   props: Partial<React.ComponentProps<typeof CsvView>> = {},
 ): ReturnType<typeof render> {
   return render(
-    <CsvView worktreePath="/wt" filePath="d.csv" delimiter="," maxBytes={1000} {...props} />,
+    <ContentProjectContext.Provider value="p1">
+      <CsvView worktreePath="/wt" filePath="d.csv" delimiter="," maxBytes={1000} {...props} />
+    </ContentProjectContext.Provider>,
   );
 }
 
@@ -40,7 +43,7 @@ describe('CsvView', () => {
     textFile(CSV);
     renderView({ maxBytes: 4242 });
     expect(await screen.findByText('bob')).toBeInTheDocument();
-    expect(readFile).toHaveBeenCalledWith('d.csv', { worktreePath: '/wt', maxBytes: 4242 });
+    expect(readFile).toHaveBeenCalledWith('d.csv', { worktreePath: '/wt', maxBytes: 4242 }, 'p1');
     expect(screen.getByRole('columnheader', { name: /name/ })).toBeInTheDocument();
     expect(screen.getByTestId('csv-row-count')).toHaveTextContent('3 rows · 2 columns');
   });
@@ -134,7 +137,7 @@ describe('CsvView', () => {
     textFile(CSV);
     renderView({ gitRef: 'HEAD' });
     await screen.findByText('bob');
-    expect(readFile).toHaveBeenCalledWith('d.csv', expect.objectContaining({ ref: 'HEAD' }));
+    expect(readFile).toHaveBeenCalledWith('d.csv', expect.objectContaining({ ref: 'HEAD' }), 'p1');
   });
 
   it('a failed read shows an error state instead of hanging', async () => {

@@ -19,11 +19,12 @@ import { Channels } from '@shared/ipc/channels';
 interface FakeManager {
   opens: unknown[];
   closes: number;
+  listeners: Array<(n: { type: string; [key: string]: unknown }) => void>;
   open(opts: unknown): void;
   close(): void;
   killSession(): void;
   sessionName(): string;
-  onNotification(): () => void;
+  onNotification(fn: (n: { type: string; [key: string]: unknown }) => void): () => void;
   command(): Promise<{ num: number; error: boolean; lines: string[] }>;
 }
 
@@ -32,12 +33,15 @@ const h = vi.hoisted(() => {
     handlers: new Map<string, (e: unknown, req?: unknown) => Promise<unknown>>(),
     evictionListeners: [] as Array<(projectId: string) => void>,
     // `deterministicSessionNames` is read through a counting getter (see `setting`).
-    settings: { deterministicSessionNames: false, tmuxPauseMode: false },
+    settings: { deterministicSessionNames: false, tmuxPauseMode: false, terminalBackend: 'control-mode' as string },
     gateReads: 0,
     sessions: new Map<string, unknown>(),
     active: null as string | null,
     readiness: new Map<string, Promise<void>>(),
     readyCalls: [] as string[],
+    // What main pushed to the renderer window, and each project's connection state (connected unless set).
+    sent: [] as Array<{ channel: string; payload: unknown }>,
+    states: new Map<string, string>(),
     created: [] as Array<{
       input: {
         projectId: string;
@@ -52,16 +56,21 @@ const h = vi.hoisted(() => {
     readonly kind = 'remote' as const;
     readonly manager = {
       opens: 0,
+      listeners: [] as Array<(n: { type: string; [key: string]: unknown }) => void>,
       open: async (): Promise<void> => {
         this.manager.opens += 1;
       },
       close: (): void => undefined,
-      onNotification: (): (() => void) => () => undefined,
+      onNotification: (fn: (n: { type: string; [key: string]: unknown }) => void): (() => void) => {
+        this.manager.listeners.push(fn);
+        return () => undefined;
+      },
       command: async () => ({ num: 0, error: false, lines: [] as string[] }),
       onOutputActivity: undefined as undefined | (() => void),
       onUnresponsive: undefined as undefined | (() => void),
     };
     readonly openTerminal = vi.fn(async (opts: { key?: string }) => ({ id: opts.key ?? 't' }));
+    readonly closeTmuxControl = vi.fn(async (_opts: { kill: boolean }) => undefined);
     constructor(readonly projectId: string) {}
     tmuxControl() {
       return this.manager;
@@ -93,12 +102,14 @@ vi.mock('../providers', () => ({
       return () => undefined;
     },
     get: (id: string) => h.sessions.get(id),
+    listOpen: () => [...h.sessions.keys()],
     getActive: () => (h.active ? h.sessions.get(h.active) : undefined),
     callbackReady: (id: string) => {
       h.readyCalls.push(id);
       return h.readiness.get(id) ?? Promise.resolve();
     },
     touch: () => undefined,
+    statusOf: (id: string) => ({ state: h.states.get(id) ?? 'connected' }),
   },
   // registerIpc forwards the broker's classified opens to the renderer; this suite
   // never emits one.
@@ -111,6 +122,7 @@ vi.mock('../providers/local/controlManager', () => ({
     const mgr: FakeManager = {
       opens: [],
       closes: 0,
+      listeners: [],
       open(opts) {
         this.opens.push(opts);
       },
@@ -121,7 +133,10 @@ vi.mock('../providers/local/controlManager', () => ({
         this.closes += 1;
       },
       sessionName: () => `agent-cockpit-${input.projectId}`,
-      onNotification: () => () => undefined,
+      onNotification(fn) {
+        this.listeners.push(fn);
+        return () => undefined;
+      },
       command: async () => ({ num: 0, error: false, lines: [] }),
     };
     h.created.push({ input, mgr });
@@ -150,8 +165,9 @@ vi.mock('../store/notes', () => ({
   updateNote: () => undefined,
 }));
 vi.mock('../config', () => ({
+  onSettingsSaved: () => () => undefined,
   loadSettings: () => h.settings,
-  saveSettings: () => h.settings,
+  saveSettings: (patch: Record<string, unknown>) => Object.assign(h.settings, patch),
 }));
 vi.mock('../fonts', () => ({ listSystemFonts: async () => [] }));
 vi.mock('../sessions', () => ({
@@ -200,9 +216,12 @@ beforeEach(() => {
   h.sessions.clear();
   h.readiness.clear();
   h.readyCalls.length = 0;
+  h.sent.length = 0;
+  h.states.clear();
   h.created.length = 0;
   h.active = null;
   h.gateReads = 0;
+  h.settings.terminalBackend = 'control-mode';
   let gate = false;
   Object.defineProperty(h.settings, 'deterministicSessionNames', {
     configurable: true,
@@ -218,9 +237,16 @@ beforeEach(() => {
   locals = { p1: localProvider('p1'), p2: localProvider('p2') };
   for (const [id, provider] of Object.entries(locals)) h.sessions.set(id, provider);
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
+  const win = {
+    isDestroyed: () => false,
+    webContents: {
+      isDestroyed: () => false,
+      send: (channel: string, payload: unknown) => h.sent.push({ channel, payload }),
+    },
+  };
   registerIpc(
-    () => null,
-    () => undefined,
+    () => win as never,
+    { open: () => undefined, take: () => null },
   );
 });
 
@@ -251,18 +277,11 @@ describe('control-mode open waits for the local callback socket', () => {
     slow.resolve();
   });
 
-  it('pins an ambient request to the project that was active when it arrived, across the wait', async () => {
+  it('refuses an open that names no project, even with a project active (no ambient open)', async () => {
     h.active = 'p1';
-    const gate = deferred();
-    h.readiness.set('p1', gate.promise);
-    const opened = call(Channels.tmuxControlOpen, {}); // no projectId: ambient
-    await flush();
-    h.active = 'p2'; // the active project changes while the bind is pending
-    gate.resolve();
-    await opened;
-    expect(h.readyCalls).toEqual(['p1']);
-    expect(h.created.map((c) => c.input.projectId)).toEqual(['p1']);
-    expect((h.created[0]!.mgr as FakeManager).opens).toHaveLength(1);
+    await expect(call(Channels.tmuxControlOpen, {})).rejects.toMatchObject({ kind: 'address-required' });
+    expect(h.readyCalls).toEqual([]);
+    expect(h.created).toHaveLength(0);
   });
 
   it('does not open a session that was evicted while it waited', async () => {
@@ -285,6 +304,71 @@ describe('control-mode open waits for the local callback socket', () => {
     });
     expect(h.readyCalls).toEqual([]);
     expect(remote.manager.opens).toBe(1);
+  });
+});
+
+describe('tmux control mode under the Cockpit mux backend', () => {
+  it('refuses to open a control session (local or remote) and builds no manager', async () => {
+    h.settings.terminalBackend = 'cockpit-mux';
+    const remote = new h.RemoteProvider('r1');
+    h.sessions.set('r1', remote);
+    await expect(call(Channels.tmuxControlOpen, { projectId: 'p1' })).rejects.toThrow(/Cockpit mux/);
+    await expect(call(Channels.tmuxControlOpen, { projectId: 'r1' })).rejects.toThrow(/Cockpit mux/);
+    expect(h.created).toHaveLength(0);
+    expect(remote.manager.opens).toBe(0);
+  });
+
+  it('a switch to Cockpit mux closes every control manager and ends each remote control session', async () => {
+    const remote = new h.RemoteProvider('r1');
+    h.sessions.set('r1', remote);
+    await call(Channels.tmuxControlOpen, { projectId: 'p1' });
+    await call(Channels.tmuxControlOpen, { projectId: 'r1' });
+    const local = h.created[0]!.mgr as FakeManager;
+
+    await call(Channels.settingsSet, { patch: { terminalBackend: 'cockpit-mux' } });
+
+    expect(local.closes).toBe(1);
+    expect(remote.closeTmuxControl).toHaveBeenCalledWith({ kill: true });
+    // A later control-mode use builds a fresh manager (the cached one was dropped).
+    h.settings.terminalBackend = 'control-mode';
+    await call(Channels.tmuxControlOpen, { projectId: 'p1' });
+    expect(h.created).toHaveLength(2);
+  });
+
+  it('an open waiting for the callback bind is refused when a switch to Cockpit mux lands meanwhile', async () => {
+    const gate = deferred();
+    h.readiness.set('p1', gate.promise);
+    const opened = call(Channels.tmuxControlOpen, { projectId: 'p1' });
+    await flush();
+    await call(Channels.settingsSet, { patch: { terminalBackend: 'cockpit-mux' } });
+    gate.resolve();
+    await expect(opened).rejects.toThrow(/Cockpit mux/);
+    expect(h.created).toHaveLength(0);
+  });
+
+  it('a control manager that throws on close neither fails the save nor stops the other projects', async () => {
+    const remote = new h.RemoteProvider('r1');
+    h.sessions.set('r1', remote);
+    await call(Channels.tmuxControlOpen, { projectId: 'p1' });
+    (h.created[0]!.mgr as FakeManager).close = () => {
+      throw new Error('already disposed');
+    };
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await expect(call(Channels.settingsSet, { patch: { terminalBackend: 'cockpit-mux' } })).resolves.toBeDefined();
+    expect(remote.closeTmuxControl).toHaveBeenCalledWith({ kill: true });
+    // The throwing manager is not left cached: a later control-mode use builds a fresh one.
+    h.settings.terminalBackend = 'control-mode';
+    await call(Channels.tmuxControlOpen, { projectId: 'p1' });
+    expect(h.created).toHaveLength(2);
+  });
+
+  it('a save that does not change the backend closes nothing', async () => {
+    const remote = new h.RemoteProvider('r1');
+    h.sessions.set('r1', remote);
+    await call(Channels.tmuxControlOpen, { projectId: 'p1' });
+    await call(Channels.settingsSet, { patch: { fontSize: 15 } });
+    expect((h.created[0]!.mgr as FakeManager).closes).toBe(0);
+    expect(remote.closeTmuxControl).not.toHaveBeenCalled();
   });
 });
 
@@ -395,5 +479,86 @@ describe('the control-mode manager and its shared-session gate', () => {
     await call(Channels.tmuxControlOpen, { projectId: 'p2' });
     expect(h.created.map((c) => c.input.projectId)).toEqual(['p1', 'p2']);
     expect(h.created[0]!.mgr).not.toBe(h.created[1]!.mgr);
+  });
+});
+
+describe('failures the terminal error state sends to Logs', () => {
+  it('logs a terminal that could not be opened, and still rejects', async () => {
+    const { getBuffer } = await import('../logger');
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    locals.p1!.openTerminal.mockRejectedValueOnce(new Error('cockpit-mux could not start'));
+    await expect(call(Channels.terminalOpen, { projectId: 'p1', opts: { key: 'k' } })).rejects.toThrow(
+      'cockpit-mux could not start',
+    );
+    expect(getBuffer().some((e) => e.level === 'error' && /terminal open failed for p1: cockpit-mux could not start/.test(e.message))).toBe(true);
+  });
+
+  it('logs each distinct mux topology failure once until a read succeeds', async () => {
+    const { getBuffer } = await import('../logger');
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const provider = locals.p1 as unknown as { listMuxTopology: ReturnType<typeof vi.fn> };
+    provider.listMuxTopology = vi.fn().mockRejectedValue(new Error('read mux artifact directory'));
+    const count = (): number =>
+      getBuffer().filter((e) => /cockpit-mux topology read failed for p1: read mux artifact directory/.test(e.message)).length;
+    const before = count();
+    for (let i = 0; i < 3; i += 1) await expect(call(Channels.muxTopologyList, { projectId: 'p1' })).rejects.toThrow();
+    expect(count()).toBe(before + 1);
+    provider.listMuxTopology.mockResolvedValueOnce({ epoch: 'e', sessions: [], activeSessionId: null });
+    await call(Channels.muxTopologyList, { projectId: 'p1' });
+    await expect(call(Channels.muxTopologyList, { projectId: 'p1' })).rejects.toThrow();
+    expect(count()).toBe(before + 2);
+  });
+
+  it('does not log a mux topology read that fails while the project is not connected', async () => {
+    const { getBuffer } = await import('../logger');
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const provider = locals.p1 as unknown as { listMuxTopology: ReturnType<typeof vi.fn> };
+    provider.listMuxTopology = vi.fn().mockRejectedValue(new Error('SSH client is not connected'));
+    const count = (): number => getBuffer().filter((e) => /SSH client is not connected/.test(e.message)).length;
+    const before = count();
+    for (const state of ['disconnected', 'connecting', 'reconnecting', 'failed']) {
+      h.states.set('p1', state);
+      await expect(call(Channels.muxTopologyList, { projectId: 'p1' })).rejects.toThrow();
+    }
+    expect(count()).toBe(before);
+  });
+
+  it('logs a terminal open that a guard refuses before the provider is reached', async () => {
+    const { getBuffer } = await import('../logger');
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await expect(call(Channels.terminalOpen, { projectId: 'gone', opts: { key: 'k' } })).rejects.toThrow();
+    expect(getBuffer().some((e) => e.level === 'error' && /terminal open failed for gone/.test(e.message))).toBe(true);
+  });
+
+  it('logs a control-mode open that a guard refuses before the manager is built', async () => {
+    const { getBuffer } = await import('../logger');
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    await expect(call(Channels.tmuxControlOpen, { projectId: 'gone' })).rejects.toThrow();
+    expect(getBuffer().some((e) => e.level === 'error' && /tmux control open failed for gone/.test(e.message))).toBe(true);
+  });
+});
+
+describe('control-mode notifications forwarded to the renderer', () => {
+  const tmuxEvents = (): Array<{ projectId: string; notification: { type: string } }> =>
+    h.sent.filter((m) => m.channel === Channels.evtTmux).map((m) => m.payload as never);
+
+  // tmux's %exit reaches the remote manager before it reattaches (and a Disconnect closes the manager before the
+  // status changes): forwarded, it would show "could not start" for a link that is reconnecting or closed on purpose.
+  it('does not forward a remote exit, but forwards its other notifications', async () => {
+    const remote = new h.RemoteProvider('r1');
+    h.sessions.set('r1', remote);
+    await call(Channels.tmuxControlOpen, { projectId: 'r1' });
+    const [emit] = remote.manager.listeners;
+    emit!({ type: 'exit', reason: 'detached' });
+    emit!({ type: 'attached', epoch: 2 });
+    expect(tmuxEvents().map((e) => e.notification.type)).toEqual(['attached']);
+  });
+
+  it('forwards a local exit (nothing reattaches a local session)', async () => {
+    await call(Channels.tmuxControlOpen, { projectId: 'p1' });
+    const mgr = h.created[0]!.mgr as FakeManager;
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    mgr.listeners[0]!({ type: 'exit', reason: 'server exited' });
+    expect(tmuxEvents()).toEqual([{ projectId: 'p1', notification: expect.objectContaining({ type: 'exit' }) }]);
   });
 });

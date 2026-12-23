@@ -12,7 +12,7 @@
  *   not ready synchronously while the registry seeds/sinks immediately; writes,
  *   the onData handler, and focus issued before ready are buffered and flushed in
  *   order once `init()` resolves.
- * - **Theme (FR6):** the xterm `XTERM_THEMES` palette is mapped onto wterm's CSS
+ * - **Theme (FR6):** the scheme's terminal palette (`xtermThemeFor`) is mapped onto wterm's CSS
  *   custom properties (`--term-fg`/`--term-bg`/`--term-cursor`/`--term-color-0..15`
  *   + font vars) on the container.
  *
@@ -28,9 +28,11 @@
 import { WTerm } from '@wterm/dom';
 import '@wterm/dom/css';
 import { GhosttyCore } from '@wterm/ghostty';
-import { fontStack, type AppSettings, type ThemeId } from '@shared/settings';
+import { fontStack, type AppSettings } from '@shared/settings';
 import { TERMINAL_SCROLLBACK } from '@shared/tmux';
-import { XTERM_THEMES } from '../../terminal/xtermThemes';
+import { isTabRenameFocused } from '../../terminal/renameFocusGuard';
+import { mayTakeFocusAutomatically } from '../../globalArea/areaFocus';
+import { xtermThemeFor } from '../../terminal/xtermThemes';
 import type { CellMetrics, PaneRenderer, PaneRendererOptions, RendererDisposable } from './index';
 
 const GHOSTTY_WASM_URL = 'cockpit-wasm://ghostty-vt/ghostty-vt.wasm';
@@ -69,7 +71,7 @@ interface ReaderViewportAnchor {
 
 /** Apply the xterm theme + font as wterm CSS custom properties on `el`. */
 function applyThemeVars(el: HTMLElement, settings: AppSettings): void {
-  const theme = XTERM_THEMES[settings.theme as ThemeId] as Record<string, string | undefined>;
+  const theme = xtermThemeFor(settings) as Record<string, string | undefined>;
   const set = (name: string, value: string | undefined): void => {
     if (value) el.style.setProperty(name, value);
   };
@@ -203,7 +205,8 @@ export class WtermPaneRenderer implements PaneRenderer {
     this.fillHost();
     this.fit();
     this.queueLiveTail();
-    if (this.wantFocus) term.focus();
+    // A focus asked for before boot is taken late, so never from the All projects area (a switch left it there).
+    if (this.wantFocus && !isTabRenameFocused() && mayTakeFocusAutomatically()) term.focus();
   }
 
   get cols(): number {
@@ -242,8 +245,29 @@ export class WtermPaneRenderer implements PaneRenderer {
   }
 
   focus(): void {
+    if (isTabRenameFocused()) return;
     if (this.term) this.term.focus();
     else this.wantFocus = true;
+  }
+
+  /**
+   * The same rule wterm's own paste handler applies to a user paste: wrapped in bracketed-paste markers
+   * only while the application has DECSET 2004 on (the core's own mode flag), with ESC bytes removed
+   * from the payload so it cannot end the bracket early; plain text otherwise. Nothing is added.
+   */
+  paste(text: string): void {
+    if (!this.dataHandler || !text) return;
+    // eslint-disable-next-line no-control-regex -- ESC is exactly what is removed
+    if (this.core?.bracketedPaste()) this.dataHandler(`\x1b[200~${text.replace(/\x1b/g, '')}\x1b[201~`);
+    else this.dataHandler(text);
+  }
+
+  /** wterm's selection is the browser's own over its DOM grid; only a selection inside this terminal counts. */
+  getSelection(): string {
+    const sel = this.container.ownerDocument.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return '';
+    const range = sel.getRangeAt(0);
+    return this.container.contains(range.commonAncestorContainer) ? sel.toString() : '';
   }
 
   onAttach(): void {

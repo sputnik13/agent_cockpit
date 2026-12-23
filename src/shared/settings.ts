@@ -2,7 +2,40 @@
  * App settings — persisted to a JSON config file in the app's userData dir and
  * applied live to the renderer (theme tokens, fonts) and the terminal.
  */
+import { DEFAULT_AGENT_PERMISSIONS, normalizeAgentPermissions, type AgentPermissions } from './agent/permissions';
+import { HARNESS_IDS, type HarnessId } from './agent/types';
+import {
+  DEFAULT_DARK_SCHEME_ID,
+  DEFAULT_LIGHT_SCHEME_ID,
+  DEFAULT_SCHEME_ID,
+  SCHEMES,
+  isStoredSchemeId,
+  schemeRecord,
+  type AnySchemeId,
+} from './schemes';
+
+/**
+ * The settings file's original light/dark value. Since the colour schemes (docs/design/ui-ux-revamp.md, "Colour
+ * schemes") it is written for older builds only: they read nothing else, and keep only these two values. Nothing in
+ * this build reads it except to migrate a file that has no `colorScheme` yet. See {@link legacyThemeFor}.
+ */
 export type ThemeId = 'solarized-dark' | 'solarized-light';
+
+/**
+ * Keys kept in the file for older builds and derived from other settings; they have no row in Preferences and a
+ * settings patch does not set them (normalizing derives them again).
+ */
+export const LEGACY_MIRROR_KEYS = ['theme'] as const;
+
+/**
+ * The `theme` an older build should read for a scheme: Solarized Light for a light scheme, else Solarized Dark. A user
+ * scheme whose file is not loaded now has no known kind: the `theme` already stored is kept when it is valid.
+ */
+export function legacyThemeFor(scheme: AnySchemeId, stored?: unknown): ThemeId {
+  const kind = schemeRecord(scheme)?.kind;
+  if (kind === undefined && (stored === 'solarized-dark' || stored === 'solarized-light')) return stored;
+  return kind === 'light' ? 'solarized-light' : 'solarized-dark';
+}
 
 /**
  * Terminal backend: `session-per-tab` runs one tmux session per terminal tab
@@ -51,6 +84,8 @@ export interface DevEnvConfig {
   /** Hard memory cap (MB) applied to each project's tmux server in
    *  `systemd-scope` mode (`MemoryMax`). Ignored by `tmux` mode. */
   memoryMaxMb: number;
+  /** `TasksMax` (process/task limit) of the `systemd-scope` cap. Ignored by `tmux` mode. */
+  tasksMax: number;
 }
 
 /**
@@ -64,7 +99,19 @@ export interface DevEnvConfig {
 export type ContentMode = 'diff' | 'rendered' | 'raw';
 
 export interface AppSettings {
+  /** Legacy mirror of {@link colorScheme}'s kind, for older builds ({@link LEGACY_MIRROR_KEYS}). */
   theme: ThemeId;
+  /**
+   * The colour scheme of the whole app (both windows, terminals, code, diagrams). A file without it (written by an
+   * older build) takes it from `theme`: `solarized-dark` and `solarized-light` name the same schemes in every build.
+   */
+  colorScheme: AnySchemeId;
+  /** Follow the system's light or dark appearance with {@link lightScheme} and {@link darkScheme}. Off by default. */
+  matchSystemScheme: boolean;
+  /** The scheme used while the system is light and {@link matchSystemScheme} is on. */
+  lightScheme: AnySchemeId;
+  /** The scheme used while the system is dark and {@link matchSystemScheme} is on. */
+  darkScheme: AnySchemeId;
   /** Monospace family for the terminal and code/diff surfaces. */
   fontFamily: string;
   /** Base monospace font size in px. */
@@ -197,10 +244,54 @@ export interface AppSettings {
    * `natural`; any unrecognized persisted value normalizes to `natural`.
    */
   diagramWidth: DiagramWidth;
+  /**
+   * Directories the user has approved for an agent harness session, per harness, as
+   * resolved real paths (docs/design/unified-tabs.md "Launch and consent").
+   * Written only by the main process's consent module (`agent:consent-*` IPC), never by
+   * a settings patch. Nothing is written to a harness's own configuration. Default empty.
+   */
+  agentConsent: AgentConsent;
+  /**
+   * Raise an OS notification when an agent tab starts needing the user (a new pending approval
+   * or question) while the window is not focused. Off by default. The text names the harness and
+   * directory only, never anything from the conversation. A plain preference: unlike
+   * `agentConsent` it is safe for a renderer settings patch to write.
+   */
+  agentNotify: boolean;
+  /**
+   * The permission mode each harness's agent sessions start with (Claude permission mode; Codex
+   * approval policy and sandbox). A pane can change it for its running session only. Default is
+   * today's behaviour: Claude asks, Codex `on-request` in `workspace-write`. Nothing is written to a
+   * harness's own configuration (docs/design/agent-pane-controls.md "Permission modes").
+   */
+  agentPermissions: AgentPermissions;
+  /**
+   * How long an agent session with no app attached and nothing happening is kept running by its helper before the
+   * helper ends it: {@link AGENT_IDLE_DEFAULT} (the helper's own 30 minutes), {@link AGENT_IDLE_NEVER}, or minutes
+   * (up to {@link AGENT_IDLE_MAX_MIN}). It is given to a session when it is STARTED: a running session keeps the
+   * period it was started with. Whatever it is, the project remembers its sessions and starts them again on connect
+   * (docs/design/unified-tabs.md "Remembered sessions").
+   */
+  agentIdleMinutes: number;
 }
 
+/** Approved directories per agent harness: one list for every `HarnessId`. */
+export type AgentConsent = Record<HarnessId, string[]>;
+
+/** No directory approved for any harness. */
+export const emptyAgentConsent = (): AgentConsent =>
+  Object.fromEntries(HARNESS_IDS.map((h) => [h, [] as string[]])) as AgentConsent;
+
+/** Default memory cap; the remote launcher lowers it to 50% of a small host's RAM. */
+export const DEFAULT_DEV_ENV_MEMORY_MB = 32768;
+export const DEFAULT_DEV_ENV_TASKS_MAX = 4096;
+export const DEV_ENV_TASKS_MIN = 64;
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'solarized-dark',
+  colorScheme: DEFAULT_SCHEME_ID,
+  matchSystemScheme: false,
+  lightScheme: DEFAULT_LIGHT_SCHEME_ID,
+  darkScheme: DEFAULT_DARK_SCHEME_ID,
   fontFamily: 'SF Mono',
   fontSize: 13,
   terminalBackend: 'control-mode',
@@ -210,7 +301,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   showAllChanges: false,
   showRunPanel: false,
   sessionIdleTimeoutMin: 20,
-  devEnv: { mode: 'systemd-scope', memoryMaxMb: 16384 },
+  devEnv: { mode: 'systemd-scope', memoryMaxMb: DEFAULT_DEV_ENV_MEMORY_MB, tasksMax: DEFAULT_DEV_ENV_TASKS_MAX },
   byobuKeybindings: true,
   followTerminalCwd: false,
   deterministicSessionNames: false,
@@ -222,7 +313,18 @@ export const DEFAULT_SETTINGS: AppSettings = {
   structuredFoldMaxMb: 10,
   contentMode: null,
   diagramWidth: 'centered',
+  agentConsent: emptyAgentConsent(),
+  agentNotify: false,
+  agentPermissions: DEFAULT_AGENT_PERMISSIONS,
+  agentIdleMinutes: 0,
 };
+
+/** `agentIdleMinutes`: the helper's own idle period (30 minutes). Never sent to the helper. */
+export const AGENT_IDLE_DEFAULT = 0;
+/** `agentIdleMinutes`: an idle session is never ended by its helper. */
+export const AGENT_IDLE_NEVER = -1;
+/** The longest idle period that can be chosen (minutes): seven days. Mirrors the helper's `maxIdleMinutes`. */
+export const AGENT_IDLE_MAX_MIN = 7 * 24 * 60;
 
 /** Upper sanity bound for the idle timeout (minutes) — one day. */
 export const SESSION_IDLE_TIMEOUT_MAX_MIN = 1440;
@@ -233,7 +335,6 @@ export const WORKGRAPH_COLUMNS_SOFT_CAP_MAX = 6;
 
 /** Floor for the dev-env memory cap (MB). Below this a tmux server can't run. */
 export const DEV_ENV_MEMORY_MIN_MB = 256;
-
 /**
  * Bounds for `structuredFoldMaxMb` (MB). Name and bounds PINNED here — see
  * the field's doc comment on `AppSettings`.
@@ -284,10 +385,8 @@ export interface SelectOptionDef {
   label: string;
 }
 
-export const THEME_OPTIONS: SelectOptionDef[] = [
-  { value: 'solarized-dark', label: 'Solarized Dark' },
-  { value: 'solarized-light', label: 'Solarized Light' },
-];
+/** Every colour scheme by its label, in the order Preferences shows them. */
+export const SCHEME_OPTIONS: SelectOptionDef[] = Object.values(SCHEMES).map((s) => ({ value: s.id, label: s.label }));
 
 export const FONT_FAMILY_OPTIONS: SelectOptionDef[] = [
   'SF Mono',
@@ -327,6 +426,15 @@ export const DIAGRAM_WIDTH_OPTIONS: SelectOptionDef[] = [
   { value: 'fit', label: 'Fit panel' },
 ];
 
+export const AGENT_IDLE_OPTIONS: SelectOptionDef[] = [
+  { value: String(AGENT_IDLE_DEFAULT), label: 'Default (30 minutes)' },
+  { value: '120', label: '2 hours' },
+  { value: '480', label: '8 hours' },
+  { value: '1440', label: '24 hours' },
+  { value: String(AGENT_IDLE_MAX_MIN), label: '7 days' },
+  { value: String(AGENT_IDLE_NEVER), label: 'Never' },
+];
+
 export const DEV_ENV_MODE_OPTIONS: SelectOptionDef[] = [
   { value: 'systemd-scope', label: 'systemd scope (memory-capped)' },
   { value: 'tmux', label: 'Straight tmux (no cap)' },
@@ -352,7 +460,20 @@ export function normalizeSettings(
   options: NormalizeSettingsOptions = {},
 ): AppSettings {
   const o = (input && typeof input === 'object' ? input : {}) as Partial<AppSettings>;
-  const theme: ThemeId = o.theme === 'solarized-light' ? 'solarized-light' : 'solarized-dark';
+  // The scheme: a known `colorScheme`, else the one an older build's `theme` names (its two values are the same
+  // schemes here), else the default. `theme` is then written back as the scheme's light/dark kind for older builds,
+  // which drop every key they do not know when they save, so a file they wrote never carries a stale `colorScheme`.
+  // A user scheme's id (`user:<id>`, package 18) is kept as written even while its file is missing or bad, so the
+  // choice survives an edit; the scheme in force falls back to the default until the file loads (resolveSchemeId).
+  const colorScheme: AnySchemeId = isStoredSchemeId(o.colorScheme)
+    ? o.colorScheme
+    : o.theme === 'solarized-light'
+      ? 'solarized-light'
+      : DEFAULT_SCHEME_ID;
+  const theme = legacyThemeFor(colorScheme, o.theme);
+  const matchSystemScheme = o.matchSystemScheme === true;
+  const lightScheme = isStoredSchemeId(o.lightScheme) ? o.lightScheme : DEFAULT_LIGHT_SCHEME_ID;
+  const darkScheme = isStoredSchemeId(o.darkScheme) ? o.darkScheme : DEFAULT_DARK_SCHEME_ID;
   const fontFamily =
     typeof o.fontFamily === 'string' && o.fontFamily.length > 0
       ? o.fontFamily
@@ -430,7 +551,12 @@ export function normalizeSettings(
     typeof rawMem === 'number' && Number.isFinite(rawMem) && rawMem >= DEV_ENV_MEMORY_MIN_MB
       ? Math.floor(rawMem)
       : DEFAULT_SETTINGS.devEnv.memoryMaxMb;
-  const devEnv: DevEnvConfig = { mode: devEnvMode, memoryMaxMb };
+  const rawTasks = dm.tasksMax;
+  const tasksMax =
+    typeof rawTasks === 'number' && Number.isFinite(rawTasks) && rawTasks >= DEV_ENV_TASKS_MIN
+      ? Math.floor(rawTasks)
+      : DEFAULT_DEV_ENV_TASKS_MAX;
+  const devEnv: DevEnvConfig = { mode: devEnvMode, memoryMaxMb, tasksMax };
   // Columns soft cap: finite integer clamped to [MIN, MAX]; else default.
   const rawCap = o.workgraphColumnsSoftCap;
   const workgraphColumnsSoftCap =
@@ -451,8 +577,23 @@ export function normalizeSettings(
     rawFoldMaxMb >= STRUCTURED_FOLD_MAX_MB_MIN
       ? Math.min(Math.floor(rawFoldMaxMb), STRUCTURED_FOLD_MAX_MB_MAX)
       : DEFAULT_SETTINGS.structuredFoldMaxMb;
+  const agentConsent = normalizeAgentConsent(o.agentConsent);
+  const agentNotify = o.agentNotify === true;
+  const agentPermissions = normalizeAgentPermissions(o.agentPermissions);
+  // Never, or a whole number of minutes within the bound; anything else is the helper's default.
+  const rawAgentIdle = o.agentIdleMinutes;
+  const agentIdleMinutes =
+    typeof rawAgentIdle === 'number' &&
+    Number.isInteger(rawAgentIdle) &&
+    (rawAgentIdle === AGENT_IDLE_NEVER || (rawAgentIdle > 0 && rawAgentIdle <= AGENT_IDLE_MAX_MIN))
+      ? rawAgentIdle
+      : AGENT_IDLE_DEFAULT;
   return {
     theme,
+    colorScheme,
+    matchSystemScheme,
+    lightScheme,
+    darkScheme,
     fontFamily,
     fontSize,
     terminalBackend,
@@ -474,5 +615,19 @@ export function normalizeSettings(
     structuredFoldMaxMb,
     contentMode,
     diagramWidth,
+    agentConsent,
+    agentNotify,
+    agentPermissions,
+    agentIdleMinutes,
   };
+}
+
+/** Keep only non-empty string paths, de-duplicated, in order; anything else is dropped. */
+function normalizeAgentConsent(input: unknown): AgentConsent {
+  const o = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+  const list = (v: unknown): string[] =>
+    Array.isArray(v)
+      ? [...new Set(v.filter((x): x is string => typeof x === 'string' && x.length > 0))]
+      : [];
+  return Object.fromEntries(HARNESS_IDS.map((h) => [h, list(o[h])])) as AgentConsent;
 }

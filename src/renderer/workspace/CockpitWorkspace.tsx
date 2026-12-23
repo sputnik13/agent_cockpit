@@ -3,13 +3,16 @@ import type { DockviewApi, DockviewReadyEvent } from './Workspace';
 import { Workspace } from './Workspace';
 import { dockviewComponents } from './panels';
 import { applyPreset, panelOptions, type ColumnRatio, type PresetName } from './presets';
+import { migrateRetiredPanels } from './layoutMigration';
 import { activeViewKey, layoutKey } from './layoutKeys';
 import { readFocus, writeFocus } from './focusMemory';
 import { PanelIds, type PanelId } from './panelIds';
 import { revealContentWithoutFocus, type RevealOutcome } from './panelReveal';
+import { activatePanel } from './activatePanel';
 import { useProjectsStore } from '../providerClient';
 import { focusPanel, focusPanelForce, setFocusSuppressed } from './panelFocus';
 import { useWorkspaceControlsStore } from './workspaceControlsStore';
+import { isFocusInGlobalArea } from '../globalArea/areaFocus';
 
 /** Last view used for a project (defaults to edit). */
 function readView(projectId: string): PresetName {
@@ -21,9 +24,17 @@ function persistLayout(api: DockviewApi, projectId: string | null, view: PresetN
   if (projectId) localStorage.setItem(layoutKey(projectId, view), JSON.stringify(api.toJSON()));
 }
 
+/** Tell the Layout menu which panels the layout holds (only when that changed). */
+function publishOpenPanels(api: DockviewApi): void {
+  const ids = api.panels.map((p) => p.id as PanelId);
+  const current = useWorkspaceControlsStore.getState().openPanels;
+  if (ids.length === current.length && ids.every((id, i) => id === current[i])) return;
+  useWorkspaceControlsStore.setState({ openPanels: ids });
+}
+
 /**
  * The center workbench: a themed Dockview hosting the cockpit panels, with
- * Edit/Review presets, a Panels menu to reopen closed panels, layout
+ * Edit/Review presets (chosen from the top bar's Layout menu, which also reopens panels), layout
  * persistence per project AND per view (localStorage), and reload of panel data
  * on project switch. Switching views restores that view's own saved layout.
  */
@@ -53,15 +64,21 @@ export function CockpitWorkspace(): JSX.Element {
       setFocusSuppressed(true);
       try {
         const saved = projectId ? localStorage.getItem(layoutKey(projectId, which)) : null;
+        let restored = false;
         if (saved) {
           try {
             api.fromJSON(JSON.parse(saved));
-            return;
+            restored = true;
           } catch {
             /* fall through to preset */
           }
         }
-        applyPreset(api, which);
+        if (!restored) applyPreset(api, which);
+        // A layout saved while the Agents panel existed loses it (terminal takes its
+        // place if absent). Saved now: at startup the layout-change saver is not
+        // subscribed yet.
+        if (restored && migrateRetiredPanels(api)) persistLayout(api, projectId, which);
+        publishOpenPanels(api);
       } finally {
         requestAnimationFrame(() => setFocusSuppressed(false));
       }
@@ -70,15 +87,15 @@ export function CockpitWorkspace(): JSX.Element {
   );
 
   // Restore the panel that had focus for this project (remembered per project).
-  // setActive makes it the active Dockview panel; focusPanelForce moves keyboard
-  // focus into it through the shared seam (the panel's registered handler — the
+  // activatePanel makes it the active Dockview panel (without re-rendering a
+  // panel already on screen); focusPanelForce moves keyboard focus into it through the shared seam (the panel's registered handler — the
   // Terminal's override focuses its active xterm pane), bypassing suppression.
   const restoreFocusedPanel = useCallback((api: DockviewApi, projectId: string | null) => {
     const saved = readFocus('panel', projectId);
     if (!saved) return;
     const panel = api.getPanel(saved);
     if (!panel) return;
-    panel.api.setActive();
+    activatePanel(api, panel);
     focusPanelForce(saved as PanelId);
   }, []);
 
@@ -87,9 +104,11 @@ export function CockpitWorkspace(): JSX.Element {
       apiRef.current = event.api;
       loadLayout(event.api, activeId, viewRef.current);
       restoreFocusedPanel(event.api, useProjectsStore.getState().activeId);
-      event.api.onDidLayoutChange(() =>
-        persistLayout(event.api, loadedRef.current.projectId, loadedRef.current.view),
-      );
+      publishOpenPanels(event.api);
+      event.api.onDidLayoutChange(() => {
+        persistLayout(event.api, loadedRef.current.projectId, loadedRef.current.view);
+        publishOpenPanels(event.api);
+      });
       // Remember which panel has focus per project, so a switch-back restores it,
       // and move keyboard focus into the newly active panel (tab click, menu-open
       // via addPanel). Suppressed during layout/preset application.
@@ -128,8 +147,11 @@ export function CockpitWorkspace(): JSX.Element {
       setView(v);
       viewRef.current = v;
       if (apiRef.current) {
+        // A switch with the keyboard in the All projects area leaves it there (docs/design/ui-global-area.md "Focus
+        // and keyboard"): only a jump moves it, and the jump's own select takes it to the target.
+        const keepAreaFocus = isFocusInGlobalArea();
         loadLayout(apiRef.current, activeId, v);
-        restoreFocusedPanel(apiRef.current, activeId);
+        if (!keepAreaFocus) restoreFocusedPanel(apiRef.current, activeId);
       }
     } else if (apiRef.current) {
       loadLayout(apiRef.current, null, viewRef.current);
@@ -139,15 +161,17 @@ export function CockpitWorkspace(): JSX.Element {
 
   // Ctrl+` focuses the Terminal panel from anywhere (VS Code convention) AND
   // moves keyboard focus into the active terminal so the user can type at once.
-  // setActive only activates the Dockview panel; focusPanelForce routes through
-  // the shared seam to the Terminal's override (focus the active xterm pane).
+  // activatePanel only activates the Dockview panel (never re-rendering it while
+  // it is on screen: that reset an agent transcript's scroll to its top);
+  // focusPanelForce routes through the shared seam to the Terminal's override (focus the active xterm pane).
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (e.ctrlKey && !e.metaKey && !e.altKey && e.code === 'Backquote') {
-        const panel = apiRef.current?.getPanel(PanelIds.terminal);
-        if (panel) {
+        const api = apiRef.current;
+        const panel = api?.getPanel(PanelIds.terminal);
+        if (api && panel) {
           e.preventDefault();
-          panel.api.setActive();
+          activatePanel(api, panel);
           focusPanelForce(PanelIds.terminal);
         }
       }
@@ -212,7 +236,7 @@ export function CockpitWorkspace(): JSX.Element {
     if (!api) return;
     const existing = api.getPanel(id);
     if (existing) {
-      existing.api.setActive();
+      activatePanel(api, existing);
       return;
     }
     api.addPanel(panelOptions(id));
@@ -249,17 +273,23 @@ export function CockpitWorkspace(): JSX.Element {
       available: true,
       choosePreset: (next) => choosePresetRef.current(next),
       openPanel: (id) => openPanelRef.current(id),
+      // The Layout menu's panel toggle, as the panel tab's own close button.
+      closePanel: (id) => apiRef.current?.getPanel(id)?.api.close(),
       resetTo: (ratio) => resetToRef.current(ratio),
       revealContent: (projectId) => revealContentRef.current(projectId),
+      focusActivePanel: () => {
+        const active = apiRef.current?.activePanel?.id as PanelId | undefined;
+        if (active) focusPanelForce(active);
+      },
     });
-    return () => useWorkspaceControlsStore.setState({ available: false });
+    return () => useWorkspaceControlsStore.setState({ available: false, openPanels: [] });
   }, []);
   useEffect(() => {
     useWorkspaceControlsStore.setState({ view });
   }, [view]);
 
   return (
-    <div className="h-full min-h-0">
+    <div className="h-full min-h-0" data-dock-area="project">
       <Workspace components={dockviewComponents} onReady={onReady} />
     </div>
   );

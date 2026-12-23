@@ -525,6 +525,30 @@ func TestSelectLiveSession(t *testing.T) {
 	}
 }
 
+func TestStandaloneFallbackIgnoresAgentPanes(t *testing.T) {
+	terminal := daemon.SessionListItem{SessionID: "session-1", PaneID: "pane-1", Kind: "terminal"}
+	agent := daemon.SessionListItem{SessionID: "session-2", PaneID: "pane-2", Kind: "agent", HostRef: "host"}
+	selected, err := selectLiveSession([]daemon.SessionListItem{terminal, agent}, "", "")
+	if err != nil || selected.SessionID != "session-1" {
+		t.Fatalf("terminal beside an agent pane: selected %#v, err=%v", selected, err)
+	}
+	if _, err := selectLiveSession([]daemon.SessionListItem{agent}, "", ""); err == nil {
+		t.Fatal("a lone agent pane was selectable for attach")
+	}
+	if _, err := selectLiveSession([]daemon.SessionListItem{terminal, agent}, "session-2", ""); err == nil {
+		t.Fatal("an agent pane was attachable by id")
+	}
+	var output bytes.Buffer
+	if err := writeSessionList(&output, []daemon.SessionListItem{terminal, agent}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"session-1\t\tpane-1\tlive\t\tterminal\n", "session-2\t\tpane-2\tlive\t\tagent\n"} {
+		if !strings.Contains(output.String(), want) {
+			t.Fatalf("ls output %q lacks %q", output.String(), want)
+		}
+	}
+}
+
 func TestSplitDetachChordPreservesInputAndRecognizesCtrlBD(t *testing.T) {
 	pending := false
 	forwarded, detach := splitDetachChord([]byte("vim"), &pending)

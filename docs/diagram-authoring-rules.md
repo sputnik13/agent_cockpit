@@ -1,3 +1,5 @@
+<!-- AI NOTE: doc_standard=engineering-docs-standards; version=2; doc_kind=standards -->
+
 # Diagram authoring rules (for agents generating Mermaid)
 
 Drop-in guidance for any agent that emits Mermaid diagrams. The goal is diagrams

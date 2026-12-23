@@ -28,6 +28,10 @@ files:
   - package.json
 asarUnpack:
   - '**/*.node'
+  # Agent panes (experimental): the Claude Agent SDK ships its CLI as a native
+  # executable in a per-platform package. It must be a plain file to be exec'd;
+  # the adapter host redirects its path from app.asar to app.asar.unpacked.
+  - '**/node_modules/@anthropic-ai/claude-agent-sdk-*/**'
 
 # Ship the prebuilt remote-helper binaries + manifest outside the asar so they
 # can be read as plain files at runtime (they are uploaded via SFTP to the

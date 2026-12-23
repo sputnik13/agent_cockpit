@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest';
 import type { RemoteConnectionSpec } from '../types';
 import { RemoteProvider } from './index';
 import { Ssh2Transport } from './transport';
-import { RemoteMuxConnectionManager } from './muxConnection';
+import { SharedHostTransport } from './sharedTransport';
+import { HostMuxView } from './hostMux';
 import { RemoteTransportError, type RemoteTransport } from './transportTypes';
 import { createRemoteTransport } from './transportFactory';
 
@@ -27,9 +28,13 @@ describe('RemoteProvider (no live SSH server)', () => {
     expect(p.status().state).toBe('disconnected');
   });
 
-  it('exposes a lazy mux manager without starting a remote channel', () => {
+  it('exposes its share of the host mux bridge without starting a remote channel', async () => {
     const p = new RemoteProvider('proj-1', SPEC);
-    expect(p.muxConnection()).toBeInstanceOf(RemoteMuxConnectionManager);
+    const view = p.muxConnection();
+    expect(view).toBeInstanceOf(HostMuxView);
+    expect(view.isOpen()).toBe(false);
+    // Not connected: the bridge is not reached (no launch is attempted).
+    await expect(view.open()).rejects.toThrow(/not connected/);
   });
 
   it('rejects read methods before connect (no live helper RPC)', async () => {
@@ -56,6 +61,63 @@ describe('RemoteProvider (no live SSH server)', () => {
     const p = new RemoteProvider('proj-1', SPEC);
     expect(() => p.onTerminalData('t', () => {})).toThrow(/unknown terminal id/i);
     expect(() => p.onTerminalExit('t', () => {})).toThrow(/unknown terminal id/i);
+  });
+});
+
+describe('RemoteProvider beads in a given directory (an agent tab\'s)', () => {
+  // No live host: the helper RPC is replaced by a recorder, as the provider only ever talks to it through rpc().
+  function withRpc() {
+    const calls: Array<{ method: string; path?: string; cwd?: string; args?: string[] }> = [];
+    const rpc = {
+      stat: async (path: string) => (calls.push({ method: 'stat', path }), { exists: true, isDir: true }),
+      readFile: async (path: string) => (
+        calls.push({ method: 'readFile', path }),
+        { content: JSON.stringify({ id: 'x-1', title: 't', status: 'open', priority: 2, issue_type: 'task' }), truncated: false, isBinary: false, sizeBytes: 1 }
+      ),
+      beadsExec: async (cwd: string, args: string[]) => (calls.push({ method: 'beadsExec', cwd, args }), { stdout: '[]', exitCode: 0 }),
+    };
+    const p = new RemoteProvider('proj-1', SPEC);
+    (p as unknown as { rpc: () => unknown }).rpc = () => rpc;
+    return { p, calls };
+  }
+
+  it('reads .beads under the project root without a base, and under the base with one', async () => {
+    const { p, calls } = withRpc();
+    await p.detectBeads();
+    await p.getTaskGraph();
+    await p.detectBeads('/home/u/other');
+    await p.getTaskGraph('/home/u/other/');
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      'stat /srv/repo/.beads',
+      'stat /srv/repo/.beads/issues.jsonl',
+      'readFile /srv/repo/.beads/issues.jsonl',
+      'stat /home/u/other/.beads',
+      'stat /home/u/other/.beads/issues.jsonl',
+      'readFile /home/u/other/.beads/issues.jsonl',
+    ]);
+  });
+
+  it('runs br in the base for writes and comment reads, in the project root without one', async () => {
+    const { p, calls } = withRpc();
+    await p.beadsClose('x-1', 'done');
+    await p.beadsReopen('x-1', '/home/u/other');
+    await p.beadsComment('x-1', 'hi', '/home/u/other');
+    await p.beadsCreate({ title: 'T', parent: 'x-1', priority: 2 }, '/home/u/other').catch(() => undefined);
+    await p.beadsListComments('x-1', '/home/u/other');
+    expect(calls.filter((c) => c.method === 'beadsExec').map((c) => c.cwd)).toEqual([
+      '/srv/repo',
+      '/home/u/other',
+      '/home/u/other',
+      '/home/u/other',
+      '/home/u/other',
+    ]);
+  });
+
+  it('refuses a base that is not an absolute path rather than reading the root', async () => {
+    const { p, calls } = withRpc();
+    await expect(p.getTaskGraph('relative/dir')).rejects.toThrow(/absolute/);
+    await expect(p.beadsClose('x-1', undefined, 'relative')).rejects.toThrow(/absolute/);
+    expect(calls).toEqual([]);
   });
 });
 
@@ -112,8 +174,13 @@ describe('Ssh2Transport (no live SSH server)', () => {
 });
 
 describe('createRemoteTransport factory', () => {
-  it('returns an Ssh2Transport (FR6)', () => {
-    expect(createRemoteTransport()).toBeInstanceOf(Ssh2Transport);
+  it('returns a per-project SharedHostTransport over the shared host pool (FR6, host pool step 1)', () => {
+    const a = createRemoteTransport();
+    const b = createRemoteTransport();
+    expect(a).toBeInstanceOf(SharedHostTransport);
+    // One transport (one status truth) per project, even though connections are shared.
+    expect(a).not.toBe(b);
+    expect(a.state()).toBe('disconnected');
   });
 
   it('the returned transport satisfies stat/createReadStream through the RemoteTransport interface alone (CLARIFICATION, br ynz8.1)', async () => {

@@ -16,6 +16,7 @@
  */
 import type { Readable, Writable } from 'node:stream';
 import type { ConnectionState, RemoteConnectionSpec, StatResult } from '../types';
+import type { ResolvedSshTarget } from './sshConfigResolve';
 
 /**
  * Phase of the transport lifecycle at which a failure occurred. `RemoteProvider`
@@ -51,6 +52,32 @@ export class RemoteTransportError extends Error {
 }
 
 /**
+ * The server refused to open a channel (SSH_MSG_CHANNEL_OPEN_FAILURE), for example
+ * because the connection already carries as many sessions as the server allows
+ * (OpenSSH `MaxSessions`). The connection itself is still up. The shared host pool
+ * reads this to lower the host's learned channel budget and retry the open on
+ * another connection. `reason` is the protocol reason code when the server sent one.
+ */
+export class ChannelOpenRefusedError extends RemoteTransportError {
+  readonly reason: number | undefined;
+
+  constructor(message: string, host: string, reason: number | undefined, cause?: unknown) {
+    super(message, host, 'connect', cause);
+    this.name = 'ChannelOpenRefusedError';
+    this.reason = reason;
+  }
+}
+
+/**
+ * SSH-level keepalive: a probe every `intervalMs` while the connection is idle; the
+ * connection is declared dead after `countMax` unanswered probes.
+ */
+export interface SshKeepalive {
+  intervalMs: number;
+  countMax: number;
+}
+
+/**
  * Host-key verification policy passed through `connect`. Part of the interface
  * contract (not ssh2-private) so an alternate transport can satisfy the same
  * policy later.
@@ -73,6 +100,15 @@ export interface RemoteConnectOptions {
   readyTimeoutMs?: number;
   /** Host-key verification policy (known_hosts path + TOFU). */
   hostKeyPolicy?: HostKeyPolicy;
+  /** SSH keepalive. Absent: none (the shared host pool always sets it). */
+  keepalive?: SshKeepalive;
+  /**
+   * The already-resolved connection target. The shared host pool resolves
+   * `~/.ssh/config` once per host identity and passes the result to every
+   * connection it opens, so a later connection cannot land on another host after
+   * the config changed. Absent: the transport resolves `spec` itself.
+   */
+  target?: ResolvedSshTarget;
 }
 
 /**
@@ -88,6 +124,12 @@ export interface DuplexChannel {
   readonly stdin: Writable;
   readonly stdout: Readable;
   readonly stderr: Readable;
+  /**
+   * Force-close the channel (channel-level, never the connection). Optional: the
+   * graceful path is ending `stdin` and waiting for `stdout` to close; this is the
+   * fallback for a remote command that does not exit on EOF.
+   */
+  close?(): void;
 }
 
 /**
@@ -115,6 +157,12 @@ export interface ExecResult {
 export interface ExecOptions {
   /** Force-close the channel and resolve after this many ms (e.g. version probe). */
   timeoutMs?: number;
+  /**
+   * Called once the server has opened the exec channel, before the command ends.
+   * The shared host pool uses it to bound only the channel-open phase, so a dead
+   * link is detected without limiting how long a command may run.
+   */
+  onChannelOpen?: () => void;
 }
 
 export interface OpenPtyOptions {
@@ -139,6 +187,11 @@ export interface RemoteTransport {
   connect(spec: RemoteConnectionSpec, opts?: RemoteConnectOptions): Promise<void>;
   /** Tear down. Idempotent. */
   disconnect(): Promise<void>;
+  /**
+   * Drop the connection at once, without a graceful close (a link that stopped
+   * answering). Idempotent. Optional: a transport without it is disconnected.
+   */
+  destroy?(): void;
   /** Current transport state. */
   state(): ConnectionState;
   /** Subscribe to state transitions. Returns an unsubscribe function. */

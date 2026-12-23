@@ -1,4 +1,11 @@
-import type { MuxTopologyLayoutNode, MuxTopologyPane, MuxTopologySnapshot } from '@shared/providers/types';
+import { agentIdOfPaneKey } from '@shared/agent/panes';
+import type {
+  MuxTopologyLayoutNode,
+  MuxTopologyPane,
+  MuxTopologySession,
+  MuxTopologySnapshot,
+  MuxTopologyWindow,
+} from '@shared/providers/types';
 
 /** Renderer-side projection of the daemon's authoritative topology catalog. */
 export const EMPTY_MUX_TOPOLOGY: MuxTopologySnapshot = { epoch: '', revision: 0, sessions: [] };
@@ -121,4 +128,81 @@ function paneDistance(active: PaneBounds, candidate: PaneBounds, direction: Pane
     ? Math.abs(candidate.y + candidate.height / 2 - (active.y + active.height / 2))
     : Math.abs(candidate.x + candidate.width / 2 - (active.x + active.width / 2));
   return primary + cross * 2;
+}
+
+/**
+ * Window IDs are opaque identities. The daemon's `windowOrder` is the only
+ * placement relation the UI may use for tabs, fallback, or previous/next
+ * navigation. Retain a defensive append-only fallback for a mixed-version
+ * daemon that has not yet sent the additive field.
+ */
+export function orderedMuxWindows(session: MuxTopologySession): MuxTopologyWindow[] {
+  const byID = new Map(session.windows.map((window) => [window.windowId, window]));
+  const ordered: MuxTopologyWindow[] = [];
+  for (const windowID of session.windowOrder) {
+    const window = byID.get(windowID);
+    if (!window) continue;
+    ordered.push(window);
+    byID.delete(windowID);
+  }
+  return [...ordered, ...byID.values()];
+}
+
+/** An agent pane: an identity placed in the topology, with no pty (docs/design/mux-agent-panes.md). */
+export const isAgentPane = (pane: Pick<MuxTopologyPane, 'kind'>): boolean => pane.kind === 'agent';
+
+/** The window holds at least one terminal pane: it is a terminal tab. A window of agent panes only is not. */
+export const windowHasTerminal = (window: MuxTopologyWindow): boolean => window.panes.some((p) => !isAgentPane(p));
+
+/** The windows of a session that are terminal tabs (an agent-only window is the agent's own tab, not a terminal). */
+export const terminalMuxWindows = (session: MuxTopologySession): MuxTopologyWindow[] =>
+  orderedMuxWindows(session).filter(windowHasTerminal);
+
+/**
+ * The terminal window a session shows: its active window when that holds a terminal pane, else its first terminal
+ * window. The ONE fallback rule for a daemon whose active window is agent-only (an agent's own tab): the terminal
+ * body (`TerminalPanel`) renders this window and the strip's terminal adapter reports it as the active terminal tab,
+ * so the two never disagree.
+ */
+export function shownTerminalWindow(session: MuxTopologySession | undefined): MuxTopologyWindow | undefined {
+  if (!session) return undefined;
+  const windows = terminalMuxWindows(session);
+  return windows.find((w) => w.windowId === session.activeWindowId) ?? windows[0];
+}
+
+/** The window's terminal pane to act on: the active one when it is a terminal, else the first terminal pane. */
+export function terminalPaneOf(window: MuxTopologyWindow): MuxTopologyPane | null {
+  const active = window.panes.find((p) => p.paneId === window.activePaneId);
+  if (active && !isAgentPane(active)) return active;
+  return window.panes.find((p) => !isAgentPane(p)) ?? null;
+}
+
+/** True when any session of the snapshot holds a terminal pane. */
+export const snapshotHasTerminal = (snapshot: MuxTopologySnapshot): boolean =>
+  snapshot.sessions.some((s) => s.windows.some(windowHasTerminal));
+
+export interface AgentPlacement {
+  sessionId: string;
+  windowId: string;
+  paneId: string;
+  /** The pane sits in a window that also holds a terminal pane: the agent shows inside that terminal tab. */
+  inSplit: boolean;
+}
+
+/**
+ * Where the topology places each agent pane, by agent id (the pane's own key is `agent:<id>`; the host
+ * reference is never parsed here). Only the session the strip shows, so a tab and its body agree.
+ */
+export function agentPlacements(snapshot: MuxTopologySnapshot): Map<string, AgentPlacement> {
+  const out = new Map<string, AgentPlacement>();
+  const session = snapshot.sessions.find((s) => s.sessionId === snapshot.activeSessionId) ?? snapshot.sessions[0];
+  if (!session) return out;
+  for (const window of session.windows) {
+    const inSplit = windowHasTerminal(window);
+    for (const pane of window.panes) {
+      const agentId = isAgentPane(pane) ? agentIdOfPaneKey(pane.key) : null;
+      if (agentId) out.set(agentId, { sessionId: session.sessionId, windowId: window.windowId, paneId: pane.paneId, inSplit });
+    }
+  }
+  return out;
 }

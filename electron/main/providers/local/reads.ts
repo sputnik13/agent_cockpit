@@ -2,7 +2,7 @@
  * LocalProvider read operations — thin adapters over the retained v1 git/beads
  * services, re-homed behind the WorkspaceProvider read surface. All read-only.
  */
-import { statSync, readdirSync } from 'node:fs';
+import { statSync, readdirSync, realpathSync } from 'node:fs';
 import { join, isAbsolute, resolve as resolveNodePath, relative, sep } from 'node:path';
 import type {
   BeadsIssue,
@@ -115,19 +115,37 @@ export function localResolvePath(
   return { exists: st.exists, isDir: st.isDir, insideProject, relPath, absPath };
 }
 
-export function localDetectBeads(rootPath: string): boolean {
-  return discoverBeadsSource(rootPath) !== null;
+/**
+ * The directory a beads call works in: the project root, or `base` when given (the active worktree or an
+ * agent tab's directory). `base` must be an absolute path to an existing directory; it is resolved to its real
+ * path so a symlink cannot name something other than what is read and run in. Throws otherwise.
+ */
+export function resolveBeadsBase(rootPath: string, base?: string): string {
+  if (base === undefined || base === '') return rootPath;
+  if (!isAbsolute(base)) throw new Error('the beads directory must be an absolute path');
+  let real: string;
+  try {
+    real = realpathSync(base);
+    if (!statSync(real).isDirectory()) throw new Error('not a directory');
+  } catch {
+    throw new Error(`the beads directory does not exist: ${base}`);
+  }
+  return real;
 }
 
-export function localTaskGraph(rootPath: string): BeadsTaskGraph {
-  const source = discoverBeadsSource(rootPath);
+export function localDetectBeads(rootPath: string, base?: string): boolean {
+  return discoverBeadsSource(resolveBeadsBase(rootPath, base)) !== null;
+}
+
+export function localTaskGraph(rootPath: string, base?: string): BeadsTaskGraph {
+  const source = discoverBeadsSource(resolveBeadsBase(rootPath, base));
   if (!source) {
     return { source: { kind: 'jsonl', path: '' }, schemaCompatible: false, issues: [], deps: [] };
   }
   return loadGraph(source);
 }
 
-export function localGetTask(rootPath: string, issueId: string): BeadsIssue | null {
-  const graph = localTaskGraph(rootPath);
+export function localGetTask(rootPath: string, issueId: string, base?: string): BeadsIssue | null {
+  const graph = localTaskGraph(rootPath, base);
   return graph.issues.find((i) => i.id === issueId) ?? null;
 }

@@ -1,0 +1,37 @@
+{
+  "cases": [
+    {
+      "name": "no trust override",
+      "keys": [],
+      "level": "",
+      "argv": [
+        "app-server"
+      ]
+    },
+    {
+      "name": "trusted: the cwd and its repository",
+      "keys": [
+        "/work/repo/sub",
+        "/work/repo"
+      ],
+      "level": "trusted",
+      "argv": [
+        "app-server",
+        "-c",
+        "projects={\"/work/repo/sub\"={trust_level=\"trusted\"},\"/work/repo\"={trust_level=\"trusted\"}}"
+      ]
+    },
+    {
+      "name": "untrusted, a path with a space and quotes",
+      "keys": [
+        "/work/my \"repo\""
+      ],
+      "level": "untrusted",
+      "argv": [
+        "app-server",
+        "-c",
+        "projects={\"/work/my \\\"repo\\\"\"={trust_level=\"untrusted\"}}"
+      ]
+    }
+  ]
+}

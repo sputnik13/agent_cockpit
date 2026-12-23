@@ -34,6 +34,8 @@ const (
 	methodPaneSelect            = "pane.select"
 	methodPaneZoom              = "pane.zoom"
 	methodPaneSplit             = "pane.split"
+	methodPaneRespawn           = "pane.respawn"
+	methodPaneCreateAgent       = "pane.createAgent"
 	methodPaneResizeSplit       = "pane.resizeSplit"
 	methodWindowNew             = "window.new"
 	methodWindowDestroy         = "window.destroy"
@@ -47,18 +49,23 @@ const (
 )
 
 var (
-	ErrSessionExists     = errors.New("mux session already exists")
-	ErrSessionNotFound   = errors.New("mux session not found")
-	ErrPaneNotFound      = errors.New("mux pane not found")
-	ErrInvalidGeometry   = errors.New("mux pane geometry must be non-zero")
-	ErrCommandRequired   = errors.New("mux pane command is required")
-	ErrPaneExited        = errors.New("mux pane is recovered and read-only")
-	ErrLiveSessions      = errors.New("mux shutdown refused while live sessions exist")
-	ErrSessionStolen     = errors.New("mux session is attached by another client")
-	ErrHandoffInProgress = errors.New("mux handoff is in progress")
-	ErrRecoveryConflict  = errors.New("mux recovery record must be explicitly destroyed before creating a session")
-	ErrProjectScope      = errors.New("mux request cannot access another project's session")
-	ErrUnknownOperation  = errors.New("unknown mux operation")
+	ErrSessionExists      = errors.New("mux session already exists")
+	ErrSessionNotFound    = errors.New("mux session not found")
+	ErrPaneNotFound       = errors.New("mux pane not found")
+	ErrInvalidGeometry    = errors.New("mux pane geometry must be non-zero")
+	ErrCommandRequired    = errors.New("mux pane command is required")
+	ErrPaneExited         = errors.New("mux pane is recovered and read-only")
+	ErrPaneNotRecovered   = errors.New("mux pane is not a recovered pane")
+	ErrResumeSpecTooLarge = errors.New("mux pane resume spec is too large")
+	ErrLiveSessions       = errors.New("mux shutdown refused while live sessions exist")
+	ErrSessionStolen      = errors.New("mux session is attached by another client")
+	ErrHandoffInProgress  = errors.New("mux handoff is in progress")
+	ErrRecoveryConflict   = errors.New("mux recovery record must be explicitly destroyed before creating a session")
+	ErrProjectScope       = errors.New("mux request cannot access another project's session")
+	ErrUnknownOperation   = errors.New("unknown mux operation")
+	ErrAgentPane          = errors.New("mux pane is an agent pane and has no terminal")
+	ErrAgentHostExists    = errors.New("mux project already has an agent pane for this host reference")
+	ErrInvalidAgentPane   = errors.New("mux agent pane needs a host reference and either no target, a logical session or a pane")
 )
 
 // Operations owns daemon sessions. Session state belongs to the daemon, not to a
@@ -95,6 +102,9 @@ type Operations struct {
 	handoffPrepared  bool
 	cleanupStop      chan struct{}
 	cleanupOnce      sync.Once
+	// agentCreateFault, when set, is consulted after each persist step of pane.createAgent
+	// ("topology", "active", "interaction", "pin"); a non-nil result fails that step. Tests only.
+	agentCreateFault func(step string) error
 }
 
 // topologyState is the daemon-owned interaction state for one logical mux
@@ -153,7 +163,28 @@ type managedSession struct {
 	clientID           string
 	clientKind         string
 	recoveryDiagnostic string
+	// resumeSpec is the opaque client record of how to start this pane's process again (see CreateSessionRequest).
+	resumeSpec []byte
+	// kind is persistence.KindAgent for an agent pane and otherwise a terminal pane (empty reads as terminal).
+	// hostRef is the agent pane's opaque host reference, stored and returned verbatim and never interpreted.
+	kind    string
+	hostRef string
 }
+
+// isAgent reports an agent pane: an identity and a host reference with no pty, attachment or screen content.
+func (session *managedSession) isAgent() bool { return session.kind == persistence.KindAgent }
+
+// kindName is the wire kind: a pane written before kinds existed is a terminal pane.
+func (session *managedSession) kindName() string {
+	if session.isAgent() {
+		return persistence.KindAgent
+	}
+	return persistence.KindTerminal
+}
+
+// livePane reports a pane the daemon counts as alive: one with a running pty, or an agent pane, which has no
+// pty by design and is never exited from the daemon's point of view.
+func (session *managedSession) livePane() bool { return session.pane != nil || session.isAgent() }
 
 // paneOutputHistory retains only the in-memory PTY stream after a pane exits.
 // It deliberately excludes attachment/database APIs, which are closed as part
@@ -245,6 +276,12 @@ func NewPersistentOperationsWithOptions(home Home, options PersistentOptions) *O
 		operations.session = legacy
 		operations.sessions[legacy.id] = legacy
 		operations.panes[legacy.paneID] = legacy
+		// A compatible legacy record is read-only content with no live PTY, so new
+		// sessions are created beside it. Reserve the first identity: session-1 is
+		// the pane that mirrors into, and whose end reaps, the legacy record, so a
+		// new session-1 would silently overwrite or delete the recovered content.
+		// Only an explicit session.destroy of recovered-session clears it.
+		operations.nextSession = max(operations.nextSession, 1)
 	} else if catalogErr != nil {
 		operations.recoveryErr = catalogErr
 	} else {
@@ -307,7 +344,10 @@ func (operations *Operations) stopCleanup() {
 // caller holds operations.mu, so a topology update describes one coherent mux
 // operation even though SQLite commits its catalog rows independently.
 func (operations *Operations) persistTopologyLocked(session *managedSession) error {
-	if operations.persistencePath == "" {
+	// The legacy single-pane record lives outside the catalog (no project, no
+	// logical session). Writing it there is invalid and made its read-only
+	// attach fail; it stays in its own table until an explicit destroy.
+	if operations.persistencePath == "" || (session.id == "recovered-session" && session.logicalSessionID == "") {
 		return nil
 	}
 	store, err := persistence.Open(operations.persistencePath, persistence.DefaultTailCap*4)
@@ -319,6 +359,13 @@ func (operations *Operations) persistTopologyLocked(session *managedSession) err
 	if name == "" {
 		name = session.logicalSessionID
 	}
+	// The schema is raised before the first row of an agent pane is written, so a daemon of the previous
+	// schema never sees a session or window that holds a pane it cannot represent.
+	if session.isAgent() {
+		if err := store.RaiseSchemaForAgentPanes(); err != nil {
+			return err
+		}
+	}
 	now := time.Now()
 	if err := store.UpsertSession(persistence.SessionRecord{
 		ID: session.logicalSessionID, Name: name, ProjectID: session.projectID, Kind: "local", Status: "live",
@@ -326,7 +373,9 @@ func (operations *Operations) persistTopologyLocked(session *managedSession) err
 	}); err != nil {
 		return fmt.Errorf("persist mux session lifecycle: %w", err)
 	}
-	if err := store.UpsertWindow(persistence.WindowRecord{
+	// The window's saved layout and selection belong to persistTopologyInteractionLocked: a pane lifecycle write
+	// (attach and resize after every reconnect included) only ensures the row exists.
+	if err := store.EnsureWindow(persistence.WindowRecord{
 		ID: session.windowID, SessionID: session.logicalSessionID, Name: session.windowID, Index: operations.windowPlacementIndexLocked(session), LayoutJSON: "{}",
 	}); err != nil {
 		return fmt.Errorf("persist mux window lifecycle: %w", err)
@@ -334,8 +383,14 @@ func (operations *Operations) persistTopologyLocked(session *managedSession) err
 	if err := store.UpsertPane(persistence.PaneRecord{
 		ID: session.paneID, WindowID: session.windowID, SessionID: session.logicalSessionID,
 		Cwd: session.cwd, Command: session.command, Cols: int(session.cols), Rows: int(session.rows), Broadcast: session.broadcast,
+		Key: session.key, Kind: session.kindName(), HostRef: session.hostRef,
 	}); err != nil {
 		return fmt.Errorf("persist mux pane lifecycle: %w", err)
+	}
+	if len(session.resumeSpec) > 0 {
+		if err := store.SetPaneResume(session.paneID, session.resumeSpec); err != nil {
+			return fmt.Errorf("persist mux pane resume spec: %w", err)
+		}
 	}
 	return nil
 }
@@ -435,7 +490,7 @@ func (operations *Operations) markLogicalSessionDeadLocked(logicalID string) err
 		return nil
 	}
 	for _, session := range operations.sessions {
-		if logicalSessionID(session) == logicalID && session.pane != nil {
+		if logicalSessionID(session) == logicalID && session.livePane() {
 			return nil
 		}
 	}
@@ -473,6 +528,49 @@ func (operations *Operations) markLogicalSessionDeadLocked(logicalID string) err
 		return fmt.Errorf("reap mux history for closed session: %w", archiveErr)
 	}
 	return nil
+}
+
+// reapSessionOnCloseLocked ends a logical session at daemon close. A session with an agent pane is not reaped:
+// the agent panes (and their layout) outlive the daemon, so only its terminal panes' content and rows go, as they
+// would with the whole session.
+func (operations *Operations) reapSessionOnCloseLocked(logicalID string) error {
+	hasAgent := false
+	for _, session := range operations.sessions {
+		if logicalSessionID(session) == logicalID && session.isAgent() {
+			hasAgent = true
+		}
+	}
+	if !hasAgent || operations.persistencePath == "" {
+		return operations.markLogicalSessionDeadLocked(logicalID)
+	}
+	archive, archiveErr := history.Open(filepath.Join(filepath.Dir(operations.persistencePath), "history.db"))
+	store, err := persistence.Open(operations.persistencePath, persistence.DefaultTailCap*4)
+	if err != nil {
+		if archiveErr == nil {
+			_ = archive.Close()
+		}
+		return fmt.Errorf("open mux lifecycle catalog: %w", err)
+	}
+	defer store.Close()
+	var reapErr error
+	for _, session := range operations.sessions {
+		if logicalSessionID(session) != logicalID || session.isAgent() {
+			continue
+		}
+		if archiveErr == nil {
+			reapErr = errors.Join(reapErr, archive.ReapPane(session.paneID))
+		}
+		reapErr = errors.Join(reapErr, store.DestroyPane(session.paneID))
+		if logicalID == "session-1" {
+			reapErr = errors.Join(reapErr, store.Clear())
+		}
+	}
+	if archiveErr == nil {
+		reapErr = errors.Join(reapErr, archive.Close())
+	} else {
+		reapErr = errors.Join(reapErr, archiveErr)
+	}
+	return reapErr
 }
 
 // ActivateHandoffPersistence begins catalog recording only after a child has
@@ -693,6 +791,18 @@ func (operations *Operations) Handle(_ context.Context, request protocol.Request
 			return nil, err
 		}
 		return operations.zoomPane(input)
+	case methodPaneRespawn:
+		var input RespawnPaneRequest
+		if err := decodeOperation(request.Data, &input); err != nil {
+			return nil, err
+		}
+		return operations.respawn(input)
+	case methodPaneCreateAgent:
+		var input CreateAgentPaneRequest
+		if err := decodeOperation(request.Data, &input); err != nil {
+			return nil, err
+		}
+		return operations.createAgentPane(input, projectID)
 	case methodPaneSplit:
 		var input SplitPaneRequest
 		if err := decodeOperation(request.Data, &input); err != nil {
@@ -717,6 +827,12 @@ func (operations *Operations) Handle(_ context.Context, request protocol.Request
 			return nil, err
 		}
 		return operations.destroyWindow(input)
+	case methodWindowMove:
+		var input MoveWindowRequest
+		if err := decodeOperation(request.Data, &input); err != nil {
+			return nil, err
+		}
+		return operations.moveWindow(input, projectID)
 	default:
 		return nil, fmt.Errorf("%w: %s", ErrUnknownOperation, request.Method)
 	}
@@ -730,7 +846,10 @@ type CreateSessionRequest struct {
 	Cwd            string   `msgpack:"cwd"`
 	Key            string   `msgpack:"key"`
 	BroadcastGroup string   `msgpack:"broadcast_group,omitempty"`
-	ProjectID      string   `msgpack:"-"`
+	// ResumeSpec is opaque to the daemon: the client's own record of how to start this pane's process again.
+	// The daemon stores and returns it; it never parses, replays or runs it.
+	ResumeSpec []byte `msgpack:"resume_spec,omitempty"`
+	ProjectID  string `msgpack:"-"`
 }
 
 type CreateSessionResponse struct {
@@ -770,21 +889,32 @@ type SetBroadcastScopeRequest struct {
 }
 
 type SplitPaneRequest struct {
-	PaneID    string   `msgpack:"pane_id"`
-	Command   string   `msgpack:"command"`
-	Args      []string `msgpack:"args"`
-	Cwd       string   `msgpack:"cwd"`
-	Key       string   `msgpack:"key"`
-	Direction string   `msgpack:"direction,omitempty"`
-	Ratio     float64  `msgpack:"ratio,omitempty"`
+	PaneID     string   `msgpack:"pane_id"`
+	Command    string   `msgpack:"command"`
+	Args       []string `msgpack:"args"`
+	Cwd        string   `msgpack:"cwd"`
+	Key        string   `msgpack:"key"`
+	Direction  string   `msgpack:"direction,omitempty"`
+	Ratio      float64  `msgpack:"ratio,omitempty"`
+	ResumeSpec []byte   `msgpack:"resume_spec,omitempty"`
+}
+
+// RespawnPaneRequest starts a process in a recovered pane's place. The client builds the command; the daemon
+// never replays one it stored.
+type RespawnPaneRequest struct {
+	PaneID  string   `msgpack:"pane_id"`
+	Command string   `msgpack:"command"`
+	Args    []string `msgpack:"args"`
+	Cwd     string   `msgpack:"cwd"`
 }
 
 type NewWindowRequest struct {
-	SessionID string   `msgpack:"session_id"`
-	Command   string   `msgpack:"command"`
-	Args      []string `msgpack:"args"`
-	Cwd       string   `msgpack:"cwd"`
-	Key       string   `msgpack:"key"`
+	SessionID  string   `msgpack:"session_id"`
+	Command    string   `msgpack:"command"`
+	Args       []string `msgpack:"args"`
+	Cwd        string   `msgpack:"cwd"`
+	Key        string   `msgpack:"key"`
+	ResumeSpec []byte   `msgpack:"resume_spec,omitempty"`
 }
 
 type SelectWindowRequest struct {
@@ -936,6 +1066,9 @@ type SessionListItem struct {
 	WindowID           string `msgpack:"window_id,omitempty"`
 	BroadcastScope     string `msgpack:"broadcast_scope,omitempty"`
 	RecoveryDiagnostic string `msgpack:"recovery_diagnostic,omitempty"`
+	// Kind is "terminal" or "agent"; HostRef is an agent pane's opaque host reference.
+	Kind    string `msgpack:"kind"`
+	HostRef string `msgpack:"host_ref,omitempty"`
 }
 
 type ListSessionsResponse struct {
@@ -954,6 +1087,13 @@ type TopologyPane struct {
 	Rows       uint16 `msgpack:"rows"`
 	ActualCols uint16 `msgpack:"actual_cols"`
 	ActualRows uint16 `msgpack:"actual_rows"`
+	// ResumeSpec is returned exactly as the client stored it; absent for a pane that has none.
+	ResumeSpec []byte `msgpack:"resume_spec,omitempty"`
+	// Kind is "terminal" or "agent" (a topology written before kinds existed reads as all terminal). An agent
+	// pane has no pty: Exited is always false and Cols/Rows are the daemon's default placeholder. HostRef is its
+	// opaque host reference, returned exactly as the app stored it.
+	Kind    string `msgpack:"kind"`
+	HostRef string `msgpack:"host_ref,omitempty"`
 }
 
 // TopologyWindow groups a logical session's panes by their daemon-owned window
@@ -1005,9 +1145,6 @@ func (operations *Operations) create(input CreateSessionRequest, projectID strin
 	if operations.recoveryErr != nil {
 		return nil, fmt.Errorf("%w: %v", ErrRecoveryConflict, operations.recoveryErr)
 	}
-	if recovered := operations.sessions["recovered-session"]; recovered != nil {
-		return nil, ErrSessionExists
-	}
 	input.ProjectID = projectID
 	session, err := operations.createLocked(input, "", "")
 	if err != nil {
@@ -1021,6 +1158,9 @@ func (operations *Operations) create(input CreateSessionRequest, projectID strin
 func (operations *Operations) createLocked(input CreateSessionRequest, logicalSessionID, windowID string) (*managedSession, error) {
 	if input.Command == "" {
 		return nil, ErrCommandRequired
+	}
+	if len(input.ResumeSpec) > persistence.MaxResumeSpec {
+		return nil, ErrResumeSpecTooLarge
 	}
 	operations.nextSession++
 	sessionID := fmt.Sprintf("session-%d", operations.nextSession)
@@ -1056,6 +1196,7 @@ func (operations *Operations) createLocked(input CreateSessionRequest, logicalSe
 		command:          input.Command,
 		cols:             80,
 		rows:             24,
+		resumeSpec:       input.ResumeSpec,
 	}
 	if err := operations.persistTopologyLocked(session); err != nil {
 		_ = pane.Terminate()
@@ -1084,6 +1225,330 @@ func (operations *Operations) createLocked(input CreateSessionRequest, logicalSe
 	return session, nil
 }
 
+// CreateAgentPaneRequest creates an agent pane: an identity placed in the topology with an opaque host
+// reference, no pty and no command. With PaneID it splits that pane; otherwise it opens a new window in the
+// logical session SessionID, or in the project's active logical session when SessionID is empty, creating a
+// logical session when the project has none. Direction and Ratio apply to a split only.
+type CreateAgentPaneRequest struct {
+	SessionID string  `msgpack:"session_id,omitempty"`
+	PaneID    string  `msgpack:"pane_id,omitempty"`
+	Key       string  `msgpack:"key"`
+	HostRef   string  `msgpack:"host_ref"`
+	Direction string  `msgpack:"direction,omitempty"`
+	Ratio     float64 `msgpack:"ratio,omitempty"`
+}
+
+// CreateAgentPaneResponse names the new pane and where it was placed.
+type CreateAgentPaneResponse struct {
+	SessionID        string `msgpack:"session_id"`
+	PaneID           string `msgpack:"pane_id"`
+	LogicalSessionID string `msgpack:"logical_session_id"`
+	WindowID         string `msgpack:"window_id"`
+}
+
+// createAgentPane places an agent pane. The daemon starts no process and never contacts the host: the
+// reference is stored and returned verbatim, and whether the host is alive is the app's question.
+func (operations *Operations) createAgentPane(input CreateAgentPaneRequest, projectID string) ([]byte, error) {
+	if !isFiniteSplitRatio(input.Ratio) {
+		return nil, fmt.Errorf("mux split ratio must be finite")
+	}
+	if input.HostRef == "" || len(input.HostRef) > persistence.MaxHostRef || (input.PaneID != "" && input.SessionID != "") {
+		return nil, ErrInvalidAgentPane
+	}
+	operations.mu.Lock()
+	defer operations.mu.Unlock()
+	if err := operations.requireMutableLocked(); err != nil {
+		return nil, err
+	}
+	for _, existing := range operations.sessions {
+		if existing.isAgent() && existing.projectID == projectID && existing.hostRef == input.HostRef {
+			return nil, ErrAgentHostExists
+		}
+	}
+	var source *managedSession
+	switch {
+	case input.PaneID != "":
+		pane, err := operations.requirePane(input.PaneID)
+		if err != nil {
+			return nil, err
+		}
+		source = pane
+	case input.SessionID != "":
+		root, err := operations.requireLogicalSession(input.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		source = root
+	default:
+		// The topology's own notion of the active logical session: the saved selection when it still
+		// exists, else the first (sorted) logical session of the project.
+		if logicalID := operations.activeLogicalSessionForProjectLocked(projectID); logicalID != "" {
+			source = operations.logicalSessionLocked(logicalID)
+		}
+	}
+	if source != nil && source.projectID != projectID {
+		return nil, ErrProjectScope
+	}
+	if source == nil {
+		if operations.recoveryErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrRecoveryConflict, operations.recoveryErr)
+		}
+		undo := operations.agentRollbackPointLocked(projectID, nil)
+		created, err := operations.createAgentLocked(input, projectID, "", "", false)
+		if err != nil {
+			return nil, operations.failAgentCreateLocked(created, undo, err)
+		}
+		return encodeOperation(agentPaneResponse(created))
+	}
+	windowID := ""
+	if input.PaneID != "" {
+		windowID = source.windowID
+	}
+	undo := operations.agentRollbackPointLocked(projectID, source)
+	created, err := operations.createAgentLocked(input, source.projectID, source.logicalSessionID, windowID, source.pinned)
+	if err != nil {
+		return nil, operations.failAgentCreateLocked(created, undo, err)
+	}
+	created.broadcastGroup = source.broadcastGroup
+	created.broadcastScope = source.broadcastScope
+	state := operations.topologyStateLocked(source.logicalSessionID)
+	if input.PaneID != "" {
+		base := removeLayoutPane(state.layoutByWindow[source.windowID], created.paneID)
+		state.layoutByWindow[source.windowID] = splitLayoutPane(base, source.paneID, created.paneID, input.Direction, input.Ratio)
+	}
+	state.activeWindowID = created.windowID
+	state.activePaneByWindow[created.windowID] = created.paneID
+	if err := operations.agentFault("interaction"); err != nil {
+		return nil, operations.failAgentCreateLocked(created, undo, err)
+	}
+	if err := operations.persistTopologyInteractionLocked(source.logicalSessionID); err != nil {
+		return nil, operations.failAgentCreateLocked(created, undo, err)
+	}
+	if err := operations.agentFault("pin"); err != nil {
+		return nil, operations.failAgentCreateLocked(created, undo, err)
+	}
+	if err := operations.persistPinLocked(created); err != nil {
+		return nil, operations.failAgentCreateLocked(created, undo, err)
+	}
+	return encodeOperation(agentPaneResponse(created))
+}
+
+func (operations *Operations) agentFault(step string) error {
+	if operations.agentCreateFault == nil {
+		return nil
+	}
+	return operations.agentCreateFault(step)
+}
+
+// agentRollback is what pane.createAgent must restore when a later persist step fails, so a retry
+// starts from the state the failed call found rather than from a half-created pane.
+type agentRollback struct {
+	session       *managedSession
+	activeLogical string
+	hadActive     bool
+	source        *managedSession
+	activeWindow  string
+	activePane    string
+}
+
+func (operations *Operations) agentRollbackPointLocked(projectID string, source *managedSession) agentRollback {
+	undo := agentRollback{session: operations.session, source: source}
+	undo.activeLogical, undo.hadActive = operations.activeLogicalByProject[projectID]
+	if source != nil {
+		state := operations.topologyStateLocked(source.logicalSessionID)
+		undo.activeWindow = state.activeWindowID
+		undo.activePane = state.activePaneByWindow[source.windowID]
+	}
+	return undo
+}
+
+// failAgentCreateLocked rolls a failed create back and returns the original error, joined with the catalog
+// cleanup error when the cleanup itself failed (a retry could then leave a second pane for the host reference).
+func (operations *Operations) failAgentCreateLocked(created *managedSession, undo agentRollback, cause error) error {
+	if cleanup := operations.rollbackAgentLocked(created, undo); cleanup != nil {
+		return errors.Join(cause, fmt.Errorf("mux agent pane rollback left the catalog unchanged: %w", cleanup))
+	}
+	return cause
+}
+
+// rollbackAgentLocked removes a half-created agent pane from memory, topology and the catalog; memory is always
+// restored, and the returned error names a catalog step that failed.
+func (operations *Operations) rollbackAgentLocked(created *managedSession, undo agentRollback) error {
+	if created == nil {
+		return nil
+	}
+	delete(operations.sessions, created.id)
+	delete(operations.panes, created.paneID)
+	operations.session = undo.session
+	if undo.hadActive {
+		operations.activeLogicalByProject[created.projectID] = undo.activeLogical
+	} else {
+		delete(operations.activeLogicalByProject, created.projectID)
+	}
+	state := operations.topologyStateLocked(created.logicalSessionID)
+	if undo.source == nil {
+		delete(operations.topologyState, created.logicalSessionID)
+	}
+	if undo.source != nil {
+		if _, exists := state.activePaneByWindow[undo.source.windowID]; exists && undo.activePane != "" {
+			state.activePaneByWindow[undo.source.windowID] = undo.activePane
+		}
+		if undo.activeWindow != "" {
+			state.activeWindowID = undo.activeWindow
+		}
+	}
+	if operations.persistencePath == "" {
+		return nil
+	}
+	store, err := persistence.Open(operations.persistencePath, persistence.DefaultTailCap*4)
+	if err != nil {
+		return fmt.Errorf("open mux lifecycle catalog: %w", err)
+	}
+	defer store.Close()
+	var failures []error
+	if err := store.DestroyPane(created.paneID); err != nil {
+		failures = append(failures, err)
+	}
+	if undo.source != nil {
+		if err := operations.persistTopologyInteractionLocked(created.logicalSessionID); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	// The create saved the target as the project's active session; put back what the catalog held before.
+	if undo.hadActive {
+		err = store.SetActiveLogicalSession(created.projectID, undo.activeLogical)
+	} else {
+		err = store.ClearActiveLogicalSession(created.projectID)
+	}
+	if err != nil {
+		failures = append(failures, err)
+	}
+	return errors.Join(failures...)
+}
+
+func (operations *Operations) activeLogicalSessionForProjectLocked(projectID string) string {
+	var first string
+	active := operations.activeLogicalByProject[projectID]
+	activeExists := false
+	for _, session := range operations.sessions {
+		if session.projectID != projectID {
+			continue
+		}
+		logicalID := logicalSessionID(session)
+		if logicalID == active {
+			activeExists = true
+		}
+		if first == "" || logicalID < first {
+			first = logicalID
+		}
+	}
+	if activeExists {
+		return active
+	}
+	return first
+}
+
+func agentPaneResponse(session *managedSession) CreateAgentPaneResponse {
+	return CreateAgentPaneResponse{SessionID: session.id, PaneID: session.paneID, LogicalSessionID: logicalSessionID(session), WindowID: session.windowID}
+}
+
+// createAgentLocked is createLocked for a pane with no process: the same identity allocation, catalog row and
+// topology observation, but no starter, attachment, exit watcher or keyframe. The pane keeps the daemon's
+// default 80x24 as a placeholder geometry, which is never pushed anywhere.
+func (operations *Operations) createAgentLocked(input CreateAgentPaneRequest, projectID, logicalSessionID, windowID string, pinned bool) (*managedSession, error) {
+	operations.nextSession++
+	sessionID := fmt.Sprintf("session-%d", operations.nextSession)
+	paneID := fmt.Sprintf("pane-%d", operations.nextSession)
+	if logicalSessionID == "" {
+		logicalSessionID = sessionID
+	}
+	if windowID == "" {
+		operations.nextWindow++
+		windowID = fmt.Sprintf("window-%d", operations.nextWindow)
+	}
+	session := &managedSession{
+		id: sessionID, paneID: paneID, key: input.Key, projectID: projectID,
+		logicalSessionID: logicalSessionID, windowID: windowID, broadcastScope: "window",
+		cols: 80, rows: 24, kind: persistence.KindAgent, hostRef: input.HostRef, pinned: pinned,
+	}
+	// On a persist failure the half-made pane is returned with the error so the caller can roll it back.
+	if err := operations.agentFault("topology"); err != nil {
+		return session, err
+	}
+	if err := operations.persistTopologyLocked(session); err != nil {
+		return session, err
+	}
+	operations.sessions[session.id] = session
+	operations.panes[session.paneID] = session
+	operations.session = session
+	operations.activeLogicalByProject[session.projectID] = session.logicalSessionID
+	operations.observePaneTopologyLocked(session)
+	if err := operations.agentFault("active"); err != nil {
+		return session, err
+	}
+	if err := operations.persistActiveLogicalSessionLocked(session.logicalSessionID); err != nil {
+		return session, err
+	}
+	return session, operations.agentFault("saved")
+}
+
+// respawn replaces a recovered pane's read-only record with a live process. The pane keeps its identity,
+// position, key, resume spec, screen and history; only the process and its output after this point are new.
+func (operations *Operations) respawn(input RespawnPaneRequest) ([]byte, error) {
+	if input.Command == "" {
+		return nil, ErrCommandRequired
+	}
+	operations.mu.Lock()
+	defer operations.mu.Unlock()
+	if err := operations.requireMutableLocked(); err != nil {
+		return nil, err
+	}
+	session, err := operations.requirePane(input.PaneID)
+	if err != nil {
+		return nil, err
+	}
+	if session.isAgent() {
+		return nil, ErrAgentPane
+	}
+	if session.pane != nil || session.recoveryDiagnostic != "" {
+		return nil, ErrPaneNotRecovered
+	}
+	state, err := recoveredPaneState(session)
+	if err != nil {
+		return nil, err
+	}
+	var pane *Pane
+	if input.Cwd == "" {
+		pane, err = operations.starter(input.Command, input.Args...)
+	} else {
+		pane, err = StartPaneInDir(input.Command, input.Cwd, input.Args...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	attachment, err := adoptRecoveredPane(pane, state, operations.persistencePath, operations.persistScrollback, operations.scrollbackLines)
+	if err != nil {
+		_ = pane.Terminate()
+		return nil, fmt.Errorf("respawn mux pane: %w", err)
+	}
+	if err := attachment.Start(); err != nil {
+		_ = attachment.Close()
+		_ = pane.Terminate()
+		return nil, err
+	}
+	previous := session.attachment
+	session.pane, session.attachment, session.outputHistory = pane, attachment, attachment
+	session.cwd, session.command = input.Cwd, input.Command
+	if previous != nil {
+		_ = previous.Close()
+	}
+	if err := operations.persistTopologyLocked(session); err != nil {
+		session.recoveryDiagnostic = err.Error()
+	}
+	operations.watchPaneExit(session)
+	return encodeOperation(struct{}{})
+}
+
 func (operations *Operations) write(input WritePaneRequest) ([]byte, error) {
 	operations.mu.Lock()
 	defer operations.mu.Unlock()
@@ -1096,6 +1561,9 @@ func (operations *Operations) write(input WritePaneRequest) ([]byte, error) {
 	}
 	if err := requireClient(session, input.ClientID); err != nil {
 		return nil, err
+	}
+	if session.isAgent() {
+		return nil, ErrAgentPane
 	}
 	if session.pane == nil {
 		return nil, ErrPaneExited
@@ -1195,6 +1663,7 @@ func (operations *Operations) split(input SplitPaneRequest) ([]byte, error) {
 	}
 	created, err := operations.createLocked(CreateSessionRequest{
 		Command: input.Command, Args: input.Args, Cwd: input.Cwd, Key: input.Key, ProjectID: source.projectID, BroadcastGroup: source.broadcastGroup,
+		ResumeSpec: input.ResumeSpec,
 	}, source.logicalSessionID, source.windowID)
 	if err != nil {
 		return nil, err
@@ -1264,6 +1733,7 @@ func (operations *Operations) newWindow(input NewWindowRequest) ([]byte, error) 
 	}
 	created, err := operations.createLocked(CreateSessionRequest{
 		Command: input.Command, Args: input.Args, Cwd: input.Cwd, Key: input.Key, ProjectID: source.projectID, BroadcastGroup: source.broadcastGroup,
+		ResumeSpec: input.ResumeSpec,
 	}, source.logicalSessionID, "")
 	if err != nil {
 		return nil, err
@@ -1298,6 +1768,9 @@ func (operations *Operations) resize(input ResizePaneRequest) ([]byte, error) {
 	if err := requireClient(session, input.ClientID); err != nil {
 		return nil, err
 	}
+	if session.isAgent() {
+		return nil, ErrAgentPane
+	}
 	if session.pane == nil {
 		return nil, ErrPaneExited
 	}
@@ -1331,6 +1804,9 @@ func (operations *Operations) attach(input AttachSessionRequest) ([]byte, error)
 	session, err := operations.requireSession(input.SessionID)
 	if err != nil {
 		return nil, err
+	}
+	if session.isAgent() {
+		return nil, ErrAgentPane
 	}
 	response := AttachSessionResponse{SessionID: session.id, PaneID: session.paneID}
 	if input.ClientID != "" {
@@ -1405,7 +1881,7 @@ func (operations *Operations) output(input ReadPaneOutputRequest) ([]byte, error
 		return nil, err
 	}
 	if session.outputHistory == nil {
-		return encodeOperation(ReadPaneOutputResponse{Exited: session.pane == nil})
+		return encodeOperation(ReadPaneOutputResponse{Exited: session.pane == nil && !session.isAgent()})
 	}
 	return encodeOperation(ReadPaneOutputResponse{
 		Outputs: session.outputHistory.OutputsFromBounded(input.FromSequence, maxOutputResponseBytes),
@@ -1546,11 +2022,6 @@ func (operations *Operations) destroy(input DestroySessionRequest) ([]byte, erro
 			}
 		}
 	}
-	if logicalSessionID(session) == "session-1" || session.id == "recovered-session" {
-		if err := operations.clearRecoveryLocked(); err != nil {
-			return nil, err
-		}
-	}
 	return encodeOperation(DestroySessionResponse{SessionID: session.id})
 }
 
@@ -1627,6 +2098,16 @@ func (operations *Operations) destroyManagedSessionLocked(session *managedSessio
 	}
 	delete(operations.sessions, session.id)
 	delete(operations.panes, session.paneID)
+	// The legacy single-pane record is not tied to the catalog's cascade. Every
+	// explicit destroy path (session.destroy and window.destroy, which is how
+	// Cockpit closes a tab) reaps it with the primary session's pane, or it
+	// outlives the catalog and the next daemon start surfaces a stale
+	// recovered-session.
+	if logicalSessionID(session) == "session-1" || session.id == "recovered-session" {
+		if err := operations.clearRecoveryLocked(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1710,7 +2191,9 @@ func (operations *Operations) list(projectID string) ([]byte, error) {
 			PaneID:             session.paneID,
 			ProjectID:          session.projectID,
 			Key:                session.key,
-			Exited:             session.pane == nil,
+			Exited:             session.pane == nil && !session.isAgent(),
+			Kind:               session.kindName(),
+			HostRef:            session.hostRef,
 			Broadcast:          session.broadcast,
 			Pinned:             session.pinned,
 			AttachedKind:       session.clientKind,
@@ -1718,6 +2201,22 @@ func (operations *Operations) list(projectID string) ([]byte, error) {
 			WindowID:           session.windowID,
 			BroadcastScope:     session.broadcastScope,
 			RecoveryDiagnostic: session.recoveryDiagnostic,
+		})
+	}
+	// A recovery record the daemon cannot restore (forced boundary, another
+	// engine, an unreadable catalog) refuses every create on this daemon. It
+	// is listed to every project as an exited row carrying the diagnostic so
+	// the refusal is visible and an explicit session.destroy of
+	// recovered-session (the only way to clear it) can be offered. Nothing
+	// clears it implicitly.
+	if operations.recoveryErr != nil && operations.sessions["recovered-session"] == nil {
+		owner := projectID
+		if owner == "" {
+			owner = "standalone"
+		}
+		items = append(items, SessionListItem{
+			SessionID: "recovered-session", PaneID: "recovered-pane", ProjectID: owner, Exited: true,
+			Kind: "terminal", RecoveryDiagnostic: operations.recoveryErr.Error(),
 		})
 	}
 	slices.SortFunc(items, func(left, right SessionListItem) int {
@@ -1855,11 +2354,14 @@ func (operations *Operations) topologyLocked(projectID string) TopologyResponse 
 			SessionID:  session.id,
 			PaneID:     session.paneID,
 			Key:        session.key,
-			Exited:     session.pane == nil,
+			Exited:     session.pane == nil && !session.isAgent(),
+			Kind:       session.kindName(),
+			HostRef:    session.hostRef,
 			Cols:       session.cols,
 			Rows:       session.rows,
 			ActualCols: actualCols,
 			ActualRows: actualRows,
+			ResumeSpec: session.resumeSpec,
 		})
 	}
 
@@ -2416,7 +2918,7 @@ func (operations *Operations) Close() error {
 			continue
 		}
 		closedLogicalSessions[logicalID] = struct{}{}
-		if err := operations.markLogicalSessionDeadLocked(logicalID); err != nil && closeErr == nil {
+		if err := operations.reapSessionOnCloseLocked(logicalID); err != nil && closeErr == nil {
 			closeErr = err
 		}
 	}
@@ -2495,7 +2997,7 @@ func (operations *Operations) requireDestroySession(sessionID string) (*managedS
 	}
 	var recovered *managedSession
 	for _, session := range operations.sessions {
-		if session.pane != nil || !strings.HasPrefix(session.id, "recovered-") || logicalSessionID(session) != sessionID {
+		if session.livePane() || !strings.HasPrefix(session.id, "recovered-") || logicalSessionID(session) != sessionID {
 			continue
 		}
 		// Multiple recovered panes share a logical ID. A logical destroy request

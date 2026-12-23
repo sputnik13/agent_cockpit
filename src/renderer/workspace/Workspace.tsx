@@ -4,6 +4,7 @@ import {
   type DockviewApi,
   type DockviewReadyEvent,
   type DockviewTheme,
+  type IDockviewHeaderActionsProps,
   type IDockviewPanelProps,
 } from 'dockview-react';
 
@@ -12,6 +13,7 @@ import {
 // gets the themed Dockview without managing CSS load order itself.
 import 'dockview-react/dist/styles/dockview.css';
 import './dockview-theme.css';
+import { GroupHeaderActions } from './GroupHeaderActions';
 
 /**
  * Cockpit Dockview theme descriptor.
@@ -33,6 +35,41 @@ export interface WorkspaceProps {
   onReady: (event: DockviewReadyEvent) => void;
   /** Optional extra class names appended to the themed host root. */
   className?: string;
+  /** The right end of every group header (default: the project workbench's, with the maximise control). */
+  headerActions?: FunctionComponent<IDockviewHeaderActionsProps>;
+}
+
+/** What a drag carries, as far as the guard needs it (dockview's `PanelTransfer`). */
+interface DragOrigin {
+  viewId: string;
+}
+
+/** True when a drag comes from a panel or group of ANOTHER dock instance in this window. */
+export function isForeignDrag(origin: DragOrigin | undefined, api: Pick<DockviewApi, 'id'>): boolean {
+  return origin !== undefined && origin.viewId !== api.id;
+}
+
+/**
+ * Panels have one home (docs/design/ui-global-area.md "Structure"): a panel is never dragged from one dock into the
+ * other. Dockview (4.13) already refuses another instance's drag: its root drop target refuses it, and a group's own
+ * target hands it to `onUnhandledDragOverEvent`, which nothing here accepts. This refuses it at both group seams too
+ * (defence in depth), so the rule does not rest on no handler ever accepting one.
+ */
+export function refuseForeignDrops(
+  api: Pick<DockviewApi, 'id' | 'onWillShowOverlay' | 'onWillDrop'>,
+): { dispose(): void } {
+  const overlay = api.onWillShowOverlay((e) => {
+    if (isForeignDrag(e.getData() ?? undefined, api)) e.preventDefault();
+  });
+  const drop = api.onWillDrop((e) => {
+    if (isForeignDrag(e.getData() ?? undefined, api)) e.preventDefault();
+  });
+  return {
+    dispose: () => {
+      overlay.dispose();
+      drop.dispose();
+    },
+  };
 }
 
 /**
@@ -42,7 +79,12 @@ export interface WorkspaceProps {
  * through to {@link DockviewReact}. Layout presets, flip, and persistence are
  * intentionally out of scope and handled by separate consumers.
  */
-export function Workspace({ components, onReady, className }: WorkspaceProps): JSX.Element {
+export function Workspace({
+  components,
+  onReady,
+  className,
+  headerActions = GroupHeaderActions,
+}: WorkspaceProps): JSX.Element {
   const hostClassName = ['agent-cockpit-workspace', agentCockpitDockviewTheme.className, className]
     .filter(Boolean)
     .join(' ');
@@ -52,7 +94,12 @@ export function Workspace({ components, onReady, className }: WorkspaceProps): J
       className={hostClassName}
       theme={agentCockpitDockviewTheme}
       components={components}
-      onReady={onReady}
+      // One header row per group: the active panel's actions sit at the right end of Dockview's own header.
+      rightHeaderActionsComponent={headerActions}
+      onReady={(event) => {
+        refuseForeignDrops(event.api);
+        onReady(event);
+      }}
     />
   );
 }

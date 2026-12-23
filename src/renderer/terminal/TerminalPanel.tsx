@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { agentCockpit, useProjectsStore } from '../providerClient';
-import { useTerminalsStore } from './terminalsStore';
+import { agentCockpit, useProjectsStore, useSessionStore } from '../providerClient';
+import { ipcErrorText } from '../providerClient/ipcError';
+import { terminalsSliceOf, useTerminalsStore } from './terminalsStore';
+import {
+  interactiveTopology,
+  muxBookkeeping,
+  muxSliceOf,
+  useMuxTopologyStore,
+} from './muxTopologyStore';
 import { XtermView } from './XtermView';
 import * as registry from './terminalRegistry';
 import { reduceMuxKeyboard } from './muxKeyboard';
@@ -16,37 +23,116 @@ import type {
   MuxTopologySession,
   MuxTopologyWindow,
 } from '@shared/providers/types';
+import { closeUnifiedHarnessTerminal, createUnifiedTerminal, cycleUnifiedTab } from '../workspace/unifiedTabNav';
+import type { HarnessTerminalSpec } from '@shared/agent/terminalCommand';
+import {
+  MuxPanelCatchingUpError,
+  registerMuxTabActions,
+  reportMuxActionFailure,
+  reportMuxCreateFailure,
+  type MuxTabActions,
+} from './muxTabActions';
 import { usePanelFocusOverride } from '../workspace/panelFocusContext';
-import { Button, EmptyState, IconButton, TabbedPanelHeader, cn } from '../ui';
+import { Button, IconButton, TabbedPanelHeader, cn } from '../ui';
+import { NoProjectState } from '../workspace/panelStates';
+import { StripPaneActions, useStripActionsSlot } from '../workspace/stripActionsSlot';
 import {
   adjacentMuxPane,
   EMPTY_MUX_TOPOLOGY,
-  reconcileMuxTopology,
+  isAgentPane,
+  orderedMuxWindows,
+  snapshotHasTerminal,
+  shownTerminalWindow,
+  terminalMuxWindows,
+  terminalPaneOf,
   type PaneDirection,
 } from './muxTopologyModel';
+import { agentIdOfPaneKey } from '@shared/agent/panes';
+import { AgentPaneSlot } from '../agent/agentPaneHosts';
+import { isOrphanAgentPane } from '../agent/orphanAgentPanes';
+import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
+import { isOffHomeScope, projectOfScope } from '../windows/scopes';
+import { offHomeScopeStatus, useScopeStatusStore } from '../windows/scopeStatusStore';
+import { CloseIcon, PlusIcon, RefreshIcon } from '../ui/icons';
+
+export { orderedMuxWindows };
 
 // The standalone `cockpit-mux` CLI is intentionally a local API: it can add a
 // pane or window without a renderer request. The protocol's persistent control
 // channel does not publish topology-change events yet, so keep the visible
 // Cockpit model convergent while an idle project is open.
 const MUX_TOPOLOGY_POLL_MS = 500;
-// Run owns its private `run` key through the same transport, but it is not a
-// window in the user's interactive terminal workspace.
-const MUX_RUN_TERMINAL_KEY = 'run';
 
-function interactiveTopology(snapshot: MuxTopologySnapshot): MuxTopologySnapshot {
-  const sessions = snapshot.sessions.filter((session) =>
-    session.windows.some((window) =>
-      window.panes.some((pane) => pane.key !== MUX_RUN_TERMINAL_KEY),
-    ),
-  );
-  return {
-    ...snapshot,
-    activeSessionId: sessions.some((session) => session.sessionId === snapshot.activeSessionId)
-      ? snapshot.activeSessionId
-      : (sessions[0]?.sessionId ?? null),
-    sessions,
-  };
+/**
+ * A mux topology read failed. Only a connected project's failure says the backend could not start: a read that fails
+ * while the link is down (disconnected, connecting, reconnecting) is the link, which the offline state reports.
+ */
+function recordMuxLoadFailure(projectId: string, error: unknown): void {
+  if (!scopeConnected(projectId)) return;
+  useMuxTopologyStore.getState().failLoad(projectId, ipcErrorText(error));
+}
+
+/**
+ * Whether terminal scope `scopeId` (a project id at its home, `projectId NUL hostId` elsewhere; step 4, P4.5) belongs
+ * to the project on screen. For a home scope this is exactly "the project is the active one".
+ */
+function isShownScope(scopeId: string): boolean {
+  return useProjectsStore.getState().activeId === projectOfScope(scopeId);
+}
+
+/** A scope's connection: a home scope's is its project's status, an attachment's is its own (`evt:scope-status`). */
+function scopeConnected(scopeId: string): boolean {
+  if (isOffHomeScope(scopeId)) return offHomeScopeStatus(scopeId)?.state === 'connected';
+  return useSessionStore.getState().statuses[scopeId]?.state === 'connected';
+}
+
+/** The newest accepted mux topology for a project (synchronous store read). */
+function latestMuxTopology(projectId: string): MuxTopologySnapshot {
+  return muxSliceOf(useMuxTopologyStore.getState(), projectId).snapshot;
+}
+
+/**
+ * A root shell's open finished (or failed) for `key`: release the project's root claim whichever project is on screen.
+ * The claim (`ensuringRoot` + the reserved key) is taken by {@link startMuxRoot}; leaving it set after a failed open,
+ * or after an open that completed while another project was shown, makes every later create a silent no-op.
+ * Only keys this renderer reserved are touched, so an unrelated terminal's event never clears a live claim.
+ */
+function settleMuxRootKey(
+  projectId: string,
+  key: string,
+  failure: { message: string; logged: boolean } | null,
+): void {
+  const book = muxBookkeeping(projectId);
+  if (!book.pendingKeys.delete(key)) return;
+  book.ensuringRoot = false;
+  if (failure === null) return;
+  // The tab never got a daemon window: drop its dead entry so the strip is the plain empty state again, and say why.
+  useTerminalsStore.getState().remove(key, projectId);
+  // The workspace and the log name the project, never a scope id.
+  reportMuxCreateFailure(projectOfScope(projectId), failure.message, failure.logged);
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener(registry.TERMINAL_OPENED_EVENT, (event) => {
+    const d = (event as CustomEvent<registry.TerminalOpenedDetail>).detail;
+    if (d.kind === 'terminal') settleMuxRootKey(d.projectId, d.key, null);
+  });
+  window.addEventListener(registry.TERMINAL_OPEN_FAILED_EVENT, (event) => {
+    const d = (event as CustomEvent<registry.TerminalOpenFailedDetail>).detail;
+    if (d.kind === 'terminal')
+      settleMuxRootKey(d.projectId, d.key, { message: `The terminal could not be started: ${d.message}`, logged: d.logged });
+  });
+}
+
+/**
+ * Moves keyboard focus into a pane after an ASYNCHRONOUS selection completed, unless a menu or dialog has taken focus
+ * meanwhile. A right-click selects the pane (mouse-down) and opens the Ask menu; the daemon's selection reply lands a
+ * frame or two later, and a focus move then pulled focus out of the open menu, which closed it.
+ */
+function focusPaneUnlessOverlayOpen(projectId: string, key: string, allowed = true): void {
+  if (!allowed) return;
+  if (document.activeElement?.closest('[role="menu"], [role="dialog"], [role="alertdialog"]')) return;
+  if (!mayTakeFocusAutomatically()) return;
+  registry.focusEntry(projectId, 'terminal', key);
 }
 
 /**
@@ -55,12 +141,38 @@ function interactiveTopology(snapshot: MuxTopologySnapshot): MuxTopologySnapshot
  * selected backend's component mounts, so the other's sessions/effects stay
  * inert.
  */
-export function TerminalPanel(): JSX.Element {
+export function TerminalPanel({
+  hideTabStrip = false,
+  active = true,
+}: {
+  /** Hosted by the unified workspace: its strip replaces this panel's own tab headers. */
+  hideTabStrip?: boolean;
+  /**
+   * False while the unified workspace shows a window of the project on another host (step 4, P4.5): the home body
+   * is hidden then and must not take the keyboard (the terminal focus event goes to the shown window's body).
+   * Cockpit mux and session-per-tab only; control mode has no windows on other hosts.
+   */
+  active?: boolean;
+} = {}): JSX.Element {
   const backend = useSettingsStore((s) => s.settings.terminalBackend);
   // Activating the Terminal panel focuses the active xterm pane, reusing the
   // proven FOCUS_TERMINAL_EVENT path that both backends already listen for.
   usePanelFocusOverride(() => window.dispatchEvent(new Event(registry.FOCUS_TERMINAL_EVENT)));
-  return backend === 'control-mode' ? <ControlTerminalPanel /> : <SessionTerminalPanel />;
+  return backend === 'control-mode' ? (
+    <ControlTerminalPanel hideTabStrip={hideTabStrip} />
+  ) : (
+    <SessionTerminalPanel hideTabStrip={hideTabStrip} active={active} />
+  );
+}
+
+/**
+ * The cockpit-mux body of one of the active project's attachments to a host other than its home (step 4, P4.5): the
+ * same panel, addressed by the attachment's terminal scope id for every terminal and mux call and store, with no pane
+ * actions and no Sessions dialog of its own. `active`: its window is the shown tab (it takes focus and the terminal
+ * focus event only then). Keys typed in it are its own; the home panel never acts on them.
+ */
+export function ScopedTerminalPanel({ scopeId, active }: { scopeId: string; active: boolean }): JSX.Element {
+  return <SessionTerminalPanel hideTabStrip scopeId={scopeId} active={active} />;
 }
 
 /**
@@ -68,11 +180,35 @@ export function TerminalPanel(): JSX.Element {
  * persistent tmux session) plus the active terminal's xterm. Switching tabs is
  * client-side only; the other IDE panels do not follow terminal focus.
  */
-function SessionTerminalPanel(): JSX.Element {
+function SessionTerminalPanel({
+  hideTabStrip,
+  scopeId,
+  active = true,
+}: {
+  hideTabStrip: boolean;
+  /** An attachment's terminal scope (P4.5); absent: the active project's home, as before. */
+  scopeId?: string;
+  active?: boolean;
+}): JSX.Element {
   const backend = useSettingsStore((s) => s.settings.terminalBackend);
-  const activeId = useProjectsStore((s) => s.activeId);
-  const keys = useTerminalsStore((s) => s.keys);
-  const activeKey = useTerminalsStore((s) => s.activeKey);
+  const shownProjectId = useProjectsStore((s) => s.activeId);
+  // The terminal scope this panel addresses: the active project (its home scope id is its project id), or the
+  // attachment it was mounted for. Every terminal/mux IPC and terminal store below is keyed by it.
+  const activeId = scopeId ?? shownProjectId;
+  // An attachment's body polls its daemon only while the attachment is connected (P4.5): a host that is down answers
+  // nothing. Polling resumes on the next connect, which reads the topology again.
+  const pollPaused = useScopeStatusStore(
+    (s) => !!scopeId && isOffHomeScope(scopeId) && s.byScope[scopeId]?.status.state !== 'connected',
+  );
+  // A body takes the keyboard only while it is shown: an attachment's while its window is the shown tab, the home
+  // body unless the workspace shows a window on another host.
+  const focusAllowedRef = useRef(true);
+  focusAllowedRef.current = active;
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  // Hosted by the unified workspace: the pane actions go to its strip (no toolbar row of their own).
+  const stripSlot = useStripActionsSlot();
+  // This project's own slice only: a panel never renders another project's tabs.
+  const { keys, activeKey } = useTerminalsStore((s) => terminalsSliceOf(s, activeId));
   const init = useTerminalsStore((s) => s.init);
   const add = useTerminalsStore((s) => s.add);
   const addExisting = useTerminalsStore((s) => s.addExisting);
@@ -80,24 +216,15 @@ function SessionTerminalPanel(): JSX.Element {
   const close = useTerminalsStore((s) => s.close);
   const setActive = useTerminalsStore((s) => s.setActive);
   const keysRef = useRef(keys);
-  const pendingMuxKeysRef = useRef(new Set<string>());
-  const retiredMuxKeysRef = useRef(new Set<string>());
+  // Per-project mux bookkeeping that must survive a panel remount (pending,
+  // retired and issued keys, the root-create guard, retired epochs) lives in
+  // `muxTopologyStore`'s `muxBookkeeping(projectId)`.
   // A window destroy owns its target keys until it has committed the daemon's
   // survivor snapshot. Terminal-exit notifications for those keys are expected
   // side effects of the same destroy; handling them independently can render a
   // disposed key in the gap before the survivor is selected.
   const closingMuxKeysRef = useRef(new Set<string>());
-  // Stable mux keys identify durable daemon panes. Never reuse one during a
-  // renderer lifetime: a delayed view from a closed pane must not be able to
-  // attach to (or create over) the new pane that inherited its tab key.
-  const issuedMuxKeysRef = useRef(new Set<string>());
   const activeMuxKeyRef = useRef<string | null>(null);
-  // Cockpit mux follows tmux's terminal-workspace invariant: once the user
-  // opens the dock, an exited final pane is immediately replaced by a fresh
-  // default-shell pane. Keep this guard outside React state so concurrent
-  // topology polls cannot create two roots in the open/attach gap.
-  const ensuringMuxRootRef = useRef(false);
-  const startMuxRootRef = useRef<() => void>(() => {});
   // A topology update rebinds the frontend command handler. Keep the Byobu
   // prefix outside that effect so Ctrl+A remains armed through a normal mux
   // refresh and Ctrl+A,A can always escape back to the shell.
@@ -109,70 +236,57 @@ function SessionTerminalPanel(): JSX.Element {
   // than jumping to its top-right sibling.
   const muxDirectionalReturnsRef = useRef(new Map<string, string>());
   keysRef.current = keys;
-  for (const key of keys) issuedMuxKeysRef.current.add(key);
+  // Stable mux keys identify durable daemon panes. Never reuse one during a
+  // renderer lifetime: a delayed view from a closed pane must not be able to
+  // attach to (or create over) the new pane that inherited its tab key.
+  if (activeId) for (const key of keys) muxBookkeeping(activeId).issuedKeys.add(key);
   // Per-key reset counter; bumping it re-acquires that terminal's xterm.
   const [resetTokens, setResetTokens] = useState<Record<string, number>>({});
   const [sessionsOpen, setSessionsOpen] = useState(false);
-  const [topologySnapshot, setTopologySnapshot] = useState<MuxTopologySnapshot>(EMPTY_MUX_TOPOLOGY);
-  const topologySnapshotRef = useRef<MuxTopologySnapshot>(EMPTY_MUX_TOPOLOGY);
-  const topologyProjectIdRef = useRef<string | null>(null);
-  const retiredTopologyEpochsRef = useRef(new Set<string>());
+  // The visible project's own topology slice; the mux model is shown only on the mux backend.
+  const topologySnapshot = useMuxTopologyStore((s) =>
+    backend === 'cockpit-mux' ? muxSliceOf(s, activeId).snapshot : EMPTY_MUX_TOPOLOGY,
+  );
   const topology = topologySnapshot.sessions;
-  /** Commit daemon topology only if its captured project is still visible. */
+  /** Commit daemon topology to its project's own slice; true only while that project is visible
+   *  (callers gate UI side effects on it). */
   const commitTopology = useCallback(
     (projectId: string, snapshot: MuxTopologySnapshot): boolean => {
-      if (useProjectsStore.getState().activeId !== projectId) return false;
-      if (topologyProjectIdRef.current !== projectId) {
-        topologyProjectIdRef.current = projectId;
-        topologySnapshotRef.current = EMPTY_MUX_TOPOLOGY;
-        retiredTopologyEpochsRef.current.clear();
-      }
-      const current = topologySnapshotRef.current;
-      const next = reconcileMuxTopology(
-        current,
-        interactiveTopology(snapshot),
-        retiredTopologyEpochsRef.current,
-      );
-      if (next === current) return false;
-      if (current.epoch && current.epoch !== next.epoch)
-        retiredTopologyEpochsRef.current.add(current.epoch);
-      topologySnapshotRef.current = next;
-      setTopologySnapshot(next);
-      return true;
+      const changed = useMuxTopologyStore.getState().commit(projectId, snapshot);
+      return isShownScope(projectId) && changed;
     },
     [],
   );
   useEffect(() => {
-    void init(backend !== 'cockpit-mux');
-  }, [activeId, backend, init]);
+    // An attachment lists its own scope (mux only: no initial terminal is invented for it).
+    void (scopeId ? init(false, scopeId) : init(backend !== 'cockpit-mux'));
+  }, [activeId, backend, init, scopeId]);
 
   useEffect(() => {
-    if (backend !== 'cockpit-mux' || !activeId) {
-      ensuringMuxRootRef.current = false;
-      topologyProjectIdRef.current = null;
-      topologySnapshotRef.current = EMPTY_MUX_TOPOLOGY;
-      retiredTopologyEpochsRef.current.clear();
-      setTopologySnapshot(EMPTY_MUX_TOPOLOGY);
+    if (backend !== 'cockpit-mux') {
+      // Another backend owns the terminal: no project keeps a mux model or a
+      // pending root create. Issued keys survive (never reused).
+      useMuxTopologyStore.getState().resetAll();
       return;
     }
-    if (topologyProjectIdRef.current !== activeId) {
-      topologyProjectIdRef.current = activeId;
-      topologySnapshotRef.current = EMPTY_MUX_TOPOLOGY;
-      retiredTopologyEpochsRef.current.clear();
-      setTopologySnapshot(EMPTY_MUX_TOPOLOGY);
-    }
+    if (!activeId) return;
     let cancelled = false;
     void agentCockpit.muxSessions
       .topology(activeId)
       .then((sessions) => {
-        if (cancelled || !commitTopology(activeId, sessions)) return;
-        // The mux has no legacy renderer-only fallback. Without a root pane,
-        // hiding the creation toolbar would strand the terminal workspace.
-        if (interactiveTopology(sessions).sessions.length === 0) startMuxRootRef.current();
+        if (cancelled) return;
+        // The cockpit mux needs no terminal to stay alive (tmux does, so only tmux respawns one): a project with no
+        // terminal window shows the unified strip's empty start state, and an agent-only project stays agent-only.
+        // A reply that arrives after a switch away commits nothing.
+        if (!isShownScope(activeId)) return;
+        commitTopology(activeId, sessions);
       })
       // A refresh failure has no authoritative topology content. Preserve the
       // current model; only an explicit backend/project transition may clear it.
-      .catch(() => {});
+      // With no model yet the backend could not start: record why for the terminal's error state.
+      .catch((error: unknown) => {
+        if (!cancelled) recordMuxLoadFailure(activeId, error);
+      });
     return () => {
       cancelled = true;
     };
@@ -180,7 +294,10 @@ function SessionTerminalPanel(): JSX.Element {
 
   // Ctrl+` (handled in CockpitWorkspace) asks us to focus the active terminal.
   useEffect(() => {
-    const onFocus = (): void => registry.focusEntry(activeId, 'terminal', activeKey);
+    const onFocus = (): void => {
+      if (!focusAllowedRef.current) return;
+      registry.focusEntry(activeId, 'terminal', activeKey);
+    };
     window.addEventListener(registry.FOCUS_TERMINAL_EVENT, onFocus);
     return () => window.removeEventListener(registry.FOCUS_TERMINAL_EVENT, onFocus);
   }, [activeId, activeKey]);
@@ -193,7 +310,10 @@ function SessionTerminalPanel(): JSX.Element {
   // response arrives. Keep the existing session mounted until the structural
   // snapshot includes the new pane/window.
   const pendingMuxKey = Boolean(
-    activeKey && pendingMuxKeysRef.current.has(activeKey) && topology.length === 0,
+    activeId &&
+    activeKey &&
+    muxBookkeeping(activeId).pendingKeys.has(activeKey) &&
+    topology.length === 0,
   );
   const muxSession = pendingMuxKey
     ? undefined
@@ -209,9 +329,10 @@ function SessionTerminalPanel(): JSX.Element {
       // renderer and opens its daemon session before active-session restoration
       // is allowed to choose an existing view.
       topology[0]);
-  const muxWindows = muxSession ? orderedMuxWindows(muxSession) : [];
-  const activeWindow =
-    muxWindows.find((window) => window.windowId === muxSession?.activeWindowId) ?? muxWindows[0];
+  // An agent-only window is that agent's own tab (the strip's agent source), not a terminal window.
+  const muxWindows = muxSession ? terminalMuxWindows(muxSession) : [];
+  // The strip's mux adapter reports the same window as the active terminal tab (one fallback rule).
+  const activeWindow = shownTerminalWindow(muxSession);
   const activeMuxPane = muxWindows
     .flatMap((window) => window.panes)
     .find((pane) => pane.key === activeKey);
@@ -225,8 +346,9 @@ function SessionTerminalPanel(): JSX.Element {
     // daemon collapses and reports its next selected pane. If those updates
     // cross, retain the daemon's authoritative selection rather than leaving a
     // visible pane with a stale tab key and disabled structural controls.
-    if (daemonActivePane && daemonActivePane.key !== activeKey) setActive(daemonActivePane.key);
-  }, [activeKey, activeWindow, backend, setActive]);
+    if (daemonActivePane && !isAgentPane(daemonActivePane) && daemonActivePane.key !== activeKey)
+      setActive(daemonActivePane.key, scopeId);
+  }, [activeKey, activeWindow, backend, setActive, scopeId]);
   // A restored topology can already agree with Zustand's active key on the
   // first render, so XtermView never observes a visible=false → true edge and
   // its local focus-on-visible hook has nothing to do. Reassert the daemon's
@@ -237,12 +359,17 @@ function SessionTerminalPanel(): JSX.Element {
     const pane =
       activeWindow.panes.find((candidate) => candidate.paneId === activeWindow.activePaneId) ??
       activeWindow.panes[0];
-    if (!pane || retiredMuxKeysRef.current.has(pane.key)) return;
-    const frame = requestAnimationFrame(() => registry.focusEntry(activeId, 'terminal', pane.key));
+    // An agent pane has no terminal to focus; its own composer takes focus when it is used.
+    if (!pane || isAgentPane(pane) || muxBookkeeping(activeId).retiredKeys.has(pane.key)) return;
+    // Never from the All projects area (checked when each fires): a project switch leaves the keyboard there.
+    const take = (): void => {
+      if (focusAllowedRef.current && mayTakeFocusAutomatically()) registry.focusEntry(activeId, 'terminal', pane.key);
+    };
+    const frame = requestAnimationFrame(take);
     // Dockview's tab click completes after the child panel commits. Reassert
     // once after that click so the tab itself cannot remain the active element
     // when a restored single-pane window has no subsequent selection event.
-    const settle = window.setTimeout(() => registry.focusEntry(activeId, 'terminal', pane.key), 75);
+    const settle = window.setTimeout(take, 75);
     return () => {
       cancelAnimationFrame(frame);
       window.clearTimeout(settle);
@@ -279,7 +406,8 @@ function SessionTerminalPanel(): JSX.Element {
   if (!pendingMuxSelectionRef.current) {
     activeWindowRef.current = activeWindow;
     activePaneIdRef.current = activePaneId;
-    const activeMuxKey = activeWindow?.panes.find((pane) => pane.paneId === activePaneId)?.key;
+    const activeMuxPane0 = activeWindow?.panes.find((pane) => pane.paneId === activePaneId);
+    const activeMuxKey = activeMuxPane0 && !isAgentPane(activeMuxPane0) ? activeMuxPane0.key : undefined;
     // A topology refresh may briefly report no active pane while the daemon is
     // applying a resize. Keep the last valid key so a shortcut remains a real
     // mux operation rather than silently becoming a no-op in that transition.
@@ -293,7 +421,7 @@ function SessionTerminalPanel(): JSX.Element {
       .catch(() => {});
   }, [activeId, backend, commitTopology]);
   useEffect(() => {
-    if (backend !== 'cockpit-mux' || !activeId) return;
+    if (backend !== 'cockpit-mux' || !activeId || pollPaused) return;
     let cancelled = false;
     const refreshExternalTopology = (): void => {
       void agentCockpit.muxSessions
@@ -301,14 +429,16 @@ function SessionTerminalPanel(): JSX.Element {
         .then((snapshot) => {
           if (!cancelled) commitTopology(activeId, snapshot);
         })
-        .catch(() => {});
+        .catch((error: unknown) => {
+          if (!cancelled) recordMuxLoadFailure(activeId, error);
+        });
     };
     const timer = window.setInterval(refreshExternalTopology, MUX_TOPOLOGY_POLL_MS);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeId, backend, commitTopology]);
+  }, [activeId, backend, commitTopology, pollPaused]);
   useEffect(() => {
     if (backend !== 'cockpit-mux' || !activeId) return;
     const onTerminalOpened = (event: Event): void => {
@@ -318,8 +448,9 @@ function SessionTerminalPanel(): JSX.Element {
       // daemon identity exists. Once that view has opened, allow the topology
       // snapshot to adopt it; keeping the reservation forever leaves every
       // structural control disabled despite a healthy daemon pane.
-      pendingMuxKeysRef.current.delete(detail.key);
-      ensuringMuxRootRef.current = false;
+      const book = muxBookkeeping(activeId);
+      book.pendingKeys.delete(detail.key);
+      book.ensuringRoot = false;
       void agentCockpit.muxSessions
         .topology(activeId)
         .then((snapshot) => {
@@ -337,7 +468,9 @@ function SessionTerminalPanel(): JSX.Element {
           // Focus only when this newly ready terminal remains selected, so a
           // slow hidden sibling never steals user input.
           if (selectedPane?.key === detail.key) {
-            requestAnimationFrame(() => registry.focusEntry(activeId, 'terminal', detail.key));
+            requestAnimationFrame(() => {
+              if (focusAllowedRef.current && mayTakeFocusAutomatically()) registry.focusEntry(activeId, 'terminal', detail.key);
+            });
           }
         })
         .catch(() => {});
@@ -391,18 +524,23 @@ function SessionTerminalPanel(): JSX.Element {
       // the pane just selected rather than the stale source pane.
       activeWindowRef.current = window;
       activePaneIdRef.current = pane.paneId;
-      activeMuxKeyRef.current = pane.key;
+      // An agent pane is selected in the daemon like any pane, but is never a terminal source or focus target.
+      if (!isAgentPane(pane)) activeMuxKeyRef.current = pane.key;
       pendingMuxSelectionRef.current = { windowId: window.windowId, paneId: pane.paneId };
       void agentCockpit.muxSessions
         .selectPane(activeId, session.sessionId, window.windowId, pane.paneId)
         .then((sessions) => {
-          if (commitTopology(activeId, sessions) && !retiredMuxKeysRef.current.has(pane.key)) {
+          if (
+            commitTopology(activeId, sessions) &&
+            !isAgentPane(pane) &&
+            !muxBookkeeping(activeId).retiredKeys.has(pane.key)
+          ) {
             setActive(pane.key, activeId);
             // The DOM focus owner is independent of the daemon selection and
             // can remain on the old xterm when every split stays visible.
             // Move it only after the authoritative snapshot committed, so a
             // keyboard traversal always targets the pane the daemon selected.
-            requestAnimationFrame(() => registry.focusEntry(activeId, 'terminal', pane.key));
+            requestAnimationFrame(() => focusPaneUnlessOverlayOpen(activeId, pane.key, focusAllowedRef.current));
           }
         })
         .catch(() => {
@@ -421,8 +559,8 @@ function SessionTerminalPanel(): JSX.Element {
       if (!session || !activeId) return;
       activeWindowRef.current = window;
       if (window.activePaneId) activePaneIdRef.current = window.activePaneId;
-      const activeMuxKey = window.panes.find((pane) => pane.paneId === window.activePaneId)?.key;
-      if (activeMuxKey) activeMuxKeyRef.current = activeMuxKey;
+      const activeWindowPane = window.panes.find((pane) => pane.paneId === window.activePaneId);
+      if (activeWindowPane && !isAgentPane(activeWindowPane)) activeMuxKeyRef.current = activeWindowPane.key;
       pendingMuxSelectionRef.current = {
         windowId: window.windowId,
         paneId: window.activePaneId,
@@ -435,9 +573,9 @@ function SessionTerminalPanel(): JSX.Element {
             .find((item) => item.sessionId === session.sessionId)
             ?.windows.find((item) => item.windowId === window.windowId);
           const pane = selected?.panes.find((item) => item.paneId === selected.activePaneId);
-          if (pane && !retiredMuxKeysRef.current.has(pane.key)) {
+          if (pane && !isAgentPane(pane) && !muxBookkeeping(activeId).retiredKeys.has(pane.key)) {
             setActive(pane.key, activeId);
-            requestAnimationFrame(() => registry.focusEntry(activeId, 'terminal', pane.key));
+            requestAnimationFrame(() => focusPaneUnlessOverlayOpen(activeId, pane.key, focusAllowedRef.current));
           }
         })
         .catch(() => {
@@ -447,47 +585,54 @@ function SessionTerminalPanel(): JSX.Element {
     },
     [activeId, commitTopology, refreshTopology, setActive, topology],
   );
-  const reserveMuxKey = useCallback((): string => {
+  const reserveMuxKey = useCallback((projectId: string): string => {
     // The tab store commits independently from a daemon topology response.
     // Structural shortcuts must not reuse a just-created key during that gap.
+    const book = muxBookkeeping(projectId);
     const topologyKeys =
       muxSessionRef.current?.windows.flatMap((window) => window.panes.map((pane) => pane.key)) ??
       [];
     const known = new Set([
       ...keysRef.current,
       ...topologyKeys,
-      ...pendingMuxKeysRef.current,
-      ...issuedMuxKeysRef.current,
-      ...retiredMuxKeysRef.current,
+      ...book.pendingKeys,
+      ...book.issuedKeys,
+      ...book.retiredKeys,
     ]);
     // The mux protocol has historically used t<digits> keys. Keep that
     // interoperable shape while making each renderer-created key effectively
     // non-reusable across reloads and main-process retained-key state.
     let key = `t${Date.now()}${Math.floor(Math.random() * 1_000_000)}`;
     while (known.has(key)) key = `t${Date.now()}${Math.floor(Math.random() * 1_000_000)}`;
-    pendingMuxKeysRef.current.add(key);
-    issuedMuxKeysRef.current.add(key);
+    book.pendingKeys.add(key);
+    book.issuedKeys.add(key);
     return key;
   }, []);
-  const startMuxRoot = useCallback((): void => {
-    if (!activeId || ensuringMuxRootRef.current) return;
+  /** Starts the project's first shell as a new daemon session; resolves its key, or null when one is already starting/exists. */
+  const startMuxRoot = useCallback((directory?: string): string | null => {
+    if (!activeId) return null;
+    const book = muxBookkeeping(activeId);
+    if (book.ensuringRoot) return null;
     // A topology response may be in flight while the root is attached. The
     // reserved key is the durable local claim that prevents a second response
     // from opening a duplicate default shell.
-    if (topologySnapshotRef.current.sessions.length > 0 || pendingMuxKeysRef.current.size > 0)
-      return;
-    ensuringMuxRootRef.current = true;
-    const key = reserveMuxKey();
+    if (snapshotHasTerminal(latestMuxTopology(activeId)) || book.pendingKeys.size > 0) return null;
+    book.ensuringRoot = true;
+    const key = reserveMuxKey(activeId);
     registry.allowMuxCreate(activeId, key);
-    add(key);
-  }, [activeId, add, reserveMuxKey]);
-  startMuxRootRef.current = startMuxRoot;
+    // The root shell opens where the caller asked (the active worktree, like every other create), not the project
+    // root: `add` records the directory for this key's first open (and clears any left under a reused key).
+    add(key, directory, undefined, scopeId);
+    return key;
+  }, [activeId, add, reserveMuxKey, scopeId]);
   const currentMuxSource = useCallback((): string | null => {
     const window = activeWindowRef.current;
     const paneId = activePaneIdRef.current;
     // Prefer the latest daemon topology over the renderer tab state. The latter
     // may lag a just-completed pane/window selection by one React commit.
-    const selected = window?.panes.find((pane) => pane.paneId === paneId)?.key;
+    // The terminal pane to act on: an agent pane is never the source of a new terminal window or split.
+    const selectedPane = window?.panes.find((pane) => pane.paneId === paneId);
+    const selected = selectedPane && !isAgentPane(selectedPane) ? selectedPane.key : window ? terminalPaneOf(window)?.key : undefined;
     const candidate = selected ?? activeMuxKeyRef.current;
     if (
       candidate &&
@@ -505,8 +650,8 @@ function SessionTerminalPanel(): JSX.Element {
       // do not let a stale renderer tab key turn a shortcut into an IPC request
       // for a pane that was never created by the mux.
       const sourceId = currentMuxSource();
-      if (!sourceId) return;
-      const key = reserveMuxKey();
+      if (!sourceId || !activeId) return;
+      const key = reserveMuxKey(activeId);
       const splitWhenReady = async (): Promise<void> => {
         try {
           const id = await agentCockpit.terminal.split(
@@ -515,7 +660,7 @@ function SessionTerminalPanel(): JSX.Element {
             direction,
             activeId ?? undefined,
           );
-          if (!activeId || useProjectsStore.getState().activeId !== activeId) return;
+          if (!activeId || !isShownScope(activeId)) return;
           activeMuxKeyRef.current = id;
           addExisting(id, activeId);
           const snapshot = await agentCockpit.muxSessions.topology(activeId).catch(() => null);
@@ -525,7 +670,7 @@ function SessionTerminalPanel(): JSX.Element {
             refreshTopology();
             return;
           }
-          if (useProjectsStore.getState().activeId !== activeId) return;
+          if (!isShownScope(activeId)) return;
           const created = snapshot.sessions
             .flatMap((session) => session.windows.map((window) => ({ session, window })))
             .find(({ window }) => window.panes.some((pane) => pane.key === id));
@@ -544,7 +689,7 @@ function SessionTerminalPanel(): JSX.Element {
                   createdPane.paneId,
                 )
               : snapshot;
-          if (useProjectsStore.getState().activeId !== activeId) return;
+          if (!isShownScope(activeId)) return;
           if (created && createdPane) {
             activeWindowRef.current = created.window;
             activePaneIdRef.current = createdPane.paneId;
@@ -561,53 +706,83 @@ function SessionTerminalPanel(): JSX.Element {
           console.error('Cockpit mux split failed', error);
           refreshTopology();
         } finally {
-          pendingMuxKeysRef.current.delete(key);
+          muxBookkeeping(activeId).pendingKeys.delete(key);
         }
       };
       void splitWhenReady();
     },
     [activeId, addExisting, commitTopology, currentMuxSource, refreshTopology, reserveMuxKey],
   );
-  const createMuxWindow = useCallback((): void => {
-    if (!activeId) return;
+  /**
+   * A new mux window. `harness` runs a harness session in it instead of the shell (main builds and validates the
+   * command); that call rejects when the create fails so its caller can say why. A plain create keeps swallowing.
+   */
+  const createMuxWindow = useCallback((directory?: string, harness?: HarnessTerminalSpec): Promise<string | null> => {
+    if (!activeId) return Promise.resolve(null);
     const sourceId = currentMuxSource();
-    if (!sourceId) return;
-    const key = reserveMuxKey();
-    void agentCockpit.terminal
-      .newWindow(sourceId, key, activeId)
-      .then((id) => {
-        if (useProjectsStore.getState().activeId !== activeId) return;
-        activeMuxKeyRef.current = id;
-        addExisting(id, activeId);
-        return agentCockpit.muxSessions.topology(activeId).then((snapshot) => {
-          if (useProjectsStore.getState().activeId !== activeId) return;
-          if (!commitTopology(activeId, snapshot)) return;
-          const sessions = topologySnapshotRef.current.sessions;
-          const session = sessions.find((item) =>
-            item.windows.some((window) => window.panes.some((pane) => pane.key === id)),
+    if (!sourceId) {
+      // No window to start from. When the project has none at all (the last one was closed), a plain create starts
+      // a root shell, the way the first look at a project does. A harness window needs an existing window to start
+      // from: with none it is refused here, and the two-views toggle is not offered then (TerminalWorkspace).
+      if (harness || snapshotHasTerminal(interactiveTopology(latestMuxTopology(activeId)))) return Promise.resolve(null);
+      return Promise.resolve(startMuxRoot(directory));
+    }
+    const key = reserveMuxKey(activeId);
+    return agentCockpit.terminal
+      .newWindow(sourceId, key, activeId, directory, harness)
+      .then(
+        (id): Promise<string | null> | string | null => {
+          // The window exists in the daemon from here on: its pane key is returned even when the project changed or
+          // the topology cannot be read (the caller must be able to end it); only the bookkeeping is skipped.
+          if (!isShownScope(activeId)) return id;
+          activeMuxKeyRef.current = id;
+          addExisting(id, activeId);
+          return agentCockpit.muxSessions.topology(activeId).then(
+            (snapshot) => {
+              if (!isShownScope(activeId)) return id;
+              if (!commitTopology(activeId, snapshot)) return id;
+              const sessions = latestMuxTopology(activeId).sessions;
+              const session = sessions.find((item) =>
+                item.windows.some((window) => window.panes.some((pane) => pane.key === id)),
+              );
+              const window =
+                session?.windows.find((item) => item.windowId === session.activeWindowId) ??
+                session?.windows[0];
+              const pane = window?.panes.find((item) => item.key === id);
+              if (session && window && pane) {
+                // A keyboard traversal can arrive before React commits addExisting.
+                // Advance the same refs used by its handler from the authoritative
+                // new-window topology, not from the previous window.
+                muxSessionRef.current = session;
+                activeWindowRef.current = window;
+                activePaneIdRef.current = pane.paneId;
+              }
+              return id;
+            },
+            (error: unknown) => {
+              console.error('Cockpit mux topology read after new window failed', error);
+              refreshTopology();
+              return id;
+            },
           );
-          const window =
-            session?.windows.find((item) => item.windowId === session.activeWindowId) ??
-            session?.windows[0];
-          const pane = window?.panes.find((item) => item.key === id);
-          if (session && window && pane) {
-            // A keyboard traversal can arrive before React commits addExisting.
-            // Advance the same refs used by its handler from the authoritative
-            // new-window topology, not from the previous window.
-            muxSessionRef.current = session;
-            activeWindowRef.current = window;
-            activePaneIdRef.current = pane.paneId;
-          }
-        });
-      })
-      .catch((error: unknown) => {
-        console.error('Cockpit mux new window failed', error);
-        refreshTopology();
-      })
-      .finally(() => pendingMuxKeysRef.current.delete(key));
-  }, [activeId, addExisting, commitTopology, currentMuxSource, refreshTopology, reserveMuxKey]);
+        },
+        (error: unknown): null => {
+          console.error('Cockpit mux new window failed', error);
+          refreshTopology();
+          if (harness) throw error;
+          return null;
+        },
+      )
+      .finally(() => muxBookkeeping(activeId).pendingKeys.delete(key));
+  }, [activeId, addExisting, commitTopology, currentMuxSource, refreshTopology, reserveMuxKey, startMuxRoot]);
 
-  const closeMuxWindow = useCallback((): void => {
+  /**
+   * Ends the current window, or `targetWindow` by identity (a strip close of a background tab). Resolves once the
+   * daemon destroy has completed (or the window was already gone from the daemon's own topology) and rejects when
+   * the destroy fails or the window is not in this panel's topology, so a caller that must not proceed while the
+   * window lives (a switch back to the native view) can wait for the truth.
+   */
+  const endMuxWindow = useCallback((targetWindow?: MuxTopologyWindow): Promise<void> => {
     const projectId = activeId ?? useProjectsStore.getState().activeId;
     // Window selection and tab-state commits are deliberately asynchronous.
     // A ref is valid only while it still names a window in the current daemon
@@ -616,7 +791,12 @@ function SessionTerminalPanel(): JSX.Element {
     const referencedSession = muxSessionRef.current;
     const referencedWindow = activeWindowRef.current;
     const session =
-      (referencedSession &&
+      (targetWindow &&
+        topology.find((candidate) =>
+          candidate.windows.some((item) => item.windowId === targetWindow.windowId),
+        )) ||
+      (!targetWindow &&
+        referencedSession &&
         referencedWindow &&
         topology.find(
           (candidate) =>
@@ -626,12 +806,15 @@ function SessionTerminalPanel(): JSX.Element {
             ),
         )) ||
       muxSession;
-    const window =
-      session?.windows.find((candidate) => candidate.windowId === referencedWindow?.windowId) ??
-      activeWindow;
-    if (!projectId || !session || !window) return;
+    const window = targetWindow
+      ? session?.windows.find((candidate) => candidate.windowId === targetWindow.windowId)
+      : (session?.windows.find((candidate) => candidate.windowId === referencedWindow?.windowId) ??
+        activeWindow);
+    if (!projectId || !session || !window) {
+      return Promise.reject(new Error('That terminal window is not in the topology.'));
+    }
     const closingKeys = new Set<string>();
-    void (async () => {
+    return (async () => {
       // Resolve the final target from daemon state immediately before its
       // atomic mutation. The tab store can remove a just-closed pane before
       // React has committed the corresponding topology response; in that gap
@@ -649,11 +832,35 @@ function SessionTerminalPanel(): JSX.Element {
         commitTopology(projectId, currentSnapshot);
         return undefined;
       }
+      // Decided on the daemon's state now, not the render's: an agent pane's session is ended by closing the agent
+      // (app-first), never by destroying the window around it. Only the window's EXITED terminal panes can go on
+      // their own (each by its own pane session, which removes just that pane; the agent takes the space).
+      if (target.window.panes.some(isAgentPane)) {
+        const exited = target.window.panes.filter((pane) => !isAgentPane(pane) && pane.exited);
+        if (exited.length === 0) {
+          commitTopology(projectId, currentSnapshot);
+          // An agent pane with no tab here (another profile's, or an older one's) cannot be closed from a tab.
+          const agentPanes = target.window.panes.filter(isAgentPane);
+          if (agentPanes.every((pane) => isOrphanAgentPane(projectId, pane))) {
+            throw new Error(
+              'This window holds an agent pane with no session in this app. Remove the pane from Sessions (it stops no session), then close the window.',
+            );
+          }
+          throw new Error('This window holds an agent session. Close the agent tab first, then the window.');
+        }
+        for (const pane of exited) {
+          closingKeys.add(pane.key);
+          closingMuxKeysRef.current.add(pane.key);
+          muxBookkeeping(projectId).retiredKeys.add(pane.key);
+        }
+        for (const pane of exited) await agentCockpit.muxSessions.destroy(projectId, pane.sessionId);
+        return { snapshot: await agentCockpit.muxSessions.topology(projectId), targetPanes: exited };
+      }
       const targetPanes = target.window.panes;
       for (const pane of targetPanes) {
         closingKeys.add(pane.key);
         closingMuxKeysRef.current.add(pane.key);
-        retiredMuxKeysRef.current.add(pane.key);
+        muxBookkeeping(projectId).retiredKeys.add(pane.key);
       }
       // Close the whole daemon window atomically. Its manager quiesces every
       // output poll before this lifecycle RPC, avoiding a renderer request
@@ -672,8 +879,12 @@ function SessionTerminalPanel(): JSX.Element {
       .then((result) => {
         if (!result) return;
         const { snapshot, targetPanes } = result;
-        if (useProjectsStore.getState().activeId !== projectId) {
-          for (const pane of targetPanes) registry.dispose(projectId, 'terminal', pane.key);
+        if (!isShownScope(projectId)) {
+          commitTopology(projectId, snapshot);
+          for (const pane of targetPanes) {
+            registry.dispose(projectId, 'terminal', pane.key);
+            remove(pane.key, projectId);
+          }
           return;
         }
         // A background topology read may have committed the same post-close
@@ -684,7 +895,7 @@ function SessionTerminalPanel(): JSX.Element {
         // It is the lifecycle boundary for this renderer transaction and must
         // replace any older queued inspection immediately.
         commitTopology(projectId, snapshot);
-        const sessions = topologySnapshotRef.current.sessions;
+        const sessions = latestMuxTopology(projectId).sessions;
         const survivingSession =
           sessions.find((candidate) => candidate.sessionId === session?.sessionId) ?? sessions[0];
         const survivingWindow =
@@ -698,15 +909,14 @@ function SessionTerminalPanel(): JSX.Element {
         // Select the survivor before removing the obsolete tabs. Zustand and
         // React can now publish one coherent state transition rather than
         // briefly rendering the closed key as a legacy fallback terminal.
-        if (survivingPane) setActive(survivingPane.key, projectId);
+        // An agent pane is never a terminal tab key.
+        if (survivingPane && !isAgentPane(survivingPane)) setActive(survivingPane.key, projectId);
         for (const pane of targetPanes) {
           registry.dispose(projectId, 'terminal', pane.key);
           remove(pane.key, projectId);
         }
-        // Cmd/Ctrl+W may destroy the final mux window. Match the established
-        // tmux dock behavior by immediately creating a fresh default-shell
-        // root instead of exposing an empty terminal panel.
-        if (sessions.length === 0) startMuxRootRef.current();
+        // Cmd/Ctrl+W may destroy the final mux window: the strip's empty start state follows (U12);
+        // no replacement window is created.
         // Terminal-exit and navigation callbacks queued before the destroy can
         // still run after this microtask. Reconcile once their turn has drained
         // from the renderer queue, always deriving the visible pane from the
@@ -715,9 +925,9 @@ function SessionTerminalPanel(): JSX.Element {
           void agentCockpit.muxSessions
             .topology(projectId)
             .then((settled) => {
-              if (useProjectsStore.getState().activeId !== projectId) return;
+              if (!isShownScope(projectId)) return;
               commitTopology(projectId, settled);
-              const accepted = topologySnapshotRef.current;
+              const accepted = latestMuxTopology(projectId);
               const settledSession =
                 accepted.sessions.find((candidate) => candidate.sessionId === session?.sessionId) ??
                 accepted.sessions[0];
@@ -729,7 +939,7 @@ function SessionTerminalPanel(): JSX.Element {
                 settledWindow?.panes.find(
                   (candidate) => candidate.paneId === settledWindow.activePaneId,
                 ) ?? settledWindow?.panes[0];
-              if (settledPane && !retiredMuxKeysRef.current.has(settledPane.key))
+              if (settledPane && !isAgentPane(settledPane) && !muxBookkeeping(projectId).retiredKeys.has(settledPane.key))
                 setActive(settledPane.key, projectId);
             })
             .catch(() => {});
@@ -741,6 +951,7 @@ function SessionTerminalPanel(): JSX.Element {
         // infer that the action was ignored.
         console.error('Cockpit mux close window failed', error);
         refreshTopology();
+        throw error;
       })
       .finally(() => {
         for (const key of closingKeys) closingMuxKeysRef.current.delete(key);
@@ -755,6 +966,19 @@ function SessionTerminalPanel(): JSX.Element {
     setActive,
     topology,
   ]);
+  /**
+   * Fire-and-forget close for keyboard shortcuts: a failure is already logged and the topology refreshed, and its
+   * reason is shown (a refusal, such as a window that holds an agent session, is never silent).
+   */
+  const closeMuxWindow = useCallback(
+    (targetWindow?: MuxTopologyWindow): void => {
+      const projectId = activeId;
+      void endMuxWindow(targetWindow).catch((error: unknown) => {
+        if (projectId) reportMuxActionFailure(projectOfScope(projectId), error instanceof Error ? error.message : String(error));
+      });
+    },
+    [activeId, endMuxWindow],
+  );
 
   useEffect(() => {
     if (backend !== 'cockpit-mux' || !activeId) return;
@@ -780,9 +1004,8 @@ function SessionTerminalPanel(): JSX.Element {
           // activated another project while its daemon topology was loading;
           // never replace that project's visible topology with a background
           // exit result.
-          if (useProjectsStore.getState().activeId === activeId) {
+          if (isShownScope(activeId)) {
             commitTopology(activeId, snapshot);
-            if (interactiveTopology(snapshot).sessions.length === 0) startMuxRootRef.current();
           }
           registry.dispose(activeId, 'terminal', event.terminalId);
           remove(event.terminalId, activeId);
@@ -797,10 +1020,10 @@ function SessionTerminalPanel(): JSX.Element {
   const toggleMuxZoom = useCallback((): void => {
     const projectId = activeId;
     // Keyboard events may arrive between the daemon response and React's
-    // render commit. The ref is advanced synchronously by commitTopology, so
+    // render commit. The store is advanced synchronously by commitTopology, so
     // derive zoom state from it rather than a callback closure that can still
     // describe the preceding unzoomed window.
-    const snapshot = topologySnapshotRef.current;
+    const snapshot = projectId ? latestMuxTopology(projectId) : EMPTY_MUX_TOPOLOGY;
     const priorSession = muxSessionRef.current;
     const session =
       snapshot.sessions.find((candidate) => candidate.sessionId === priorSession?.sessionId) ??
@@ -863,15 +1086,23 @@ function SessionTerminalPanel(): JSX.Element {
       selectPane(window, target);
     };
     const moveWindow = (delta: -1 | 1): void => {
+      // The unified strip's order (terminal and agent tabs) when the workspace hosts this panel.
+      if (cycleUnifiedTab(projectOfScope(activeId), delta)) return;
       const session = muxSessionRef.current;
       const window = activeWindowRef.current;
       if (!session || !window) return;
-      const windows = orderedMuxWindows(session);
+      const windows = terminalMuxWindows(session);
       const index = windows.findIndex((item) => item.windowId === window.windowId);
       if (index < 0 || windows.length < 2) return;
       const target = windows[(index + delta + windows.length) % windows.length];
       if (target) selectWindow(target);
     };
+    // A key belongs to the body it was typed in: an attachment's panel acts only on keys inside its own root, and the
+    // home panel never on keys inside an attachment's body (P4.5). With no attachment body mounted nothing changes.
+    const ownsTarget = (target: EventTarget | null): boolean =>
+      scopeId
+        ? target instanceof Node && !!rootRef.current?.contains(target)
+        : !(target instanceof Element && target.closest('[data-terminal-scope-body]'));
     const onKey = (event: KeyboardEvent): void => {
       if (!isTerminalKeyboardTarget(event.target)) {
         // Never let a delayed prefix consume keys in settings, dialogs, or
@@ -879,6 +1110,7 @@ function SessionTerminalPanel(): JSX.Element {
         disarmByobu();
         return;
       }
+      if (!ownsTarget(event.target)) return;
       const result = reduceMuxKeyboard(
         event,
         { byobuArmed: byobuArmedRef.current },
@@ -900,14 +1132,19 @@ function SessionTerminalPanel(): JSX.Element {
           break;
         case 'window.new':
           // Cmd/Ctrl+T must create a daemon window, not a renderer-only tab.
-          createMuxWindow();
+          if (!createUnifiedTerminal(projectOfScope(activeId))) void createMuxWindow();
           break;
         case 'pane.split':
           createMuxSplit(result.action.direction);
           break;
-        case 'window.close':
-          closeMuxWindow();
+        case 'window.close': {
+          // A harness window asks first, exactly like closing its strip tab (the workspace owns that dialog). Only the
+          // home body asks: the workspace's tabs are matched by daemon window id, and an attachment's daemon numbers
+          // its windows on its own (P4.5), so its window-2 is not the home's window-2. An attachment closes its own.
+          const target = activeWindowRef.current;
+          if (!(target && !scopeId && closeUnifiedHarnessTerminal(projectOfScope(activeId), target.windowId))) closeMuxWindow();
           break;
+        }
         case 'pane.zoom.toggle':
           toggleMuxZoom();
           break;
@@ -933,6 +1170,7 @@ function SessionTerminalPanel(): JSX.Element {
   }, [
     activeId,
     backend,
+    scopeId,
     closeMuxWindow,
     createMuxSplit,
     createMuxWindow,
@@ -941,8 +1179,47 @@ function SessionTerminalPanel(): JSX.Element {
     toggleMuxZoom,
   ]);
 
+  // The unified strip's mux adapter drives these daemon transactions through the registry.
+  const muxActionsRef = useRef<MuxTabActions>({
+    select: () => {},
+    create: () => Promise.resolve(null),
+    close: () => Promise.resolve(),
+  });
+  muxActionsRef.current = {
+    select: (windowId) => {
+      const target = muxWindows.find((w) => w.windowId === windowId);
+      if (target) selectWindow(target);
+    },
+    create: (directory, harness) => createMuxWindow(directory, harness),
+    close: (windowId) => {
+      const target = muxWindows.find((w) => w.windowId === windowId);
+      if (!target) {
+        // Not in this panel's topology (a window just created that it has not committed): the daemon's own
+        // topology decides. Absent there too means it is already gone; present means the panel must catch up first.
+        const projectId = activeId;
+        if (!projectId) return Promise.reject(new Error('That terminal window is not in the topology.'));
+        return agentCockpit.muxSessions.topology(projectId).then((snapshot) => {
+          const present = snapshot.sessions.some((session) => session.windows.some((w) => w.windowId === windowId));
+          if (!present) return;
+          commitTopology(projectId, snapshot);
+          throw new MuxPanelCatchingUpError();
+        });
+      }
+      // Close by identity: a background tab is closed without changing the current window.
+      return endMuxWindow(target);
+    },
+  };
+  useEffect(() => {
+    if (!activeId || backend !== 'cockpit-mux') return;
+    return registerMuxTabActions(activeId, {
+      select: (id) => muxActionsRef.current.select(id),
+      create: (directory, harness) => muxActionsRef.current.create(directory, harness),
+      close: (id) => muxActionsRef.current.close(id),
+    });
+  }, [activeId, backend]);
+
   if (!activeId) {
-    return <EmptyState title="No active project" hint="Select a project to start a terminal." />;
+    return <NoProjectState detail="Open a project to start a terminal." />;
   }
 
   // Reset the active tab: detach the host PTY, then re-acquire to reattach the
@@ -954,79 +1231,93 @@ function SessionTerminalPanel(): JSX.Element {
     setResetTokens((t) => ({ ...t, [activeKey]: (t[activeKey] ?? 0) + 1 }));
   };
 
+  const paneActions = (
+    <>
+      <IconButton
+        label="Reset terminal (reattach session)"
+        size="sm"
+        disabled={!activeKey}
+        onClick={() => void resetActive()}
+      >
+        <RefreshIcon />
+      </IconButton>
+      <Button size="sm" title="Manage sessions" onClick={() => setSessionsOpen(true)}>
+        Sessions
+      </Button>
+    </>
+  );
+  const inStrip = hideTabStrip && stripSlot !== null;
+
   return (
-    <div className="flex h-full min-h-0 flex-col bg-bg" data-terminal-shortcut-scope>
-      <TabbedPanelHeader
-        tabs={
-          <>
-            {backend === 'cockpit-mux' && muxSession
-              ? muxWindows.map((window, index) => (
-                  <div
-                    key={window.windowId}
-                    onClick={() => selectWindow(window)}
-                    className={cn(
-                      'group flex cursor-pointer items-center gap-1 border-t-2 px-2.5 py-1 text-xs',
-                      window.windowId === activeWindow?.windowId
-                        ? 'border-accent bg-bg text-fg'
-                        : 'border-transparent text-dim hover:bg-elev hover:text-fg',
-                    )}
-                  >
-                    <span>Window {index + 1}</span>
-                  </div>
-                ))
-              : keys.map((k) => (
-                  <div
-                    key={k}
-                    onClick={() => setActive(k)}
-                    className={cn(
-                      'group flex cursor-pointer items-center gap-1 border-t-2 px-2.5 py-1 text-xs',
-                      k === activeKey
-                        ? 'border-accent bg-bg text-fg'
-                        : 'border-transparent text-dim hover:bg-elev hover:text-fg',
-                    )}
-                  >
-                    <span>{k}</span>
-                    {keys.length > 1 && (
-                      <span
-                        role="button"
-                        aria-label={`Close terminal ${k}`}
-                        className="opacity-0 group-hover:opacity-100"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          // Tear down the renderer instance; store.close kills the session.
-                          registry.dispose(activeId, 'terminal', k);
-                          void close(k);
-                        }}
+    <div
+      ref={rootRef}
+      className="flex h-full min-h-0 flex-col bg-bg"
+      data-terminal-shortcut-scope
+      {...(scopeId ? { 'data-terminal-scope-body': '' } : {})}
+    >
+      {/* An attachment's body has no pane actions or Sessions dialog of its own (the home panel's stay in the strip). */}
+      {!scopeId && inStrip && stripSlot ? <StripPaneActions slot={stripSlot}>{paneActions}</StripPaneActions> : null}
+      {inStrip || scopeId ? null : (
+        <TabbedPanelHeader
+          tabs={
+            hideTabStrip ? null : (
+              <>
+                {backend === 'cockpit-mux' && muxSession
+                  ? muxWindows.map((window, index) => (
+                      <div
+                        key={window.windowId}
+                        onClick={() => selectWindow(window)}
+                        className={cn(
+                          'group flex cursor-pointer items-center gap-1 border-t-2 px-2.5 py-1 text-xs',
+                          window.windowId === activeWindow?.windowId
+                            ? 'border-accent bg-bg text-fg'
+                            : 'border-transparent text-dim hover:bg-elev hover:text-fg',
+                        )}
                       >
-                        ×
-                      </span>
-                    )}
-                  </div>
-                ))}
-            {backend !== 'cockpit-mux' && (
-              <IconButton label="New terminal" size="sm" onClick={() => add()}>
-                +
-              </IconButton>
-            )}
-          </>
-        }
-        actions={
-          <>
-            <IconButton
-              label="Reset terminal (reattach session)"
-              size="sm"
-              disabled={!activeKey}
-              onClick={() => void resetActive()}
-            >
-              ⟳
-            </IconButton>
-            <Button size="sm" title="Manage sessions" onClick={() => setSessionsOpen(true)}>
-              Sessions
-            </Button>
-          </>
-        }
-      />
-      <SessionsDialog open={sessionsOpen} onOpenChange={setSessionsOpen} />
+                        <span>Window {index + 1}</span>
+                      </div>
+                    ))
+                  : keys.map((k) => (
+                      <div
+                        key={k}
+                        onClick={() => setActive(k)}
+                        className={cn(
+                          'group flex cursor-pointer items-center gap-1 border-t-2 px-2.5 py-1 text-xs',
+                          k === activeKey
+                            ? 'border-accent bg-bg text-fg'
+                            : 'border-transparent text-dim hover:bg-elev hover:text-fg',
+                        )}
+                      >
+                        <span>{k}</span>
+                        {keys.length > 1 && (
+                          <span
+                            role="button"
+                            aria-label={`Close terminal ${k}`}
+                            className="opacity-0 group-hover:opacity-100"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              // Tear down the renderer instance; store.close kills the session.
+                              registry.dispose(activeId, 'terminal', k);
+                              void close(k);
+                            }}
+                          >
+                            <CloseIcon size={12} />
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                {backend !== 'cockpit-mux' && (
+                  <IconButton label="New terminal" size="sm" onClick={() => add()}>
+                    <PlusIcon />
+                  </IconButton>
+                )}
+              </>
+            )
+          }
+          actions={paneActions}
+        />
+      )}
+      {scopeId ? null : <SessionsDialog open={sessionsOpen} onOpenChange={setSessionsOpen} />}
       <div className="relative min-h-0 flex-1">
         {backend === 'cockpit-mux' && muxSession ? (
           <div className="relative h-full min-h-0">
@@ -1152,8 +1443,20 @@ function MuxLayout({
           'h-full min-h-0 min-w-0 overflow-hidden border bg-bg',
           pane.paneId === activePaneId ? 'border-accent' : 'border-border',
         )}
-        onMouseDown={() => onSelect(pane)}
+        // An agent pane's body is a portal (one mount per agent, kept across restructures): its slot selects natively.
+        onMouseDown={isAgentPane(pane) ? undefined : () => onSelect(pane)}
       >
+        {isAgentPane(pane) ? (
+          // The agent body fills this pane's pixels. No size is read from it or sent for it. Only an agent the
+          // report places in a split has a body here; any other agent pane stays an empty box (its tab has the body).
+          <AgentPaneSlot
+            key={pane.key}
+            projectId={projectId}
+            agentId={agentIdOfPaneKey(pane.key) ?? pane.key}
+            active={visible && pane.paneId === activePaneId}
+            onSelect={() => onSelect(pane)}
+          />
+        ) : (
         <XtermView
           key={pane.key}
           projectId={projectId}
@@ -1164,6 +1467,7 @@ function MuxLayout({
           layoutEpoch={layoutEpoch}
           resetToken={resetTokens[pane.key] ?? 0}
         />
+        )}
       </div>
     );
   }
@@ -1265,24 +1569,6 @@ export function muxWindowCloseTarget(
   const session = topology.find((candidate) => candidate.sessionId === sessionId);
   const window = session?.windows.find((candidate) => candidate.windowId === windowId);
   return session && window ? { session, window } : null;
-}
-
-/**
- * Window IDs are opaque identities. The daemon's `windowOrder` is the only
- * placement relation the UI may use for tabs, fallback, or previous/next
- * navigation. Retain a defensive append-only fallback for a mixed-version
- * daemon that has not yet sent the additive field.
- */
-export function orderedMuxWindows(session: MuxTopologySession): MuxTopologyWindow[] {
-  const byID = new Map(session.windows.map((window) => [window.windowId, window]));
-  const ordered: MuxTopologyWindow[] = [];
-  for (const windowID of session.windowOrder) {
-    const window = byID.get(windowID);
-    if (!window) continue;
-    ordered.push(window);
-    byID.delete(windowID);
-  }
-  return [...ordered, ...byID.values()];
 }
 
 function oppositePaneDirection(direction: PaneDirection): PaneDirection {

@@ -176,3 +176,20 @@ describe('startSessionReaper lifecycle (FR7)', () => {
     }
   });
 });
+
+describe('attachments to other hosts (P4.5)', () => {
+  it('never ages out an attachment of the active project, and ages out another project\'s idle one', async () => {
+    const stale = NOW - THRESHOLD_MS * 10;
+    const sessions: Record<string, FakeSession> = {
+      a: { kind: 'remote', state: 'connected', activity: NOW },
+      'a\0h-other': { kind: 'remote', state: 'connected', activity: stale },
+      'b\0h-other': { kind: 'remote', state: 'connected', activity: stale },
+    };
+    const { sm, closed } = fakeManager(sessions, 'a');
+    // An attachment is never in listOpen (projects only); the reaper reads every scope.
+    sm.listOpen = () => ['a'];
+    sm.listScopes = () => Object.keys(sessions);
+    await sweepIdleSessions({ sessionManager: sm, loadSettings: settings(20), now: () => NOW });
+    expect(closed).toEqual([{ id: 'b\0h-other', detail: AGED_OUT_DETAIL }]);
+  });
+});

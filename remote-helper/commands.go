@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -94,10 +95,16 @@ const execTimeout = 30 * time.Second
 // runGit executes git in dir with the given args and returns stdout. On a
 // non-zero exit it returns an error including stderr.
 func runCommand(dir, name string, args ...string) (string, error) {
+	return runCommandWithin(execTimeout, dir, name, args...)
+}
+
+// runCommandWithin is runCommand with its own time limit, for a command that must not hold up
+// the reply it is part of for the full execTimeout.
+func runCommandWithin(timeout time.Duration, dir, name string, args ...string) (string, error) {
 	if dir == "" {
 		return "", fmt.Errorf("%s: cwd must not be empty", name)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), execTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -497,6 +504,46 @@ type gitStatusParams struct {
 type statusEntry struct {
 	Path   string `json:"path"`
 	Status string `json:"status"`
+	// Lines added and removed against the baseline (HEAD when none), for a text file the diff
+	// covers. Omitted for an untracked or binary file, so an older client reads the same shape.
+	Added   *int `json:"added,omitempty"`
+	Removed *int `json:"removed,omitempty"`
+}
+
+type lineCounts struct{ added, removed int }
+
+// lineCountsTimeout bounds the size read: a huge diff gives up its sizes rather than delay the
+// gitStatus reply it is part of.
+const lineCountsTimeout = 6 * time.Second
+
+// diffLineCounts reads `git diff --numstat -z <base> --`: per path, the lines added and removed.
+// A binary file (reported as "-") is left out. Records are "A\tR\tpath\0", or for a rename
+// "A\tR\t\0old\0new\0", keyed by the new path.
+func diffLineCounts(cwd, base string) (map[string]lineCounts, error) {
+	out, err := runCommandWithin(lineCountsTimeout, cwd, "git", "diff", "--numstat", "-z", base, "--")
+	if err != nil {
+		return nil, err
+	}
+	counts := map[string]lineCounts{}
+	fields := splitNUL(out)
+	for i := 0; i < len(fields); i++ {
+		parts := strings.SplitN(fields[i], "\t", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		path := parts[2]
+		if path == "" && i+2 < len(fields) {
+			path = fields[i+2]
+			i += 2
+		}
+		added, errA := strconv.Atoi(parts[0])
+		removed, errR := strconv.Atoi(parts[1])
+		if errA != nil || errR != nil {
+			continue
+		}
+		counts[path] = lineCounts{added, removed}
+	}
+	return counts, nil
 }
 
 func handleGitStatus(raw json.RawMessage) (interface{}, error) {
@@ -547,6 +594,22 @@ func handleGitStatus(raw json.RawMessage) (interface{}, error) {
 			}
 			if !containsPath(entries, path) {
 				entries = append(entries, statusEntry{Path: path, Status: code})
+			}
+		}
+	}
+
+	// The size of each change. Best effort: a repository with no commit has no HEAD to compare
+	// with, and the entries are still worth returning without sizes.
+	base := p.Baseline
+	if base == "" {
+		base = "HEAD"
+	}
+	if counts, err := diffLineCounts(p.Cwd, base); err == nil {
+		for i := range entries {
+			if c, ok := counts[entries[i].Path]; ok {
+				added, removed := c.added, c.removed
+				entries[i].Added = &added
+				entries[i].Removed = &removed
 			}
 		}
 	}

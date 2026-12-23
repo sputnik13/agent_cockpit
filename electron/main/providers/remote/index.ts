@@ -10,19 +10,16 @@
  * Mirrors LocalProvider's structure: status emitter and read methods adapting
  * transport-specific results into the shared WorkspaceProvider contract.
  */
+import type { HarnessTerminalSpec } from '@shared/agent/terminalCommand';
 import { randomUUID } from 'node:crypto';
-import { posix } from 'node:path';
 import { tmuxSocket } from '../../instanceConfig';
 import type {
   BeadsComment,
   BeadsCreateInput,
-  BeadsDep,
   BeadsIssue,
   BeadsTaskGraph,
   BranchPoint,
   Changeset,
-  FileChange,
-  FileChangeStatus,
   WorktreeRecord,
 } from '@shared/ipc/channels';
 import type {
@@ -31,10 +28,10 @@ import type {
   DiffBundle,
   FileBytesOptions,
   FileBytesResult,
-  FileBytesUnavailableReason,
   FileReadOptions,
   FileReadResult,
   MuxSessionInfo,
+  MuxShutdownOutcome,
   MuxTopologySnapshot,
   ProjectKind,
   RemoteConnectionSpec,
@@ -44,6 +41,7 @@ import type {
   TerminalDataHandler,
   TerminalExitHandler,
   TerminalHandle,
+  HarnessTerminalSupport,
   TerminalOpenOptions,
   TerminalScrollbackLine,
   TerminalWriteKind,
@@ -52,152 +50,53 @@ import type {
   WorkspaceProvider,
 } from '../types';
 import { createRemoteTransport } from './transportFactory';
+import { RemoteLocationReads, type LocationSftp } from './locationReads';
 import type { RemoteTransport } from './transportTypes';
-import { writeStreamToDest } from '../exportWrite';
-import { FILE_BYTES_CAP } from '@shared/providers/fileBytesCap';
-import { GRAPH_READ_MAX_BYTES } from '@shared/providers/graphReadCap';
-import { RemoteHelperLauncher, type LaunchedHelper } from './helper';
-import type {
-  GitDiffBundleResult,
-  GitStatusEntry,
-  HelperRpcClient,
-  ReadFileBytesResult,
-  ReadFileResult,
-} from './rpcClient';
-import { beadsArgs, beadsErrorMessage, parseComments, parseCreatedId } from '../../beads/runner';
+import type { BrokerSpawn } from '../../agent/host/broker/spawn';
+import type { HelperRpcClient } from './rpcClient';
 import { RemoteTerminalManager } from './tmux';
 import {
   acceptFirstPaneLimitation,
   RemoteTmuxControlManager,
   type ControlChannel,
 } from './tmuxControl';
-import { RemoteMuxLauncher } from './mux';
-import { RemoteMuxConnectionManager } from './muxConnection';
-import { RemoteMuxTerminalManager } from './muxTerminal';
+import { resolveSshConfig } from './sshConfigResolve';
+import { shutdownMuxLatched, wireMuxConnectionStatus } from './muxConnection';
+import type { HostMuxView } from './hostMux';
+import { RemoteMuxTerminalManager, type MuxWindowMoved } from './muxTerminal';
+import type { BackendSwitchInfo } from './hostBackend';
 import {
-  createEnvLauncher,
-  DEV_ENV_SCOPE_UNIT,
-  EnvLauncherError,
-  type EnvLauncher,
-} from './envLauncher';
-import { backendForSetting, type BackendSwitchInfo } from './hostBackend';
+  HostConnectionManager,
+  HOST_CONNECTION_LOST,
+  type HostCallbackBinding,
+  type HostConnection,
+  type HostUse,
+} from './hostConnection';
+import { applyProjectStatus, projectStatus, type ProjectPhase } from './projectStatus';
 import { sessionNameToken } from '../sessionKey';
 import { loadSettings } from '../../config';
 import { logger } from '../../logger';
 import { createConnectionMachine, type ConnectionMachine } from '../connectionMachine';
+import type { ConnectionState } from '../types';
 import { createWatchIngest } from '../../watch/ingest';
 import { deriveWatchSpec } from '@shared/watch/policy';
-import { TERMINAL_COLORTERM, tmuxServerOptionShell } from '@shared/tmux';
+import { TERMINAL_COLORTERM, escapeFormat, tmuxServerOptionShell } from '@shared/tmux';
 import { NO_CALLBACK_ENVIRONMENT, type CallbackEnvironmentSource } from '@shared/callback/env';
 import type { CallbackReply } from '@shared/callback/protocol';
-import { bridgeRemoteCallbacks } from '../../callback/remoteBridge';
-import { remoteCallbackEnvironmentSource } from '../../callback/remoteEnvironment';
+import { remoteCallbackEnvironmentSource, type HelperCallbackValues } from '../../callback/remoteEnvironment';
 import { noteCallbackDisabledForSharedSessions } from '../../callback/sharedSessions';
 
-/**
- * Map a git porcelain/name-status code to a FileChangeStatus. Codes come from
- * the helper's `gitStatus` (porcelain v1 two-letter codes for the working tree
- * and `--name-status` letters for a baseline diff).
- */
-export function mapGitStatus(code: string): FileChangeStatus {
-  const c = code.trim();
-  if (c === '??') return 'untracked';
-  if (c === '!!') return 'ignored';
-  if (c.includes('U') || c === 'AA' || c === 'DD') return 'conflicted';
-  const letter = c[0] ?? '';
-  switch (letter) {
-    case 'A':
-      return 'added';
-    case 'D':
-      return 'deleted';
-    case 'R':
-      return 'renamed';
-    case 'C':
-      return 'added';
-    case 'M':
-    default:
-      return 'modified';
-  }
-}
+// The pure read adapters moved to ./locationReads.ts with the read methods; re-exported for existing importers.
+export {
+  assembleChangeset,
+  mapGitStatus,
+  readFileBytesOverTransport,
+  toDiffBundle,
+  toFileBytesResult,
+  toFileReadResult,
+  toTaskGraph,
+} from './locationReads';
 
-/** Assemble a Changeset from helper gitStatus entries with v1-shape defaults. */
-export function assembleChangeset(
-  worktree: string,
-  baseline: string,
-  entries: GitStatusEntry[],
-): Changeset {
-  const files: FileChange[] = entries.map((e) => ({
-    status: mapGitStatus(e.status),
-    oldPath: null,
-    newPath: e.path,
-    isBinary: false,
-    isGenerated: false,
-    sizeBytes: null,
-    staged: false,
-  }));
-  return {
-    worktree,
-    baseline,
-    baselineKind: 'HEAD',
-    files,
-    generatedAt: new Date().toISOString(),
-  };
-}
-
-/** Parse a remote `.beads/issues.jsonl` body into a BeadsTaskGraph. */
-function parseBeadsJsonl(path: string, text: string): BeadsTaskGraph {
-  const issues: BeadsIssue[] = [];
-  const deps: BeadsDep[] = [];
-  for (const raw of text.split('\n')) {
-    if (!raw.trim()) continue;
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(raw) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    if (parsed['status'] === 'tombstone') continue;
-    issues.push({
-      id: String(parsed['id']),
-      title: String(parsed['title'] ?? ''),
-      body: String(parsed['description'] ?? ''),
-      status: String(parsed['status'] ?? 'open'),
-      priority: Number(parsed['priority'] ?? 2),
-      issueType: String(parsed['issue_type'] ?? 'task'),
-      labels: Array.isArray(parsed['labels']) ? (parsed['labels'] as string[]) : [],
-      externalRef: (parsed['external_ref'] as string | undefined) ?? null,
-      createdAt: String(parsed['created_at'] ?? ''),
-      updatedAt: String(parsed['updated_at'] ?? ''),
-    });
-    if (Array.isArray(parsed['dependencies'])) {
-      for (const d of parsed['dependencies'] as Array<{
-        issue_id: string;
-        depends_on_id: string;
-        type: string;
-      }>) {
-        deps.push({ from: d.issue_id, to: d.depends_on_id, type: d.type });
-      }
-    }
-  }
-  return { source: { kind: 'jsonl', path }, schemaCompatible: true, issues, deps };
-}
-
-/** Turn a `readFile` RPC result for `.beads/issues.jsonl` into a task graph.
- *  Never silently parses a truncated read as an empty-but-valid graph
- *  (`parseBeadsJsonl('')` → `{issues:[],deps:[]}`) — that would render as an
- *  ordinary "no tasks" empty state with no indication anything is wrong.
- *  Throwing here surfaces through `beadsStore.load()`'s catch as an explicit
- *  "Failed to load workgraph" error instead (local_repo_explorer video_manager
- *  diagnosis: a JSONL over GRAPH_READ_MAX_BYTES was silently read as empty). */
-export function toTaskGraph(path: string, file: ReadFileResult): BeadsTaskGraph {
-  if (file.truncated) {
-    throw new Error(
-      `.beads/issues.jsonl is too large to read (over ${String(GRAPH_READ_MAX_BYTES / (1 << 20))} MiB); ` +
-        'the workgraph cannot be loaded until it is pruned (e.g. tombstone compaction via br).',
-    );
-  }
-  return parseBeadsJsonl(path, file.content);
-}
 
 /** tmux session names cannot contain '.' or ':'. */
 const sanitize = (s: string): string => s.replace(/[.:\s]/g, '-');
@@ -215,176 +114,49 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/** Strip a `file://` URI to its POSIX path; pass anything else through. */
-function stripRemoteFileUri(input: string): string {
-  if (!/^file:\/\//i.test(input)) return input;
-  try {
-    return decodeURIComponent(new URL(input).pathname);
-  } catch {
-    return input;
-  }
+/**
+ * The real path of an existing absolute directory on the host, or null. `sh -c` takes the path
+ * as an argument, so no shell of the user's (csh, fish) parses it and no character in it is
+ * interpreted.
+ */
+export async function resolveRemoteDirectory(transport: Pick<RemoteTransport, 'exec'>, dir: string): Promise<string | null> {
+  return (await probeRemoteDirectory(transport, dir)).path;
 }
 
-/**
- * The remote byte source for the bounded binary-preview read primitive
- * (`WorkspaceProvider.readFileBytes`) — the WORKING-TREE (non-`ref`) branch
- * only. Exported (alongside `mapGitStatus`/`assembleChangeset` above) so it is
- * directly unit-testable against a fake transport — `RemoteProvider` has no
- * transport-injection seam (it always builds its transport via
- * `createRemoteTransport()`), so this is the only way to exercise the SFTP
- * byte-read path without a live SSH host.
- *
- * Deliberately goes over `RemoteTransport` SFTP (`stat` + `createReadStream`),
- * NEVER the helper RPC's `readFile` (text-only, hard-capped at 2 MiB) — see
- * the `WorkspaceProvider.readFileBytes` doc comment for the full rationale.
- * Stats first and refuses (metadata only) when missing/dir/over-cap, exactly
- * like `localReadFileBytes`; never passes a `{start,end}` range.
- *
- * A `ref`-bearing call NEVER reaches this function — SFTP is filesystem-only
- * and cannot serve a git-object read; `RemoteProvider.readFileBytes` routes
- * that case through the helper's dedicated `readFileBytes` RPC instead (see
- * `toFileBytesResult` below, local_repo_explorer-bn8a).
- *
- * NOTE: a successful read opens TWO SFTP sessions (stat ends its own channel;
- * then `createReadStream` opens and releases a second on `'close'`/`'error'`)
- * — this is expected and correct (matches `RemoteTransport`'s per-operation
- * channel lifecycle), not a bug to dedupe.
- */
-export async function readFileBytesOverTransport(
-  transport: Pick<RemoteTransport, 'stat' | 'createReadStream'>,
-  absPath: string,
-): Promise<FileBytesResult> {
-  const st = await transport.stat(absPath);
-  if (!st.exists) return { bytesBase64: null, sizeBytes: 0, exists: false, reason: 'missing' };
-  if (st.isDir) return { bytesBase64: null, sizeBytes: st.size, exists: true, reason: 'is-dir' };
-  if (st.size > FILE_BYTES_CAP) {
-    return { bytesBase64: null, sizeBytes: st.size, exists: true, reason: 'too-large' };
-  }
-  // No opts — no range, ever (see the readFileBytes doc comment's NON-GOAL note).
-  const stream = await transport.createReadStream(absPath);
-  const buf = await new Promise<Buffer>((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    stream.on('data', (c: Buffer) => chunks.push(c));
-    stream.on('end', () => resolve(Buffer.concat(chunks)));
-    // A stream read error MUST reject, never resolve with silent empty bytes.
-    stream.on('error', reject);
+/** As `resolveRemoteDirectory`, with the host's own words for why it is not a directory. */
+export async function probeRemoteDirectory(
+  transport: Pick<RemoteTransport, 'exec'>,
+  dir: string,
+): Promise<{ path: string | null; reason: string }> {
+  if (typeof dir !== 'string' || !dir.startsWith('/')) return { path: null, reason: 'the path must be absolute' };
+  const res = await transport.exec(`exec /bin/sh -c ${shellQuote('cd -- "$0" && pwd -P')} ${shellQuote(dir)}`, {
+    timeoutMs: 15_000,
   });
-  return { bytesBase64: buf.toString('base64'), sizeBytes: st.size, exists: true, reason: null };
+  const out = res.stdout.trim();
+  if (res.code === 0 && out.startsWith('/')) return { path: out, reason: '' };
+  const said = (res.stderr || res.stdout).trim().split('\n').pop() ?? '';
+  return { path: null, reason: said || `exit code ${String(res.code)}` };
 }
 
-/**
- * Adapt a helper `readFileBytes` RPC response (the git-`ref` branch of the
- * binary-preview read primitive — local_repo_explorer-bn8a) into the
- * `FileBytesResult` contract. Exported (alongside `toFileReadResult`/
- * `readFileBytesOverTransport` above) for the same reason: `RemoteProvider`
- * has no transport-injection seam, so this pure adapter is the only way to
- * exercise the ref-read response shape without a live SSH host + a helper
- * build new enough to serve this RPC.
- *
- * `reason` is validated against the known set (plus the RPC's own `''` =
- * "bytes present" sentinel) rather than cast blindly, so a malformed/future
- * wire value degrades to `'missing'` (refuse) instead of silently passing an
- * unrecognized reason through. `bytesBase64`/`sizeBytes` are read defensively
- * (not trusted at their static type), matching `toFileReadResult`'s existing
- * degrade-gracefully precedent for a response from a build that predates a
- * field.
- */
-export function toFileBytesResult(res: ReadFileBytesResult): FileBytesResult {
-  const sizeBytes = typeof res.sizeBytes === 'number' ? res.sizeBytes : 0;
-  if (res.reason === '') {
-    return {
-      bytesBase64: typeof res.bytesBase64 === 'string' ? res.bytesBase64 : '',
-      sizeBytes,
-      exists: true,
-      reason: null,
-    };
-  }
-  const reason: FileBytesUnavailableReason = res.reason === 'too-large' ? 'too-large' : 'missing';
-  return { bytesBase64: null, sizeBytes, exists: res.exists === true, reason };
-}
-
-/**
- * Adapt a helper `readFile` RPC response into the `FileReadResult` contract,
- * mirroring `LocalProvider`'s null-content-when-binary rule (electron/main/
- * git/files.ts's `getFile`: `content: isBin ? null : buf.toString('utf8')`).
- * Exported (alongside `readFileBytesOverTransport` above) so this
- * one-line-looking but load-bearing transformation is directly unit-testable
- * — `RemoteProvider` has no transport-injection seam, so this is the only way
- * to exercise it without a live SSH host + built helper binary (br r3s6).
- *
- * Without the null, every consumer (RawFile.tsx, HtmlPreview.tsx) branches on
- * `content !== null` BEFORE ever consulting `isBinary` — a non-null (if
- * U+FFFD-mangled, since Go's encoding/json substitutes invalid UTF-8 rather
- * than failing) string always won the text branch and `isBinary` was never
- * consulted.
- *
- * `content` is ALSO nulled when `truncated === true` (local_repo_explorer-
- * ftbq — a separate, genuinely load-bearing fix from the `isBinary` one
- * above, found while wiring the `maxBytes` read-cap override): the Go helper
- * now refuses (never truncates) a file over its effective cap — see
- * remote-helper/commands.go's `handleReadFile` — but `content` is still a
- * plain, always-present `string` field on the wire (`""` when refused, never
- * absent), so without this OR clause a refused-but-non-null `content` would
- * win the same `content !== null` branch every consumer checks first, and a
- * refuse (empty content, `truncated: true`) would misrender as a genuinely
- * empty FILE rather than the "too large to preview inline" placeholder. This
- * mirrors local's `getFile` exactly, whose working-tree branch already
- * returns `content: null` together with `truncated: true` — refuse-never-
- * truncate, never a partial/truncated string silently served as complete.
- *
- * `sizeBytes` comes from the helper's own stat/blob-length, never derived
- * from `content` — computing it via `Buffer.byteLength` over a possibly
- * U+FFFD-mangled string would inflate the reported size for binary content
- * (every invalid byte becomes a 3-byte replacement char).
- *
- * Both `isBinary` and `sizeBytes` are read defensively (not trusted at their
- * static type) so a stale helper build that predates one or both fields
- * degrades to "not binary" / a content-derived size instead of `undefined`
- * reaching the renderer — matches this repo's existing additive/optional-
- * field degradation pattern (e.g. `worktreePath`).
- */
-export function toFileReadResult(res: ReadFileResult): FileReadResult {
-  const isBinary = res.isBinary === true;
-  const truncated = res.truncated === true;
-  const sizeBytes =
-    typeof res.sizeBytes === 'number'
-      ? res.sizeBytes
-      : Buffer.byteLength(res.content ?? '', 'utf8');
-  return {
-    content: isBinary || truncated ? null : res.content,
-    truncated,
-    isBinary,
-    sizeBytes,
-  };
-}
-
-/** Map the helper's getDiffBundle RPC result into the shared DiffBundle shape.
- *  Old-side content is gated on the helper's own `oldReadable`/`oldTruncated`
- *  flags alone — the same gate already applied to `newContent` — never
- *  re-gated on whether the caller supplied an explicit `baseline`. The helper
- *  is the sole authority on whether it found old content at the requested
- *  ref; double-gating here on `baseline` would incorrectly null out old
- *  content the helper actually read back. */
-export function toDiffBundle(res: GitDiffBundleResult): DiffBundle {
-  return {
-    patch: res.patch,
-    newContent: res.newReadable && !res.newTruncated ? res.newContent : null,
-    oldContent: res.oldReadable && !res.oldTruncated ? res.oldContent : null,
-  };
-}
 
 export interface RemoteProviderDeps {
   /**
    * Main's decision function for a callback request that arrived on THIS project's
-   * remote socket (`CallbackBroker.handle` bound to the project id): the helper
-   * forwards each request as a `callback` event and main answers with the
-   * `callback.reply` RPC. Its presence is what turns the feature on for the
-   * project: the helper is told the project id in the handshake (so it binds the
-   * socket) and the handshake's `callbackSock`/`cliPath` become the project's
+   * remote socket (`CallbackBroker.handle` bound to the project id): the host's
+   * helper forwards each request as a `callback` event naming the project and main
+   * answers with the `callback.reply` RPC. Its presence is what turns the feature
+   * on for the project: the project binds its socket on the host's helper
+   * (`callback.bind`) and the bind's `callbackSock`/`cliPath` become the project's
    * injected environment. Absent, the provider behaves exactly as it did before
    * the callback socket existed.
    */
   handleCallback?: (request: unknown) => CallbackReply;
+  /**
+   * The app's host connection owners (one `HostConnection` per host identity,
+   * shared by every project on it). Absent (tests), the provider gets a private
+   * manager, so it alone uses its host.
+   */
+  hosts?: HostConnectionManager;
   /**
    * Asked before a connect kills the OTHER terminal backend running on the host
    * (ends every pane there). Absent ⇒ a needed switch is declined and the connect
@@ -393,17 +165,28 @@ export interface RemoteProviderDeps {
   confirmBackendSwitch?: (info: BackendSwitchInfo) => Promise<boolean>;
   /**
    * Override for this project's callback environment on its host (tests). By
-   * default it is derived from the helper handshake, evaluated at every
-   * control-channel attach and every mux spawn.
+   * default it is derived from the project's bind on the host's helper, evaluated
+   * at every control-channel attach and every mux spawn.
    */
   callbackEnvironment?: CallbackEnvironmentSource;
 }
+
+/** A failed connect step's message, as `[phase] message` unless the phase is the plain connect. */
+function connectFailureDetail(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const phase = (err as { phase?: string }).phase;
+  return phase && phase !== 'connect' ? `[${phase}] ${msg}` : msg;
+}
+
+const HARNESS_TERMINAL_LOCAL_ONLY = 'a harness terminal window is available for local projects only';
 
 export class RemoteProvider implements WorkspaceProvider {
   readonly kind: ProjectKind = 'remote';
   readonly projectId: string;
   private readonly spec: RemoteConnectionSpec;
   private readonly transport: RemoteTransport;
+  /** This project's read surface: its home location over its own RPC and transport (./locationReads.ts). */
+  private readonly reads: RemoteLocationReads;
   private readonly terminals: RemoteTerminalManager;
   private readonly machine: ConnectionMachine;
   /** Token embedded in this project's tmux session names — the project id
@@ -418,16 +201,73 @@ export class RemoteProvider implements WorkspaceProvider {
   private readonly callbackEnvironment: CallbackEnvironmentSource | undefined;
   private readonly handleCallback: ((request: unknown) => CallbackReply) | undefined;
   private readonly confirmBackendSwitch: RemoteProviderDeps['confirmBackendSwitch'];
-  /** Stops answering the helper's forwarded callback requests (set while connected). */
-  private stopCallbackBridge: (() => void) | null = null;
-  private helper: LaunchedHelper | null = null;
+  /**
+   * The host this project runs on: it owns the link status, the helper, the
+   * dev environment and the broker access, shared with every project on the host.
+   * This project keeps only its own transport (its long-lived channels: control
+   * PTY, mux bridge, session-per-tab shells) and its own machine, which stores the
+   * projection of the host's status (`projectStatus`) plus the channel overlay.
+   */
+  private readonly host: HostConnection;
+  /** This project's use of the host (subscribed to its status before anything connects). */
+  private hostUse: HostUse | null = null;
+  private phase: ProjectPhase = 'idle';
+  private phaseDetail: string | undefined;
+  /** The project's own transport state, as last reported. */
+  private link: ConnectionState = 'disconnected';
+  /** Bumped by every connect, disconnect and loss; a stale connect step compares it. */
+  private connectGen = 0;
+  /** This project's callback socket bound on the host's helper (while connected). */
+  private callbackBinding: HostCallbackBinding | null = null;
+  /** This project's live watch subscriptions on the host's helper, by token. */
+  private readonly watches = new Map<string, HelperRpcClient>();
   private controlMgr: RemoteTmuxControlManager | null = null;
-  private muxMgr: RemoteMuxConnectionManager | null = null;
+  /** This project's share of its host's one mux bridge (see ./hostMux.ts). */
+  private muxMgr: HostMuxView | null = null;
   private muxTerminals: RemoteMuxTerminalManager | null = null;
-  /** Dev-environment launcher (resolved at connect from the global devEnv
-   *  setting); ensure() applies the systemd-scope memory cap, wrapExec wraps the
-   *  control opener (identity for the shipped modes). */
-  private envLauncher: EnvLauncher | null = null;
+  /** An explicit mux shutdown happened; nothing here starts the host's daemon again until the next connect(). */
+  private muxShutDown = false;
+
+  /**
+   * How agent subcommands reach this host's helper (H13): the host's one helper, over the host's
+   * transport. Null unless this project is connected; each call to the result opens its own
+   * channel, so nothing here holds a session.
+   */
+  agentBrokerSpawn(): BrokerSpawn | null {
+    return this.phase === 'ready' ? this.host.brokerSpawn() : null;
+  }
+
+  /**
+   * SFTP for a byte-exact read of a LOCATION on this project's host (step 4, P4.3: binary preview and Download by
+   * location): this project's own transport, while the project is connected and its host is `hostKey`; else null.
+   * The host's own transport stays private to `HostConnection`; a location read borrows a connected project's, which
+   * reaches the same account on the same machine.
+   */
+  locationSftp(hostKey: string): LocationSftp | null {
+    return this.phase === 'ready' && this.host.isUp() && this.host.key === hostKey ? this.transport : null;
+  }
+
+  /** Names this host in a stored record (consent), the same for every project on it. */
+  agentHostKey(): string {
+    return `${this.spec.user}@${this.spec.host}:${this.spec.port}`;
+  }
+
+  /**
+   * Names the helper that answers this project's agent listing: the host, and which
+   * of its helpers is live. Projects with the same value are listed by one `agent-list`
+   * (each keeps only its own sessions), so concurrent restore passes on one host can
+   * share one listing.
+   */
+  agentListScope(): string {
+    return `remote:${this.host.key}#${this.host.helperEpoch()}`;
+  }
+
+  /** The real path of an existing absolute directory on the host, or null. */
+  async resolveAgentDirectory(dir: string): Promise<string | null> {
+    const { path, reason } = await probeRemoteDirectory(this.transport, dir);
+    if (path === null) throw new Error(`not a directory on ${this.agentHostKey()}: ${dir} (${reason})`);
+    return path;
+  }
 
   constructor(projectId: string, spec: RemoteConnectionSpec, deps: RemoteProviderDeps = {}) {
     this.projectId = projectId;
@@ -438,15 +278,14 @@ export class RemoteProvider implements WorkspaceProvider {
     this.handleCallback = deps.handleCallback;
     this.confirmBackendSwitch = deps.confirmBackendSwitch;
     // The feature is on for this project iff something can answer its callback
-    // requests (or a source was injected). Its values then come from the helper
-    // handshake, only while that helper's stream is alive: a dead helper serves
-    // nothing, so a new terminal must not be pointed at it.
+    // requests (or a source was injected). Its values then come from the project's
+    // bind on the host's helper, only while that helper's stream is alive: a dead
+    // helper serves nothing, so a new terminal must not be pointed at it.
     this.callbackEnvironment =
       deps.callbackEnvironment ??
       (deps.handleCallback
         ? remoteCallbackEnvironmentSource(projectId, {
-            helperValues: () =>
-              this.helper && !this.helper.client.isClosed ? this.helper.handshake : undefined,
+            boundValues: () => this.boundCallbackValues(),
           })
         : undefined);
     this.nameToken = sessionNameToken(this.sharedSessionNames, projectId, spec.remotePath);
@@ -454,35 +293,110 @@ export class RemoteProvider implements WorkspaceProvider {
       noteCallbackDisabledForSharedSessions(projectId, 'control-mode');
     }
     this.machine = createConnectionMachine(projectId);
+    // Without the app's manager (tests) the project has a host of its own.
+    this.host = (deps.hosts ?? new HostConnectionManager({ hostKey: () => projectId })).hostFor(spec);
     this.transport = createRemoteTransport();
+    this.reads = new RemoteLocationReads(spec.remotePath, () => this.rpc(), this.transport);
     this.terminals = new RemoteTerminalManager(this.transport, this.nameToken);
-    // Keep provider status in sync with transport state transitions.
-    // The transport emits raw ConnectionState values; the machine validates and
-    // guards transitions so illegal transport events are silently ignored.
-    this.transport.onStateChange((state) => {
-      switch (state) {
-        case 'connecting':
-          this.machine.toConnecting();
-          break;
-        case 'connected':
-          // FR6: socket-up does NOT mean "connected". `connected` must imply the
-          // helper RPC is ready, so a read issued the instant the renderer sees
-          // `connected` cannot hit a not-yet-launched helper. We hold at
-          // `connecting` here and fire toConnected() only after launch() resolves
-          // in connect() below. (No-op if the machine already left connecting.)
-          this.machine.toConnecting();
-          break;
-        case 'disconnected':
-          this.machine.toDisconnected();
-          break;
-        case 'reconnecting':
-          this.machine.toReconnecting();
-          break;
-        case 'failed':
-          this.machine.toFailed();
-          break;
-      }
-    });
+    // The project's own transport carries only its long-lived channels. Its state
+    // is an INPUT of the projection, never a direct machine edge: socket-up is not
+    // `connected` (FR6: that waits for the host's helper and this project's bind).
+    this.transport.onStateChange((state) => this.onLinkState(state));
+  }
+
+  /** Recompute this project's status from the host's status and its own link. */
+  private recompute(): void {
+    applyProjectStatus(
+      this.machine,
+      projectStatus({ phase: this.phase, detail: this.phaseDetail, host: this.host.status(), link: this.link }),
+    );
+  }
+
+  /** The host's status changed (subscribed in connect(), before anything connects). */
+  private onHostStatus(status: ConnectionStatus): void {
+    // A host that goes down under a project that uses it takes the project down:
+    // its edge reaches THIS project's machine, so its watch, callback and
+    // agent teardown runs like any disconnect.
+    if (status.state === 'disconnected' && (this.phase === 'ready' || this.phase === 'connecting')) {
+      this.lose(HOST_CONNECTION_LOST);
+      return;
+    }
+    this.recompute();
+  }
+
+  /** The project's own transport changed state. */
+  private onLinkState(state: ConnectionState): void {
+    const wasUp = this.link === 'connected';
+    this.link = state;
+    if (state === 'disconnected' && wasUp && (this.phase === 'ready' || this.phase === 'connecting')) {
+      // A connection carrying this project's own channels dropped while the host
+      // may still be up for others: only this project goes down.
+      this.lose(HOST_CONNECTION_LOST);
+      return;
+    }
+    this.recompute();
+  }
+
+  /**
+   * This project lost its link (the host, or its own channels' connection). The
+   * status goes first, as a pooled drop is ordered (a channel manager whose channel
+   * closes below then reports `reconnecting` to a machine already down); then the
+   * project lets go of its socket, its watches, its own channels and the host.
+   */
+  private lose(detail: string): void {
+    logger.warn(
+      `project ${this.projectId} on ${this.spec.user}@${this.spec.host} lost its connection (${detail})`,
+      'remote-connect',
+    );
+    this.connectGen += 1;
+    this.phase = 'idle';
+    this.phaseDetail = detail;
+    this.recompute();
+    void this.releaseProject();
+  }
+
+  /** The bind's values while its helper is the host's live one. */
+  private boundCallbackValues(): HelperCallbackValues | undefined {
+    const binding = this.callbackBinding;
+    return binding?.live() && binding.values ? binding.values : undefined;
+  }
+
+  /**
+   * Let go of everything this project holds on its host: its callback socket (only
+   * its own), its mux terminals and its share of the host's mux bridge, its watches
+   * on the host's helper, its own channels, and its use of the host (the last one
+   * disconnects the host). Idempotent.
+   */
+  private async releaseProject(): Promise<void> {
+    // The mux terminals detach (each request is written before the view closes);
+    // the view then rejects what is still pending for this project and drops what
+    // arrives for it later. The bridge stays up for the other projects on the host;
+    // its last view closes it.
+    const muxTerminals = this.muxTerminals;
+    this.muxTerminals = null;
+    muxTerminals?.closeAll();
+    const mux = this.muxMgr;
+    this.muxMgr = null;
+    mux?.close();
+    const binding = this.callbackBinding;
+    this.callbackBinding = null;
+    // Taken synchronously: a connect() that starts while the transport below is
+    // still closing acquires a use of its own, which this release must not end.
+    const use = this.hostUse;
+    this.hostUse = null;
+    binding?.unbind();
+    this.dropWatches();
+    await this.transport.disconnect();
+    use?.release();
+  }
+
+  /** Stop this project's watches on the host's helper (best-effort; the helper outlives the project). */
+  private dropWatches(): void {
+    const watches = [...this.watches];
+    this.watches.clear();
+    for (const [token, rpc] of watches) {
+      if (!rpc.isClosed) void rpc.watchUnsubscribe(token).catch(() => undefined);
+    }
   }
 
   /**
@@ -532,13 +446,13 @@ export class RemoteProvider implements WorkspaceProvider {
           '-s',
           shellQuote(sessionName),
           '-c',
-          shellQuote(cwd),
+          shellQuote(escapeFormat(cwd)),
         ].join(' ');
         // The dev-env launcher (systemd-scope cap is applied to the shared server
         // by ensure() in connect(); wrapExec is identity for the shipped modes,
         // so the opener is byte-for-byte unchanged). The reserved devcontainer
         // mode would inject its exec wrapper here.
-        const cmd = this.envLauncher?.wrapExec(baseCmd) ?? baseCmd;
+        const cmd = this.host.wrapExec(baseCmd);
         const channel = await transport.openPty(cmd, { cols: 220, rows: 50 });
         // Wrap the transport PtyChannel into a ControlChannel.
         // The transport delivers raw bytes (Uint8Array) with no encoding,
@@ -575,6 +489,9 @@ export class RemoteProvider implements WorkspaceProvider {
               environment: this.callbackEnvironment,
               firstPane: acceptFirstPaneLimitation,
             },
+        // Cockpit mux never runs tmux control mode: no open and no reattach may run
+        // the opener (`start-server` + `new-session -A`) on the host under it.
+        { canAttach: () => loadSettings().terminalBackend !== 'cockpit-mux' },
       );
       // Surface the control-channel reattach cycle in the connection status. The
       // `-CC` channel reconnects independently of the SSH transport, so without
@@ -584,30 +501,38 @@ export class RemoteProvider implements WorkspaceProvider {
       // (e.g. a hook firing outside the connected/reconnecting window) safe no-ops.
       this.controlMgr.onReconnecting = () => this.machine.toReconnecting();
       this.controlMgr.onReattached = () => this.machine.toConnected();
-      this.controlMgr.onReattachExhausted = () =>
-        this.machine.toFailed('tmux control channel lost');
+      // The manager gave up reattaching. From `reconnecting` this fails directly. A channel that flaps (opens, then
+      // drops) brings the machine back to `connected` on every successful reattach, and connected->failed is not a
+      // legal edge, so the status would stay `connected` over a dead terminal: pass through `reconnecting` (the
+      // channel did drop). Any other state (disconnected, connecting, failed) already says the link is not up. The
+      // renderer gets no control-mode `exit` for a remote project, so this status is how the panel learns of it.
+      // A reattach stopped because the backend is now Cockpit mux: undo the
+      // `reconnecting` this manager surfaced for the drop (see restoreAfterControlDrop).
+      this.controlMgr.onAbandoned = () => this.restoreAfterControlDrop();
+      this.controlMgr.onReattachExhausted = () => {
+        const state = this.machine.current().state;
+        if (state === 'connected') this.machine.toReconnecting();
+        if (state === 'connected' || state === 'reconnecting') this.machine.toFailed('tmux control channel lost');
+      };
     }
     return this.controlMgr;
   }
 
   /**
-   * Lazily creates the remote mux raw-channel manager. Its reconnect cycle is
-   * deliberately observable through the existing ConnectionMachine, while the
-   * consumer-facing re-initialization contract remains its monotonic mux epoch.
-   * This does not select the mux backend yet; it supplies the M2 transport seam.
+   * This project's share of its host's ONE mux bridge (step 3b: one channel, one
+   * launch and one reattach cycle per host; each request names this project).
+   * Created lazily; usable only while the project is connected on a live host. The
+   * bridge's reconnect cycle is observable through this project's machine (the same
+   * edges as before), while the consumer-facing re-initialization contract remains
+   * the bridge's monotonic mux epoch.
    */
-  muxConnection(): RemoteMuxConnectionManager {
+  muxConnection(): HostMuxView {
     if (!this.muxMgr) {
-      const launcher = new RemoteMuxLauncher(this.transport, undefined, (cmd) =>
-        this.envLauncher?.wrapDaemonStart(cmd) ?? cmd,
-      );
-      this.muxMgr = new RemoteMuxConnectionManager(
-        async () => (await launcher.launch()).channel,
-        this.projectId,
-      );
-      this.muxMgr.onReconnecting = () => this.machine.toReconnecting();
-      this.muxMgr.onReattached = () => this.machine.toConnected();
-      this.muxMgr.onReattachExhausted = () => this.machine.toFailed('mux channel lost');
+      this.muxMgr = this.host
+        .muxBridge()
+        .view(this.projectId, () => this.phase === 'ready' && this.host.isUp());
+      if (this.muxShutDown) this.muxMgr.hold();
+      wireMuxConnectionStatus(this.muxMgr, this.machine, 'remote');
     }
     return this.muxMgr;
   }
@@ -624,6 +549,54 @@ export class RemoteProvider implements WorkspaceProvider {
       );
     }
     return this.muxTerminals;
+  }
+
+  /**
+   * The tmux control manager surfaced `reconnecting` for a channel drop and will not
+   * reattach (it was closed or stopped for a backend change). When the link itself
+   * is up (the helper channel is alive), the project is connected again; otherwise
+   * the transport's own transitions own the status.
+   */
+  private restoreAfterControlDrop(): void {
+    if (this.machine.current().state !== 'reconnecting') return;
+    if (this.phase === 'ready' && this.host.isUp()) this.machine.toConnected();
+  }
+
+  /**
+   * End this project's use of tmux control mode for a terminal backend change
+   * (docs/ARCHITECTURE.md "Terminal backend switch"): close the manager (its
+   * channel, a pending reattach, its timers) and drop it, so a later control-mode
+   * use builds a fresh one. With `kill`, also end the project's control session on
+   * the host (switching to Cockpit mux: the session would otherwise keep running
+   * outside the backend in use). Never touches the tmux SERVER or another project's
+   * session: ending the whole backend on a host stays behind the per-host confirm
+   * at connect (envLauncher). Best-effort: the kill is bounded and a failure is logged.
+   */
+  async closeTmuxControl(opts: { kill: boolean }): Promise<void> {
+    const mgr = this.controlMgr;
+    this.controlMgr = null;
+    if (mgr) {
+      mgr.close();
+      // Whatever the manager was doing (a scheduled reattach, or one already inside
+      // its channel open), it put a `reconnecting` here that nothing will now end.
+      // The restore itself checks the state and that the helper is alive.
+      this.restoreAfterControlDrop();
+    }
+    if (!opts.kill || this.phase !== 'ready' || !this.host.isUp()) return;
+    const cmd = `tmux -L ${CONTROL_SOCKET} kill-session -t ${shellQuote(`=${controlSessionName(this.nameToken)}`)} 2>/dev/null; true`;
+    const res = await this.host.exec(cmd, { timeoutMs: 10_000 }).catch((e: unknown) => {
+      logger.warn(
+        `could not end the tmux control session of ${this.projectId} on ${this.spec.user}@${this.spec.host}: ${String(e)}`,
+        'remote-tmux-control',
+      );
+      return null;
+    });
+    if (res) {
+      logger.info(
+        `ended the tmux control session of ${this.projectId} on ${this.spec.user}@${this.spec.host} (terminal backend changed)`,
+        'remote-tmux-control',
+      );
+    }
   }
 
   /** The control-mode session name for use in IPC responses. */
@@ -645,131 +618,72 @@ export class RemoteProvider implements WorkspaceProvider {
     await this.transport.exec(cmd).catch(() => undefined);
   }
 
-  // Lifecycle — delegated to the SSH transport, then helper provisioning.
+  // Lifecycle — the host first (one SSH connect, one helper, one dev-env ensure per
+  // host), then this project's own transport, then this project's callback socket.
   async connect(): Promise<void> {
     const ctx = 'remote-connect';
-    logger.info(`SSH connect start: ${this.spec.user}@${this.spec.host}:${this.spec.port}`, ctx);
+    // The explicit connect is what lifts an explicit mux shutdown: the daemon may be started on demand again.
+    this.muxShutDown = false;
+    this.muxMgr?.release();
+    if (this.phase === 'connecting' || this.phase === 'ready') {
+      this.connectGen += 1;
+      this.phase = 'idle';
+      await this.releaseProject();
+    }
+    const gen = ++this.connectGen;
+    this.phase = 'connecting';
+    this.phaseDetail = undefined;
+    // Wired BEFORE the host connects, so every host edge of this connect (and a
+    // drop at any step of it) reaches this project.
+    this.hostUse ??= this.host.acquire(this.projectId, (status) => this.onHostStatus(status));
+    this.recompute();
+    const stillConnecting = (): void => {
+      if (gen !== this.connectGen) throw new Error(`the connection of ${this.projectId} ended while connecting`);
+    };
+    logger.info(`project connect start: ${this.projectId} on ${this.spec.user}@${this.spec.host}:${this.spec.port}`, ctx);
     try {
+      await this.host.ensure(this.confirmBackendSwitch);
+      stillConnecting();
       await this.transport.connect(this.spec);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const phase = (err as { phase?: string }).phase ?? 'connect';
-      // A synchronous connect throw (e.g. an unparseable identity key) is wrapped
-      // with a generic message; append the underlying cause so the failure is
-      // diagnosable from the log alone.
-      const cause = (err as { cause?: unknown }).cause;
-      const causeMsg = cause instanceof Error ? cause.message : cause != null ? String(cause) : '';
-      logger.error(
-        `SSH connect failed at phase=${phase}: ${msg}${causeMsg ? ` (cause: ${causeMsg})` : ''}`,
-        ctx,
-      );
-      // The transport already triggered machine.toFailed() via onStateChange;
-      // update the detail on the failure so the renderer shows the error.
-      this.machine.toFailed(phase !== 'connect' ? `[${phase}] ${msg}` : msg);
-      throw err;
-    }
-    logger.info(`SSH connect ok: ${this.spec.user}@${this.spec.host}`, ctx);
-
-    logger.info('Helper provision start', ctx);
-    // Naming the project in the handshake is what makes the helper bind its
-    // callback socket; without a handler there is nobody to answer its requests.
-    // The bridge is registered on the helper's client BEFORE the handshake is sent
-    // (`onClient`): the listener serves from inside the handshake, so a request from
-    // a surviving pane can reach us ahead of the handshake reply, and a handler
-    // registered after `launch()` returns would never see it.
-    const launcher = new RemoteHelperLauncher(
-      this.transport,
-      undefined,
-      this.handleCallback
-        ? {
-            projectId: this.projectId,
-            onClient: (client) => this.startCallbackBridge(client),
-          }
-        : {},
-    );
-    try {
-      this.helper = await launcher.launch();
-    } catch (err) {
-      this.stopCallbackBridge?.();
-      this.stopCallbackBridge = null;
-      const msg = err instanceof Error ? err.message : String(err);
-      const phase = (err as { phase?: string }).phase ?? 'launch';
-      logger.error(`Helper provision failed at phase=${phase}: ${msg}`, ctx);
-      // Re-emit failed with the helper-launch detail so the renderer shows it.
-      this.machine.toFailed(`[${phase}] ${msg}`);
-      throw err;
-    }
-    logger.info(`Helper provision ok (version=${this.helper.version})`, ctx);
-    this.reportCallbackAvailability(this.helper);
-
-    // Dev-environment cap: resolve the launcher from the global devEnv setting
-    // and ensure() the (per-host) capped tmux server exists before the control
-    // session is opened. systemd-scope self-degrades to uncapped tmux with a
-    // surfaced WARN when the host can't support the scope; it never blocks
-    // connecting. The bare server-start command (no shell env prefix; systemd-run
-    // execs it directly) mirrors the opener's first chained command.
-    const devEnv = loadSettings().devEnv;
-    const serverStartCmd = `tmux -L ${CONTROL_SOCKET} start-server \\; ${tmuxServerOptionShell()}`;
-    this.envLauncher = createEnvLauncher(devEnv, {
-      transport: this.transport,
-      scopeUnit: DEV_ENV_SCOPE_UNIT,
-      hostLabel: `${this.spec.user}@${this.spec.host}`,
-      serverStartCmd,
-      backend: backendForSetting(loadSettings().terminalBackend),
-      tmuxSocket: CONTROL_SOCKET,
-      confirmBackendSwitch: this.confirmBackendSwitch,
-    });
-    try {
-      await this.envLauncher.ensure();
-    } catch (err) {
-      if (err instanceof EnvLauncherError && err.phase === 'backend-switch-declined') {
-        // The user declined ending the other backend's panes: do not connect,
-        // nothing was killed.
-        this.envLauncher = null;
-        this.stopCallbackBridge?.();
-        this.stopCallbackBridge = null;
-        this.machine.toFailed(err.message);
-        throw err;
+      stillConnecting();
+      if (this.handleCallback) {
+        // The handler is registered before the helper binds the socket, so a
+        // request from a pane that outlived the previous app run cannot be missed.
+        const binding = await this.host.bindCallback(this.projectId, this.handleCallback);
+        if (gen !== this.connectGen) {
+          binding.unbind();
+          stillConnecting();
+        }
+        this.callbackBinding = binding;
+        this.reportCallbackAvailability(binding.values);
       }
-      // Shipped modes never throw from ensure() (systemd self-degrades). A throw
-      // here is the reserved devcontainer / unexpected mode: log and run uncapped
-      // rather than blocking the connection.
-      logger.warn(`dev-env ensure failed, running uncapped: ${String(err)}`, 'dev-env');
-      this.envLauncher = null;
+      // `connected` now means: the host's helper RPC is proven AND this project's
+      // callback bind settled, so a terminal created on the edge carries its values.
+      this.phase = 'ready';
+      this.recompute();
+    } catch (err) {
+      if (gen === this.connectGen) {
+        this.connectGen += 1;
+        const host = this.host.status();
+        this.phase = 'failed';
+        // A host failure is reported with the host's own detail; anything else
+        // (this project's transport) as the transport phase reported it.
+        this.phaseDetail = host.state === 'failed' && host.detail ? host.detail : connectFailureDetail(err);
+        logger.error(`project connect failed: ${this.projectId}: ${this.phaseDetail}`, ctx);
+        this.recompute();
+        await this.releaseProject();
+      }
+      throw err;
     }
-
-    // FR6: now that the helper RPC is proven, transition to `connected`. The
-    // transport's socket-up event only moved us to `connecting`, so this is the
-    // single edge that surfaces `connected` to the renderer — guaranteeing a
-    // read fired on `connected` finds a live helper.
-    this.machine.toConnected();
+    logger.info(`project connect ok: ${this.projectId}`, ctx);
   }
 
-  /**
-   * Answer the helper's forwarded callback requests for as long as this helper
-   * lives. The listener itself belongs to the helper process, so it is torn down
-   * with the helper (closing its channel on disconnect releases the socket path);
-   * only the answering side is main's to stop. Called by the launcher with each new
-   * client BEFORE its handshake (a retry after a protocol mismatch builds another
-   * client, which replaces this registration).
-   */
-  private startCallbackBridge(client: HelperRpcClient): void {
+  /** Say, once the bind has answered, whether the host's helper serves this project's callback socket. */
+  private reportCallbackAvailability(values: HelperCallbackValues | null): void {
     if (!this.handleCallback) return;
-    this.stopCallbackBridge?.();
-    this.stopCallbackBridge = bridgeRemoteCallbacks({
-      client,
-      projectId: this.projectId,
-      handle: this.handleCallback,
-    });
-  }
-
-  /** Say, once the handshake has answered, whether the helper serves a callback socket. */
-  private reportCallbackAvailability(helper: LaunchedHelper): void {
-    if (!this.handleCallback) return;
-    const { callbackSock, cliPath } = helper.handshake;
-    if (callbackSock && cliPath) {
+    if (values?.callbackSock && values.cliPath) {
       logger.info(
-        `callback listening project=${this.projectId} host-socket=${JSON.stringify(callbackSock)}`,
+        `callback listening project=${this.projectId} host-socket=${JSON.stringify(values.callbackSock)}`,
         'callback',
       );
     } else {
@@ -783,9 +697,10 @@ export class RemoteProvider implements WorkspaceProvider {
 
   async disconnect(): Promise<void> {
     const ctx = 'remote-disconnect';
-    logger.info(`SSH disconnect start: ${this.spec.user}@${this.spec.host}`, ctx);
-    this.stopCallbackBridge?.();
-    this.stopCallbackBridge = null;
+    logger.info(`project disconnect start: ${this.projectId} on ${this.spec.user}@${this.spec.host}`, ctx);
+    this.connectGen += 1;
+    // Channels first, while the project is still up: closing the control manager
+    // ends a `reconnecting` it surfaced (restoreAfterControlDrop).
     this.terminals.closeAll();
     this.muxTerminals?.closeAll();
     this.muxTerminals = null;
@@ -793,15 +708,14 @@ export class RemoteProvider implements WorkspaceProvider {
     this.controlMgr = null;
     this.muxMgr?.close();
     this.muxMgr = null;
-    this.helper?.channel.close();
-    this.helper = null;
-    await this.transport.disconnect();
-    // The transport.disconnect() triggers machine.toDisconnected() via
-    // onStateChange. Emit an explicit transition here in case the machine is in
-    // a state that transport does not transition (e.g. failed). This is
-    // idempotent: if already disconnected the machine guard no-ops.
-    this.machine.toDisconnected();
-    logger.info(`SSH disconnect ok: ${this.spec.user}@${this.spec.host}`, ctx);
+    // Then the status (the host's helper still answers the watch teardown this
+    // edge starts), then the socket, the watches, the channels and the host.
+    // A project that last failed stays `failed` (failed -> disconnected is not an edge).
+    this.phase = 'idle';
+    this.phaseDetail = undefined;
+    this.recompute();
+    await this.releaseProject();
+    logger.info(`project disconnect ok: ${this.projectId}`, ctx);
   }
 
   status(): ConnectionStatus {
@@ -812,236 +726,79 @@ export class RemoteProvider implements WorkspaceProvider {
     return this.machine.subscribe(handler);
   }
 
-  /** The live helper RPC client; throws if the provider is not connected. */
+  /** The host's live helper RPC client; throws if this project is not connected. */
   private rpc(): HelperRpcClient {
-    if (!this.helper) {
+    if (this.phase !== 'ready') {
       throw new Error('RemoteProvider: not connected (helper RPC unavailable)');
     }
-    return this.helper.client;
+    return this.host.rpc();
   }
 
-  /** Resolve a path against the remote repository root (POSIX semantics). */
-  private resolve(path: string): string {
-    return this.resolveIn(this.spec.remotePath, path);
+  /**
+   * Every read goes to this project's location read surface (./locationReads.ts), rooted at `remotePath`, over this
+   * project's phase-gated helper RPC and its own transport (SFTP): behaviour is exactly that of the code moved there.
+   */
+  listWorktrees(): Promise<WorktreeRecord[]> {
+    return this.reads.listWorktrees();
   }
-
-  /** Resolve `path` against `base` (POSIX). An absolute path is returned as-is;
-   *  a relative path is joined onto `base`. Callers pass `worktreePath ||
-   *  remotePath` as the base to make a read worktree-aware. */
-  private resolveIn(base: string, path: string): string {
-    return posix.isAbsolute(path) ? path : posix.join(base, path);
+  getChangeset(worktreePath: string, baseline?: string): Promise<Changeset> {
+    return this.reads.getChangeset(worktreePath, baseline);
   }
-
-  /** Path relative to the remote repository root — the pathspec form `git show
-   *  <ref>:<path>` expects. Selection paths are usually already repo-relative;
-   *  an absolute path is made relative to the repo root. */
-  private repoRelative(path: string): string {
-    return posix.isAbsolute(path) ? posix.relative(this.spec.remotePath, path) : path;
+  getFileDiff(worktreePath: string, filePath: string, baseline?: string): Promise<string> {
+    return this.reads.getFileDiff(worktreePath, filePath, baseline);
   }
-
-  // Git (read-only) — helper RPC reads (br h7a.7.3).
-  async listWorktrees(): Promise<WorktreeRecord[]> {
-    const entries = await this.rpc().listWorktrees(this.spec.remotePath);
-    return entries.map((e) => {
-      const detached = e.branch === '' || e.branch === '(detached)';
-      return {
-        path: e.path,
-        branch: detached ? null : e.branch,
-        head: e.head,
-        locked: false,
-        prunable: false,
-        detached,
-      };
-    });
+  getDiffBundle(worktreePath: string, filePath: string, baseline?: string): Promise<DiffBundle> {
+    return this.reads.getDiffBundle(worktreePath, filePath, baseline);
   }
-  async getChangeset(worktreePath: string, baseline?: string): Promise<Changeset> {
-    const cwd = worktreePath || this.spec.remotePath;
-    const entries = await this.rpc().gitStatus(cwd, baseline);
-    return assembleChangeset(cwd, baseline ?? 'HEAD', entries);
+  resolveBranchPoint(worktreePath: string): Promise<BranchPoint | null> {
+    return this.reads.resolveBranchPoint(worktreePath);
   }
-  async getFileDiff(worktreePath: string, filePath: string, baseline?: string): Promise<string> {
-    const cwd = worktreePath || this.spec.remotePath;
-    const res = await this.rpc().gitDiff(cwd, filePath, baseline);
-    return res.patch;
+  readFile(path: string, opts?: FileReadOptions): Promise<FileReadResult> {
+    return this.reads.readFile(path, opts);
   }
-  async getDiffBundle(
-    worktreePath: string,
-    filePath: string,
-    baseline?: string,
-  ): Promise<DiffBundle> {
-    // One round trip: patch + both sides' content. The helper reads the new side
-    // from the working tree and the old side via `git show <baseline>:<path>`
-    // (repo-relative). Unreadable/truncated sides come back as null so the
-    // renderer falls back to plain text for that side. `baseline` is forwarded
-    // exactly as given (including undefined) — this method must not widen it to
-    // a literal 'HEAD' here, because the helper's `getDiffBundle` RPC reuses the
-    // same param to build the `git diff` args for `patch`, and substituting
-    // 'HEAD' would change patch semantics whenever the index has staged changes
-    // (out of scope; patch generation already matches git's own default). See
-    // toDiffBundle's doc comment for the old-content mapping fix on this side;
-    // handleGetDiffBundle (remote-helper/commands.go) completes the other half
-    // server-side — it now defaults its old-side READ (not the patch-args
-    // above) to HEAD when Baseline is empty, so default-target old-content
-    // parity with LocalProvider is complete end to end.
-    const cwd = worktreePath || this.spec.remotePath;
-    const res = await this.rpc().getDiffBundle(cwd, this.repoRelative(filePath), baseline);
-    return toDiffBundle(res);
+  stat(path: string): Promise<StatResult> {
+    return this.reads.stat(path);
   }
-  async resolveBranchPoint(worktreePath: string): Promise<BranchPoint | null> {
-    const cwd = worktreePath || this.spec.remotePath;
-    const res = await this.rpc().gitBranchPoint(cwd);
-    // The Go handler returns an empty parentRef as the null sentinel.
-    if (!res.parentRef) return null;
-    return { parentRef: res.parentRef, parentKind: res.parentKind, mergeBase: res.mergeBase };
+  listDir(dirPath: string, worktreePath?: string): Promise<DirEntry[]> {
+    return this.reads.listDir(dirPath, worktreePath);
   }
-
-  // Filesystem (read-only) — helper RPC reads (br h7a.7.3).
-  async readFile(path: string, opts?: FileReadOptions): Promise<FileReadResult> {
-    // Resolve against the worktree root when supplied; empty/absent = project
-    // root. Additive/optional — no worktree behaves exactly as before.
-    const base = opts?.worktreePath || this.spec.remotePath;
-    // Honor opts.ref: read the file AT the git ref (diff old side / raw at
-    // baseline) via the helper's `git show <ref>:<repo-relative-path>` run in the
-    // worktree (`cwd = base`). Without a ref, read the working-tree file resolved
-    // against the worktree base, forwarding worktreePath so the helper honors it.
-    const res = opts?.ref
-      ? await this.rpc().readFile(this.repoRelative(path), {
-          ref: opts.ref,
-          cwd: base,
-          maxBytes: opts?.maxBytes,
-        })
-      : await this.rpc().readFile(this.resolveIn(base, path), {
-          worktreePath: opts?.worktreePath,
-          maxBytes: opts?.maxBytes,
-        });
-    return toFileReadResult(res);
+  resolvePath(input: string, opts?: ResolvePathOptions): Promise<ResolvedPath> {
+    return this.reads.resolvePath(input, opts);
   }
-  async stat(path: string): Promise<StatResult> {
-    const res = await this.rpc().stat(this.resolve(path));
-    return {
-      exists: res.exists,
-      size: res.size,
-      isDir: res.isDir,
-      mtime: res.exists ? res.mtime : null,
-    };
+  readFileBytes(path: string, opts?: FileBytesOptions): Promise<FileBytesResult> {
+    return this.reads.readFileBytes(path, opts);
   }
-  async listDir(dirPath: string, worktreePath?: string): Promise<DirEntry[]> {
-    // Resolve the dir path against the worktree root when supplied; empty/absent
-    // = project root (POSIX semantics). Root is the same base so the returned
-    // entry paths stay base-relative (clean 'src/a.ts', not '../wt/src/a.ts').
-    const base = worktreePath || this.spec.remotePath;
-    const absDir = this.resolveIn(base, dirPath);
-    const entries = await this.rpc().listDir(absDir, base, worktreePath);
-    return entries.map((e) => ({
-      name: e.name,
-      path: e.path,
-      isDir: e.isDir,
-    }));
+  exportFile(path: string, destAbsPath: string, opts?: { worktreePath?: string }): Promise<void> {
+    return this.reads.exportFile(path, destAbsPath, opts);
   }
-  async resolvePath(input: string, opts?: ResolvePathOptions): Promise<ResolvedPath> {
-    const raw = stripRemoteFileUri(input.trim());
-    const root = this.spec.remotePath;
-    const baseDir = opts?.base
-      ? posix.isAbsolute(opts.base)
-        ? opts.base
-        : posix.join(root, opts.base)
-      : root;
-    const absPath = posix.isAbsolute(raw) ? posix.normalize(raw) : posix.join(baseDir, raw);
-    const st = await this.rpc().stat(absPath);
-    const rel = posix.relative(root, absPath);
-    const insideProject = rel !== '..' && !rel.startsWith('../') && !posix.isAbsolute(rel);
-    const relPath = insideProject ? (rel === '' ? '.' : rel) : null;
-    return { exists: st.exists, isDir: st.isDir, insideProject, relPath, absPath };
+  detectBeads(base?: string): Promise<boolean> {
+    return this.reads.detectBeads(base);
   }
-  // Bounded binary-preview read. Working-tree (no `ref`): over SFTP, never
-  // the helper RPC (see readFileBytesOverTransport's doc comment and the
-  // WorkspaceProvider one). `ref` set (local_repo_explorer-bn8a): SFTP is
-  // filesystem-only and cannot serve a git-object read, so this routes
-  // through the helper's dedicated readFileBytes RPC instead — repoRelative()
-  // gives `git show` the repo-relative POSIX pathspec it expects, mirroring
-  // readFile's own ref branch below.
-  async readFileBytes(path: string, opts?: FileBytesOptions): Promise<FileBytesResult> {
-    const base = opts?.worktreePath || this.spec.remotePath;
-    if (opts?.ref) {
-      const res = await this.rpc().readFileBytes(this.repoRelative(path), opts.ref, base);
-      return toFileBytesResult(res);
-    }
-    return readFileBytesOverTransport(this.transport, this.resolveIn(base, path));
+  getTaskGraph(base?: string): Promise<BeadsTaskGraph> {
+    return this.reads.getTaskGraph(base);
   }
-
-  // Filesystem (bounded export — the one write, OUT of the repo only). Goes
-  // over the SFTP-backed RemoteTransport primitive, NOT the helper RPC's
-  // text-only, 2 MiB-capped readFile — this is the whole point of the SFTP
-  // design (see the issue's Contract). Always the whole file; never a range.
-  async exportFile(
-    path: string,
-    destAbsPath: string,
-    opts?: { worktreePath?: string },
-  ): Promise<void> {
-    const base = opts?.worktreePath || this.spec.remotePath;
-    const source = await this.transport.createReadStream(this.resolveIn(base, path));
-    await writeStreamToDest(source, destAbsPath);
+  getTask(issueId: string, base?: string): Promise<BeadsIssue | null> {
+    return this.reads.getTask(issueId, base);
   }
-
-  // Beads (read-only) — helper RPC reads (br h7a.7.3).
-  // We read .beads/issues.jsonl over readFile and parse it client-side rather
-  // than shelling out to `br`: it avoids depending on `br` being installed on
-  // the remote host and on the exact `br ... --json` output shape.
-  async detectBeads(): Promise<boolean> {
-    const res = await this.rpc().stat(this.resolve('.beads'));
-    return res.exists && res.isDir;
+  beadsClose(issueId: string, reason?: string, base?: string): Promise<void> {
+    return this.reads.beadsClose(issueId, reason, base);
   }
-  async getTaskGraph(): Promise<BeadsTaskGraph> {
-    const remotePath = this.resolve('.beads/issues.jsonl');
-    const exists = await this.rpc().stat(remotePath);
-    if (!exists.exists) {
-      return { source: { kind: 'jsonl', path: '' }, schemaCompatible: false, issues: [], deps: [] };
-    }
-    // Override the helper's default 2 MiB text-read cap: issues.jsonl is
-    // full task history (including tombstones), not a preview, and routinely
-    // outgrows 2 MiB on active projects. GRAPH_READ_MAX_BYTES sits well under
-    // the helper's own 12 MiB frame-size ceiling (maxReadFileCapBytes), which
-    // clamps a caller-requested override rather than honoring it verbatim.
-    const file = await this.rpc().readFile(remotePath, { maxBytes: GRAPH_READ_MAX_BYTES });
-    return toTaskGraph(remotePath, file);
+  beadsReopen(issueId: string, base?: string): Promise<void> {
+    return this.reads.beadsReopen(issueId, base);
   }
-  async getTask(issueId: string): Promise<BeadsIssue | null> {
-    const graph = await this.getTaskGraph();
-    return graph.issues.find((i) => i.id === issueId) ?? null;
+  beadsComment(issueId: string, message: string, base?: string): Promise<void> {
+    return this.reads.beadsComment(issueId, message, base);
   }
-
-  // Beads (write) — run `br` on the remote host via the helper exec RPC. Same
-  // argv builders as the local provider, so both transports issue identical,
-  // injection-safe commands. The helper returns {stdout, exitCode}; a non-zero
-  // exit becomes a thrown error carrying br's message.
-  private async runBeads(args: string[]): Promise<string> {
-    const res = await this.rpc().beadsExec(this.spec.remotePath, [...args, '--json']);
-    if (res.exitCode !== 0) {
-      throw new Error(
-        beadsErrorMessage(res.stdout, null) ??
-          `br ${args.join(' ')} exited ${String(res.exitCode)}`,
-      );
-    }
-    return res.stdout;
+  beadsCreate(input: BeadsCreateInput, base?: string): Promise<string | null> {
+    return this.reads.beadsCreate(input, base);
   }
-  async beadsClose(issueId: string, reason?: string): Promise<void> {
-    await this.runBeads(beadsArgs.close(issueId, reason));
-  }
-  async beadsReopen(issueId: string): Promise<void> {
-    await this.runBeads(beadsArgs.reopen(issueId));
-  }
-  async beadsComment(issueId: string, message: string): Promise<void> {
-    await this.runBeads(beadsArgs.comment(issueId, message));
-  }
-  async beadsCreate(input: BeadsCreateInput): Promise<string | null> {
-    return parseCreatedId(await this.runBeads(beadsArgs.create(input)));
-  }
-  async beadsListComments(issueId: string): Promise<BeadsComment[]> {
-    return parseComments(await this.runBeads(beadsArgs.listComments(issueId)));
+  beadsListComments(issueId: string, base?: string): Promise<BeadsComment[]> {
+    return this.reads.beadsListComments(issueId, base);
   }
 
   // Terminal — tmux by default; cockpit-mux uses the raw MessagePack bridge.
   async openTerminal(opts: TerminalOpenOptions): Promise<TerminalHandle> {
+    if (opts.harness) throw new Error(HARNESS_TERMINAL_LOCAL_ONLY);
     const cwd = opts.cwd ?? this.spec.remotePath;
     if (loadSettings().terminalBackend === 'cockpit-mux') {
       return this.muxTerminalManager().open({ ...opts, cwd });
@@ -1055,8 +812,24 @@ export class RemoteProvider implements WorkspaceProvider {
   ): Promise<TerminalHandle> {
     return this.muxTerminalManager().split(sourceId, id, direction);
   }
-  async newMuxWindow(sourceId: string, id: string): Promise<TerminalHandle> {
-    return this.muxTerminalManager().newWindow(sourceId, id);
+  async newMuxWindow(
+    sourceId: string,
+    id: string,
+    cwd?: string,
+    harness?: HarnessTerminalSpec,
+  ): Promise<TerminalHandle> {
+    if (harness) throw new Error(HARNESS_TERMINAL_LOCAL_ONLY);
+    return this.muxTerminalManager().newWindow(sourceId, id, cwd);
+  }
+  // Agent sessions are local-only, so a remote project never offers a harness window.
+  async harnessTerminalSupport(): Promise<HarnessTerminalSupport> {
+    return { open: false, resume: false };
+  }
+  async harnessTerminalInfo(): Promise<null> {
+    return null;
+  }
+  async resumeHarnessTerminal(): Promise<void> {
+    throw new Error(HARNESS_TERMINAL_LOCAL_ONLY);
   }
   async writeTerminal(id: string, data: string, kind?: TerminalWriteKind): Promise<void> {
     if (this.muxTerminals?.has(id)) {
@@ -1079,6 +852,10 @@ export class RemoteProvider implements WorkspaceProvider {
   ): Promise<TerminalScrollbackLine[]> {
     if (loadSettings().terminalBackend !== 'cockpit-mux') return [];
     return this.muxTerminalManager().scrollback(id, before, count);
+  }
+  /** Not asked of a remote host's tmux (hand-offs refuse on unknown). */
+  async terminalPaneState(): Promise<null> {
+    return null;
   }
   async setTerminalBroadcast(id: string, enabled: boolean): Promise<void> {
     if (this.muxTerminals?.has(id)) await this.muxTerminals.setBroadcast(id, enabled);
@@ -1144,17 +921,57 @@ export class RemoteProvider implements WorkspaceProvider {
   async destroyMuxWindow(sessionId: string, windowId: string): Promise<MuxTopologySnapshot> {
     return this.muxTerminalManager().destroyWindow(sessionId, windowId);
   }
+  /** Move one mux window to another project on the same daemon (step 4, P4.6; `window.move`). */
+  async moveMuxWindow(windowId: string, targetProjectId: string): Promise<MuxWindowMoved> {
+    return this.muxTerminalManager().moveWindow(windowId, targetProjectId);
+  }
   async destroyMuxSession(sessionId: string): Promise<void> {
     await this.muxTerminalManager().destroySession(sessionId);
   }
   async pinMuxSession(sessionId: string, pinned: boolean): Promise<void> {
     await this.muxTerminalManager().pinSession(sessionId, pinned);
   }
-  async shutdownMux(): Promise<void> {
-    if (!this.muxTerminals) return;
-    await this.muxTerminals.shutdown();
+  /** See {@link shutdownMuxLatched}; with no channel nothing is reached (`not-open`). */
+  async shutdownMux(): Promise<MuxShutdownOutcome> {
+    const terminals = this.muxTerminals;
+    const connection = this.muxMgr;
+    const outcome = await shutdownMuxLatched({
+      connection,
+      terminals,
+      setLatched: (latched) => {
+        this.muxShutDown = latched;
+      },
+      projectId: this.projectId,
+    });
+    // A disconnect or connect during the await may have replaced them: only the instances that were shut down go.
+    if (outcome === 'stopped') {
+      if (this.muxTerminals === terminals) this.muxTerminals = null;
+      if (this.muxMgr === connection) this.muxMgr = null;
+    }
+    return outcome;
+  }
+  releaseMuxShutdown(): void {
+    this.muxShutDown = false;
+    this.muxMgr?.release();
+  }
+  /** Another project stopped the daemon this one uses: latch, and drop the channel and terminals of the gone daemon. */
+  latchMuxShutdown(): void {
+    this.muxShutDown = true;
+    this.muxTerminals?.closeAll();
     this.muxTerminals = null;
+    this.muxMgr?.close();
     this.muxMgr = null;
+  }
+  /**
+   * One daemon per SSH account on a host (its mux home lives in that account's home directory). An alias is resolved
+   * through `~/.ssh/config` as the transport resolves it, so two aliases of one account name one daemon.
+   */
+  muxDaemonKey(): string {
+    const resolved = resolveSshConfig(this.spec.host);
+    const host = resolved.hostName ?? this.spec.host;
+    const port = this.spec.port === 22 ? (resolved.port ?? this.spec.port) : this.spec.port;
+    const user = this.spec.user || resolved.user || '';
+    return `remote:${user}@${host}:${port}`;
   }
 
   // Watch — helper watch.subscribe push events (br h7a.7.3). The helper applies
@@ -1175,13 +992,24 @@ export class RemoteProvider implements WorkspaceProvider {
     const ingest = createWatchIngest((canonical) => {
       handler({ token, paths: canonical.paths.map((p) => p.rel), at: canonical.at });
     });
-    await rpc.watchSubscribe(cwd, token, deriveWatchSpec(), (data) => {
-      ingest.feed(data.paths);
-    });
+    // Tracked per project: the host's helper outlives this project, so a project
+    // that disconnects or loses its link stops its own watches (releaseProject).
+    this.watches.set(token, rpc);
+    try {
+      await rpc.watchSubscribe(cwd, token, deriveWatchSpec(), (data) => {
+        ingest.feed(data.paths);
+      });
+    } catch (err) {
+      this.watches.delete(token);
+      ingest.dispose();
+      throw err;
+    }
     return {
       token,
       unsubscribe: async () => {
         ingest.dispose();
+        // Already stopped by this project's teardown: nothing left on the helper.
+        if (!this.watches.delete(token)) return;
         await rpc.watchUnsubscribe(token);
       },
     };

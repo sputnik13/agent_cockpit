@@ -1,10 +1,15 @@
 import type { TerminalBackend, TerminalRenderer } from '@shared/settings';
 import { agentCockpit, useProjectsStore } from '../providerClient';
 import { useSettingsStore } from '../settings';
-import { useTmuxStore } from '../tmux/tmuxStore';
 import * as controlPaneRegistry from '../tmux/controlPaneRegistry';
-import { acquireControlSession, controlBridgeReady, teardownControlSession } from '../tmux/controlSession';
+import {
+  acquireControlSession,
+  controlBridgeReady,
+  teardownAllControlSessions,
+  teardownControlSession,
+} from '../tmux/controlSession';
 import { useTerminalsStore } from './terminalsStore';
+import { useMuxTopologyStore } from './muxTopologyStore';
 import * as registry from './terminalRegistry';
 
 /**
@@ -17,9 +22,13 @@ import * as registry from './terminalRegistry';
 export async function switchTerminalBackend(next: TerminalBackend): Promise<void> {
   if (useSettingsStore.getState().settings.terminalBackend === next) return;
 
+  // The active project's terminals, named explicitly (no terminal call resolves through main's ambient project).
+  const activeId = useProjectsStore.getState().activeId;
   try {
-    const terminals = await agentCockpit.terminal.list();
-    await Promise.all(terminals.map((id) => agentCockpit.terminal.close(id, true).catch(() => {})));
+    if (activeId) {
+      const terminals = await agentCockpit.terminal.list(activeId);
+      await Promise.all(terminals.map((id) => agentCockpit.terminal.close(id, true, activeId).catch(() => {})));
+    }
   } catch {
     // Best effort: a disconnected provider has no active mux client to close.
   }
@@ -32,10 +41,13 @@ export async function switchTerminalBackend(next: TerminalBackend): Promise<void
     // best effort — proceed to reset renderer state regardless
   }
 
-  // Tear down renderer terminal state for both backends.
+  // Tear down renderer terminal state for every backend. The control-mode reset
+  // includes each project's channel epoch: main closes its control managers on
+  // this switch, and a later manager counts its attaches from 1 again.
   registry.disposeAll();
-  useTerminalsStore.setState({ keys: [], activeKey: null });
-  useTmuxStore.getState().reset();
+  useTerminalsStore.getState().resetAll();
+  useMuxTopologyStore.getState().resetAll();
+  teardownAllControlSessions();
 
   // Persist the new backend; the terminal panel remounts and re-initializes.
   await useSettingsStore.getState().set({ terminalBackend: next });
@@ -50,6 +62,11 @@ export async function switchTerminalBackend(next: TerminalBackend): Promise<void
  * windows/panes and each pane is re-created on the now-selected adapter while the
  * tmux server/session stays alive. Other projects pick up the new renderer the
  * next time their panes are (re)acquired. No-op when the value is unchanged.
+ *
+ * Only under tmux control mode: the other backends read the renderer when they
+ * create a terminal, and acquiring a control session under them would open tmux
+ * control mode beside the backend in use (under Cockpit mux it would start tmux on
+ * a remote host; main refuses that open).
  */
 export async function switchTerminalRenderer(next: TerminalRenderer): Promise<void> {
   const store = useSettingsStore.getState();
@@ -58,6 +75,7 @@ export async function switchTerminalRenderer(next: TerminalRenderer): Promise<vo
   // Persist first so panes re-acquired below build on the selected adapter.
   await store.set({ terminalRenderer: next });
 
+  if (useSettingsStore.getState().settings.terminalBackend !== 'control-mode') return;
   const projectId = useProjectsStore.getState().activeId;
   if (!projectId) return;
 

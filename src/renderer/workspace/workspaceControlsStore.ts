@@ -26,6 +26,10 @@ interface WorkspaceControlsState {
   choosePreset: (next: PresetName) => void;
   /** Reopen (or focus) a panel by id. */
   openPanel: (id: PanelId) => void;
+  /** The panels the loaded layout holds now (the Layout menu's check marks), in layout order. */
+  openPanels: PanelId[];
+  /** Close a panel (as its tab's close button does); it stays reopenable from the Layout menu. */
+  closePanel: (id: PanelId) => void;
   /** Reset the current view's layout to a column ratio. */
   resetTo: (ratio: ColumnRatio) => void;
   /**
@@ -36,6 +40,11 @@ interface WorkspaceControlsState {
    * project's layout.
    */
   revealContent: (projectId: string) => RevealOutcome;
+  /**
+   * Move keyboard focus into the project area's active panel (through the focus seam). The All projects area uses it
+   * to give the keyboard back when it hides and the element that had it before is gone.
+   */
+  focusActivePanel: () => void;
 }
 
 const noop = (): void => {};
@@ -45,6 +54,9 @@ export const useWorkspaceControlsStore = create<WorkspaceControlsState>(() => ({
   available: false,
   choosePreset: noop,
   openPanel: noop,
+  openPanels: [],
+  closePanel: noop,
   resetTo: noop,
   revealContent: () => 'unavailable',
+  focusActivePanel: noop,
 }));

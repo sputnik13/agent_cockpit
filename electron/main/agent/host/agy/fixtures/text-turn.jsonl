@@ -1,0 +1,5 @@
+{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Placeholder thought."},"messageId":"step-1"}}
+{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Placeholder "},"messageId":"step-2"}}
+{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer."},"messageId":"step-2"}}
+{"update":{"sessionUpdate":"usage_update","used":10,"size":1000,"_meta":{"antigravity":{"turnUsage":{"inputTokens":1}}}}}
+{"update":{"sessionUpdate":"session_info_update","title":"Placeholder title"}}

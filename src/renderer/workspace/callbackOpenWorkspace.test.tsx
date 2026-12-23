@@ -34,6 +34,7 @@ vi.mock('../run', async () => ({
 vi.mock('../notes', async () => ({
   NotesPanel: (await import('../testing/dockviewHarness')).stubPanel('notes'),
 }));
+vi.mock('../agent/AgentPane', () => ({ AgentPane: () => null }));
 vi.mock('../terminal/TerminalPanel', async () => ({
   TerminalPanel: (await import('../testing/dockviewHarness')).TerminalStub,
 }));
@@ -59,8 +60,10 @@ vi.mock('./focusMemory', async (importActual) => {
 });
 
 import { useContentSelection } from '../content/selectionStore';
-import { useLogsStore, useProjectsStore } from '../providerClient';
+import { useProjectsStore } from '../providerClient';
+import { captureRendererLogs } from '../testing/logCapture';
 import { StatusRegion } from '../shell/StatusRegion';
+import { TooltipProvider } from '../ui';
 import { CockpitWorkspace } from './CockpitWorkspace';
 import { initCallbackOpenSync } from './callbackOpen';
 import {
@@ -73,6 +76,7 @@ import {
 import { readFocus, writeFocus } from './focusMemory';
 import { useOpenCueStore } from './openCueStore';
 import { layoutKey } from './layoutKeys';
+import { useHarnessStore } from '../agent/harnessStore';
 import { PanelIds } from './panelIds';
 import { __resetPanelFocusForTest, focusPanel, focusPanelForce } from './panelFocus';
 import type { DockviewApi } from './Workspace';
@@ -184,6 +188,7 @@ const tabsOf = (projectId: string): string[] =>
 let emit: (event: unknown) => void;
 let unsubscribe: Mock<() => void>;
 let off: () => void;
+let logMessages: () => string[];
 
 async function startWorkspace(layout: (api: DockviewApi) => void): Promise<HTMLElement> {
   await seedLayout('p1', layout);
@@ -241,7 +246,6 @@ beforeEach(() => {
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   __resetPanelFocusForTest();
   useContentSelection.getState().resetAll();
-  useLogsStore.getState().clearEntries();
   useOpenCueStore.getState().clear();
   unsubscribe = vi.fn<() => void>();
   let handler: ((e: unknown) => void) | null = null;
@@ -258,6 +262,7 @@ beforeEach(() => {
   };
   emit = (event) => handler?.(event);
   off = () => undefined;
+  logMessages = captureRendererLogs().messages;
 });
 
 afterEach(() => {
@@ -348,15 +353,13 @@ describe('evt:callback-open in the real workspace: the terminal keeps the keyboa
     expect(tabsOf('p1')).toEqual(['/repo/p1/src/a.ts']); // but the open is recorded
     expectFocusUntouched(before);
     expect(
-      useLogsStore
-        .getState()
-        .entries.some((e) => /did not show it: .*tabbed behind the Terminal/.test(e.message)),
+      logMessages().some((m) => /did not show it: .*tabbed behind the Terminal/.test(m)),
     ).toBe(true);
   });
 
   it('a declined open leaves a status-bar cue; Show (a user action) then brings Content up and takes the focus', async () => {
     const input = await startWorkspace(LAYOUTS.tabbedWithTerminal);
-    render(<StatusRegion />);
+    render(<StatusRegion />, { wrapper: TooltipProvider });
     const before = snapshot(input);
 
     await open('p1', 'src/a.ts');
@@ -385,7 +388,7 @@ describe('evt:callback-open in the real workspace: the terminal keeps the keyboa
 
   it('a later open that shows the panel dismisses the cue the declined one left', async () => {
     await startWorkspace(LAYOUTS.hiddenInOwnGroup);
-    render(<StatusRegion />);
+    render(<StatusRegion />, { wrapper: TooltipProvider });
     // Content is behind Changes in a group that is not the active one: an open reveals it.
     act(() => {
       useOpenCueStore
@@ -499,10 +502,7 @@ describe('evt:callback-open during a project switch', () => {
     // saved layouts were not rewritten.
     expect(savedContentGroupView('p1')).toBe('changes');
     expect(
-      useLogsStore
-        .getState()
-        .entries.some((e) =>
-          /did not show it: the project layout is still loading/.test(e.message),
+      logMessages().some((m) => /did not show it: the project layout is still loading/.test(m),
         ),
     ).toBe(true);
 
@@ -562,5 +562,122 @@ describe('evt:callback-open payloads and lifetime', () => {
     await open('p1', 'src/a.ts');
     expect(tabsOf('p1')).toEqual([]);
     expectFocusUntouched(before);
+  });
+});
+
+/** The saved edit layout's group views and visible view of the group holding `id`. */
+function savedGroupOf(projectId: string, id: string): { views: string[]; activeView?: string } | undefined {
+  const saved = JSON.parse(localStorage.getItem(layoutKey(projectId, 'edit'))!) as { grid: { root: unknown } };
+  let found: { views: string[]; activeView?: string } | undefined;
+  const walk = (node: unknown): void => {
+    const n = node as { type?: string; data?: unknown };
+    if (!n || typeof n !== 'object') return;
+    if (n.type === 'leaf') {
+      const group = n.data as { views?: string[]; activeView?: string };
+      if (group.views?.includes(id)) found = { views: group.views, activeView: group.activeView };
+    } else if (Array.isArray(n.data)) n.data.forEach(walk);
+  };
+  walk(saved.grid.root);
+  return found;
+}
+
+/** Add the retired `agents` panel the way an old saved layout holds it (panel-host + params). */
+function addRetiredAgents(api: DockviewApi, referencePanel: string): void {
+  api.addPanel({
+    id: 'agents',
+    component: 'panel-host',
+    params: { panelId: 'agents' },
+    title: 'Agents',
+    position: { referencePanel, direction: 'within' },
+    inactive: true,
+  });
+}
+const savedLayoutJson = (projectId = 'p1'): string => localStorage.getItem(layoutKey(projectId, 'edit'))!;
+
+describe('a layout saved with the retired Agents panel (unified tabs migration) and the reveal policy (HT13)', () => {
+  it('loads with the panel closed, the terminal still in its group, the migration persisted, and no Unknown panel', async () => {
+    await startWorkspace((api) => {
+      LAYOUTS.visible(api);
+      addRetiredAgents(api, PanelIds.terminal);
+    });
+    expect(document.body.textContent).not.toContain('Unknown panel');
+    expect(inDom('agents')).toBe(false);
+    expect(inDom('terminal')).toBe(true);
+    expect(savedGroupOf('p1', 'agents')).toBeUndefined();
+    expect(savedLayoutJson()).not.toContain('"agents"');
+    expect(savedGroupOf('p1', 'terminal')).toEqual({ views: ['terminal'], activeView: 'terminal' });
+  });
+
+  it('puts the terminal where the panel was when the layout has none, and keeps every other group', async () => {
+    await seedLayout('p1', (api) => {
+      addStubPanel(api, PanelIds.beads);
+      addStubPanel(api, PanelIds.changes, { referencePanel: PanelIds.beads, direction: 'right' });
+      addRetiredAgents(api, PanelIds.changes);
+    });
+    useProjectsStore.setState({ projects: PROJECTS, activeId: 'p1' });
+    render(<CockpitWorkspace />);
+    await flush();
+    await nextFrame();
+    expect(document.body.textContent).not.toContain('Unknown panel');
+    expect(savedLayoutJson()).not.toContain('"agents"');
+    expect(savedGroupOf('p1', 'terminal')?.views).toEqual(['changes', 'terminal']);
+    expect(savedGroupOf('p1', 'beads')?.views).toEqual(['beads']);
+  });
+
+  it('a layout without it is left alone, and no first-run path adds it back', async () => {
+    await seedLayout('p1', LAYOUTS.visible);
+    const before = Object.keys((JSON.parse(savedLayoutJson()) as { panels: object }).panels);
+    useProjectsStore.setState({ projects: PROJECTS, activeId: 'p1' });
+    render(<CockpitWorkspace />);
+    await flush();
+    await nextFrame();
+    expect(savedGroupOf('p1', 'terminal')?.views).toEqual(['terminal']);
+    expect(Object.keys((JSON.parse(savedLayoutJson()) as { panels: object }).panels)).toEqual(before);
+    expect(localStorage.getItem('agent-cockpit:agents-added:p1:edit')).toBeNull();
+  });
+
+  it('a callback open and a startup tab restore never show, activate or move agent tabs as panels', async () => {
+    const input = await startWorkspace(LAYOUTS.visible);
+    const before = snapshot(input);
+
+    act(() => {
+      useHarnessStore.getState().restore('p1', [
+        { agentId: 'r1', harness: 'claude', root: '/repo/p1', title: 'Earlier', startedAt: 1, sessionId: null },
+      ]);
+    });
+    await open('p1', 'src/a.ts');
+
+    expect(inDom('agents')).toBe(false);
+    expect(savedGroupOf('p1', 'agents')).toBeUndefined();
+    expectFocusUntouched(before);
+    useHarnessStore.setState({ byProject: {} });
+  });
+});
+
+// ---- the Layout menu's panel toggles (docs/design/ui-ux-revamp.md, package 9) ----
+
+import { useWorkspaceControlsStore } from './workspaceControlsStore';
+
+describe('the workbench publishes which panels the layout holds, for the Layout menu', () => {
+  it('lists the loaded layout, drops a panel the menu closes and adds back one it opens', async () => {
+    await startWorkspace(LAYOUTS.visible);
+    const panels = (): string[] => [...useWorkspaceControlsStore.getState().openPanels].sort();
+    expect(panels()).toEqual(['beads', 'changes', 'content', 'terminal']);
+
+    act(() => useWorkspaceControlsStore.getState().closePanel(PanelIds.content));
+    await flush();
+    expect(inDom('content')).toBe(false);
+    expect(panels()).toEqual(['beads', 'changes', 'terminal']);
+
+    act(() => useWorkspaceControlsStore.getState().openPanel(PanelIds.content));
+    await flush();
+    expect(panels()).toEqual(['beads', 'changes', 'content', 'terminal']);
+  });
+
+  it('forgets the list when the workbench unmounts', async () => {
+    await startWorkspace(LAYOUTS.closed);
+    expect(useWorkspaceControlsStore.getState().openPanels).not.toContain('content');
+    cleanup();
+    expect(useWorkspaceControlsStore.getState()).toMatchObject({ available: false, openPanels: [] });
   });
 });

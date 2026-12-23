@@ -1,13 +1,19 @@
 import { describe, it, expect } from 'vitest';
-import { shikiThemeFor, SHIKI_THEMES } from './themeForApp';
+import { SCHEME_SHIKI_THEME } from './themeForApp';
 
-describe('shikiThemeFor', () => {
-  it('maps app themes onto matching Shiki Solarized themes', () => {
-    expect(shikiThemeFor('solarized-dark')).toBe('solarized-dark');
-    expect(shikiThemeFor('solarized-light')).toBe('solarized-light');
+describe('SCHEME_SHIKI_THEME', () => {
+  it('gives every token a scheme variable, never a fixed colour', () => {
+    const colours = SCHEME_SHIKI_THEME.tokenColors!.map((t) => t.settings.foreground).filter(Boolean);
+    expect(colours.length).toBeGreaterThan(0);
+    for (const c of [...colours, SCHEME_SHIKI_THEME.fg, SCHEME_SHIKI_THEME.bg]) {
+      expect(c).toMatch(/^var\(--(syn-(keyword|string|number|comment|function|type|constant)|color-(fg|fg-strong|bg))\)$/);
+    }
   });
 
-  it('pre-loads both themes so switching is instant', () => {
-    expect([...SHIKI_THEMES].sort()).toEqual(['solarized-dark', 'solarized-light']);
+  it('uses each of the seven code colours', () => {
+    const used = new Set(SCHEME_SHIKI_THEME.tokenColors!.map((t) => t.settings.foreground));
+    for (const role of ['keyword', 'string', 'number', 'comment', 'function', 'type', 'constant']) {
+      expect(used, role).toContain(`var(--syn-${role})`);
+    }
   });
 });

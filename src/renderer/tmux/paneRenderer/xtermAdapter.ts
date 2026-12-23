@@ -14,7 +14,8 @@ import '@xterm/xterm/css/xterm.css';
 import { fontStack, type AppSettings } from '@shared/settings';
 import { TERMINAL_SCROLLBACK } from '@shared/tmux';
 import { useSettingsStore } from '../../settings';
-import { XTERM_THEMES } from '../../terminal/xtermThemes';
+import { isTabRenameFocused } from '../../terminal/renameFocusGuard';
+import { minimumContrastRatioFor, xtermThemeFor } from '../../terminal/xtermThemes';
 import { createOscLinkHandler } from '../oscLinkHandler';
 import { decodeOsc52Write } from '../osc52';
 import type { CellMetrics, PaneRenderer, PaneRendererOptions, RendererDisposable } from './index';
@@ -38,7 +39,8 @@ export class XtermPaneRenderer implements PaneRenderer {
     this.term = new Terminal({
       fontFamily: fontStack(s.fontFamily),
       fontSize: s.fontSize,
-      theme: XTERM_THEMES[s.theme],
+      theme: xtermThemeFor(s),
+      minimumContrastRatio: minimumContrastRatioFor(s),
       cursorBlink: true,
       // Retain enough scrollback to hold the history seeded from tmux on attach
       // (single source: TERMINAL_SCROLLBACK feeds tmux history-limit, the
@@ -92,7 +94,17 @@ export class XtermPaneRenderer implements PaneRenderer {
   }
 
   focus(): void {
+    if (isTabRenameFocused()) return;
     this.term.focus();
+  }
+
+  /** xterm's own paste: conditional bracketed-paste wrapping, delivered through onData as user input. */
+  paste(text: string): void {
+    this.term.paste(text);
+  }
+
+  getSelection(): string {
+    return this.term.hasSelection() ? this.term.getSelection() : '';
   }
 
   onAttach(): void {
@@ -135,7 +147,8 @@ export class XtermPaneRenderer implements PaneRenderer {
   applyAppearance(settings: AppSettings): void {
     this.term.options.fontFamily = fontStack(settings.fontFamily);
     this.term.options.fontSize = settings.fontSize;
-    this.term.options.theme = XTERM_THEMES[settings.theme];
+    this.term.options.theme = xtermThemeFor(settings);
+    this.term.options.minimumContrastRatio = minimumContrastRatioFor(settings);
     this.repaintFromBuffer();
   }
 

@@ -23,6 +23,18 @@ import (
 const asMainEnv = "REMOTE_HELPER_TEST_AS_MAIN"
 
 func TestMain(m *testing.M) {
+	if os.Getenv("AC_TEST_STUB") == "codex" {
+		runCodexStub()
+		os.Exit(0)
+	}
+	if os.Getenv("AC_TEST_STUB") == "agyone" {
+		runAgyOneShotStub()
+		os.Exit(0)
+	}
+	if os.Getenv("AC_TEST_STUB") == "agy" {
+		runAgyStub()
+		os.Exit(0)
+	}
 	if os.Getenv(asMainEnv) == "1" {
 		main()
 		os.Exit(0)

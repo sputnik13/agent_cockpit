@@ -23,6 +23,7 @@ import { useSettingsStore } from '@renderer/settings/settingsStore';
 import { useProjectsStore, useSessionStore, isConnected } from '@renderer/providerClient';
 import { useTmuxStore } from '@renderer/tmux/tmuxStore';
 import { useWorktreeStore } from '@renderer/worktree/worktreeStore';
+import { shownKeyOf } from '@renderer/workspace/navigationStore';
 
 const POLL_INTERVAL_MS = 1500;
 
@@ -106,14 +107,19 @@ export function useFollowTerminalCwd(): void {
           const cwd = r.lines[0]?.trim() ?? '';
           if (!cwd) return;
 
+          // The worktrees of the location the project's panels show (step 4, P4.3): a cwd selects one of its
+          // LISTED worktrees, never a directory outside them (another location is followed by the panel
+          // location, not by the selection).
+          const key = shownKeyOf(pid);
+          if (!key) return;
           const worktreeState = useWorktreeStore.getState();
-          const slice = worktreeState.byProject[pid];
+          const slice = worktreeState.byLocation[key];
           if (!slice) return;
 
           const { worktrees, activeWorktree } = slice;
           const matched = worktreeForCwd(worktrees, cwd);
           if (matched !== null && matched !== activeWorktree) {
-            worktreeState.setWorktree(pid, matched);
+            worktreeState.setWorktree(key, matched);
           }
         })
         .catch(() => {

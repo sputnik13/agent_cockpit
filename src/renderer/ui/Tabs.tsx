@@ -31,9 +31,9 @@ export function Tabs({ tabs, value, defaultValue, onValueChange, className }: Ta
             key={t.value}
             value={t.value}
             className={cn(
-              'border-b-2 border-transparent px-2 py-1.5 text-[13px] text-dim outline-none',
+              'border-b-2 border-transparent px-2 py-1.5 text-[13px] text-dim outline-none focus-ring-inset',
               'hover:text-fg focus-visible:text-fg',
-              'data-[state=active]:border-accent data-[state=active]:text-fg',
+              'data-[state=active]:border-accent data-[state=active]:text-fg-strong',
             )}
           >
             {t.label}

@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
-import type { ThemeId } from '@shared/settings';
 import { tokenizeLines, type TokenLine } from './highlighter';
 import type { LangId } from './languages';
 
 /**
  * Progressive-enhancement hook: returns `plain` synchronously so first paint is
  * the readable plain text, then resolves Shiki tokens asynchronously and flips
- * to `ready`. Re-runs when content, language, or theme changes. Any tokenize
+ * to `ready`. Re-runs when content or language changes (token colours are the
+ * scheme's CSS variables, so a scheme change needs no new run). Any tokenize
  * failure stays `plain` (the caller renders unhighlighted text).
  */
 export type HighlightState =
@@ -16,7 +16,6 @@ export type HighlightState =
 export function useHighlightedTokens(
   content: string,
   lang: LangId | null,
-  theme: ThemeId,
 ): HighlightState {
   const [result, setResult] = useState<HighlightState>({ state: 'plain' });
 
@@ -27,7 +26,7 @@ export function useHighlightedTokens(
     }
     let active = true;
     setResult({ state: 'plain' });
-    void tokenizeLines(content, lang, theme)
+    void tokenizeLines(content, lang)
       .then((r) => {
         if (active) setResult({ state: 'ready', lines: r.lines, fg: r.fg, bg: r.bg });
       })
@@ -37,7 +36,7 @@ export function useHighlightedTokens(
     return () => {
       active = false;
     };
-  }, [content, lang, theme]);
+  }, [content, lang]);
 
   return result;
 }

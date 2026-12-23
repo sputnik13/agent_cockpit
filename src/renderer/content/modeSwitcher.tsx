@@ -1,4 +1,5 @@
 import type { ContentKind } from './selectionStore';
+import { cn } from '../ui/cn';
 
 /**
  * Content-type CLASS + mode dispatch — the single authoring site for "which
@@ -308,11 +309,39 @@ const LABELS: Record<ContentMode, string> = {
   raw: 'Raw',
 };
 
-/** Compact segmented control for switching content render modes. */
+/** Where an arrow, Home or End key moves the mode selection; null for any other key. */
+export function modeForKey(available: ContentMode[], active: ContentMode, key: string): ContentMode | null {
+  const n = available.length;
+  if (n === 0) return null;
+  const at = Math.max(0, available.indexOf(active));
+  const to =
+    key === 'ArrowRight'
+      ? (at + 1) % n
+      : key === 'ArrowLeft'
+        ? (at - 1 + n) % n
+        : key === 'Home'
+          ? 0
+          : key === 'End'
+            ? n - 1
+            : null;
+  return to === null ? null : (available[to] ?? null);
+}
+
+/**
+ * The Diff / Rendered / Raw segmented control (docs/design/ui-design-language.md, "Segmented control"): joined
+ * options in a control-edge outline, the chosen one an accent fill with on-accent text. It never shrinks, so the
+ * header clips its other actions before it. One Tab stop: only the chosen option is tabbable, and the arrow keys,
+ * Home and End move the selection (and focus) like the other tab lists in the app.
+ */
 export function ModeSwitcher({ available, active, onChange }: ModeSwitcherProps): JSX.Element {
+  const tabbable = available.includes(active) ? active : available[0];
   return (
-    <div role="tablist" aria-label="Content mode" style={{ display: 'flex', gap: 4 }}>
-      {available.map((m) => {
+    <div
+      role="tablist"
+      aria-label="Content mode"
+      className="inline-flex shrink-0 overflow-hidden rounded border border-control-edge"
+    >
+      {available.map((m, i) => {
         const isActive = m === active;
         return (
           <button
@@ -320,16 +349,23 @@ export function ModeSwitcher({ available, active, onChange }: ModeSwitcherProps)
             type="button"
             role="tab"
             aria-selected={isActive}
+            tabIndex={m === tabbable ? 0 : -1}
             onClick={() => onChange(m)}
-            style={{
-              fontSize: 12,
-              padding: '2px 8px',
-              borderRadius: 4,
-              border: '1px solid var(--border)',
-              background: isActive ? 'var(--accent)' : 'var(--bg-panel)',
-              color: isActive ? 'white' : 'var(--fg)',
-              cursor: 'pointer',
+            onKeyDown={(e) => {
+              const to = modeForKey(available, active, e.key);
+              if (to === null) return;
+              e.preventDefault();
+              if (to !== active) onChange(to);
+              const buttons = e.currentTarget.parentElement?.querySelectorAll<HTMLElement>('[role="tab"]');
+              buttons?.[available.indexOf(to)]?.focus();
             }}
+            className={cn(
+              'h-[22px] whitespace-nowrap px-[8px] text-[12px] outline-none focus-ring-inset select-none',
+              i > 0 && 'border-l border-control-edge',
+              isActive
+                ? 'bg-accent font-semibold text-on-accent'
+                : 'bg-transparent text-dim hover:bg-elev hover:text-fg',
+            )}
           >
             {LABELS[m]}
           </button>

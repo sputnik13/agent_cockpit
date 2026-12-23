@@ -17,7 +17,9 @@ export default defineConfig({
     build: {
       outDir: 'out/main',
       rollupOptions: {
-        input: { index: r('electron/main/index.ts') },
+        input: {
+          index: r('electron/main/index.ts'),
+        },
       },
     },
   },

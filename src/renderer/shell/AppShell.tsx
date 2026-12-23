@@ -1,16 +1,37 @@
 import { useEffect, type ReactNode } from 'react';
-import { TooltipProvider } from '../ui';
-import { initProjectsSync, initSessionSync } from '../providerClient';
+import { openLogs, Toaster, TooltipProvider } from '../ui';
+import { initProjectsSync, initSessionSync, useProjectsStore } from '../providerClient';
 import { initSettingsSync, useSettingsStore, SettingsDialog } from '../settings';
 import { initPanelDataSync } from '../workspace/panelDataSync';
 import { initCallbackOpenSync } from '../workspace/callbackOpen';
+import { initAttentionNotifications } from '../agent/attentionNotifier';
+import { useAttentionJumpShortcut } from '../workspace/useAttentionJumpShortcut';
+import { initInboxSync } from '../agent/inboxStore';
+import { initAttentionVisibility } from '../attention/attentionVisibility';
+import { useInboxShortcut } from '../attention/useInboxShortcut';
+import { HostsDialog, initHostsSync, useHostsShortcut } from '../hosts';
+import { WindowBody } from '../globalArea/WindowBody';
+import { useGlobalAreaShortcut } from '../globalArea/useGlobalAreaShortcut';
 import { ProjectTabs } from './ProjectTabs';
 import { StatusRegion } from './StatusRegion';
+import { initProblemsSync } from './problemsStore';
+import { initScopeStatusSync } from '../windows/scopeStatusStore';
+import { initTerminalWindowsSync } from '../windows/terminalWindowsStore';
+import { initProjectsAsNamesSync } from '../windows/projectsAsNames';
+import { OrphanNotice, OrphansDialog } from '../windows/Orphans';
+import { GoToPalette } from '../goto/GoToPalette';
+import { useGoToShortcut } from '../goto/useGoTo';
+import { Welcome } from './Welcome';
+import { shouldShowWelcome, useWelcomeStore } from './welcomeStore';
 
 /**
- * Top-level cockpit shell: a horizontal project tab strip on top, a center
- * workspace host (passed as children — the Dockview workbench), and a bottom
- * status region.
+ * Top-level cockpit shell: the one top bar (project tabs, Layout, Attention,
+ * Hosts, the All projects area toggle; it is the window's drag area beside the OS
+ * controls), the window body split once into the project area (passed as children
+ * — the Dockview workbench) and the All projects area (docs/design/ui-global-area.md),
+ * and a bottom status region. While main lists no projects and the user has not
+ * hidden it, the first-run welcome takes the workbench's place; the All projects
+ * area stays available.
  */
 export function AppShell({ children }: { children: ReactNode }): JSX.Element {
   useEffect(() => {
@@ -22,7 +43,30 @@ export function AppShell({ children }: { children: ReactNode }): JSX.Element {
     const offSettings = initSettingsSync();
     // A terminal's `cockpit open`: record the tab, reveal Content without focus.
     const offCallbackOpen = initCallbackOpenSync();
+    // The optional OS notification for a new agent need (off by default).
+    const offAttentionNotify = initAttentionNotifications();
+    // The attention inbox (main's ledger) and the window the user is looking at, which main needs to tell a
+    // finished turn the user saw from one they missed.
+    const offInbox = initInboxSync();
+    const offVisibility = initAttentionVisibility();
+    // First-class hosts: the list behind the host chips and the Hosts dialog.
+    const offHosts = initHostsSync();
+    // Windows on other hosts (step 4, P4.5): the attachments' own statuses and main's records of their windows.
+    const offScopes = initScopeStatusSync();
+    const offTerminalWindows = initTerminalWindowsSync();
+    // Projects as names (step 4, P4.6): the name-only projects and the windows left by deleted projects.
+    const offProjectsAsNames = initProjectsAsNamesSync();
+    // The status bar's problems count: warnings and errors logged from now on.
+    const offProblems = initProblemsSync();
     return () => {
+      offProblems();
+      offProjectsAsNames();
+      offTerminalWindows();
+      offScopes();
+      offHosts();
+      offVisibility();
+      offInbox();
+      offAttentionNotify();
       offCallbackOpen();
       offPanelData();
       offProjects();
@@ -48,36 +92,43 @@ export function AppShell({ children }: { children: ReactNode }): JSX.Element {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // ⌘⇧L (Ctrl⇧L off macOS) — open the Diagnostics window (separate OS window).
+  // ⌘⇧L (Ctrl⇧L off macOS) — open the Logs window (separate OS window).
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'L') {
         e.preventDefault();
-        void window.api.openDiagnostics();
+        openLogs();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  useAttentionJumpShortcut();
+  useInboxShortcut();
+  useHostsShortcut();
+  useGlobalAreaShortcut();
+  useGoToShortcut();
+
+  const loaded = useProjectsStore((s) => s.loaded);
+  const projectCount = useProjectsStore((s) => s.projects.length);
+  const dismissed = useWelcomeStore((s) => s.dismissed);
+  const welcome = shouldShowWelcome(loaded, projectCount, dismissed);
+
   return (
     <TooltipProvider>
       <div className="flex h-full w-full flex-col bg-bg text-fg">
-        {/* Empty themed title strip housing the OS window controls (macOS traffic
-            lights / Windows caption overlay). It is the window drag region; on
-            Linux (default frame) it is omitted. Height matches TITLE_BAR_HEIGHT
-            in electron/main/window.ts. */}
-        {SHOW_TITLE_STRIP && <div className="app-drag h-8 shrink-0 bg-panel" aria-hidden="true" />}
         <ProjectTabs />
-        <div className="min-h-0 min-w-0 flex-1">{children}</div>
+        <OrphanNotice />
+        {/* The welcome has its own main landmark. */}
+        <WindowBody projectLandmark={!welcome}>{welcome ? <Welcome /> : children}</WindowBody>
         <StatusRegion />
       </div>
       <SettingsDialog />
+      <HostsDialog />
+      <OrphansDialog />
+      <GoToPalette />
+      <Toaster />
     </TooltipProvider>
   );
 }
-
-// The OS overlays its window controls onto our content only with a hidden/inset
-// title bar (macOS + Windows); Linux keeps a native frame, so no strip is needed.
-const SHOW_TITLE_STRIP =
-  typeof navigator !== 'undefined' && /Mac|Windows/i.test(navigator.userAgent);

@@ -3,6 +3,7 @@ import {
   classOf,
   defaultModeFor,
   delimiterFor,
+  modeForKey,
   isCsvPath,
   isHtmlPath,
   isImagePath,
@@ -306,5 +307,18 @@ describe('csv class modes and helpers', () => {
     expect(isCsvPath('a.txt')).toBe(false);
     expect(delimiterFor('a.csv')).toBe(',');
     expect(delimiterFor('dir/a.TSV')).toBe('\t');
+  });
+});
+
+describe('modeForKey (the segmented control moves with arrows, Home and End)', () => {
+  const all = ['diff', 'rendered', 'raw'] as const;
+  it('arrows step and wrap; Home and End jump; any other key does nothing', () => {
+    expect(modeForKey([...all], 'diff', 'ArrowRight')).toBe('rendered');
+    expect(modeForKey([...all], 'raw', 'ArrowRight')).toBe('diff');
+    expect(modeForKey([...all], 'diff', 'ArrowLeft')).toBe('raw');
+    expect(modeForKey([...all], 'rendered', 'Home')).toBe('diff');
+    expect(modeForKey([...all], 'diff', 'End')).toBe('raw');
+    expect(modeForKey([...all], 'diff', 'Enter')).toBeNull();
+    expect(modeForKey([], 'diff', 'ArrowRight')).toBeNull();
   });
 });

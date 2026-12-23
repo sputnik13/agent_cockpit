@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { cn } from '../ui';
 import type { DiagramWidth } from '@shared/settings';
 import { useSettingsStore } from '../settings';
+import { FitIcon, MinusIcon, PlusIcon } from '../ui/icons';
 
 /**
  * Shared chrome for inline diagram renderers (mermaid, graphviz). It owns the
@@ -18,8 +19,10 @@ interface DiagramFrameProps {
   source: string;
   /** Produce a sanitized SVG string (or throw with a useful message). */
   render: () => Promise<string>;
-  /** Re-run `render` whenever this changes (e.g. source, or source+theme). */
+  /** Re-run `render` whenever this changes (e.g. source, or source+scheme). */
   renderKey: string;
+  /** Extra class on the element holding the SVG (Graphviz's scheme colours key on it). */
+  contentClassName?: string;
 }
 
 type RenderState =
@@ -135,7 +138,7 @@ export function normalizeSvgSize(svg: SVGSVGElement): void {
   if (svg.style.width.endsWith('%')) svg.style.width = '';
 }
 
-export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameProps): JSX.Element {
+export function DiagramFrame({ label, source, render, renderKey, contentClassName }: DiagramFrameProps): JSX.Element {
   const [state, setState] = useState<RenderState>({ kind: 'loading' });
   const [showSource, setShowSource] = useState(false);
   // Read once per mount: a manual override (if any) is the fixed starting
@@ -180,7 +183,9 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
 
   useEffect(() => {
     let active = true;
-    setState({ kind: 'loading' });
+    // What is shown (the drawn diagram, or the error and source) stays until the new render settles (a scheme
+    // change, an edited source): dropping it to "Rendering…" collapsed the frame and moved whatever was below it
+    // (a reader scrolled up in an agent transcript). Only a first render starts at "Rendering…".
     setView(defaultView(widthModeRef.current));
     void (async () => {
       try {
@@ -353,26 +358,32 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
           {state.kind === 'ok' && (
             <>
               <button
+                type="button"
                 className="px-1 hover:text-fg"
                 title="Zoom out (Ctrl/Cmd + wheel)"
+                aria-label="Zoom out (Ctrl/Cmd + wheel)"
                 onClick={() => zoomBy(1 / 1.2)}
               >
-                −
+                <MinusIcon size={12} />
               </button>
               <span className="tabular-nums">{Math.round((totalScale * 100) / ZOOM_REBASE)}%</span>
               <button
+                type="button"
                 className="px-1 hover:text-fg"
                 title="Zoom in (Ctrl/Cmd + wheel)"
+                aria-label="Zoom in (Ctrl/Cmd + wheel)"
                 onClick={() => zoomBy(1.2)}
               >
-                +
+                <PlusIcon size={12} />
               </button>
               <button
+                type="button"
                 className="px-1 hover:text-fg"
                 title="Reset zoom"
+                aria-label="Reset zoom"
                 onClick={() => setView(defaultView(widthMode))}
               >
-                ⤢
+                <FitIcon size={12} />
               </button>
             </>
           )}
@@ -385,12 +396,14 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
               {NEXT_WIDTH_LABEL[nextWidth]}
             </button>
           )}
-          <button className="px-1 hover:text-fg" onClick={() => setShowSource((s) => !s)}>
-            {showSource ? 'Hide source' : 'Source'}
-          </button>
+          {state.kind !== 'error' && (
+            <button className="px-1 hover:text-fg" aria-expanded={showSource} onClick={() => setShowSource((s) => !s)}>
+              {showSource ? 'Hide source' : 'Source'}
+            </button>
+          )}
         </div>
       </div>
-      {showSource && (
+      {showSource && state.kind !== 'error' && (
         <pre className="m-0 whitespace-pre-wrap bg-bg p-2 text-[12px] text-dim">{source}</pre>
       )}
       {state.kind === 'loading' && <div className="p-3 text-[12px] text-dim">Rendering…</div>}
@@ -400,11 +413,18 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
           <pre className="m-0 mt-1 whitespace-pre-wrap">{state.message}</pre>
         </div>
       )}
+      {/* A failed diagram is read as its source. */}
+      {state.kind === 'error' && (
+        <pre className="m-0 whitespace-pre-wrap border-t border-edge bg-bg p-2 text-[12px] text-dim" data-diagram-source>
+          {source}
+        </pre>
+      )}
       {state.kind === 'ok' && (
         <>
           <div
             ref={viewportRef}
-            className="relative cursor-grab overflow-hidden active:cursor-grabbing"
+            // A drag pans the diagram: it must not also select the SVG's text and what surrounds it.
+            className="relative cursor-grab select-none overflow-hidden active:cursor-grabbing"
             style={{
               height: `${viewportHeight}px`,
               ...(widthMode === 'natural' && naturalWidth !== null
@@ -418,7 +438,7 @@ export function DiagramFrame({ label, source, render, renderKey }: DiagramFrameP
           >
             <div
               ref={contentRef}
-              className="absolute left-0 top-0 w-max origin-top-left p-2 [&_svg]:max-w-none"
+              className={cn('absolute left-0 top-0 w-max origin-top-left p-2 [&_svg]:max-w-none', contentClassName)}
               style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${totalScale})` }}
               // SVG is renderer-generated and DOMPurify-sanitized by the caller's `render`.
               dangerouslySetInnerHTML={{ __html: state.svg }}

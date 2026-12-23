@@ -45,6 +45,7 @@ import {
   resolveAnchorId,
 } from './graphSelectors';
 import { useProjectsStore } from '@renderer/providerClient';
+import { keyAt, localProject, seedProjects } from '@renderer/testing/locationFixtures';
 
 const FIXTURE: BeadsTaskGraph = {
   source: { kind: 'jsonl', path: '/repo/.beads/issues.jsonl' },
@@ -93,6 +94,8 @@ const FIXTURE: BeadsTaskGraph = {
 };
 
 const PROJECT = 'test-project';
+/** The project's home location key (step 4, P4.3): the workgraph slice is keyed by it. */
+const K = keyAt('/repo');
 
 function installApi(graph: BeadsTaskGraph | null): void {
   api.provider.detectBeads.mockResolvedValue(graph != null);
@@ -103,7 +106,7 @@ function installApi(graph: BeadsTaskGraph | null): void {
 /** Load the active project's slice (panelDataSync drives this in the app). */
 async function loadSlice(): Promise<void> {
   await act(async () => {
-    await useBeadsStore.getState().load(PROJECT);
+    await useBeadsStore.getState().load(K);
   });
 }
 
@@ -123,9 +126,9 @@ beforeEach(() => {
       return mem.size;
     },
   });
-  useBeadsStore.setState({ byProject: {} });
-  // The active slice selector reads byProject[activeId]; tests need an active id.
-  useProjectsStore.setState({ activeId: PROJECT });
+  useBeadsStore.setState({ byLocation: {} });
+  // The active slice is the one of the location the active project's panels show (its home here).
+  seedProjects([localProject(PROJECT, '/repo')], PROJECT);
 });
 
 afterEach(() => {
@@ -139,7 +142,7 @@ describe('BeadsPanel', () => {
     render(<BeadsPanel />);
     await loadSlice();
 
-    expect(useBeadsStore.getState().byProject[PROJECT]!.graph).not.toBeNull();
+    expect(useBeadsStore.getState().byLocation[K]!.graph).not.toBeNull();
 
     const ready = screen.getByRole('region', { name: 'Ready' });
     expect(within(ready).getByText('Ready issue')).toBeInTheDocument();
@@ -176,11 +179,11 @@ describe('BeadsPanel', () => {
 
     fireEvent.click(screen.getByText('Blocked issue'));
 
-    expect(useBeadsStore.getState().byProject[PROJECT]!.selectedId).toBe('bd-2');
+    expect(useBeadsStore.getState().byLocation[K]!.selectedId).toBe('bd-2');
     // Detail header shows the selected id and its dependency edge to bd-1. The
     // body now renders as markdown (async), so await it.
     expect(await screen.findByText('Waiting on bd-1.')).toBeInTheDocument();
-    const blockedBy = screen.getByRole('region', { name: 'Blocked by' });
+    const blockedBy = screen.getByRole('region', { name: 'Depends on' });
     expect(within(blockedBy).getByText('Ready issue')).toBeInTheDocument();
   });
 
@@ -194,15 +197,15 @@ describe('BeadsPanel', () => {
     );
     await loadSlice();
     await act(async () => {
-      useBeadsStore.getState().select(PROJECT, 'bd-2');
+      useBeadsStore.getState().select(K, 'bd-2');
     });
 
-    const blockedBy = screen.getByRole('region', { name: 'Blocked by' });
+    const blockedBy = screen.getByRole('region', { name: 'Depends on' });
     fireEvent.click(within(blockedBy).getByText('Ready issue'));
 
     // Clicking the related bead re-points the shared selection; the detail
     // switches to bd-1.
-    expect(useBeadsStore.getState().byProject[PROJECT]!.selectedId).toBe('bd-1');
+    expect(useBeadsStore.getState().byLocation[K]!.selectedId).toBe('bd-1');
     expect(await screen.findByText('A ready task body.')).toBeInTheDocument();
   });
 
@@ -217,10 +220,10 @@ describe('BeadsPanel', () => {
     render(<TaskDetail />);
     await loadSlice();
     await act(async () => {
-      useBeadsStore.getState().select(PROJECT, 'bd-2');
+      useBeadsStore.getState().select(K, 'bd-2');
     });
 
-    const blockedBy = screen.getByRole('region', { name: 'Blocked by' });
+    const blockedBy = screen.getByRole('region', { name: 'Depends on' });
     expect(within(blockedBy).getByText('Closed issue')).toHaveClass('line-through');
     expect(within(blockedBy).getByText('Ready issue')).not.toHaveClass('line-through');
   });
@@ -273,7 +276,7 @@ describe('BeadsPanel', () => {
     expect(screen.getByRole('region', { name: 'Ready' })).toBeInTheDocument();
     expect(screen.queryByRole('img', { name: 'Dependency graph' })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('radio', { name: 'Graph view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Graph view' }));
 
     // Graph view: the SVG renders, and the anchor (bd-1) plus its blocked
     // neighbour (bd-2) appear as nodes.
@@ -281,9 +284,9 @@ describe('BeadsPanel', () => {
     expect(screen.queryByRole('region', { name: 'Ready' })).not.toBeInTheDocument();
     expect(screen.getByText('Ready issue')).toBeInTheDocument();
     expect(screen.getByText('Blocked issue')).toBeInTheDocument();
-    expect(useBeadsStore.getState().byProject[PROJECT]!.view).toBe('graph');
+    expect(useBeadsStore.getState().byLocation[K]!.view).toBe('graph');
 
-    fireEvent.click(screen.getByRole('radio', { name: 'List view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'List view' }));
     expect(screen.getByRole('region', { name: 'Ready' })).toBeInTheDocument();
     expect(screen.queryByRole('img', { name: 'Dependency graph' })).not.toBeInTheDocument();
   });
@@ -304,13 +307,59 @@ describe('BeadsPanel filter', () => {
     expect(screen.queryByText('Closed issue')).not.toBeInTheDocument();
   });
 
+  it('a filter that hides every task says so and Clear filters shows every state again', async () => {
+    installApi(FIXTURE);
+    render(<BeadsPanel />);
+    await loadSlice();
+
+    fireEvent.change(screen.getByLabelText('Search tasks'), { target: { value: 'nothing-matches-this' } });
+    expect(screen.getByRole('status')).toHaveTextContent('No tasks match the filter');
+    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+    expect(screen.getByLabelText('Search tasks')).toHaveValue('');
+    expect(screen.getByText('Ready issue')).toBeInTheDocument();
+    // Every state is shown again, including the closed ones hidden by default.
+    expect(screen.getByText('Closed issue')).toBeInTheDocument();
+  });
+
+  it('the state filter is one row of chips with counts; the less common states sit under More', async () => {
+    installApi(FIXTURE);
+    render(<BeadsPanel />);
+    await loadSlice();
+    const chips = screen.getByRole('group', { name: 'States shown' });
+    // The common states are chips with their counts, done off by default.
+    const ready = within(chips).getByRole('button', { name: /^Ready\s*1$/ });
+    expect(ready).toHaveAttribute('aria-pressed', 'true');
+    expect(within(chips).getByRole('button', { name: /^Blocked\s*1$/ })).toHaveAttribute('aria-pressed', 'true');
+    expect(within(chips).getByRole('button', { name: /^Waiting\s*0$/ })).toHaveAttribute('aria-pressed', 'true');
+    const done = within(chips).getByRole('button', { name: /^Done\s*1$/ });
+    expect(done).toHaveAttribute('aria-pressed', 'false');
+    // Turning Done on shows the closed bead; turning Ready off hides the ready one.
+    fireEvent.click(done);
+    expect(done).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('Closed issue')).toBeInTheDocument();
+    fireEvent.click(ready);
+    expect(screen.queryByText('Ready issue')).not.toBeInTheDocument();
+    // The less common states are checked items in the More menu, which stays open while toggling.
+    fireEvent.pointerDown(within(chips).getByRole('button', { name: 'More states' }), { button: 0, ctrlKey: false });
+    const menu = await screen.findByRole('menu', { name: 'More states' });
+    const draft = within(menu).getByRole('menuitemcheckbox', { name: 'Draft (0)' });
+    expect(draft).toHaveAttribute('aria-checked', 'true');
+    expect(within(menu).queryByRole('menuitemcheckbox', { name: /^Ready/ })).not.toBeInTheDocument();
+    fireEvent.click(draft);
+    expect(screen.getByRole('menu', { name: 'More states' })).toBeInTheDocument();
+    expect(within(screen.getByRole('menu')).getByRole('menuitemcheckbox', { name: 'Draft (0)' })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+  });
+
   it('text search filters by title (case-insensitive)', async () => {
     installApi(FIXTURE);
     render(<BeadsPanel />);
 
     await loadSlice();
 
-    const input = screen.getByPlaceholderText('Search…');
+    const input = screen.getByLabelText('Search tasks');
     fireEvent.change(input, { target: { value: 'READY' } });
 
     expect(screen.getByText('Ready issue')).toBeInTheDocument();
@@ -323,7 +372,7 @@ describe('BeadsPanel filter', () => {
 
     await loadSlice();
 
-    const input = screen.getByPlaceholderText('Search…');
+    const input = screen.getByLabelText('Search tasks');
     fireEvent.change(input, { target: { value: 'bd-2' } });
 
     // bd-2 is "Blocked issue"
@@ -337,7 +386,7 @@ describe('BeadsPanel filter', () => {
 
     await loadSlice();
 
-    const input = screen.getByPlaceholderText('Search…');
+    const input = screen.getByLabelText('Search tasks');
     // 'Waiting' appears only in bd-2's body, not its title or id.
     fireEvent.change(input, { target: { value: 'waiting' } });
 
@@ -351,7 +400,7 @@ describe('BeadsPanel filter', () => {
 
     await loadSlice();
 
-    const input = screen.getByPlaceholderText('Search…');
+    const input = screen.getByLabelText('Search tasks');
     fireEvent.change(input, { target: { value: 'xyzzy-no-match' } });
 
     expect(screen.getByText('No tasks match the filter')).toBeInTheDocument();
@@ -547,8 +596,8 @@ describe('TreeView render (T3, FR2/FR4)', () => {
     render(<BeadsPanel />);
     await loadSlice();
 
-    fireEvent.click(screen.getByRole('radio', { name: 'Tree view' }));
-    expect(useBeadsStore.getState().byProject[PROJECT]!.view).toBe('tree');
+    fireEvent.click(screen.getByRole('tab', { name: 'Tree view' }));
+    expect(useBeadsStore.getState().byLocation[K]!.view).toBe('tree');
 
     const tree = screen.getByRole('tree', { name: 'Task tree' });
     // The short-suffix badge also shows the id text when id has no '-' (e.g. 'epic'),
@@ -560,14 +609,14 @@ describe('TreeView render (T3, FR2/FR4)', () => {
 
     // Click the title span directly (the truncate span inside the tree row).
     fireEvent.click(within(tree).getAllByText('child')[0]!);
-    expect(useBeadsStore.getState().byProject[PROJECT]!.selectedId).toBe('child');
+    expect(useBeadsStore.getState().byLocation[K]!.selectedId).toBe('child');
   });
 
   it('collapses and expands a parent without selecting it', async () => {
     installApi(TREE_FIXTURE);
     render(<BeadsPanel />);
     await loadSlice();
-    fireEvent.click(screen.getByRole('radio', { name: 'Tree view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Tree view' }));
 
     const tree = screen.getByRole('tree', { name: 'Task tree' });
     expect(within(tree).getAllByText('child').length).toBeGreaterThan(0);
@@ -575,7 +624,7 @@ describe('TreeView render (T3, FR2/FR4)', () => {
     fireEvent.click(within(tree).getByRole('button', { name: 'Collapse' }));
     expect(within(tree).queryByText('child')).not.toBeInTheDocument();
     // Caret click must not select the parent.
-    expect(useBeadsStore.getState().byProject[PROJECT]!.selectedId).toBeNull();
+    expect(useBeadsStore.getState().byLocation[K]!.selectedId).toBeNull();
 
     fireEvent.click(within(tree).getByRole('button', { name: 'Expand' }));
     expect(within(tree).getAllByText('child').length).toBeGreaterThan(0);
@@ -585,7 +634,7 @@ describe('TreeView render (T3, FR2/FR4)', () => {
     installApi(TREE_FIXTURE);
     render(<BeadsPanel />);
     await loadSlice();
-    fireEvent.click(screen.getByRole('radio', { name: 'Tree view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Tree view' }));
 
     const tree = screen.getByRole('tree', { name: 'Task tree' });
     // Collapse the epic → its child is hidden.
@@ -604,7 +653,7 @@ describe('TreeView render (T3, FR2/FR4)', () => {
     );
     let pending!: Promise<void>;
     await act(async () => {
-      pending = useBeadsStore.getState().load(PROJECT);
+      pending = useBeadsStore.getState().load(K);
       // Flush the resolved detectBeads() so load() parks on the deferred read.
       await Promise.resolve();
       await Promise.resolve();
@@ -612,7 +661,7 @@ describe('TreeView render (T3, FR2/FR4)', () => {
 
     // Mid-reload: loading is true, but because a graph is already shown the view
     // MUST remain mounted (no spinner swap) and the collapse intact.
-    expect(useBeadsStore.getState().byProject[PROJECT]!.loading).toBe(true);
+    expect(useBeadsStore.getState().byLocation[K]!.loading).toBe(true);
     const treeDuring = screen.getByRole('tree', { name: 'Task tree' });
     expect(within(treeDuring).queryByText('child')).not.toBeInTheDocument();
 
@@ -630,7 +679,7 @@ describe('TreeView render (T3, FR2/FR4)', () => {
     installApi(TREE_FIXTURE);
     render(<BeadsPanel />);
     await loadSlice();
-    fireEvent.click(screen.getByRole('radio', { name: 'Tree view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Tree view' }));
 
     const tree = screen.getByRole('tree', { name: 'Task tree' });
     // Collapse the epic → its child is hidden.
@@ -659,7 +708,7 @@ describe('TreeView render (T3, FR2/FR4)', () => {
     // Mid-refresh: loading is true, but no full-panel Spinner appears and the
     // Tree view stays mounted with its collapse intact (CLAUDE.md "Workgraph
     // refresh keeps the view MOUNTED").
-    expect(useBeadsStore.getState().byProject[PROJECT]!.loading).toBe(true);
+    expect(useBeadsStore.getState().byLocation[K]!.loading).toBe(true);
     expect(screen.queryByRole('status', { name: 'Loading' })).not.toBeInTheDocument();
     const treeDuring = screen.getByRole('tree', { name: 'Task tree' });
     expect(within(treeDuring).queryByText('child')).not.toBeInTheDocument();
@@ -668,7 +717,7 @@ describe('TreeView render (T3, FR2/FR4)', () => {
     // still no spinner ever appeared.
     resolveGraph(TREE_FIXTURE);
     await waitFor(() => {
-      expect(useBeadsStore.getState().byProject[PROJECT]!.loading).toBe(false);
+      expect(useBeadsStore.getState().byLocation[K]!.loading).toBe(false);
     });
     expect(screen.queryByRole('status', { name: 'Loading' })).not.toBeInTheDocument();
     const treeAfterRefresh = screen.getByRole('tree', { name: 'Task tree' });
@@ -680,7 +729,7 @@ describe('TreeView render (T3, FR2/FR4)', () => {
     installApi(TREE_FIXTURE);
     render(<BeadsPanel />);
     await loadSlice();
-    fireEvent.click(screen.getByRole('radio', { name: 'Tree view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Tree view' }));
 
     // Enter focus on the epic (double-click the row).
     const tree = screen.getByRole('tree', { name: 'Task tree' });
@@ -700,7 +749,7 @@ describe('TreeView render (T3, FR2/FR4)', () => {
     installApi(TREE_FIXTURE);
     render(<BeadsPanel />);
     await loadSlice();
-    fireEvent.click(screen.getByRole('radio', { name: 'Tree view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Tree view' }));
 
     const tree = screen.getByRole('tree', { name: 'Task tree' });
     fireEvent.doubleClick(within(tree).getAllByText('epic')[0]!);
@@ -728,9 +777,9 @@ describe('search filter in tree view (gxfq)', () => {
     render(<BeadsPanel />);
     await loadSlice();
 
-    fireEvent.click(screen.getByRole('radio', { name: 'Tree view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Tree view' }));
 
-    const input = screen.getByPlaceholderText('Search…');
+    const input = screen.getByLabelText('Search tasks');
     fireEvent.change(input, { target: { value: 'CHILD' } });
 
     // child matches; epic is the ancestor context so it stays visible.
@@ -744,9 +793,9 @@ describe('search filter in tree view (gxfq)', () => {
     render(<BeadsPanel />);
     await loadSlice();
 
-    fireEvent.click(screen.getByRole('radio', { name: 'Tree view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Tree view' }));
 
-    const input = screen.getByPlaceholderText('Search…');
+    const input = screen.getByLabelText('Search tasks');
     // 'epic' title matches only the root, not the child.
     fireEvent.change(input, { target: { value: 'epic' } });
 
@@ -759,9 +808,9 @@ describe('search filter in tree view (gxfq)', () => {
     render(<BeadsPanel />);
     await loadSlice();
 
-    fireEvent.click(screen.getByRole('radio', { name: 'Tree view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Tree view' }));
 
-    const input = screen.getByPlaceholderText('Search…');
+    const input = screen.getByLabelText('Search tasks');
     fireEvent.change(input, { target: { value: 'zzznomatch' } });
 
     expect(screen.getByText('No tasks match the filter')).toBeInTheDocument();
@@ -772,9 +821,9 @@ describe('search filter in tree view (gxfq)', () => {
     render(<BeadsPanel />);
     await loadSlice();
 
-    fireEvent.click(screen.getByRole('radio', { name: 'Tree view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Tree view' }));
 
-    const input = screen.getByPlaceholderText('Search…');
+    const input = screen.getByLabelText('Search tasks');
     // short suffix '2' matches 'bd-2' (Blocked issue); '2' appears in no other
     // id, title, or body (bd-1's body references 'bd-1', not 'bd-2').
     fireEvent.change(input, { target: { value: '2' } });
@@ -793,12 +842,12 @@ describe('search filter in graph view (gxfq)', () => {
 
     // Select bd-1 so it is the graph anchor
     await act(async () => {
-      useBeadsStore.getState().select(PROJECT, 'bd-1');
+      useBeadsStore.getState().select(K, 'bd-1');
     });
 
-    fireEvent.click(screen.getByRole('radio', { name: 'Graph view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Graph view' }));
 
-    const input = screen.getByPlaceholderText('Search…');
+    const input = screen.getByLabelText('Search tasks');
     fireEvent.change(input, { target: { value: 'Ready' } });
 
     // The graph renders as SVG; nodes use foreignObject. "Ready issue" should be visible.
@@ -828,7 +877,7 @@ describe('short suffix badge (dds9)', () => {
     render(<BeadsPanel />);
     await loadSlice();
 
-    fireEvent.click(screen.getByRole('radio', { name: 'Tree view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Tree view' }));
 
     // bd-1 code badge in tree view
     const badges = screen.getAllByTitle('bd-1');
@@ -842,10 +891,10 @@ describe('short suffix badge (dds9)', () => {
     await loadSlice();
 
     await act(async () => {
-      useBeadsStore.getState().select(PROJECT, 'bd-1');
+      useBeadsStore.getState().select(K, 'bd-1');
     });
 
-    fireEvent.click(screen.getByRole('radio', { name: 'Graph view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Graph view' }));
 
     // Graph node for bd-1 should show its short suffix '1' in the code badge
     const badges = screen.getAllByTitle('bd-1');
@@ -874,14 +923,14 @@ describe('WorkgraphView persistence (T3, FR2)', () => {
     render(<BeadsPanel />);
     await loadSlice();
 
-    useBeadsStore.getState().setView(PROJECT, 'tree');
-    expect(useBeadsStore.getState().byProject[PROJECT]!.view).toBe('tree');
+    useBeadsStore.getState().setView(K, 'tree');
+    expect(useBeadsStore.getState().byLocation[K]!.view).toBe('tree');
 
     // Evict the in-memory slice; a fresh load() (e.g. project switch back)
     // restores the persisted view from localStorage.
-    useBeadsStore.getState().evict(PROJECT);
+    useBeadsStore.getState().evict(K);
     await loadSlice();
-    expect(useBeadsStore.getState().byProject[PROJECT]!.view).toBe('tree');
+    expect(useBeadsStore.getState().byLocation[K]!.view).toBe('tree');
   });
 });
 
@@ -917,15 +966,15 @@ describe('Columns view (side-by-side epics, qkav.4)', () => {
     installApi(COLS);
     render(<BeadsPanel />);
     await loadSlice();
-    fireEvent.click(screen.getByRole('radio', { name: 'Columns view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Columns view' }));
 
     // Empty focus set → prompt, not a blank panel.
     expect(screen.getByText('No epics pinned')).toBeInTheDocument();
 
     // Pin two epics (store action; the row/node pin affordance lands in qkav.5).
     act(() => {
-      useBeadsStore.getState().pinEpic(PROJECT, 'e1');
-      useBeadsStore.getState().pinEpic(PROJECT, 'e2');
+      useBeadsStore.getState().pinEpic(K, 'e1');
+      useBeadsStore.getState().pinEpic(K, 'e2');
     });
 
     const cols = screen.getByRole('list', { name: 'Epic columns' });
@@ -936,7 +985,7 @@ describe('Columns view (side-by-side epics, qkav.4)', () => {
 
     // Selecting a task in a column drives the one shared selection.
     fireEvent.click(within(cols).getAllByText('e1c')[0]!);
-    expect(useBeadsStore.getState().byProject[PROJECT]!.selectedId).toBe('e1c');
+    expect(useBeadsStore.getState().byLocation[K]!.selectedId).toBe('e1c');
 
     // Unpin e1 via its × → one column remains.
     fireEvent.click(within(cols).getByRole('button', { name: 'Unpin e1' }));
@@ -969,7 +1018,7 @@ describe('Columns pin affordance + density (qkav.5)', () => {
     await loadSlice();
     // Default List view shows the epic row with a pin toggle.
     fireEvent.click(screen.getByRole('button', { name: 'Pin epic e1 (columns)' }));
-    expect(useBeadsStore.getState().byProject[PROJECT]!.focusEpicIds).toEqual(['e1']);
+    expect(useBeadsStore.getState().byLocation[K]!.focusEpicIds).toEqual(['e1']);
     // The toggle now offers to unpin.
     expect(screen.getByRole('button', { name: 'Unpin epic e1 (columns)' })).toBeInTheDocument();
   });
@@ -979,11 +1028,11 @@ describe('Columns pin affordance + density (qkav.5)', () => {
     render(<BeadsPanel />);
     await loadSlice();
     act(() => {
-      useBeadsStore.getState().pinEpic(PROJECT, 'e1');
-      useBeadsStore.getState().pinEpic(PROJECT, 'e2');
-      useBeadsStore.getState().pinEpic(PROJECT, 'e3');
+      useBeadsStore.getState().pinEpic(K, 'e1');
+      useBeadsStore.getState().pinEpic(K, 'e2');
+      useBeadsStore.getState().pinEpic(K, 'e3');
     });
-    fireEvent.click(screen.getByRole('radio', { name: 'Columns view' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Columns view' }));
     // 3 columns > soft cap 2 → non-blocking density status; all three still shown.
     expect(screen.getByRole('status')).toHaveTextContent('3 columns shown');
     expect(
@@ -1004,9 +1053,10 @@ describe('manual refresh (vqyh)', () => {
     const before = api.provider.getTaskGraph.mock.calls.length;
 
     const refresh = screen.getByRole('button', { name: 'Refresh tasks' });
-    // Byte-consistent with the TerminalPanel/RunPanel/ControlTerminalPanel
-    // precedent: an IconButton whose only child is the '⟳' glyph.
-    expect(refresh).toHaveTextContent('⟳');
+    // Consistent with the TerminalPanel/RunPanel/ControlTerminalPanel
+    // precedent: an IconButton whose only child is the shared refresh icon.
+    expect(refresh.querySelector('svg[aria-hidden]')).not.toBeNull();
+    expect(refresh.textContent).toBe('');
     expect(refresh).toHaveAttribute('title', 'Refresh tasks');
 
     await act(async () => {

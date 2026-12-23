@@ -1,0 +1,851 @@
+/**
+ * Persisted data of projects and windows (docs/DESIGN.md "Projects and windows (persisted data)"): T14 (the
+ * database half) and the adoption table, row by row, on synthetic profiles at three schema vintages
+ * (0009, 0013, 0014) and three settings variants, through the REAL `getDb()` (backup + migrations) on
+ * files in a temporary profile directory. Never a real profile.
+ *
+ * Two modes:
+ * - Normal suite (no COMPAT_PHASE): hermetic. The fixture is built from the current migration list cut
+ *   at each vintage (migrations are append-only and never edited, so that is the older list). The
+ *   "older build" of the 2.2 table is simulated by the older migration list plus the project and note
+ *   store code that every older build shares (the real older code runs under `npm run test:compat`).
+ * - COMPAT_PHASE=migrate|reopen: driven by scripts/compat/previous-build.mjs, which builds the fixtures
+ *   from older commits, runs each older build's OWN store, config and resume code on the migrated copy
+ *   between the two phases, and passes its observations in. `reopen` asserts the same 2.2 rows against
+ *   what the real older build did.
+ */
+import Database from 'better-sqlite3';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+
+const electronState = vi.hoisted(() => ({ userData: '' }));
+vi.mock('electron', () => ({
+  app: { getPath: () => electronState.userData, getVersion: () => '0.0.0-step4-test' },
+}));
+
+import { locationKey } from '@shared/hostProject/keys';
+import { normalizeSettings } from '@shared/settings';
+import type { HarnessId } from '@shared/agent/types';
+import { migrations, STEP4_MIGRATIONS, type Migration } from './migrations';
+import { closeDb, getDb, runMigrations } from './sqlite';
+import {
+  addProjectOn,
+  getProjectOn,
+  listProjectsOn,
+  removeProjectOn,
+  reorderProjectsOn,
+  setActiveProjectIdOn,
+  setProjectRunCommandOn,
+  updateProjectOn,
+  type CockpitProject,
+} from './projects';
+import { createNoteOn, deleteNoteOn, getNoteOn, listNotesOn, updateNoteOn } from './notes';
+import { listHostRecordsOn } from './hosts';
+import { getWindowOn, insertWindowOn, orphanWindowsOn } from './windows';
+import {
+  createHomelessProjectOn,
+  defaultPanelLocation,
+  effectivePanelLocation,
+  getProjectMetaOn,
+  listHomelessProjectsOn,
+  setActiveWindowOn,
+  setPanelLocationOn,
+} from './projectMeta';
+import { getNoteLocationOn, listNotesAtLocationOn, setNoteLocationOn, sweepOrphanNoteLocationsOn } from './noteLocations';
+import { computeProjectsShadowOn, diffProjectsShadow, readProjectsShadowOn, writeProjectsShadowOn } from './compat';
+import { MODEL_META_KEYS, getModelMetaOn, setModelMetaOn } from './modelMeta';
+import { adoptPanelLocations } from '../locations/panelLocations';
+import { BACKUP_MANIFEST } from './backup';
+import { consentedRoot, LOCAL_SCOPE, type ConsentScope } from '../agent/consent';
+import { agentWindowFacts } from '../agent/agentWindowFacts';
+import { typedAddress } from '../agent/agentHome';
+import { WindowRegistry } from '../agent/windowRegistry';
+import { fileResumeFacts } from '../agent/resumeFacts';
+import { planRestore } from '../agent/restore';
+import {
+  CONFIG_VARIANTS,
+  FIXTURE_FILES,
+  VINTAGES,
+  migrationsAt,
+  writeStep4Fixture,
+  type ConfigVariant,
+  type FixtureManifest,
+  type FixtureProject,
+  type Vintage,
+} from './testing/step4Fixture';
+
+type DB = Database.Database;
+
+const PHASE = process.env.COMPAT_PHASE;
+const COMPAT_WORK = process.env.COMPAT_WORK ?? '';
+const PROFILE = 'Agent Cockpit'; // the packaged profile's name: a path with a space
+const OLDER: Migration[] = migrations.filter((m) => !(STEP4_MIGRATIONS as readonly string[]).includes(m.version));
+const NEW_TABLES = [
+  'agent_cockpit_windows',
+  'agent_cockpit_project_meta',
+  'agent_cockpit_note_locations',
+  'agent_cockpit_model_meta',
+  'agent_cockpit_host_addresses', // 0019 (package H5): create-only, checked with the step-4 rules
+];
+
+function dbUsable(): boolean {
+  try {
+    new Database(':memory:').close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---- helpers -----------------------------------------------------------------------------------------
+
+const sha = (file: string): string | null =>
+  existsSync(file) ? createHash('sha256').update(readFileSync(file)).digest('hex') : null;
+
+const fileShas = (dir: string): Record<string, string | null> =>
+  Object.fromEntries(FIXTURE_FILES.map((f) => [f, sha(join(dir, f))]));
+
+/** name -> CREATE sql of every schema object (autoindexes have null sql). */
+function objects(db: DB): Record<string, string | null> {
+  const rows = db
+    .prepare<[], { type: string; name: string; sql: string | null }>(
+      `SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name`,
+    )
+    .all();
+  return Object.fromEntries(rows.map((r) => [`${r.type}:${r.name}`, r.sql]));
+}
+
+/** Every row of every table, ordered by all columns; `migrations.applied_at` dropped (a clock value). */
+function dump(db: DB): Record<string, unknown[]> {
+  const out: Record<string, unknown[]> = {};
+  const tables = db
+    .prepare<[], { name: string }>(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+    .all()
+    .map((r) => r.name);
+  for (const t of tables) {
+    const cols = (db.prepare(`PRAGMA table_info("${t}")`).all() as Array<{ name: string }>)
+      .map((c) => c.name)
+      .filter((c) => !(t === 'migrations' && c === 'applied_at'));
+    out[t] = db.prepare(`SELECT ${cols.map((c) => `"${c}"`).join(',')} FROM "${t}" ORDER BY ${cols.map((_, i) => i + 1).join(',')}`).all();
+  }
+  return out;
+}
+
+function withDb<T>(file: string, fn: (db: DB) => T, list?: readonly Migration[]): T {
+  const db = new Database(file, { fileMustExist: true });
+  try {
+    if (list) {
+      db.pragma('journal_mode = WAL');
+      db.pragma('foreign_keys = ON');
+      runMigrations(db, list);
+    }
+    return fn(db);
+  } finally {
+    db.close();
+  }
+}
+
+/** The new build starts on `dir`: the real getDb (backup, migrations), then `work`, then it quits. */
+function startNewBuild<T>(dir: string, work?: (db: DB) => T): T | undefined {
+  closeDb();
+  electronState.userData = dir;
+  try {
+    const db = getDb();
+    return work?.(db);
+  } finally {
+    closeDb();
+  }
+}
+
+function copyProfile(src: string, dst: string): void {
+  rmSync(dst, { recursive: true, force: true });
+  mkdirSync(dirname(dst), { recursive: true });
+  cpSync(src, dst, { recursive: true });
+}
+
+const homeRoot = (p: { connection: CockpitProject['connection'] | FixtureProject['connection'] }): string =>
+  p.connection.kind === 'local' ? p.connection.rootPath : p.connection.remotePath;
+
+/** A stand-in host id per typed address (host records are derived through ~/.ssh/config at run time). */
+const hostIdOf = (p: { connection: CockpitProject['connection'] }): string =>
+  p.connection.kind === 'local' ? 'local' : `h:${p.connection.user}@${p.connection.host}:${p.connection.port}`;
+
+const homeLocation = (db: DB) => (projectId: string): string | null => {
+  const p = getProjectOn(db, projectId);
+  return p ? locationKey(hostIdOf(p), homeRoot(p)) : null;
+};
+
+/** The approval of `entry` still starts its harness in the project's home, through the real consent check. */
+async function consentStillAccepts(dir: string, approved: FixtureManifest['approved'], projects: CockpitProject[]): Promise<void> {
+  const settings = normalizeSettings(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')));
+  const store = { load: () => settings, save: () => settings };
+  for (const a of approved) {
+    const p = projects.find((x) => x.id === a.projectId)!;
+    const scope: ConsentScope =
+      p.connection.kind === 'local'
+        ? LOCAL_SCOPE
+        : { prefix: `remote:${p.connection.user}@${p.connection.host}:${p.connection.port}:`, resolve: async (d) => d };
+    await expect(consentedRoot(store, a.harness as HarnessId, homeRoot(p), scope)).resolves.toBe(homeRoot(p));
+  }
+}
+
+// ---- the new build uses its tables (what an older build must leave alone) ------------------------------
+
+const BOX = { user: 'u', host: 'box', port: 22 };
+const BUILD = { user: 'dev', host: 'build', port: 2222 };
+
+/** Note ids of the fixture (inserted in this order into an AUTOINCREMENT table). */
+const NOTE = { project: 1, worktree: 2, line: 3, hunk: 4, block: 5, bead: 6, removedProject: 7 } as const;
+
+function useNewTables(db: DB, manifest: FixtureManifest): void {
+  const local1 = manifest.projects.find((p) => p.id === 'p-local-1')!;
+  insertWindowOn(db, { id: 'agent-a3', projectId: 'p-remote-1', kind: 'agent', hostId: 'h-box', conn: BOX, directory: '/srv/app', harness: 'codex', title: 'Codex' });
+  insertWindowOn(db, { id: 'term-1', projectId: 'p-local-1', kind: 'terminal', hostId: 'local', directory: homeRoot(local1), backendRef: 'term-1' });
+  // Off-home: a window of a local project on another host.
+  insertWindowOn(db, { id: 'agent-off', projectId: 'p-local-1', kind: 'agent', hostId: 'h-build', conn: BUILD, directory: '/home/dev/scratch', harness: 'claude' });
+  insertWindowOn(db, { id: 'agent-tools', projectId: 'p-remote-4', kind: 'agent', hostId: 'h-box-b', conn: { ...BOX, identityPath: '/keys/id_b' }, directory: '/srv/tools', harness: 'pi' });
+  setPanelLocationOn(db, 'p-remote-1', { mode: 'pinned-home' });
+  setPanelLocationOn(db, 'p-local-2', { mode: 'pinned', hostId: 'h-build', root: '/home/dev/svc' });
+  setPanelLocationOn(db, 'p-remote-4', { mode: 'follow' });
+  setActiveWindowOn(db, 'p-remote-1', 'agent-a3');
+  createHomelessProjectOn(db, 'Empty project');
+  setNoteLocationOn(db, NOTE.line, locationKey('h-build', '/home/dev/scratch'));
+  setNoteLocationOn(db, NOTE.hunk, locationKey('h-box', '/srv/app'));
+  writeProjectsShadowOn(db);
+}
+
+// ---- the agent tab memory (P4.4: T14 and T15 for agent tabs) ------------------------------------------------
+
+/** The new build's agent tab memory on `dir`, as `agent/index.ts` wires it (stand-in host ids, see `hostIdOf`). */
+function agentMemory(dir: string, db: DB, profile: string) {
+  const projects = new Map(listProjectsOn(db).map((p) => [p.id, p]));
+  return agentWindowFacts({
+    path: () => join(dir, 'agent-windows.json'),
+    legacyPath: () => join(dir, 'agent-pane-resume.json'),
+    profileHash: () => profile,
+    homeOf: (id) => {
+      const p = projects.get(id);
+      if (!p) return null;
+      return { hostId: hostIdOf(p), conn: p.connection.kind === 'local' ? null : typedAddress(p.connection) };
+    },
+    windows: new WindowRegistry({ db: () => db, warn: () => undefined }),
+    mirrorMark: {
+      get: () => getModelMetaOn(db, MODEL_META_KEYS.agentResumeMirror),
+      set: (h) => setModelMetaOn(db, MODEL_META_KEYS.agentResumeMirror, h),
+    },
+    warn: () => undefined,
+  });
+}
+
+/** The tabs per listed project of this profile's section of the old file, as a version-1 reader takes them. */
+function oldFileTabs(dir: string, profile: string, projects: readonly string[]): Record<string, string[]> {
+  const raw = JSON.parse(readFileSync(join(dir, 'agent-pane-resume.json'), 'utf8')) as { profiles: Record<string, Record<string, Record<string, { tab?: boolean; closed?: boolean }>>> };
+  const section = raw.profiles[profile] ?? {};
+  return Object.fromEntries(
+    projects.map((id) => [id, Object.entries(section[id] ?? {}).filter(([, f]) => f.tab === true && f.closed !== true).map(([a]) => a).sort()]),
+  );
+}
+
+/**
+ * The new build's first use of the agent memory: it imports the old file (left byte-identical), every remembered
+ * tab of a listed project gets a window record on its home host, and it lists the same tabs as the old file holds.
+ */
+function importAgentMemory(dir: string, db: DB, manifest: FixtureManifest): void {
+  const resumeSha = sha(join(dir, 'agent-pane-resume.json'));
+  const memory = agentMemory(dir, db, manifest.profileA);
+  memory.open();
+  expect(sha(join(dir, 'agent-pane-resume.json'))).toBe(resumeSha);
+  const listed = listProjectsOn(db).map((p) => p.id);
+  const expected = oldFileTabs(dir, manifest.profileA, listed);
+  for (const id of listed) {
+    expect(memory.tabs(id).map((t) => t.agentId).sort(), id).toEqual(expected[id]);
+    for (const agentId of expected[id]!) expect(getWindowOn(db, agentId), agentId).toMatchObject({ projectId: id, kind: 'agent' });
+  }
+  expect(Object.values(expected).flat().length).toBeGreaterThan(0);
+}
+
+/**
+ * Two tabs the new build opens before an older build runs, each still missing what makes it resumable: a Claude
+ * session no turn was seen in, and a Codex tab with no thread id yet. The older build then learns those facts
+ * (`OLD_AGENT_FACTS`), and the new build must keep them (or its restore would forget both tabs).
+ */
+const FRESH = { projectId: 'p-local-1', claude: 'agent-n1', codex: 'agent-n2', claudeSession: 'sess-n001-aaaa', codexThread: 'thr-0000n2x' } as const;
+
+function openFreshTabs(dir: string, db: DB, manifest: FixtureManifest): void {
+  const memory = agentMemory(dir, db, manifest.profileA);
+  const root = homeRoot(manifest.projects.find((p) => p.id === FRESH.projectId)!);
+  memory.openTab(FRESH.projectId, FRESH.claude, { harness: 'claude', cwd: root, sessionId: FRESH.claudeSession, title: 'Fresh Claude' });
+  memory.openTab(FRESH.projectId, FRESH.codex, { harness: 'codex', cwd: root, sessionId: null, title: 'Fresh Codex' });
+  // Mirrored for the older build.
+  const section = JSON.parse(readFileSync(join(dir, 'agent-pane-resume.json'), 'utf8')).profiles[manifest.profileA][FRESH.projectId];
+  expect(Object.keys(section)).toEqual(expect.arrayContaining([FRESH.claude, FRESH.codex]));
+  // P4.6: a tab the new build MOVED to another project on the same host (its record, then its tab memory, as
+  // `windows:move` does). The older builds' file keeps it under its origin; the target's section never lists it.
+  memory.openTab(MOVED.from, MOVED.agentId, { harness: 'codex', cwd: root, sessionId: 'thr-0000mv01', title: 'Moved' });
+  new WindowRegistry({ db: () => db, warn: () => undefined }).move(MOVED.agentId, MOVED.to);
+  expect(memory.moveTab(MOVED.from, MOVED.to, MOVED.agentId, 'local')).toBe(true);
+  const old = JSON.parse(readFileSync(join(dir, 'agent-pane-resume.json'), 'utf8')).profiles[manifest.profileA];
+  expect(old[MOVED.from][MOVED.agentId]).toMatchObject({ tab: true, sessionId: 'thr-0000mv01' });
+  expect(old[MOVED.to]?.[MOVED.agentId]).toBeUndefined();
+}
+
+/** A tab moved between two local projects before the older build runs (P4.6). */
+const MOVED = { agentId: 'agent-mv', from: 'p-local-1', to: 'p-local-2' } as const;
+
+// ---- the older build's operations (2.2), as scripts/compat/oldBuild.compat.ts performs them -------------
+
+const OLD_OPS = {
+  renamed: { id: 'p-remote-3', label: 'api-renamed' },
+  connectionEdited: { id: 'p-remote-1', connection: { kind: 'remote' as const, host: 'box2', user: 'u', port: 22, remotePath: '/srv/app' } },
+  runCommand: { id: 'p-local-2', command: 'echo hi' },
+  order: ['p-remote-1', 'p-local-1', 'p-local-2', 'p-local-3', 'p-remote-2', 'p-remote-3', 'p-remote-5', 'p-remote-6', 'p-remote-4'],
+  removed: 'p-remote-4',
+  active: 'p-local-1',
+  noteEdited: NOTE.project,
+  noteDeleted: NOTE.hunk,
+} as const;
+
+/** What an older build did, as its observation file reports it (the hermetic run fills the same shape). */
+interface OldBuildReport {
+  /** The fact updates the older build made on the new build's fresh tabs (absent: none at that commit). */
+  agentFacts?: string[];
+  /** The older build's tab listing per project after its own open (absent before tab memory, or simulated). */
+  resume?: { tabs?: Record<string, string[]> | null } | string;
+  listed: string[];
+  added: string | null;
+  done: string[];
+  noteCreated: number | null;
+}
+
+/** The older build's operations through the store code older builds share (the hermetic stand-in). */
+function simulateOlderBuild(file: string, profile: string): OldBuildReport {
+  const resume = fileResumeFacts(() => join(dirname(file), 'agent-pane-resume.json'), () => profile);
+  const cwd = resume.get(FRESH.projectId, FRESH.codex)!.cwd;
+  resume.noteTurn(FRESH.projectId, FRESH.claude);
+  resume.record(FRESH.projectId, FRESH.codex, { harness: 'codex', cwd, sessionId: FRESH.codexThread });
+  const report = withDb(
+    file,
+    (db) => {
+      const listed = listProjectsOn(db).map((p) => p.id);
+      const added = addProjectOn(db, { label: 'added-by-old', connection: { kind: 'local', rootPath: '/work/new' } });
+      updateProjectOn(db, OLD_OPS.renamed.id, { label: OLD_OPS.renamed.label });
+      updateProjectOn(db, OLD_OPS.connectionEdited.id, { connection: OLD_OPS.connectionEdited.connection });
+      setProjectRunCommandOn(db, OLD_OPS.runCommand.id, OLD_OPS.runCommand.command);
+      reorderProjectsOn(db, [...OLD_OPS.order, added.id]);
+      removeProjectOn(db, OLD_OPS.removed);
+      setActiveProjectIdOn(db, OLD_OPS.active);
+      const created = createNoteOn(db, { projectId: 'p-local-1', targetKind: 'file', targetId: 'b.ts', body: 'by old' });
+      updateNoteOn(db, OLD_OPS.noteEdited, 'edited by old');
+      deleteNoteOn(db, OLD_OPS.noteDeleted);
+      return {
+        listed,
+        added: added.id,
+        done: ['renamed', 'connectionEdited', 'runCommand', 'reordered', 'removed', 'notes'],
+        noteCreated: created.id,
+      };
+    },
+    OLDER,
+  );
+  return { ...report, agentFacts: ['noteTurn', 'record'] };
+}
+
+interface Before {
+  newTables: Record<string, unknown[]>;
+  projects: CockpitProject[];
+  homeless: string[];
+  files: Record<string, string | null>;
+}
+
+function snapshotBefore(dir: string): Before {
+  return withDb(join(dir, 'store.db'), (db) => {
+    const all = dump(db);
+    return {
+      newTables: Object.fromEntries(NEW_TABLES.map((t) => [t, all[t]!])),
+      projects: listProjectsOn(db),
+      homeless: listHomelessProjectsOn(db).map((m) => m.projectId),
+      files: fileShas(dir),
+    };
+  });
+}
+
+/** Plan section 2.2, row by row: what the new build sees at its next start after an older build ran. */
+function assertAfterOlderBuild(dir: string, before: Before, old: OldBuildReport, variant: ConfigVariant, profile: string): void {
+  // "Lists projects": every homed project, never the homeless one.
+  expect(old.listed).toEqual(before.projects.map((p) => p.id));
+  for (const h of before.homeless) expect(old.listed).not.toContain(h);
+
+  const backupsBefore = existsSync(join(dir, 'backups')) ? readdirSync(join(dir, 'backups')).sort() : [];
+  startNewBuild(dir, (db) => {
+    // Nothing re-applied, no second backup.
+    expect(readdirSync(join(dir, 'backups')).sort()).toEqual(backupsBefore);
+    const all = dump(db);
+    const projects = listProjectsOn(db);
+    const byId = new Map(projects.map((p) => [p.id, p]));
+
+    // "What an older build cannot do": the new tables are exactly as the new build left them.
+    for (const t of NEW_TABLES) expect(all[t], t).toEqual(before.newTables[t]);
+    expect(listHomelessProjectsOn(db).map((m) => m.projectId)).toEqual(before.homeless);
+
+    // "Renames, reorders, sets a run command": the shared columns read back, no import, no conflict.
+    if (old.done.includes('renamed')) expect(byId.get(OLD_OPS.renamed.id)!.label).toBe(OLD_OPS.renamed.label);
+    if (old.done.includes('runCommand')) expect(byId.get(OLD_OPS.runCommand.id)!.runCommand).toBe(OLD_OPS.runCommand.command);
+    if (old.done.includes('reordered')) {
+      expect(projects.map((p) => p.id)).toEqual([...OLD_OPS.order.filter((id) => id !== OLD_OPS.removed), old.added]);
+    }
+
+    // "Edits a connection": the home changes; pinned-home follows it (symbolic); the window keeps its own
+    // address and directory; an explicit pin is kept.
+    if (old.done.includes('connectionEdited')) {
+      expect(byId.get(OLD_OPS.connectionEdited.id)!.connection).toEqual(OLD_OPS.connectionEdited.connection);
+      expect(effectivePanelLocation(getProjectMetaOn(db, OLD_OPS.connectionEdited.id), variant.followTerminalCwd)).toEqual({ mode: 'pinned-home' });
+      expect(getWindowOn(db, 'agent-a3')).toMatchObject({ conn: BOX, directory: '/srv/app', projectId: 'p-remote-1' });
+      expect(getProjectMetaOn(db, 'p-local-2')!.panelLocation).toEqual({ mode: 'pinned', hostId: 'h-build', root: '/home/dev/svc' });
+    }
+
+    // "Adds a project": a new row the new build lists; no meta row, so the default panel location.
+    expect(old.added).not.toBeNull();
+    expect(byId.has(old.added!)).toBe(true);
+    expect(getProjectMetaOn(db, old.added!)).toBeNull();
+    expect(effectivePanelLocation(null, variant.followTerminalCwd)).toEqual(defaultPanelLocation(variant.followTerminalCwd));
+
+    // "Removes a project": gone from the list; its windows and meta row are kept and reported as orphans.
+    if (old.done.includes('removed')) {
+      expect(byId.has(OLD_OPS.removed)).toBe(false);
+      expect(getWindowOn(db, 'agent-tools')).toMatchObject({ projectId: OLD_OPS.removed });
+      expect(getProjectMetaOn(db, OLD_OPS.removed)!.panelLocation).toEqual({ mode: 'follow' });
+      expect(orphanWindowsOn(db)).toEqual([{ id: 'agent-tools', projectId: OLD_OPS.removed }]);
+    }
+
+    // The compatibility shadow tells the new build what changed.
+    const diff = diffProjectsShadow(readProjectsShadowOn(db), computeProjectsShadowOn(db));
+    expect(diff.baseline).toBe(true);
+    expect(diff.added).toEqual([old.added]);
+    if (old.done.includes('removed')) expect(diff.removed).toEqual([OLD_OPS.removed]);
+    if (old.done.includes('connectionEdited')) {
+      expect(diff.connectionChanged).toEqual([
+        {
+          id: OLD_OPS.connectionEdited.id,
+          before: JSON.stringify(before.projects.find((p) => p.id === OLD_OPS.connectionEdited.id)!.connection),
+          after: JSON.stringify(OLD_OPS.connectionEdited.connection),
+        },
+      ]);
+    }
+
+    // "Adds, edits, deletes notes": the notes table as that build left it; the deleted note's side row is
+    // an orphan no read sees, swept lazily; a new note never takes its location.
+    if (old.done.includes('notes')) {
+      expect(getNoteOn(db, OLD_OPS.noteEdited)!.body).toBe('edited by old');
+      expect(getNoteOn(db, OLD_OPS.noteDeleted)).toBeNull();
+      expect(listNotesAtLocationOn(db, locationKey('h-box', '/srv/app'), () => null)).toEqual([]);
+      if (old.noteCreated !== null) {
+        expect(old.noteCreated).toBeGreaterThan(NOTE.removedProject);
+        expect(getNoteLocationOn(db, old.noteCreated)).toBeNull();
+      }
+      expect(getNoteLocationOn(db, NOTE.line)).toBe(locationKey('h-build', '/home/dev/scratch'));
+    }
+    // Notes of a project removed earlier stay (no build deletes them).
+    expect(listNotesOn(db, 'p-removed-earlier').map((n) => n.id)).toEqual([NOTE.removedProject]);
+
+    // Agent tabs: whatever the older build did to the old file (its prune, a close, stripped fields) removes no
+    // window record and no remembered tab; the new build lists every tab the older build lists.
+    // A project whose connection the older build edited has a new home: its tabs stay on the host they ran on
+    // (their records keep that address, checked below) and are not restored on the new one.
+    const moved = old.done.includes('connectionEdited') ? [OLD_OPS.connectionEdited.id as string] : [];
+    const recordsBefore = (before.newTables.agent_cockpit_windows as Array<{ id: string }>).map((r) => r.id).sort();
+    const memory = agentMemory(dir, db, profile);
+    memory.open();
+    const recordsAfter = (dump(db).agent_cockpit_windows as Array<{ id: string }>).map((r) => r.id).sort();
+    for (const id of recordsBefore) expect(recordsAfter, id).toContain(id);
+    for (const id of moved) expect(memory.tabs(id)).toEqual([]);
+    // What the older build learned about the new build's tabs is kept, so a restore resumes them (never forgets).
+    const facts = old.agentFacts ?? [];
+    if (facts.includes('noteTurn')) expect(memory.entry(FRESH.projectId, FRESH.claude)).toMatchObject({ conversed: true, tab: true });
+    if (facts.includes('record')) expect(memory.entry(FRESH.projectId, FRESH.codex)).toMatchObject({ sessionId: FRESH.codexThread, tab: true });
+    const steps = new Map(planRestore(memory.tabs(FRESH.projectId), []).map((step) => [step.agentId, step.kind]));
+    if (facts.includes('noteTurn')) expect(steps.get(FRESH.claude)).toBe('resume');
+    if (facts.includes('record')) expect(steps.get(FRESH.codex)).toBe('resume');
+    // Without the update the tabs are still remembered (an older build's open removes nothing here).
+    for (const agentId of [FRESH.claude, FRESH.codex]) expect(getWindowOn(db, agentId), agentId).toMatchObject({ projectId: FRESH.projectId });
+    const listed = projects.map((p) => p.id);
+    const reported = typeof old.resume === 'object' ? old.resume.tabs : null;
+    const olderTabs = reported ?? oldFileTabs(dir, profile, listed);
+    // P4.6: the moved tab is still the target's here (record and memory), the older build listed it under its
+    // origin, and nothing was deleted on either side.
+    expect(getWindowOn(db, MOVED.agentId)).toMatchObject({ projectId: MOVED.to, kind: 'agent' });
+    expect(memory.tabs(MOVED.to).map((t) => t.agentId)).toContain(MOVED.agentId);
+    expect(memory.tabs(MOVED.from).map((t) => t.agentId)).not.toContain(MOVED.agentId);
+    // An older build with tab memory (it lists the fresh tabs) lists the moved one under its origin; one before tab
+    // memory (84f8bfd) lists no tabs at all, but its file still holds the entry under the origin.
+    if ((olderTabs[FRESH.projectId] ?? []).includes(FRESH.claude)) expect(olderTabs[MOVED.from] ?? []).toContain(MOVED.agentId);
+    expect(olderTabs[MOVED.to] ?? []).not.toContain(MOVED.agentId);
+    if (typeof old.resume === 'object') {
+      const file = JSON.parse(readFileSync(join(dir, 'agent-pane-resume.json'), 'utf8')) as { profiles: Record<string, Record<string, Record<string, unknown>>> };
+      expect(file.profiles[profile]?.[MOVED.from]?.[MOVED.agentId], 'the older build kept the moved entry').toBeDefined();
+    }
+    for (const id of listed.filter((x) => !moved.includes(x))) {
+      const mine = memory.tabs(id).map((t) => t.agentId);
+      for (const agentId of olderTabs[id] ?? []) {
+        if (agentId === MOVED.agentId) continue; // listed under its origin by the older build, the target's here
+        expect(mine, `${id} ${agentId}`).toContain(agentId);
+      }
+    }
+  });
+  // The sweep of orphan side rows is lazy and removes only orphans (in its own start).
+  if (old.done.includes('notes')) {
+    startNewBuild(dir, (db) => {
+      expect(sweepOrphanNoteLocationsOn(db)).toBe(1);
+      expect(getNoteLocationOn(db, NOTE.line)).not.toBeNull();
+    });
+  }
+}
+
+// ---- T14 on one profile --------------------------------------------------------------------------------
+
+/**
+ * T14 (database half) on the profile at `dir`, as the older build at its vintage left it: untouched,
+ * complete, backup, idempotent. `reference` is a copy of the same profile opened by the previous build
+ * (the migration list without step 4), the state every pre-existing object must still be in.
+ */
+async function assertT14(dir: string, manifest: FixtureManifest): Promise<void> {
+  const reference = `${dir}-reference`;
+  copyProfile(dir, reference);
+  withDb(join(reference, 'store.db'), () => undefined, OLDER);
+  const ref = withDb(join(reference, 'store.db'), (db) => ({
+    objects: objects(db),
+    dump: dump(db),
+    projects: listProjectsOn(db),
+    notes: Object.fromEntries(manifest.projects.map((p) => [p.id, listNotesOn(db, p.id)])),
+    hosts: listHostRecordsOn(db),
+  }));
+  const preDump = withDb(join(dir, 'store.db'), (db) => dump(db));
+  const filesBefore = fileShas(dir);
+
+  startNewBuild(dir);
+
+  const after = withDb(join(dir, 'store.db'), (db) => ({ objects: objects(db), dump: dump(db) }));
+  // Untouched: every object the previous build has, with the same SQL; every one of its tables, row for row.
+  for (const [name, sql] of Object.entries(ref.objects)) expect(after.objects[name], name).toBe(sql);
+  for (const [t, rows] of Object.entries(ref.dump)) {
+    if (t === 'migrations') continue;
+    expect(after.dump[t], t).toEqual(rows);
+  }
+  expect((after.dump.migrations as Array<{ version: string }>).map((r) => r.version).sort()).toEqual(
+    [...(ref.dump.migrations as Array<{ version: string }>).map((r) => r.version), ...STEP4_MIGRATIONS].sort(),
+  );
+  // Only the new tables and their two indexes are new, and nothing is in them but the backup pointer.
+  expect(Object.keys(after.objects).filter((k) => !(k in ref.objects)).sort()).toEqual([
+    'index:idx_agent_cockpit_windows_host',
+    'index:idx_agent_cockpit_windows_project',
+    ...NEW_TABLES.map((t) => `table:${t}`),
+  ].sort());
+  for (const t of NEW_TABLES.filter((t) => t !== 'agent_cockpit_model_meta')) expect(after.dump[t], t).toEqual([]);
+  expect((after.dump.agent_cockpit_model_meta as Array<{ key: string }>).map((r) => r.key)).toEqual([MODEL_META_KEYS.backupDir]);
+  // The profile files are byte-identical (nothing of step 4 lives in config.json).
+  expect(fileShas(dir)).toEqual(filesBefore);
+
+  // Complete: the store lists the same projects, notes and hosts; the derived panel location is the
+  // default for the settings variant; every approved home still passes the real consent check.
+  const listed = withDb(join(dir, 'store.db'), (db) => {
+    expect(listProjectsOn(db)).toEqual(ref.projects);
+    expect(listProjectsOn(db).map((p) => p.id).sort()).toEqual(manifest.projects.map((p) => p.id).sort());
+    expect(listHostRecordsOn(db)).toEqual(ref.hosts);
+    for (const p of manifest.projects) {
+      expect(listNotesOn(db, p.id)).toEqual(ref.notes[p.id]);
+      expect(effectivePanelLocation(getProjectMetaOn(db, p.id), manifest.variant.followTerminalCwd)).toEqual(
+        manifest.variant.followTerminalCwd ? { mode: 'follow' } : { mode: 'pinned-home' },
+      );
+      // Every note lists under its project's home location.
+      const home = homeLocation(db)(p.id)!;
+      expect(listNotesAtLocationOn(db, home, homeLocation(db)).filter((n) => n.projectId === p.id)).toEqual(ref.notes[p.id]);
+    }
+    return listProjectsOn(db);
+  });
+  await consentStillAccepts(dir, manifest.approved, listed);
+
+  // Backup: one complete backup, recorded, equal to the profile as the older build left it.
+  const backups = readdirSync(join(dir, 'backups'));
+  expect(backups).toHaveLength(1);
+  const backupDir = join(dir, 'backups', backups[0]!);
+  expect(existsSync(join(backupDir, BACKUP_MANIFEST))).toBe(true);
+  withDb(join(dir, 'store.db'), (db) => expect(getModelMetaOn(db, MODEL_META_KEYS.backupDir)).toBe(backupDir));
+  withDb(join(backupDir, 'store.db'), (db) => expect(dump(db)).toEqual(preDump));
+  for (const f of ['config.json', 'agent-pane-resume.json', 'agent-permissions.json']) {
+    expect(sha(join(backupDir, f)), f).toBe(filesBefore[f]);
+  }
+
+  // Idempotent: a second start changes no byte of the database or the files, and takes no backup.
+  const dbSha = sha(join(dir, 'store.db'));
+  expect(existsSync(join(dir, 'store.db-wal'))).toBe(false);
+  startNewBuild(dir);
+  expect(sha(join(dir, 'store.db'))).toBe(dbSha);
+  expect(fileShas(dir)).toEqual(filesBefore);
+  expect(readdirSync(join(dir, 'backups'))).toEqual(backups);
+
+  // P4.3 adoption (run when the new build lists projects): it writes only agent_cockpit_project_meta, the default of
+  // the settings variant, once; every older table stays row for row.
+  withDb(join(dir, 'store.db'), (db) => {
+    const ids = manifest.projects.map((p) => p.id);
+    expect(adoptPanelLocations(db, ids, manifest.variant.followTerminalCwd)).toBe(ids.length);
+    expect(adoptPanelLocations(db, ids, !manifest.variant.followTerminalCwd)).toBe(0);
+    const adopted = dump(db);
+    for (const [t, rows] of Object.entries(ref.dump)) {
+      if (t === 'migrations') continue;
+      expect(adopted[t], t).toEqual(rows);
+    }
+    for (const p of manifest.projects) {
+      expect(getProjectMetaOn(db, p.id)!.panelLocation).toEqual(
+        manifest.variant.followTerminalCwd ? { mode: 'follow' } : { mode: 'pinned-home' },
+      );
+    }
+  });
+  expect(fileShas(dir)).toEqual(filesBefore);
+  rmSync(reference, { recursive: true, force: true });
+}
+
+// ---- normal suite (hermetic) ----------------------------------------------------------------------------
+
+const VINTAGE_LIST = Object.keys(VINTAGES) as Vintage[];
+const describeHermetic = dbUsable() && PHASE === undefined ? describe : describe.skip;
+
+describeHermetic('step 4 persisted data (hermetic fixtures)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ac-step4-'));
+  let n = 0;
+  afterAll(() => {
+    closeDb();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  /** A fresh fixture profile directory at `vintage`. */
+  function fixture(
+    vintage: Vintage,
+    variant: ConfigVariant = CONFIG_VARIANTS[0]!,
+    localBase?: string,
+  ): { dir: string; manifest: FixtureManifest } {
+    n += 1;
+    const dir = join(root, `case-${n}`, PROFILE);
+    const manifest = writeStep4Fixture(dir, {
+      migrations,
+      vintage,
+      variant,
+      localBase: localBase ?? join(root, `case-${n}`, 'work'),
+      openDatabase: (file) => new Database(file),
+    });
+    return { dir, manifest };
+  }
+
+  it('the step-4 migrations only create new tables and indexes: no ALTER, UPDATE, DELETE, DROP, INSERT or foreign key', () => {
+    const step4 = migrations.filter((m) => (STEP4_MIGRATIONS as readonly string[]).includes(m.version));
+    expect(step4.map((m) => m.version)).toEqual([...STEP4_MIGRATIONS]);
+    expect(migrations.slice(-STEP4_MIGRATIONS.length)).toEqual(step4); // appended, in order
+    const older = new Database(':memory:');
+    runMigrations(older, OLDER);
+    const existing = new Set(Object.keys(objects(older)).map((k) => k.split(':')[1]!));
+    older.close();
+    for (const m of step4) {
+      const sql = m.sql.replace(/--.*$/gm, '');
+      expect(sql, m.version).not.toMatch(/\b(ALTER|UPDATE|DELETE|DROP|INSERT|REPLACE|REFERENCES|FOREIGN|TRIGGER)\b/i);
+      const statements = sql.split(';').map((s) => s.replace(/\s+/g, ' ').trim()).filter(Boolean);
+      expect(statements.length, m.version).toBeGreaterThan(0);
+      for (const s of statements) {
+        const created = /^CREATE TABLE IF NOT EXISTS (\w+) \(/.exec(s) ?? /^CREATE INDEX IF NOT EXISTS \w+ ON (\w+) \(/.exec(s);
+        expect(created, `${m.version}: ${s}`).not.toBeNull();
+        expect(NEW_TABLES, `${m.version} touches ${created![1]}`).toContain(created![1]);
+        expect(existing.has(created![1]!), `${m.version} touches an existing table`).toBe(false);
+      }
+    }
+  });
+
+  for (const vintage of VINTAGE_LIST) {
+    for (const variant of CONFIG_VARIANTS) {
+      it(`T14 on a ${vintage} profile (${variant.name}): untouched, complete, backed up, idempotent`, async () => {
+        const { dir, manifest } = fixture(vintage, variant);
+        expect(manifest.migrations.at(-1)).toBe(VINTAGES[vintage]);
+        await assertT14(dir, manifest);
+      });
+    }
+
+    it(`2.2 on a ${vintage} profile: an older build runs after the new one, and the new one starts again`, () => {
+      const { dir, manifest } = fixture(vintage, CONFIG_VARIANTS[1]!);
+      startNewBuild(dir, (db) => {
+        useNewTables(db, manifest);
+        importAgentMemory(dir, db, manifest);
+        openFreshTabs(dir, db, manifest);
+      });
+      const before = snapshotBefore(dir);
+      const old = simulateOlderBuild(join(dir, 'store.db'), manifest.profileA);
+      assertAfterOlderBuild(dir, before, old, manifest.variant, manifest.profileA);
+    });
+
+    it(`a failure in each step-4 migration of a ${vintage} profile leaves a prefix that a repeat completes`, () => {
+      const work = join(root, `failure-work-${vintage}`); // one set of local roots, so the rows compare equal
+      const clean = fixture(vintage, CONFIG_VARIANTS[0]!, work);
+      startNewBuild(clean.dir);
+      const target = withDb(join(clean.dir, 'store.db'), (db) => {
+        const d = dump(db);
+        delete d.agent_cockpit_model_meta; // holds the (per-profile) backup path
+        return { objects: objects(db), dump: d };
+      });
+      for (const version of STEP4_MIGRATIONS) {
+        const { dir } = fixture(vintage, CONFIG_VARIANTS[0]!, work);
+        const pre = withDb(join(dir, 'store.db'), (db) => dump(db));
+        const at = migrations.findIndex((m) => m.version === version);
+        const original = migrations[at]!;
+        migrations[at] = { ...original, sql: `${original.sql}\nCREATE TABLE step4_partial (x);\nSELECT no_such_function();` };
+        try {
+          expect(() => startNewBuild(dir)).toThrow(/no such function/);
+        } finally {
+          migrations[at] = original;
+        }
+        const mid = withDb(join(dir, 'store.db'), (db) => ({ objects: objects(db), applied: (db.prepare('SELECT version FROM migrations').all() as Array<{ version: string }>).map((r) => r.version) }));
+        expect(mid.applied, version).not.toContain(version);
+        expect(Object.keys(mid.objects), version).not.toContain('table:step4_partial');
+        // The backup was taken before anything was migrated and equals the pre-state.
+        const backups = readdirSync(join(dir, 'backups'));
+        expect(backups).toHaveLength(1);
+        withDb(join(dir, 'backups', backups[0]!, 'store.db'), (db) => expect(dump(db)).toEqual(pre));
+        // A repeat completes to the same state as a clean run. While 0015 is not applied the repeat takes a
+        // backup of its own (a new directory; the first is kept); after that it takes none and records the
+        // newest complete one.
+        startNewBuild(dir);
+        const after = readdirSync(join(dir, 'backups')).sort();
+        expect(after, version).toHaveLength(version === STEP4_MIGRATIONS[0] ? 2 : 1);
+        expect(after).toEqual(expect.arrayContaining(backups));
+        const done = withDb(join(dir, 'store.db'), (db) => {
+          const recorded = version === STEP4_MIGRATIONS[0] ? after.find((b) => !backups.includes(b))! : backups[0]!;
+          expect(getModelMetaOn(db, MODEL_META_KEYS.backupDir)).toBe(join(dir, 'backups', recorded));
+          const d = dump(db);
+          delete d.agent_cockpit_model_meta;
+          return { objects: objects(db), dump: d };
+        });
+        expect(done, version).toEqual(target);
+      }
+    });
+
+    it(`a failed backup of a ${vintage} profile migrates nothing; Retry after the cause is gone completes`, () => {
+      const { dir } = fixture(vintage);
+      const pre = withDb(join(dir, 'store.db'), (db) => ({ objects: objects(db), dump: dump(db) }));
+      const filesBefore = fileShas(dir);
+      writeFileSync(join(dir, 'backups'), 'a file where the backup directory goes');
+      expect(() => startNewBuild(dir)).toThrow(expect.objectContaining({ name: 'StoreBackupError', step: 'prepare' }));
+      expect(withDb(join(dir, 'store.db'), (db) => ({ objects: objects(db), dump: dump(db) }))).toEqual(pre);
+      expect(fileShas(dir)).toEqual(filesBefore);
+      // A file the backup cannot read fails at copy-files: the attempt is left incomplete, nothing migrated.
+      rmSync(join(dir, 'backups'));
+      const permissions = readFileSync(join(dir, 'agent-permissions.json'));
+      rmSync(join(dir, 'agent-permissions.json'));
+      mkdirSync(join(dir, 'agent-permissions.json'));
+      expect(() => startNewBuild(dir)).toThrow(expect.objectContaining({ step: 'copy-files' }));
+      expect(withDb(join(dir, 'store.db'), (db) => dump(db))).toEqual(pre.dump);
+      const [leftover] = readdirSync(join(dir, 'backups'));
+      expect(existsSync(join(dir, 'backups', leftover!, BACKUP_MANIFEST))).toBe(false);
+      rmSync(join(dir, 'agent-permissions.json'), { recursive: true });
+      writeFileSync(join(dir, 'agent-permissions.json'), permissions);
+      startNewBuild(dir);
+      const backups = readdirSync(join(dir, 'backups')).sort();
+      expect(backups).toHaveLength(2);
+      expect(backups).toContain(leftover);
+      expect(existsSync(join(dir, 'backups', leftover!, BACKUP_MANIFEST))).toBe(false); // kept as it was
+      withDb(join(dir, 'store.db'), (db) =>
+        expect((db.prepare('SELECT version FROM migrations').all() as Array<{ version: string }>).map((r) => r.version)).toEqual(
+          expect.arrayContaining([...STEP4_MIGRATIONS]),
+        ),
+      );
+    });
+  }
+
+  it('a fresh profile takes no backup and the older build still opens what the new one created', () => {
+    const dir = join(root, 'fresh', PROFILE);
+    mkdirSync(dir, { recursive: true });
+    startNewBuild(dir, (db) => addProjectOn(db, { label: 'p', connection: { kind: 'local', rootPath: '/p' } }));
+    expect(existsSync(join(dir, 'backups'))).toBe(false);
+    withDb(join(dir, 'store.db'), (db) => expect(listProjectsOn(db).map((p) => p.label)).toEqual(['p']), OLDER);
+  });
+
+  it('the fixture covers plan section 2.6 at every vintage', () => {
+    for (const vintage of VINTAGE_LIST) {
+      const { dir, manifest } = fixture(vintage);
+      const local = manifest.projects.filter((p) => p.connection.kind === 'local');
+      const remote = manifest.projects.filter((p) => p.connection.kind === 'remote');
+      expect(local).toHaveLength(3);
+      expect(remote).toHaveLength(6);
+      expect(local.some((p) => homeRoot(p).includes(' ') && homeRoot(p).includes('#'))).toBe(true);
+      const identities = new Set(remote.map((p) => {
+        const c = p.connection as { user: string; host: string; port: number; identityPath?: string };
+        return `${c.user}@${c.host}:${c.port}:${c.identityPath ?? ''}`;
+      }));
+      expect(identities.size).toBe(4); // three after the alias resolves, plus one account under a second key
+      expect(manifest.migrations.at(-1)).toBe(VINTAGES[vintage]);
+      withDb(join(dir, 'store.db'), (db) => {
+        expect((db.prepare('SELECT DISTINCT target_kind FROM agent_cockpit_notes').all() as Array<{ target_kind: string }>).map((r) => r.target_kind).sort()).toEqual(
+          ['bead', 'block', 'file', 'hunk', 'project', 'worktree'],
+        );
+      });
+      const resume = JSON.parse(readFileSync(join(dir, 'agent-pane-resume.json'), 'utf8')) as { profiles: Record<string, unknown> };
+      expect(Object.keys(resume.profiles)).toHaveLength(2);
+      expect(readFileSync(join(dir, 'agent-pane-resume.json'), 'utf8')).toMatch(/"halted"[\s\S]*"tries"[\s\S]*"closed"/);
+    }
+  });
+
+  it('the migration cut matches the vintage', () => {
+    expect(migrationsAt(migrations, '0009').at(-1)!.version).toBe('0009_agent_cockpit_notes');
+    expect(() => migrationsAt(migrations.slice(0, 3), '0014')).toThrow();
+  });
+});
+
+// ---- compat phases (scripts/compat/previous-build.mjs) -------------------------------------------------
+
+describe.runIf(PHASE === 'migrate')('compat: the new build migrates each older-commit fixture', () => {
+  for (const vintage of VINTAGE_LIST) {
+    it(`v${vintage}: T14, then the new build uses its tables`, async () => {
+      const src = join(COMPAT_WORK, 'fixtures', `v${vintage}`);
+      const manifest = JSON.parse(readFileSync(join(src, 'manifest.json'), 'utf8')) as FixtureManifest;
+      const dir = join(COMPAT_WORK, 'migrated', `v${vintage}`, PROFILE);
+      copyProfile(join(src, PROFILE), dir);
+      await assertT14(dir, manifest);
+      startNewBuild(dir, (db) => {
+        useNewTables(db, manifest);
+        importAgentMemory(dir, db, manifest);
+        openFreshTabs(dir, db, manifest);
+      });
+      writeFileSync(join(dirname(dir), 'before.json'), JSON.stringify(snapshotBefore(dir), null, 2) + '\n');
+      writeFileSync(join(dirname(dir), 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+    });
+  }
+});
+
+/**
+ * The fact updates each default older build of scripts/compat/previous-build.mjs can make on the new build's fresh
+ * tabs (by commit prefix): asserted, so a build that stops making its update fails instead of skipping the checks.
+ */
+const AGENT_FACTS_BY_BUILD: Record<string, string[]> = {
+  '0db25b6': ['noteTurn', 'record'],
+  '1844cc4': ['noteTurn', 'record'],
+  '84f8bfd': ['record'], // resume facts, before `noteTurn`
+  '97efa23': [], // no resume file at all
+};
+
+describe.runIf(PHASE === 'reopen')('compat: the new build starts on a copy an older build used', () => {
+  const run = process.env.COMPAT_RUN ?? '';
+  const expectedFacts = AGENT_FACTS_BY_BUILD[basename(run).slice(0, 7)];
+  for (const vintage of VINTAGE_LIST) {
+    it(`v${vintage}: plan 2.2 row by row against the real older build's operations`, () => {
+      const base = join(run, `v${vintage}`);
+      const dir = join(base, PROFILE);
+      const before = JSON.parse(readFileSync(join(COMPAT_WORK, 'migrated', `v${vintage}`, 'before.json'), 'utf8')) as Before;
+      const manifest = JSON.parse(readFileSync(join(COMPAT_WORK, 'migrated', `v${vintage}`, 'manifest.json'), 'utf8')) as FixtureManifest;
+      const obs = JSON.parse(readFileSync(join(base, 'old-build.json'), 'utf8')) as OldBuildReport & {
+        config: { droppedKeys: string[] };
+      };
+      // "Saves settings": nothing of step 4 is in config.json, so whatever the older build drops is not ours.
+      // (What it drops is a known pre-existing risk, reported by the summary, never counted as a pass.)
+      const config = JSON.parse(readFileSync(join(COMPAT_WORK, 'fixtures', `v${vintage}`, PROFILE, 'config.json'), 'utf8')) as Record<string, unknown>;
+      for (const key of obs.config.droppedKeys) expect(Object.keys(config)).toContain(key);
+      // A default build made exactly its updates (a build named on the command line: what it reports).
+      if (expectedFacts) expect(obs.agentFacts ?? []).toEqual(expectedFacts);
+      assertAfterOlderBuild(dir, before, obs, manifest.variant, manifest.profileA);
+    });
+  }
+});

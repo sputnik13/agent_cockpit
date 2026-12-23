@@ -297,11 +297,15 @@ environment, so it stays variable-free even if something put a value into `proce
 
 ### Remote helper
 
-One listener per helper, started by the handshake when the client names a project (`projectId`
-param; absent, nothing is started, so an older or callback-less client is unaffected). The handshake
-result gains `callbackSock` and `cliPath`, both omitted when callback is unavailable (no usable
-directory, bind failure, no CLI link), with one structured stderr line saying why — the handshake
-itself never fails for it. A second handshake in the same process replaces the listener.
+One helper per host serves every project of the host: one listener per BOUND project, kept in a map
+keyed by project id. `callback.bind {projectId}` starts (or replaces) that project's listener and
+answers `{callbackSock, cliPath}`; `callback.unbind {projectId}` retires only that project's listener
+and answers `{unbound}`; both require a `projectId` and are additive to protocol 2. Both values are
+omitted when callback is unavailable (no usable directory, bind failure, no CLI link), with one
+structured stderr line saying why — the bind itself never fails for it. The host connection's handshake
+names no project. For an older client the handshake still takes a `projectId` param and then binds
+exactly that project, replacing every other (the pre-host behaviour); absent, nothing is started, so a
+callback-less client is unaffected. Socket paths are unchanged (host hash + project hash).
 
 - **Socket path** (`callback_path.go`): primary `$XDG_RUNTIME_DIR/agent-cockpit/callback/` (only when
   absolute), else `~/.agent-cockpit/callback/`; past the 90-byte guard, when not injectable or with
@@ -315,11 +319,12 @@ itself never fails for it. A second handshake in the same process replaces the l
   (a token bucket in front of the forward). `bad-request`, `unsupported-op` and `rate-limited` are
   answered without a round trip and keep working while main is unresponsive; a request refused for its
   own merits never spends the burst budget.
-- **Forward path.** The helper pushes `callback` events `{connId, request}` where `request` is
+- **Forward path.** The helper pushes `callback` events `{connId, projectId, request}` where
+  `projectId` is the project its listener serves (never the request's own) and `request` is
   RE-ENCODED from the validated fields only, so nothing else a same-user process put in the frame
-  reaches main. `connId` comes from ONE counter for the life of the helper process (a second handshake
-  replaces the listener, and per-listener ids restarting at 1 would let a late reply answer another
-  CLI's request). Main answers with the `callback.reply` RPC `{connId, reply}` → `{delivered}`;
+  reaches main. `connId` comes from ONE counter for the life of the helper process (several listeners
+  are live at once and a rebind replaces one, and per-listener ids restarting at 1 would let a late
+  reply answer another CLI's request); `callback.reply` is delivered to whichever listener holds it. Main answers with the `callback.reply` RPC `{connId, reply}` → `{delivered}`;
   `delivered: false` (late, duplicate or unknown id) is not an error. The helper re-stamps the reply with
   the CLI request's own id and turns anything malformed into `internal`; relayed messages are capped at
   512 bytes and cut on a character boundary. One writer goroutine drains a bounded queue (64) of events
@@ -328,7 +333,7 @@ itself never fails for it. A second handshake in the same process replaces the l
   answered `not-connected`.
 - **Reader and worker** (`main.go`, `queue.go`). The reader decodes frames, answers `callback.reply`
   inline and pushes every other request onto an unbounded FIFO that one worker drains in arrival order.
-  At EOF or a framing error the callback listener is released first (nothing can answer a forwarded
+  At EOF or a framing error every bound callback listener is released first (nothing can answer a forwarded
   request any more, and the path must be free for the next helper), then the worker finishes what was
   already accepted.
 - **Takeover and teardown** (`callback_listener.go`). Unique temporary bind in the socket's directory,
@@ -336,7 +341,7 @@ itself never fails for it. A second handshake in the same process replaces the l
   inode) check before unlinking. `Close` unlinks first, stops accepting, wakes idle connections
   (`not-connected`), gives in-flight ones 750 ms to finish writing, then drops the rest. A replaced
   listener releases its path and answers its pending requests at once while its old connections drain in
-  the background, so the replacing handshake — which runs on the helper's single worker — never waits for
+  the background, so the replacing bind — which runs on the helper's single worker — never waits for
   the grace period. A crash between bind and rename can leave a `*.tmp` socket name behind (microseconds
   wide, never reachable by name).
 
@@ -344,21 +349,25 @@ itself never fails for it. A second handshake in the same process replaces the l
 
 `HelperRpcClient` has an event registry (`onEvent(name, handler)`, an unsubscribe function; a throwing
 handler never breaks the stream; `watch` events are still routed per token and are also visible to the
-registry), `handshake(projectId?)`, `callbackReply` and `isClosed`. `RemoteProviderDeps.handleCallback`
-switches the feature on for a project: the launcher sends the project id and the provider bridges events
-through `bridgeRemoteCallbacks` (`callback/remoteBridge.ts`) into the production
-`CallbackBroker.handle(projectId, request)` — gated on THAT project's connection status, replying
-`dispatched` before classification. The bridge is registered by the launcher's `onClient` hook, which
-runs on each new client BEFORE the handshake is sent: the listener serves from inside the handshake, so
-a request from a surviving pane can reach main as an event ahead of the handshake reply, and a handler
-registered after `launch()` returns would drop it (the CLI would then wait out the helper's 4 s and
-report `timeout`). An early request meets the broker's status gate and is answered `not-connected` while
-the session is still `connecting`; a launch that fails after the hook ran unregisters the bridge. The
-project's environment is derived from the handshake (`callback/remoteEnvironment.ts`), evaluated at every
-control-channel attach and mux spawn, and is absent while the helper's stream is closed (a dead helper
-serves nothing, so a new terminal is not pointed at it). Teardown has one path: `RemoteProvider.disconnect()`
-(called by `SessionManager` on close, reconnect and shutdown) stops the bridge and ends the helper
-channel, which closes the listener and unlinks the socket.
+registry), `handshake(projectId?)`, `callbackBind`, `callbackUnbind`, `callbackReply`, `onClosed` and
+`isClosed`. The host connection (`providers/remote/hostConnection.ts`) registers ONE demultiplexer per
+helper client (`demuxRemoteCallbacks`, `callback/remoteBridge.ts`) in the launcher's `onClient` hook, which
+runs on each new client BEFORE the handshake is sent. `RemoteProviderDeps.handleCallback` switches the
+feature on for a project: once the host is up and the project's own transport connected, the provider
+registers its handler on the demultiplexer — the production `CallbackBroker.handle(projectId, request)`,
+gated on THAT project's connection status, replying `dispatched` before classification — and only then
+sends `callback.bind`. A listener serves from the moment it is bound, so a request from a surviving pane
+can reach main ahead of the bind reply; a handler registered after the bind would drop it (the CLI would
+then wait out the helper's 4 s and report `timeout`). An event that names a project not registered on
+that helper (or none) is answered `not-connected` and logged, never routed to another project. An early
+request meets the broker's status gate and is answered `not-connected` while the session is still
+`connecting`; a launch that fails after the hook ran stops the demultiplexer. The project's environment
+is derived from its bind result (`callback/remoteEnvironment.ts`), evaluated at every control-channel
+attach and mux spawn, and is absent while the helper's stream is closed or the project is unbound (a dead
+helper serves nothing, so a new terminal is not pointed at it). Teardown has one path:
+`RemoteProvider.disconnect()` (called by `SessionManager` on close, reconnect and shutdown) and the loss of
+the host both unregister the project's handler and send `callback.unbind`; the last project to leave the
+host ends the helper channel, which closes every listener and unlinks their sockets.
 
 ### The `cockpit` CLI
 

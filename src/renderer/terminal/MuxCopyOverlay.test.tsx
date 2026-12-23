@@ -15,12 +15,14 @@ afterEach(() => {
 
 describe('MuxCopyOverlay', () => {
   it('renders daemon style runs with indexed and RGB SGR colors', () => {
+    // The first 16 indexed colours are the scheme's terminal colours, set on the root by the apply step.
     expect(sgrStyle('1;4;38;5;1;48;2;1;2;3')).toMatchObject({
       fontWeight: 700,
       textDecorationLine: 'underline',
-      color: '#dc322f',
+      color: 'var(--ansi-1)',
       backgroundColor: 'rgb(1, 2, 3)',
     });
+    expect(sgrStyle('38;5;15;48;5;196')).toMatchObject({ color: 'var(--ansi-15)', backgroundColor: 'rgb(255, 0, 0)' });
     expect(sgrStyle('3;9;38;2;7;8;9')).toMatchObject({
       fontStyle: 'italic',
       textDecorationLine: 'line-through',

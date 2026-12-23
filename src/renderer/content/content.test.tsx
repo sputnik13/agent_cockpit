@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import { render, screen, waitFor, fireEvent, cleanup, act } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, cleanup, act, within } from '@testing-library/react';
 import { afterEach } from 'vitest';
 import type { ContentSelection } from './selectionStore';
 import { useContentSelection } from './selectionStore';
@@ -24,6 +24,8 @@ const {
   notesCreate,
   watchHandlers,
   onWatch,
+  activeProjectRef,
+  saveAs,
 } = vi.hoisted(() => {
   const watchHandlers: ((e: {
     projectId?: string;
@@ -52,6 +54,8 @@ const {
     notesCreate: vi.fn(),
     watchHandlers,
     onWatch,
+    activeProjectRef: { current: null as unknown },
+    saveAs: vi.fn(),
   };
 });
 
@@ -76,6 +80,8 @@ vi.mock('../providerClient', () => ({
     // directly — see its module doc comment — so this must be mocked here for
     // ContentViewer's watch subscription to have anything to attach to.
     events: { onWatch },
+    // The header's Download button streams the file through the export bridge.
+    files: { saveAs },
     // RawFile/notes load through the notes store; list/create are hoisted so
     // individual tests can drive them (e.g. simulate a persisted line note).
     notes: {
@@ -92,15 +98,40 @@ vi.mock('../providerClient', () => ({
     (sel: (s: { activeId: string | null }) => unknown) => sel({ activeId: 'p1' }),
     { getState: () => ({ activeId: 'p1' }) },
   ),
+  // The file bar's host chip and the Download button read the active project; a test sets
+  // `activeProjectRef.current` to a remote project to see the chip.
+  selectActiveProject: () => activeProjectRef.current,
 }));
 
 (globalThis as unknown as { window: Window }).window ??= globalThis as unknown as Window;
 (window as unknown as { api: unknown }).api = {
   provider: { getFileDiff, getDiffBundle, readFile, readFileBytes },
+  // The header's Wrap and Diff toggles save through the settings store; a failed save puts the value back,
+  // so the bridge answers with the settings the store applied.
+  settings: { set: vi.fn(async () => useSettingsStore.getState().settings) },
 };
 
 import { ContentViewer } from './ContentViewer';
 import { BinaryPlaceholder } from './BinaryPlaceholder';
+
+/** Open the header's View menu (Radix opens on pointer down) and return it. */
+async function openViewMenu(): Promise<HTMLElement> {
+  fireEvent.pointerDown(screen.getByRole('button', { name: /^View options/ }), { button: 0, ctrlKey: false });
+  return screen.findByRole('menu');
+}
+
+/** Close the open menu: Radix hides the rest of the page from queries while it is open. */
+async function closeMenu(): Promise<void> {
+  fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument());
+}
+
+/** Flip one of the View menu's checkable items and close the menu again. */
+async function toggleViewItem(name: string): Promise<void> {
+  await openViewMenu();
+  fireEvent.click(screen.getByRole('menuitemcheckbox', { name }));
+  await closeMenu();
+}
 
 function sel(path: string, over: Partial<ContentSelection> = {}): ContentSelection {
   return { path, worktreePath: '/wt', kind: 'change', ...over };
@@ -122,6 +153,7 @@ afterEach(() => {
   useContentSelection.getState().resetAll();
   useNotesStore.setState({ notes: [] });
   useSettingsStore.setState({ settings: DEFAULT_SETTINGS });
+  activeProjectRef.current = null;
 });
 
 describe('useContentSelection (per-project store)', () => {
@@ -192,31 +224,43 @@ describe('ContentViewer', () => {
     notesList.mockResolvedValue([]);
   });
 
-  it('renders EmptyState when change is null', () => {
+  it('renders the empty state block when change is null', () => {
     render(<ContentViewer selection={null} />);
     expect(screen.getByText('No file selected')).toBeInTheDocument();
   });
 
-  it('zooms only the content body, respects bounds, and resets it to 100%', async () => {
+  it('zooms only the content body from the View menu, respects bounds, and resets it to 100%', async () => {
     const { container } = render(<ContentViewer selection={sel('src/file.ts')} />);
     await screen.findByText('const b = 2;', { exact: false });
     const content = container.querySelector('[data-content-zoom]')!;
-    const decrease = screen.getByRole('button', { name: 'Decrease content zoom' });
-    const increase = screen.getByRole('button', { name: 'Increase content zoom' });
     expect(content).toHaveAttribute('data-content-zoom', '100');
+    expect(screen.getByRole('button', { name: 'View options' })).toBeInTheDocument();
 
-    fireEvent.click(decrease);
+    await openViewMenu();
+    // The zoom items keep the menu open, so the level can be stepped in one pass.
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Zoom out' }));
     expect(content).toHaveAttribute('data-content-zoom', '90');
-    for (let i = 0; i < 4; i += 1) fireEvent.click(decrease);
+    for (let i = 0; i < 4; i += 1) fireEvent.click(screen.getByRole('menuitem', { name: 'Zoom out' }));
     expect(content).toHaveAttribute('data-content-zoom', '50');
-    expect(decrease).toBeDisabled();
+    expect(screen.getByRole('menuitem', { name: 'Zoom out' })).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.getByText('Zoom 50%')).toBeInTheDocument();
 
-    for (let i = 0; i < 15; i += 1) fireEvent.click(increase);
+    for (let i = 0; i < 15; i += 1) {
+      const zoomIn = screen.getByRole('menuitem', { name: 'Zoom in' });
+      if (zoomIn.getAttribute('aria-disabled') === 'true') break;
+      fireEvent.click(zoomIn);
+    }
     expect(content).toHaveAttribute('data-content-zoom', '200');
-    expect(increase).toBeDisabled();
+    expect(screen.getByRole('menuitem', { name: 'Zoom in' })).toHaveAttribute('aria-disabled', 'true');
+    await closeMenu();
+    // A zoomed file says so on the trigger.
+    expect(screen.getByRole('button', { name: 'View options, zoom 200%' })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Reset content zoom to 100%' }));
+    await openViewMenu();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Reset zoom to 100%' }));
+    await waitFor(() => expect(screen.queryByRole('menu')).not.toBeInTheDocument());
     expect(content).toHaveAttribute('data-content-zoom', '100');
+    expect(screen.getByRole('button', { name: 'View options' })).toBeInTheDocument();
   });
 
   describe('manual refresh + staleness indicator (local_repo_explorer-r97u)', () => {
@@ -319,14 +363,14 @@ describe('ContentViewer', () => {
     // Rendered mode reads the working-tree source for markdown, scoped to the
     // selection's worktree.
     await waitFor(() =>
-      expect(readFile).toHaveBeenCalledWith('docs/readme.md', { worktreePath: '/wt' }),
+      expect(readFile).toHaveBeenCalledWith('docs/readme.md', { worktreePath: '/wt' }, 'p1'),
     );
     const rendered = screen.getByRole('tab', { name: 'Rendered' });
     expect(rendered).toHaveAttribute('aria-selected', 'true');
     await screen.findByText('Title');
   });
 
-  it('the Diff checkbox in the Content panel header gates rendered-markdown diff highlighting (on by default, persisted, global)', async () => {
+  it('"Highlight changes" in the View menu gates rendered-markdown diff highlighting (on by default, persisted, global)', async () => {
     const patch = [
       '--- a/docs/readme.md',
       '+++ b/docs/readme.md',
@@ -344,30 +388,226 @@ describe('ContentViewer', () => {
     // whole-block "changed" callout (markdown.tsx's ChangedTag) — same
     // fixture shape as markdown.test.tsx's "flags changed blocks with a
     // callout" (changedLineSet only, no oldSource).
-    const diffCheckbox = screen.getByRole('checkbox', { name: 'Diff' });
-    expect(diffCheckbox).toBeChecked();
     await screen.findByText('changed');
-    // The Wrap checkbox is not offered for the rendered-markdown view.
-    expect(screen.queryByRole('checkbox', { name: 'Wrap' })).not.toBeInTheDocument();
+    await openViewMenu();
+    expect(screen.getByRole('menuitemcheckbox', { name: 'Highlight changes' })).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    // Wrap is not offered for the rendered-markdown view.
+    expect(screen.queryByRole('menuitemcheckbox', { name: 'Wrap long lines' })).not.toBeInTheDocument();
+    await closeMenu();
 
-    // Unchecking it hides the callout and persists the setting.
-    fireEvent.click(diffCheckbox);
+    // Turning it off hides the callout and persists the setting.
+    await toggleViewItem('Highlight changes');
     await waitFor(() =>
       expect(useSettingsStore.getState().settings.renderedDiffHighlighting).toBe(false),
     );
     expect(screen.queryByText('changed')).not.toBeInTheDocument();
-    expect(diffCheckbox).not.toBeChecked();
+    await openViewMenu();
+    expect(screen.getByRole('menuitemcheckbox', { name: 'Highlight changes' })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+    await closeMenu();
 
-    // Checking it back on restores the callout.
-    fireEvent.click(diffCheckbox);
+    // Turning it back on restores the callout.
+    await toggleViewItem('Highlight changes');
     await screen.findByText('changed');
-    expect(diffCheckbox).toBeChecked();
+  });
+
+  it('offers Wrap but not Highlight changes in the View menu for Diff, and saves Wrap under its existing key', async () => {
+    render(<ContentViewer selection={sel('src/file.ts')} />);
+    await screen.findByText('const b = 2;', { exact: false });
+    await openViewMenu();
+    expect(screen.queryByRole('menuitemcheckbox', { name: 'Highlight changes' })).not.toBeInTheDocument();
+    expect(screen.getByRole('menuitemcheckbox', { name: 'Wrap long lines' })).toHaveAttribute('aria-checked', 'false');
+    await closeMenu();
+    await toggleViewItem('Wrap long lines');
+    await waitFor(() => expect(useSettingsStore.getState().settings.wrapLines).toBe(true));
+  });
+
+  describe('header and file bar (docs/design/ui-ux-revamp.md, "Content viewer")', () => {
+    const TWO_HUNKS = [
+      'diff --git a/src/api/routes.ts b/src/api/routes.ts',
+      '--- a/src/api/routes.ts',
+      '+++ b/src/api/routes.ts',
+      '@@ -1,2 +1,2 @@',
+      '-old one',
+      '+new one',
+      ' same',
+      '@@ -20,2 +20,3 @@',
+      ' keep',
+      '+added two',
+      '+added three',
+      '',
+    ].join('\n');
+
+    it('the bar names the file, how it changed and what it is compared with', async () => {
+      getDiffBundle.mockResolvedValue({ patch: TWO_HUNKS, oldContent: null, newContent: null });
+      render(<ContentViewer selection={sel('src/api/routes.ts')} />);
+      const bar = await screen.findByTestId('content-file-bar');
+      await waitFor(() => expect(bar).toHaveTextContent('Modified'));
+      expect(bar).toHaveTextContent('src/api/routes.ts');
+      expect(bar).toHaveTextContent('Compared with HEAD · +3 −1');
+      // A local project has no host chip.
+      expect(bar.querySelector('[title^="On "]')).toBeNull();
+    });
+
+    it('a branch-point baseline is named by its short commit id; a remote project shows its host', async () => {
+      activeProjectRef.current = {
+        id: 'p1',
+        name: 'svc',
+        connection: { kind: 'remote', host: 'build-box', user: 'u', port: 22, remotePath: '/srv/svc' },
+      };
+      getDiffBundle.mockResolvedValue({ patch: TWO_HUNKS, oldContent: null, newContent: null });
+      render(
+        <ContentViewer
+          selection={sel('src/api/routes.ts', { baseline: 'abcdef0123456789abcdef0123456789abcdef01' })}
+        />,
+      );
+      const bar = await screen.findByTestId('content-file-bar');
+      await waitFor(() => expect(bar).toHaveTextContent('Compared with abcdef0'));
+      expect(screen.getByTitle('On build-box')).toHaveTextContent('build-box');
+    });
+
+    it('steps through the changes with previous and next, scrolling each into view', async () => {
+      getDiffBundle.mockResolvedValue({ patch: TWO_HUNKS, oldContent: null, newContent: null });
+      const scrolled: string[] = [];
+      const original = HTMLElement.prototype.scrollIntoView;
+      HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
+        scrolled.push(this.getAttribute('data-change-index') ?? '');
+      };
+      try {
+        render(<ContentViewer selection={sel('src/api/routes.ts')} />);
+        await screen.findByText('Change 1 of 2');
+        const prev = screen.getByRole('button', { name: 'Previous change' });
+        const next = screen.getByRole('button', { name: 'Next change' });
+        // At an end the button says so but stays focusable (never native `disabled`, which would drop
+        // keyboard focus to the page), and pressing it does nothing.
+        expect(prev).toHaveAttribute('aria-disabled', 'true');
+        expect(prev).not.toBeDisabled();
+        next.focus();
+        fireEvent.click(next);
+        expect(screen.getByText('Change 2 of 2')).toBeInTheDocument();
+        expect(next).toHaveAttribute('aria-disabled', 'true');
+        expect(next).not.toBeDisabled();
+        expect(document.activeElement).toBe(next);
+        fireEvent.click(next);
+        expect(screen.getByText('Change 2 of 2')).toBeInTheDocument();
+        expect(scrolled).toEqual(['1']);
+        fireEvent.click(prev);
+        expect(screen.getByText('Change 1 of 2')).toBeInTheDocument();
+        expect(prev).toHaveAttribute('aria-disabled', 'true');
+        expect(next).not.toHaveAttribute('aria-disabled');
+        expect(scrolled).toEqual(['1', '0']);
+      } finally {
+        HTMLElement.prototype.scrollIntoView = original;
+      }
+    });
+
+    it('a return to Diff from another mode starts the count again at the first change (DiffView remounts at its top)', async () => {
+      getDiffBundle.mockResolvedValue({ patch: TWO_HUNKS, oldContent: null, newContent: null });
+      render(<ContentViewer selection={sel('src/api/routes.ts')} />);
+      await screen.findByText('Change 1 of 2');
+      fireEvent.click(screen.getByRole('button', { name: 'Next change' }));
+      expect(screen.getByText('Change 2 of 2')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('tab', { name: 'Raw' }));
+      fireEvent.click(screen.getByRole('tab', { name: 'Diff' }));
+      expect(await screen.findByText('Change 1 of 2')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Previous change' })).toHaveAttribute('aria-disabled', 'true');
+    });
+
+    it('a refresh starts the count again at the first change', async () => {
+      getDiffBundle.mockResolvedValue({ patch: TWO_HUNKS, oldContent: null, newContent: null });
+      render(<ContentViewer selection={sel('src/api/routes.ts')} />);
+      await screen.findByText('Change 1 of 2');
+      fireEvent.click(screen.getByRole('button', { name: 'Next change' }));
+      expect(screen.getByText('Change 2 of 2')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh from disk' }));
+      await waitFor(() => expect(getDiffBundle).toHaveBeenCalledTimes(2));
+      expect(await screen.findByText('Change 1 of 2')).toBeInTheDocument();
+    });
+
+    it('offers previous/next only in Diff, and says nothing about a file with no changes', async () => {
+      getDiffBundle.mockResolvedValue({ patch: TWO_HUNKS, oldContent: null, newContent: null });
+      const { unmount } = render(<ContentViewer selection={sel('src/api/routes.ts')} />);
+      await screen.findByText('Change 1 of 2');
+      fireEvent.click(screen.getByRole('tab', { name: 'Raw' }));
+      expect(screen.queryByRole('button', { name: 'Next change' })).not.toBeInTheDocument();
+      // The change state stays: it is a fact about the file, not the view.
+      expect(screen.getByTestId('content-file-bar')).toHaveTextContent('Modified');
+      unmount();
+
+      getDiffBundle.mockResolvedValue({ patch: '', oldContent: null, newContent: null });
+      render(<ContentViewer selection={sel('src/same.ts', { kind: 'file' })} />);
+      await waitFor(() => expect(getDiffBundle).toHaveBeenCalledTimes(2));
+      const bar = screen.getByTestId('content-file-bar');
+      expect(bar).not.toHaveTextContent('Compared with');
+      expect(bar).not.toHaveTextContent('Change 1');
+    });
+
+    it('the mode switch is one Tab stop that moves with the arrow keys', async () => {
+      render(<ContentViewer selection={sel('src/file.ts')} />);
+      await screen.findByText('const b = 2;', { exact: false });
+      const tabs = within(screen.getByRole('tablist', { name: 'Content mode' })).getAllByRole('tab');
+      expect(tabs.map((t) => t.tabIndex)).toEqual([0, -1, -1]);
+      tabs[0]!.focus();
+      fireEvent.keyDown(tabs[0]!, { key: 'ArrowRight' });
+      expect(screen.getByRole('tab', { name: 'Rendered' })).toHaveAttribute('aria-selected', 'true');
+      expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'Rendered' }));
+      fireEvent.keyDown(document.activeElement!, { key: 'End' });
+      expect(screen.getByRole('tab', { name: 'Raw' })).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getByRole('tab', { name: 'Raw' }).tabIndex).toBe(0);
+      // An arrow press is a real choice and is remembered like a click.
+      await waitFor(() => expect(useSettingsStore.getState().settings.contentMode).toBe('raw'));
+    });
+
+    it('Download waits for the diff, streams the file through the export bridge, and is off for a deleted file', async () => {
+      saveAs.mockResolvedValue(null);
+      // The home is downloaded through its project, named in the request (never main's ambient project).
+      activeProjectRef.current = { id: 'p1', name: 'repo', connection: { kind: 'local', rootPath: '/repo' } };
+      // While the diff is loading, whether the file was deleted is not known yet.
+      let resolveDiff: (b: unknown) => void = () => {};
+      getDiffBundle.mockReturnValueOnce(new Promise((r) => (resolveDiff = r)));
+      const { unmount } = render(<ContentViewer selection={sel('src/file.ts')} />);
+      expect(screen.getByRole('button', { name: 'Download file…' })).toBeDisabled();
+      act(() => resolveDiff({ patch: SAMPLE_DIFF, oldContent: null, newContent: null }));
+      await screen.findByText('const b = 2;', { exact: false });
+      expect(screen.getByRole('button', { name: 'Download file…' })).toBeEnabled();
+      fireEvent.click(screen.getByRole('button', { name: 'Download file…' }));
+      expect(saveAs).toHaveBeenCalledWith('src/file.ts', {
+        worktreePath: '/wt',
+        projectId: 'p1',
+        suggestedName: 'file.ts',
+      });
+      unmount();
+
+      getDiffBundle.mockResolvedValue({
+        patch: ['diff --git a/gone.ts b/gone.ts', 'deleted file mode 100644', '--- a/gone.ts', '+++ /dev/null', '@@ -1 +0,0 @@', '-x', ''].join('\n'),
+        oldContent: null,
+        newContent: null,
+      });
+      render(<ContentViewer selection={sel('gone.ts')} />);
+      expect(
+        await screen.findByRole('button', { name: 'Nothing to download: the file was deleted' }),
+      ).toBeDisabled();
+      expect(screen.getByTestId('content-file-bar')).toHaveTextContent('Deleted');
+    });
+
+    it('a file changed on disk says so in words beside Refresh', async () => {
+      render(<ContentViewer selection={sel('src/file.ts')} />);
+      await screen.findByText('const b = 2;', { exact: false });
+      expect(screen.queryByText('Changed on disk')).not.toBeInTheDocument();
+      act(() => dispatchWatch(['src/file.ts'], 'p1', '/wt'));
+      expect(screen.getByText('Changed on disk')).toBeInTheDocument();
+    });
   });
 
   it('defaults to diff mode for a .ts change', async () => {
     render(<ContentViewer selection={sel('src/file.ts')} />);
     await waitFor(() =>
-      expect(getDiffBundle).toHaveBeenCalledWith('/wt', 'src/file.ts', undefined),
+      expect(getDiffBundle).toHaveBeenCalledWith('/wt', 'src/file.ts', undefined, 'p1'),
     );
     const diff = screen.getByRole('tab', { name: 'Diff' });
     expect(diff).toHaveAttribute('aria-selected', 'true');
@@ -387,7 +627,7 @@ describe('ContentViewer', () => {
     });
     fireEvent.click(screen.getByRole('tab', { name: 'Raw' }));
     await waitFor(() =>
-      expect(readFile).toHaveBeenCalledWith('src/file.ts', { ref: 'HEAD', worktreePath: '/wt' }),
+      expect(readFile).toHaveBeenCalledWith('src/file.ts', { ref: 'HEAD', worktreePath: '/wt' }, 'p1'),
     );
     // RawFile renders per-line rows (line-number gutter + code); Raw is always
     // plain (no token spans), so assert the concatenated line text is present.
@@ -462,10 +702,14 @@ describe('ContentViewer', () => {
       // appear again.
       const beforeImg = (await screen.findByAltText('Before (baseline)')) as HTMLImageElement;
       expect(beforeImg.src).toBe('data:image/png;base64,QkFTRQ==');
-      expect(readFileBytes).toHaveBeenCalledWith('assets/logo.png', {
-        worktreePath: '/wt',
-        ref: 'HEAD',
-      });
+      expect(readFileBytes).toHaveBeenCalledWith(
+        'assets/logo.png',
+        {
+          worktreePath: '/wt',
+          ref: 'HEAD',
+        },
+        'p1',
+      );
       expect(screen.queryByText(/Baseline preview unavailable/)).not.toBeInTheDocument();
       expect(screen.queryByText('(unavailable)')).not.toBeInTheDocument();
 
@@ -473,7 +717,7 @@ describe('ContentViewer', () => {
       const afterImg = (await screen.findByAltText('After (working tree)')) as HTMLImageElement;
       expect(afterImg.tagName).toBe('IMG');
       expect(afterImg.src).toBe('data:image/png;base64,Zm9v');
-      expect(readFileBytes).toHaveBeenCalledWith('assets/logo.png', { worktreePath: '/wt' });
+      expect(readFileBytes).toHaveBeenCalledWith('assets/logo.png', { worktreePath: '/wt' }, 'p1');
     });
 
     it('a rename: the before-pane reads bytes from the OLD path at the baseline ref (oldPath ?? filePath), and the label surfaces it', async () => {
@@ -493,14 +737,18 @@ describe('ContentViewer', () => {
       );
       await screen.findByText(/was assets\/old-name\.png/);
       await waitFor(() =>
-        expect(readFileBytes).toHaveBeenCalledWith('assets/old-name.png', {
-          worktreePath: '/wt',
-          ref: 'HEAD',
-        }),
+        expect(readFileBytes).toHaveBeenCalledWith(
+          'assets/old-name.png',
+          {
+            worktreePath: '/wt',
+            ref: 'HEAD',
+          },
+          'p1',
+        ),
       );
       // The "after" (working-tree) pane still reads the NEW (current) path.
       await waitFor(() =>
-        expect(readFileBytes).toHaveBeenCalledWith('assets/new-name.png', { worktreePath: '/wt' }),
+        expect(readFileBytes).toHaveBeenCalledWith('assets/new-name.png', { worktreePath: '/wt' }, 'p1'),
       );
     });
 
@@ -550,9 +798,13 @@ describe('ContentViewer', () => {
 
       const img = (await screen.findByAltText('After (working tree)')) as HTMLImageElement;
       expect(img.src).toBe('data:image/svg+xml;base64,PHN2Zy8+');
-      // The script-inert guardrail: no inline <svg> element anywhere in the
-      // DOM — the bytes only ever reach the page via the <img> sink.
-      expect(container.querySelector('svg')).toBeNull();
+      // The script-inert guardrail: no inline <svg> from the file anywhere in
+      // the DOM — the bytes only ever reach the page via the <img> sink. The
+      // only inline SVGs are the app's own decorative icons (ui/icons.tsx).
+      for (const svg of container.querySelectorAll('svg')) {
+        expect(svg.getAttribute('aria-hidden')).toBe('true');
+        expect(svg.getAttribute('viewBox')).toBe('0 0 16 16');
+      }
     });
 
     it('a deleted image: the after (working-tree) pane shows "not present"; the before (baseline) pane now shows the REAL baseline image (git-ref read) instead of the old blanket no-baseline-preview', async () => {
@@ -638,7 +890,7 @@ describe('ContentViewer', () => {
         expect(container.textContent).toContain(content);
 
         expect(readFile).toHaveBeenCalledTimes(1);
-        expect(readFile).toHaveBeenCalledWith(path, { worktreePath: '/wt' });
+        expect(readFile).toHaveBeenCalledWith(path, { worktreePath: '/wt' }, 'p1');
       },
     );
 
@@ -746,7 +998,7 @@ describe('ContentViewer', () => {
       assertGutterContract(false);
 
       // Toggle Wrap on (global setting) while Rendered — contract holds.
-      fireEvent.click(screen.getByRole('checkbox', { name: 'Wrap' }));
+      await toggleViewItem('Wrap long lines');
       assertGutterContract(true);
 
       // Back to Raw with Wrap still on — contract holds.
@@ -838,7 +1090,9 @@ describe('ContentViewer', () => {
       await waitFor(() => expect(document.body.textContent).toContain(content));
       // Wrap remains offered for json's Raw view (raw-file is, and always
       // was, in `wrappable`).
-      expect(screen.getByRole('checkbox', { name: 'Wrap' })).toBeInTheDocument();
+      await openViewMenu();
+      expect(screen.getByRole('menuitemcheckbox', { name: 'Wrap long lines' })).toBeInTheDocument();
+      await closeMenu();
 
       fireEvent.click(screen.getByRole('tab', { name: 'Rendered' }));
       await waitFor(() => expect(screen.getByTestId('folding-view')).toBeInTheDocument());
@@ -853,7 +1107,9 @@ describe('ContentViewer', () => {
       expect(screen.getByTestId('folding-view').textContent).toContain(content);
       // Wrap also remains offered for json's (new) Rendered view — 'folding-view'
       // was added to `wrappable` alongside 'raw-file'.
-      expect(screen.getByRole('checkbox', { name: 'Wrap' })).toBeInTheDocument();
+      await openViewMenu();
+      expect(screen.getByRole('menuitemcheckbox', { name: 'Wrap long lines' })).toBeInTheDocument();
+      await closeMenu();
 
       fireEvent.click(screen.getByRole('tab', { name: 'Raw' }));
       await waitFor(() => expect(screen.queryByTestId('folding-view')).not.toBeInTheDocument());
@@ -871,7 +1127,7 @@ describe('ContentViewer', () => {
       render(<ContentViewer selection={sel('config.yaml', { baseline: 'HEAD' })} />);
 
       // A 'change' selection defaults to Diff — unchanged.
-      await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('/wt', 'config.yaml', 'HEAD'));
+      await waitFor(() => expect(getDiffBundle).toHaveBeenCalledWith('/wt', 'config.yaml', 'HEAD', 'p1'));
       expect(screen.getByRole('tab', { name: 'Diff' })).toHaveAttribute('aria-selected', 'true');
       expect(screen.queryByTestId('folding-view')).not.toBeInTheDocument();
 
@@ -934,8 +1190,11 @@ describe('ContentViewer', () => {
       const tableRead = readFile.mock.calls.at(-1)![1] as { maxBytes?: number };
       expect(Number.isFinite(tableRead.maxBytes)).toBe(true);
       expect(tableRead.maxBytes).toBeGreaterThan(0);
-      // The table is not wrappable and has no find-in-file: no Wrap checkbox.
-      expect(screen.queryByRole('checkbox', { name: 'Wrap' })).not.toBeInTheDocument();
+      // The table is not wrappable and has no find-in-file: the View menu offers no Wrap item.
+      await openViewMenu();
+      expect(screen.getByRole('menuitem', { name: 'Zoom in' })).toBeInTheDocument();
+      expect(screen.queryByRole('menuitemcheckbox', { name: 'Wrap long lines' })).not.toBeInTheDocument();
+      await closeMenu();
 
       fireEvent.click(screen.getByRole('columnheader', { name: /age/ }));
       await waitFor(() =>
@@ -1013,10 +1272,14 @@ describe('ContentViewer', () => {
       // makes the degrade below actually reachable against a real 256 KiB
       // text-read cap (a mocked confirmation alone can't prove the real cap was
       // used; this proves the call args, which is what the real read consults).
-      expect(readFile).toHaveBeenCalledWith('data.json', {
-        worktreePath: '/wt',
-        maxBytes: structuredFoldReadMaxBytes(1),
-      });
+      expect(readFile).toHaveBeenCalledWith(
+        'data.json',
+        {
+          worktreePath: '/wt',
+          maxBytes: structuredFoldReadMaxBytes(1),
+        },
+        'p1',
+      );
 
       fireEvent.click(screen.getByRole('tab', { name: 'Rendered' }));
       // Degraded: folding-view never mounts; the SAME raw-file view (already
@@ -1110,7 +1373,7 @@ describe('ContentViewer', () => {
       // local_repo_explorer-ftbq regression guard: the maxBytes override is
       // json/yaml-only — a non-json/yaml class (here 'text', via .ts) must read
       // with NO maxBytes at all, leaving the default cap completely unchanged.
-      expect(readFile).toHaveBeenCalledWith('src/file.ts', { worktreePath: '/wt' });
+      expect(readFile).toHaveBeenCalledWith('src/file.ts', { worktreePath: '/wt' }, 'p1');
       expect(
         (readFile.mock.calls[0]?.[1] as { maxBytes?: number } | undefined)?.maxBytes,
       ).toBeUndefined();

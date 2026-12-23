@@ -37,3 +37,51 @@ compiler and linker must match the selected target.
 The provisioner never cleans, deletes, or replaces an existing source checkout
 or install prefix. If an earlier build left an incomplete path, it stops and
 names that path for manual inspection rather than removing it.
+
+## Agent panes
+
+A pane has a kind: `terminal` (the default) or `agent`. An agent pane is an
+identity placed in the topology, not a process: the daemon stores its id, key,
+window, layout position and an opaque `host_ref` chosen by the app, and starts
+no pty, keeps no screen content and never signals the host. `session.topology`
+and `session.list` return `kind` and `host_ref` per pane; a catalog written
+before kinds existed reads as all terminal panes.
+
+`pane.createAgent` (`session_id` or `pane_id`, `key`, `host_ref`, optional
+`direction`/`ratio`) creates one in a new window or as a split of `pane_id`,
+and creates the logical session when the project has none. `attach`,
+`respawn`, `write` and `resize` refuse an agent pane with "mux pane is an
+agent pane and has no terminal"; select, zoom, ratio, `session.destroy` and
+`window.destroy` work as for a terminal pane. An agent pane counts as live for
+the "no live pane left" rule, is carried by `mux.upgrade` (the handoff
+manifest becomes version 6 only when it holds one), and is skipped by input
+broadcast.
+
+The first agent pane written raises the catalog schema (`user_version` 7), so
+a daemon that does not know agent panes refuses the home unchanged. The schema
+is raised before the rows are written, so a first create that fails afterwards leaves the
+catalog at 7 with no agent pane; a catalog where no agent pane create was ever
+attempted stays at schema 6 and readable by it. Once raised, the version is
+never lowered, even after every agent pane is gone.
+
+## Saved topology
+
+Each window's layout, active pane, zoom and the session's active window are
+saved when the topology changes through an interaction (a split, select,
+zoom, ratio or destroy). Pane lifecycle writes, which include the attach and
+resize a client sends after every reconnect, only make sure the window row
+exists and never overwrite its saved layout, so a daemon killed right after
+a client reattached recovers the layout and selection the user last had.
+
+## Lifetime
+
+The daemon is resident, like a tmux server: a client that disconnects never
+closes a pane or stops the daemon. It stops on `mux.shutdown` (refused with
+"mux shutdown refused while live sessions exist" while any live session
+remains), on a successful `mux.upgrade` handoff to its replacement, or when
+killed. Started with `--owner-fd`, it also stops when that owner pipe closes
+(Cockpit uses this only for isolated, ephemeral development runs). Cockpit
+starts the daemon on demand and stops it only through its explicit "Shut down
+Cockpit mux" action, which never starts a daemon just to stop it; after that
+action stopped a daemon, Cockpit starts no daemon again for the projects that
+used it until they are connected again.

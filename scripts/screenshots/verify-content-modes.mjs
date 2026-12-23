@@ -2,7 +2,7 @@
 // the "uniform Diff/Rendered mode" epic (local_repo_explorer-content-mode-
 // uniform-diff-rendered-sx0i, leaves .1-.6). Boots the REAL built app against a
 // generated fixture (see fixture.mjs) in a fully isolated instance, drives the
-// REAL UI (click a file, switch modes, toggle Wrap), and asserts on RENDERED
+// REAL UI (click a file, switch modes, toggle Wrap in the View menu), and asserts on RENDERED
 // EVIDENCE — real image pixels, real diff rows, real highlighted token spans,
 // real placeholder text — never on component props. This is the epic's
 // end-to-end gate; it is what would have caught the epic's original headline
@@ -181,19 +181,61 @@ async function openFromExplorer(win, fileName) {
  * path as plain text, so an unscoped `getByText` search can silently match the
  * wrong panel (verified empirically while building this script: e.g. a bead's
  * body text in the Workgraph panel that happens to mention "searchNotes"
- * without this scoping). Anchored on the PanelHeader title span
- * (`ContentViewer`'s `<PanelHeader title={path}>`, class
- * "truncate font-semibold text-fg" — distinct from a Changes/Explorer row's
- * plain "truncate" span), then walks up to its Dockview `.dv-content-container`
- * ancestor, which is unique per rendered panel.
+ * without this scoping). Anchored on the viewer's file bar
+ * (`[data-testid="content-file-bar"]`, ViewerChrome.tsx's `FileBar`) whose path
+ * carries the full path as its `title`, then walks up to its Dockview group
+ * (`.dv-groupview`), which holds both the panel body and the group header: the
+ * panel's actions (the Content mode tabs, the View menu) render in the GROUP
+ * HEADER since the panel-groups change (src/renderer/ui/headerActions.tsx), so
+ * the narrower `.dv-content-container` no longer contains them.
  */
 function contentPanelRoot(win, path) {
   return win
-    .locator('span.truncate.font-semibold.text-fg', { hasText: path })
-    .locator(
-      'xpath=ancestor::div[contains(concat(" ", normalize-space(@class), " "), " dv-content-container ")]',
-    )
+    .locator('[data-testid="content-file-bar"]', {
+      has: win.locator(`[title=${JSON.stringify(path)}]`),
+    })
+    .locator('xpath=ancestor::div[contains(concat(" ", normalize-space(@class), " "), " dv-groupview ")]')
     .first();
+}
+
+/**
+ * The Review layout puts Content in the wide center column. In the default Edit layout Content shares the narrow
+ * right column, where its group header collapses the actions behind "More actions" and the mode tabs are not on
+ * the page until that popover opens.
+ */
+async function useReviewLayout(win) {
+  await win.keyboard.press(process.platform === 'darwin' ? 'Meta+r' : 'Control+r');
+  await sleep(1200);
+  await win.locator('.dv-tab', { hasText: 'Content' }).first().waitFor();
+}
+
+// The header's View menu holds Wrap and the zoom. Radix portals the open menu to
+// <body>, so its items are found on the window, not inside the panel scope; the
+// trigger is found inside the scope. Each helper leaves the menu closed.
+async function openViewMenu(win, scope) {
+  await scope.getByRole('button', { name: /^View options/ }).click();
+  await win.getByRole('menu').waitFor();
+}
+
+async function closeViewMenu(win) {
+  if ((await win.getByRole('menu').count()) === 0) return;
+  await win.keyboard.press('Escape');
+  await win.getByRole('menu').waitFor({ state: 'detached' });
+}
+
+async function toggleWrap(win, scope) {
+  await openViewMenu(win, scope);
+  await win.getByRole('menuitemcheckbox', { name: 'Wrap long lines' }).click();
+  await closeViewMenu(win);
+  await sleep(SETTLE_WRAP);
+}
+
+/** Pick a zoom item ("Zoom in", "Zoom out", "Reset zoom to 100%") from the View menu. */
+async function zoomBy(win, scope, item) {
+  await openViewMenu(win, scope);
+  await win.getByRole('menuitem', { name: item }).click();
+  await closeViewMenu(win);
+  await sleep(300);
 }
 
 const modeTabsList = (win) =>
@@ -220,8 +262,9 @@ async function activeModeLabel(win) {
 }
 
 async function diffRowCounts(scope) {
-  const add = await scope.locator('[style*="127, 201, 122"]').count();
-  const del = await scope.locator('[style*="255, 122, 122"]').count();
+  // DiffView washes add/del rows with roleWash() (color-mix over the role tokens).
+  const add = await scope.locator('[style*="--color-added"]').count();
+  const del = await scope.locator('[style*="--color-removed"]').count();
   return { add, del };
 }
 
@@ -272,7 +315,8 @@ function closeEnough(a, b, eps = 1) {
  *  FoldToggleCell (FoldingView.tsx); a folded row's OWN placeholder chip
  *  button carries no `aria-expanded` at all, so this never double-counts a
  *  folded region's two clickable affordances as one. */
-const foldToggles = (scope) => scope.locator('button[aria-expanded]');
+// Scoped to the content body: the header's View menu trigger also carries aria-expanded.
+const foldToggles = (scope) => scope.locator('[data-content-zoom] button[aria-expanded]');
 
 /** The rendered CODE portion of every currently-visible fold row, in DOM
  *  order — mirrors foldingView.test.tsx's `codeLines` helper exactly (the
@@ -412,15 +456,13 @@ async function runMatrix(win, record) {
 
     const zoomBody = scopeRendered.locator('[data-content-zoom]');
     const heading = scopeRendered.locator('.agent-cockpit-markdown h1');
-    const decreaseZoom = scopeRendered.getByRole('button', { name: 'Decrease content zoom' });
-    const increaseZoom = scopeRendered.getByRole('button', { name: 'Increase content zoom' });
-    const resetZoom = scopeRendered.getByRole('button', { name: 'Reset content zoom to 100%' });
+    // The header is measured by its mode switch, which the zoom must leave alone.
+    const header = scopeRendered.locator('[role="tablist"][aria-label="Content mode"]');
     const bodyBefore = await heading.boundingBox();
-    const headerBefore = await decreaseZoom.boundingBox();
-    await increaseZoom.click();
-    await sleep(300);
+    const headerBefore = await header.boundingBox();
+    await zoomBy(win, scopeRendered, 'Zoom in');
     const bodyAfter = await heading.boundingBox();
-    const headerAfter = await decreaseZoom.boundingBox();
+    const headerAfter = await header.boundingBox();
     const zoomed =
       (await zoomBody.getAttribute('data-content-zoom')) === '110' &&
       bodyBefore != null &&
@@ -429,18 +471,16 @@ async function runMatrix(win, record) {
       headerAfter != null &&
       bodyAfter.height > bodyBefore.height &&
       Math.abs(headerAfter.height - headerBefore.height) < 0.5;
-    await resetZoom.click();
-    await sleep(300);
+    await zoomBy(win, scopeRendered, 'Reset zoom to 100%');
     const bodyReset = await heading.boundingBox();
     const reset =
       (await zoomBody.getAttribute('data-content-zoom')) === '100' &&
       bodyBefore != null &&
       bodyReset != null &&
       Math.abs(bodyReset.height - bodyBefore.height) < 0.5;
-    await decreaseZoom.click();
-    await sleep(300);
+    await zoomBy(win, scopeRendered, 'Zoom out');
     const bodyDecreased = await heading.boundingBox();
-    const headerDecreased = await decreaseZoom.boundingBox();
+    const headerDecreased = await header.boundingBox();
     const decreased =
       (await zoomBody.getAttribute('data-content-zoom')) === '90' &&
       bodyBefore != null &&
@@ -449,7 +489,7 @@ async function runMatrix(win, record) {
       headerDecreased != null &&
       bodyDecreased.height < bodyBefore.height &&
       Math.abs(headerDecreased.height - headerBefore.height) < 0.5;
-    await resetZoom.click();
+    await zoomBy(win, scopeRendered, 'Reset zoom to 100%');
     record(
       'markdown: zoom in/out scale the content body, leave the header unchanged, and reset to 100%',
       zoomed && reset && decreased && (await zoomBody.getAttribute('data-content-zoom')) === '100',
@@ -627,11 +667,8 @@ async function runMatrix(win, record) {
       return longBox;
     }
 
-    const wrapBtn = win.getByRole('checkbox', { name: 'Wrap' });
-
     const renderedOffBox = await assertGutterAligned('Rendered, Wrap off');
-    await wrapBtn.click();
-    await sleep(SETTLE_WRAP);
+    await toggleWrap(win, contentPanelRoot(win, F.source));
     const renderedOnBox = await assertGutterAligned('Rendered, Wrap on');
     record(
       'gutter: Wrap on actually wraps the overflowing line (row grows taller)',
@@ -643,8 +680,7 @@ async function runMatrix(win, record) {
 
     await selectMode(win, 'Raw');
     await assertGutterAligned('Raw, Wrap on');
-    await wrapBtn.click();
-    await sleep(SETTLE_WRAP);
+    await toggleWrap(win, contentPanelRoot(win, F.source));
     await assertGutterAligned('Raw, Wrap off');
 
     // Switch modes back and forth once more — proves the alignment survives
@@ -1007,13 +1043,10 @@ async function runMatrix(win, record) {
         `short.width=${shortBox?.width}, long.width=${longBox?.width}`,
       );
     }
-    const wrapBtn = win.getByRole('checkbox', { name: 'Wrap' });
     await assertFoldedAlignment('Wrap off');
-    await wrapBtn.click();
-    await sleep(SETTLE_WRAP);
+    await toggleWrap(win, contentPanelRoot(win, F.jsonFold));
     await assertFoldedAlignment('Wrap on');
-    await wrapBtn.click(); // restore Wrap off, matching every other block's end state
-    await sleep(SETTLE_WRAP);
+    await toggleWrap(win, contentPanelRoot(win, F.jsonFold)); // restore Wrap off, matching every other block's end state
 
     // --- re-expand: restores the exact original text ------------------------
     const reexpandClicked = await clickIfPresent(configCollapsedToggle);
@@ -1405,6 +1438,7 @@ async function main() {
   };
 
   await addAndActivateProject(win, { kind: 'local', rootPath: FIXTURE_DIR }, 'Content Modes Demo');
+  await useReviewLayout(win);
   await runMatrix(win, recordLocal);
   recordLocal(
     'no uncaught renderer errors during the local pass',

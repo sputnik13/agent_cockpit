@@ -1,4 +1,4 @@
-import { EmptyState } from '../ui';
+import { StateBlock } from '../ui';
 
 /**
  * The two content modes this placeholder covers. Raw is deliberately absent:
@@ -83,7 +83,7 @@ function fmtSize(n: number): string {
  * archives, compiled artifacts, anything unreadable as text) — the graceful
  * alternative to an empty diff pane or a raw byte dump. ONE component
  * parameterized by (mode, reason, size?, changed?) rather than two ad hoc
- * message blocks (see the issue's Contract), built on `EmptyState` so it
+ * message blocks (see the issue's Contract), built on `StateBlock` so it
  * matches the panel's existing quiet/informative empty-state tone rather
  * than inventing a new visual language.
  *
@@ -128,7 +128,7 @@ export function BinaryPlaceholder({ mode, reason, size, changed }: BinaryPlaceho
         : reason === 'too-large'
           ? `This file is too large to preview inline${sizeSuffix}.`
           : 'File not found at ref.';
-    return <EmptyState title={title} hint={downloadHint ?? undefined} />;
+    return <StateBlock kind="empty" title={title} detail={downloadHint ?? undefined} />;
   }
 
   const title =
@@ -150,5 +150,5 @@ export function BinaryPlaceholder({ mode, reason, size, changed }: BinaryPlaceho
   if (changedHint != null) hintParts.push(changedHint);
   if (downloadHint != null) hintParts.push(downloadHint);
   const hint = hintParts.length > 0 ? hintParts.join(' ') : undefined;
-  return <EmptyState title={title} hint={hint} />;
+  return <StateBlock kind="empty" title={title} detail={hint} />;
 }

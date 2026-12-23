@@ -1,0 +1,3 @@
+{"update":{"sessionUpdate":"tool_call","toolCallId":"tc-3","name":"write_file","kind":"edit","title":"implementation_plan.md","status":"in_progress","locations":[{"path":"{{DATA}}/brain/{{SID}}/implementation_plan.md"}],"rawInput":{"Path":"{{DATA}}/brain/{{SID}}/implementation_plan.md","Content":"Placeholder plan.","ArtifactMetadata":{"RequestFeedback":true}}}}
+{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-3","status":"completed","content":[{"type":"diff","path":"{{DATA}}/brain/{{SID}}/implementation_plan.md","newText":"Placeholder plan."}]}}
+{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Placeholder plan summary."},"messageId":"step-2"}}

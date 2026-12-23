@@ -7,8 +7,8 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
-import { useSettingsStore } from '@renderer/settings/settingsStore';
 import { useProjectsStore } from '../providerClient';
+import { ipcErrorText } from '../providerClient/ipcError';
 import { useActiveWorktree, useWorktreeStore } from '@renderer/worktree/worktreeStore';
 import { subscribeWatch } from '../watch/hub';
 import { normalizeWatchPath } from '@shared/watch/policy';
@@ -39,6 +39,8 @@ import {
   type FoldedRow,
   type FoldRow,
 } from './foldingRows';
+import { ChevronDownIcon, ChevronIcon } from '../ui/icons';
+import { contentReads, useContentAddress, useContentLocation } from './contentLocation';
 
 /**
  * Real source-mapped structural folding renderer for the Content panel's
@@ -443,14 +445,14 @@ function evictWorktree(worktreePath: string): void {
   }
 }
 
-/** Diffs `byProject` against `prevActiveWorktrees` and evicts the worktree
+/** Diffs `byLocation` (per location key) against `prevActiveWorktrees` and evicts the worktree
  *  being left on every transition (see `evictWorktree`). Mirrors panelData
  *  Sync.ts's own `activeWorktree` transition-diffing shape. */
 function handleWorktreeTransition(
-  byProject: Readonly<Record<string, { activeWorktree: string | null }>>,
+  byLocation: Readonly<Record<string, { activeWorktree: string | null }>>,
 ): void {
   const seen = new Set<string>();
-  for (const [projectId, slice] of Object.entries(byProject)) {
+  for (const [projectId, slice] of Object.entries(byLocation)) {
     seen.add(projectId);
     const prev = prevActiveWorktrees.has(projectId) ? (prevActiveWorktrees.get(projectId) ?? null) : null;
     if (prev === slice.activeWorktree) continue;
@@ -470,9 +472,9 @@ function handleWorktreeTransition(
 function ensureWorktreeTransitionSubscription(): void {
   if (readCacheDisabled || worktreeUnsubscribe !== null) return;
   prevActiveWorktrees = new Map(
-    Object.entries(useWorktreeStore.getState().byProject).map(([id, s]) => [id, s.activeWorktree]),
+    Object.entries(useWorktreeStore.getState().byLocation).map(([id, s]) => [id, s.activeWorktree]),
   );
-  worktreeUnsubscribe = useWorktreeStore.subscribe((s) => handleWorktreeTransition(s.byProject));
+  worktreeUnsubscribe = useWorktreeStore.subscribe((s) => handleWorktreeTransition(s.byLocation));
 }
 
 /** Test-only counterpart to `ensureWorktreeTransitionSubscription`. */
@@ -531,10 +533,14 @@ export function FoldingView({
   onBinaryConfirmed,
 }: FoldingViewProps): JSX.Element {
   const cacheKey = readCacheKey(worktreePath, filePath, gitRef, maxBytes);
+  // A tab read at a location other than the project's home (step 4, P4.3) is never cached: the cache's watch
+  // invalidation matches the project's own watch events only, so a cached read there could go stale unseen.
+  const location = useContentLocation();
+  const readAt = useContentAddress();
   // Seed synchronously from the cache so a Raw -> Rendered toggle repaints
   // immediately with no loading flash, not just "no re-read".
-  const [state, setState] = useState<{ kind: 'loading' } | ReadOutcome>(
-    () => cachedRead(cacheKey) ?? { kind: 'loading' },
+  const [state, setState] = useState<{ kind: 'loading' } | { kind: 'error'; message: string } | ReadOutcome>(
+    () => (location ? null : cachedRead(cacheKey)) ?? { kind: 'loading' },
   );
 
   // The ACTIVE project's own worktree list — FoldingView only ever renders
@@ -552,7 +558,7 @@ export function FoldingView({
 
   useEffect(() => {
     let active = true;
-    const cached = cachedRead(cacheKey);
+    const cached = location ? null : cachedRead(cacheKey);
     if (cached) {
       // Re-applied even though the initializer above may already have set
       // this on first mount: `worktreePath` can change on an ALREADY
@@ -566,7 +572,7 @@ export function FoldingView({
     const opts: { ref?: string; worktreePath?: string; maxBytes?: number } = { worktreePath };
     if (gitRef !== undefined) opts.ref = gitRef;
     if (maxBytes !== undefined) opts.maxBytes = maxBytes;
-    void window.api.provider.readFile(filePath, opts).then((r) => {
+    void contentReads.readFile(readAt, filePath, opts).then((r) => {
       if (!active) return;
       const outcome: ReadOutcome =
         r.content !== null
@@ -576,13 +582,18 @@ export function FoldingView({
             : r.isBinary
               ? { kind: 'binary', sizeBytes: r.sizeBytes }
               : { kind: 'missing' };
-      rememberRead(
-        cacheKey,
-        outcome,
-        toWatchTarget(worktreePath, filePath, worktreesRef.current),
-      );
+      if (!location) {
+        rememberRead(
+          cacheKey,
+          outcome,
+          toWatchTarget(worktreePath, filePath, worktreesRef.current),
+        );
+      }
       setState(outcome);
       onBinaryConfirmed?.(toConfirmation(outcome));
+    }).catch((err: unknown) => {
+      // Not cached: a failed read is retried by the next open.
+      if (active) setState({ kind: 'error', message: ipcErrorText(err) });
     });
     return () => {
       active = false;
@@ -594,7 +605,7 @@ export function FoldingView({
     // previously-refused read into a successful one, so both the cache lookup
     // and a fresh fetch must key on it, mirroring RawFile's identical
     // `maxBytes` deps-array reasoning.
-  }, [worktreePath, filePath, gitRef, maxBytes, cacheKey, onBinaryConfirmed]);
+  }, [worktreePath, filePath, gitRef, maxBytes, cacheKey, onBinaryConfirmed, location, readAt]);
 
   return (
     <div data-testid="folding-view" data-format={format} className="h-full">
@@ -608,6 +619,11 @@ export function FoldingView({
         <BinaryPlaceholder mode="rendered" reason="too-large" size={state.sizeBytes} />
       )}
       {state.kind === 'missing' && <BinaryPlaceholder mode="rendered" reason="missing" />}
+      {state.kind === 'error' && (
+        <div role="alert" style={{ padding: 16, color: 'var(--fg-dim)' }}>
+          Could not read the file: {state.message}
+        </div>
+      )}
       {state.kind === 'text' && (
         <FoldingText
           content={state.content}
@@ -640,13 +656,14 @@ interface FoldingTextProps {
 }
 
 function FoldingText({ content, filePath, format, gitRef, wrap }: FoldingTextProps): JSX.Element {
-  const theme = useSettingsStore((s) => s.settings.theme);
   const lang = resolveLanguage(filePath);
   // Unlike RawText, FoldingView is ALWAYS the Rendered presentation (see the
   // module doc comment) — there is no `highlight` switch to gate on.
-  const hl = useHighlightedTokens(content, lang, theme);
+  const hl = useHighlightedTokens(content, lang);
   const foldModelState = useFoldModel(content, format);
 
+  // Line notes are those taken at this tab's location (step 4, P4.3; null: the project's home).
+  const location = useContentLocation();
   const notes = useNotesStore((s) => s.notes);
   const load = useNotesStore((s) => s.load);
   const addLineNote = useNotesStore((s) => s.addLineNote);
@@ -679,7 +696,7 @@ function FoldingText({ content, filePath, format, gitRef, wrap }: FoldingTextPro
   };
 
   const textLines = useMemo(() => content.split('\n'), [content]);
-  const notesByLine = useMemo(() => lineNotesByLine(notes, filePath), [notes, filePath]);
+  const notesByLine = useMemo(() => lineNotesByLine(notes, filePath, location), [notes, filePath, location]);
   const tokenLines = lang !== null && hl.state === 'ready' ? hl.lines : null;
   const starts = useMemo(() => lineStartOffsets(content), [content]);
 
@@ -843,7 +860,7 @@ function FoldingText({ content, filePath, format, gitRef, wrap }: FoldingTextPro
         liveText={liveText}
         onAddNote={setComposing}
         onSubmitNote={(body) => {
-          void addLineNote(filePath, lineNo, liveText, body);
+          void addLineNote(filePath, lineNo, liveText, body, location);
           setComposing(null);
         }}
         onCancelNote={() => setComposing(null)}
@@ -1032,7 +1049,7 @@ function FoldToggleCell({ region, expanded, lineNo, onToggle }: FoldToggleCellPr
       className="shrink-0 select-none text-dim outline-none hover:text-fg hover:bg-elev focus-visible:bg-elev focus-visible:text-fg active:bg-panel-2"
       style={{ width: FOLD_TOGGLE_WIDTH, textAlign: 'center' }}
     >
-      {expanded ? '▾' : '▸'}
+      {expanded ? <ChevronDownIcon size={12} className="mx-auto" /> : <ChevronIcon size={12} className="mx-auto" />}
     </button>
   );
 }

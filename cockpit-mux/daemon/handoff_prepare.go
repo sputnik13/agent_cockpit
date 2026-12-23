@@ -24,7 +24,14 @@ func (operations *Operations) PrepareHandoff(ctx context.Context) (*PreparedHand
 		return nil, fmt.Errorf("mux handoff requires at least one live pane")
 	}
 	sessions := make([]*managedSession, 0, len(operations.sessions))
+	agentPanes := false
 	for _, session := range operations.sessions {
+		if session.isAgent() {
+			// A live non-pty pane: nothing to pause or transfer but its identity.
+			agentPanes = true
+			sessions = append(sessions, session)
+			continue
+		}
 		if session.pane == nil || session.attachment == nil {
 			operations.mu.Unlock()
 			return nil, fmt.Errorf("mux handoff cannot transfer exited pane %s", session.paneID)
@@ -52,8 +59,21 @@ func (operations *Operations) PrepareHandoff(ctx context.Context) (*PreparedHand
 	for projectID, logicalID := range operations.activeLogicalByProject {
 		active[projectID] = logicalID
 	}
-	prepared.Manifest = HandoffManifest{Version: handoffManifestVersion, EngineVersion: engineVersion, ListenerIndex: -1, Topology: topology, ActiveLogicalByProject: active}
-	for index, session := range sessions {
+	version := handoffManifestVersion
+	if agentPanes {
+		version = handoffAgentManifestVersion
+	}
+	prepared.Manifest = HandoffManifest{Version: version, EngineVersion: engineVersion, ListenerIndex: -1, Topology: topology, ActiveLogicalByProject: active}
+	for _, session := range sessions {
+		if session.isAgent() {
+			prepared.Manifest.Panes = append(prepared.Manifest.Panes, HandoffPane{
+				SessionID: session.id, PaneID: session.paneID, Key: session.key, ProjectID: session.projectID, BroadcastGroup: session.broadcastGroup,
+				LogicalSessionID: session.logicalSessionID, WindowID: session.windowID, BroadcastScope: session.broadcastScope,
+				Broadcast: session.broadcast, Pinned: session.pinned, Kind: session.kindName(), HostRef: session.hostRef, MasterIndex: -1,
+			})
+			continue
+		}
+		index := len(prepared.Masters)
 		state, master, release, err := session.attachment.(*shadowAttachment).PrepareHandoff(ctx)
 		if err != nil {
 			return fail(fmt.Errorf("prepare mux handoff pane %s: %w", session.paneID, err))
@@ -63,9 +83,13 @@ func (operations *Operations) PrepareHandoff(ctx context.Context) (*PreparedHand
 		prepared.Manifest.Panes = append(prepared.Manifest.Panes, HandoffPane{
 			SessionID: session.id, PaneID: session.paneID, Key: session.key, ProjectID: session.projectID, BroadcastGroup: session.broadcastGroup,
 			LogicalSessionID: session.logicalSessionID, WindowID: session.windowID, BroadcastScope: session.broadcastScope,
-			Broadcast: session.broadcast, Pinned: session.pinned,
+			Broadcast: session.broadcast, Pinned: session.pinned, ResumeSpec: session.resumeSpec,
 			MasterIndex: index, ProcessGroupID: session.pane.ProcessGroupID(), LeaderStartToken: session.pane.LeaderStartToken(), Boundary: state.Boundary, Snapshot: state.Snapshot, PrimarySnapshot: state.PrimarySnapshot, Metadata: state.Metadata,
 		})
+	}
+	if prepared.Manifest.logicalIDAboveRuntimeIDs() {
+		// Only this build and later ones reseed from logical ids: an older adopter must refuse, not reuse the id.
+		prepared.Manifest.Version = handoffLogicalIDManifestVersion
 	}
 	if err := prepared.Manifest.validate(); err != nil {
 		return fail(err)

@@ -16,6 +16,12 @@ import {
 } from '../muxArtifacts';
 import type { DuplexChannel } from '../remote/transportTypes';
 import { MuxClient } from '../remote/muxClient';
+import {
+  MUX_HOLD_REQUEST_TIMEOUT_MS,
+  muxHarnessSessions,
+  preSpecMarker,
+  proveSpecSupport,
+} from './muxHarnessWindows';
 
 const execFile = promisify(execFileCallback);
 const UPGRADE_TIMEOUT_MS = 12_000;
@@ -81,12 +87,131 @@ async function localBinary(): Promise<string> {
   return path;
 }
 
+/** The local mux home of this app process: one daemon serves every local project of it. */
+export function localMuxHome(): string {
+  return pathResolve(process.env['COCKPIT_MUX_HOME'] ?? join(app.getPath('userData'), 'mux'));
+}
+
+/**
+ * A bridge to the local daemon that runs now, or null when positively none runs: no socket file (`ENOENT`) or a
+ * socket nothing listens on (`ECONNREFUSED`, a daemon that died without its shutdown path). macOS also answers
+ * `ECONNREFUSED` when a live daemon's listen backlog is full, so a refused connect is tried three times 50 ms apart
+ * (as the daemon's own socket guard does) before it counts as "none runs"; a daemon whose backlog stays full that long
+ * is still read as not running. Any other failure is not an answer and rejects, and so does a connect that takes
+ * longer than `timeoutMs`. Never starts a daemon and never removes the socket.
+ */
+export async function connectRunningLocalMux(
+  home: string = localMuxHome(),
+  timeoutMs = 5_000,
+): Promise<DuplexChannel | null> {
+  for (let attempt = 1; ; attempt += 1) {
+    const socket = new Socket();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`mux connect timed out after ${timeoutMs}ms`)), timeoutMs);
+        timer.unref?.();
+        socket.once('error', (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+        socket.connect(localMuxSocketPath(home), () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    } catch (error) {
+      socket.destroy();
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === 'ENOENT') return null;
+      if (code === 'ECONNREFUSED') {
+        if (attempt >= REFUSED_CONNECT_ATTEMPTS) return null;
+        await new Promise((resolve) => setTimeout(resolve, REFUSED_CONNECT_RETRY_MS));
+        continue;
+      }
+      throw error;
+    }
+    socket.removeAllListeners('error');
+    const stderr = new PassThrough();
+    stderr.end();
+    return { stdin: socket, stdout: socket, stderr };
+  }
+}
+
+/** How a refused connect is retried before it counts as "no daemon runs" (the daemon's socket guard does the same). */
+const REFUSED_CONNECT_ATTEMPTS = 3;
+const REFUSED_CONNECT_RETRY_MS = 50;
+
+/**
+ * The live handoff to a new build. A daemon this app cannot prove keeps resume specs (an older one drops them) is
+ * still upgraded, since later fixes reach it only this way, but the mux home's marker is written FIRST: the windows
+ * it opened keep no spec after the handoff, and the earlier-session gate refuses while one remains
+ * (`MuxPreSpecWindowsError`). When the marker cannot be written the handoff is skipped (the old daemon keeps serving
+ * and the gate keeps refusing it) and a warning says so. After a handoff the marker's panes are recorded at once
+ * (best effort; the gate records them otherwise).
+ */
+export async function liveUpgradeLocalMux(
+  home: string,
+  socketPath: string,
+  binaryPath: string,
+  sourceHash: string,
+  timeouts: { probeMs?: number; upgradeMs?: number } = {},
+): Promise<'upgraded' | 'skipped'> {
+  const socket = await connectSocket(socketPath);
+  const stderr = new PassThrough();
+  stderr.end();
+  const client = new MuxClient({ stdin: socket, stdout: socket, stderr });
+  client.open();
+  let unproven = false;
+  try {
+    try {
+      await proveSpecSupport(client, timeouts.probeMs ?? MUX_HOLD_REQUEST_TIMEOUT_MS);
+    } catch {
+      unproven = true;
+      const marker = preSpecMarker(home);
+      try {
+        // Pending, even over a marker an earlier unproven handoff left: every spec-less pane there now counts, which
+        // includes that one's and those opened under this daemon since.
+        await marker.write(null);
+      } catch (error) {
+        console.warn(
+          `[mux] not updating the running cockpit-mux daemon: it keeps no terminal session records and ${join(home, 'spec-unproven-panes.json')} could not be written (${error instanceof Error ? error.message : String(error)}); archive and delete of earlier sessions stay refused until it is updated`,
+        );
+        return 'skipped';
+      }
+    }
+    await requestWithin(
+      client.request('mux.upgrade', { binary_path: binaryPath, source_hash: sourceHash }),
+      timeouts.upgradeMs ?? UPGRADE_TIMEOUT_MS,
+      'live handoff',
+    );
+  } finally {
+    client.close();
+    socket.destroy();
+  }
+  if (unproven) {
+    await muxHarnessSessions(() => connectRunningLocalMux(home), timeouts.probeMs ?? MUX_HOLD_REQUEST_TIMEOUT_MS, preSpecMarker(home)).catch(
+      () => undefined,
+    );
+  }
+  return 'upgraded';
+}
+
 /** Starts the local daemon only when needed and returns its raw Unix-socket bridge. */
 export class LocalMuxLauncher {
+  /** A bridge to the daemon that is running now, or null when none answers. Never starts one. */
+  async connectExisting(): Promise<DuplexChannel | null> {
+    try {
+      const socket = await connectSocket(localMuxSocketPath(localMuxHome()));
+      const stderr = new PassThrough();
+      stderr.end();
+      return { stdin: socket, stdout: socket, stderr };
+    } catch {
+      return null;
+    }
+  }
+
   async launch(): Promise<DuplexChannel> {
-    const home = pathResolve(
-      process.env['COCKPIT_MUX_HOME'] ?? join(app.getPath('userData'), 'mux'),
-    );
+    const home = localMuxHome();
     const socketPath = localMuxSocketPath(home);
     const binary = process.env['COCKPIT_MUX_BIN'] ?? (await localBinary());
     await access(binary);
@@ -183,24 +308,7 @@ export class LocalMuxLauncher {
         throw new Error(`local cockpit-mux daemon did not become ready; inspect ${logPath}`);
       }
     } else if ((await recordedMuxHash(home)) !== sourceHash) {
-      await this.upgrade(socketPath, binary, sourceHash);
-    }
-  }
-
-  private async upgrade(socketPath: string, binaryPath: string, sourceHash: string): Promise<void> {
-    const socket = await connectSocket(socketPath);
-    const stderr = new PassThrough();
-    stderr.end();
-    const client = new MuxClient({ stdin: socket, stdout: socket, stderr });
-    client.open();
-    try {
-      await requestWithin(
-        client.request('mux.upgrade', { binary_path: binaryPath, source_hash: sourceHash }),
-        UPGRADE_TIMEOUT_MS,
-        'live handoff',
-      );
-    } finally {
-      client.close();
+      await liveUpgradeLocalMux(home, socketPath, binary, sourceHash);
     }
   }
 

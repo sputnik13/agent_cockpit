@@ -21,7 +21,9 @@ function loadGraphviz(): Promise<Graphviz> {
  * Renders a Graphviz DOT diagram from untrusted Markdown (```dot / ```graphviz
  * fences). DOT is laid out to SVG by the WASM Graphviz, then DOMPurify-sanitized
  * before insertion. Mirrors {@link MermaidFrame}; the zoom/pan/Source chrome is
- * shared via {@link DiagramFrame}.
+ * shared via {@link DiagramFrame}. Its default colours (white page, black lines
+ * and text) follow the scheme through the `.ac-graphviz` rules in styles.css,
+ * which read the CSS variables, so a scheme change needs no new render.
  */
 export function GraphvizFrame({ source }: GraphvizFrameProps): JSX.Element {
   const render = useCallback(async (): Promise<string> => {
@@ -35,5 +37,7 @@ export function GraphvizFrame({ source }: GraphvizFrameProps): JSX.Element {
     });
   }, [source]);
 
-  return <DiagramFrame label="Graphviz" source={source} render={render} renderKey={source} />;
+  return (
+    <DiagramFrame label="Graphviz" source={source} render={render} renderKey={source} contentClassName="ac-graphviz" />
+  );
 }

@@ -586,3 +586,26 @@ describe('CallbackBroker listener start/stop', () => {
     expect(broker.localSocketPath('p')).toBeNull();
   });
 });
+
+describe('CallbackBroker: a mux pane whose window moved to another project (P4.6)', () => {
+  it("opens in the project main's record now gives the pane, against ITS root, only while it is connected", async () => {
+    const roots: Record<string, string> = { p: '/repo', q: '/other' };
+    const { broker, events, status } = rig({ projectRootOf: (id) => roots[id] ?? null });
+    broker.setMuxPaneOwner((projectId, key) => (projectId === 'p' && key === 'moved-key' ? 'q' : null));
+    status.set('q', 'connected');
+    broker.handle('p', openRequest('/other/x.md', { id: 1, pane: { kind: 'mux', id: 'moved-key' } }));
+    broker.handle('p', openRequest('/repo/y.md', { id: 2, pane: { kind: 'mux', id: 'stays' } }));
+    // A tmux pane is never redirected, whatever its id.
+    broker.handle('p', openRequest('/repo/z.md', { id: 3, pane: { kind: 'tmux', id: 'moved-key' } }));
+    await vi.waitFor(() => expect(events).toHaveLength(3));
+    const byPath = new Map(events.map((e) => [e.selection.path, e.projectId]));
+    expect(byPath.get('x.md')).toBe('q');
+    expect(byPath.get('y.md')).toBe('p');
+    expect(byPath.get('z.md')).toBe('p');
+    // The owner not connected: nothing opens (dropped with a log line).
+    status.set('q', 'disconnected');
+    broker.handle('p', openRequest('/other/w.md', { id: 4, pane: { kind: 'mux', id: 'moved-key' } }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(events).toHaveLength(3);
+  });
+});

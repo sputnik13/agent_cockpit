@@ -1,24 +1,20 @@
-import { useEffect, useState } from 'react';
-import * as RDropdown from '@radix-ui/react-dropdown-menu';
+import { useEffect, useMemo, useState } from 'react';
 import {
-  Badge,
-  Button,
-  EmptyState,
   IconButton,
   Panel,
   PanelBody,
-  PanelFullscreenButton,
+  PanelHeaderActions,
   Row,
-  Spinner,
+  StateBlock,
   StatusDot,
   Toolbar,
-  ToolbarSpacer,
-  cn,
 } from '../ui';
 import { GraphView } from './GraphView';
 import { TreeView } from './TreeView';
 import { ColumnsView } from './ColumnsView';
 import { PinButton } from './PinButton';
+import { ExtraWaitBadges, IssueTitle, StateBadge, TypeTag } from './StateBadge';
+import { StateChips, ViewSwitch } from './WorkgraphControls';
 import { useActiveBeads, useBeadsStore, type WorkgraphView } from './beadsStore';
 import { useSettingsStore } from '../settings';
 import { readFocus, writeFocus } from '@renderer/workspace/focusMemory';
@@ -28,13 +24,15 @@ import {
   STATE_TONE,
   groupByState,
   issueMatchesNeedle,
-  openBlockerCount,
-  openChildCount,
-  priorityLabel,
+  stateCounts,
   type WorkgraphState,
 } from './graphSelectors';
 import type { BeadsTaskGraph } from '@shared/ipc/channels';
-import { useProjectsStore, useSessionStore, isDisconnected } from '../providerClient';
+import { projectProblemsFilter, useSessionStore, isDisconnected } from '../providerClient';
+import { CloseIcon, RefreshIcon, SearchIcon } from '../ui/icons';
+import { OfflineState } from '../workspace/panelStates';
+import { useActiveKey, useActiveProjectId } from '../workspace/navigationStore';
+import { LocationChip } from '../locations/LocationChip';
 
 /** Default-visible states: everything except terminal `done`. The red
  *  flag-blocked group sorts first; the two yellow derived-blocked groups sort
@@ -65,8 +63,10 @@ export function BeadsPanel(): JSX.Element {
   const pinEpic = useBeadsStore((s) => s.pinEpic);
   const unpinEpic = useBeadsStore((s) => s.unpinEpic);
   const columnsSoftCap = useSettingsStore((s) => s.settings.workgraphColumnsSoftCap);
-  const activeId = useProjectsStore((s) => s.activeId);
+  const activeId = useActiveProjectId();
   const disconnected = useSessionStore(isDisconnected(activeId));
+  // The location the panels show (step 4, P4.3): the workgraph slice is keyed by it.
+  const key = useActiveKey();
 
   // Filter state is component-local but persisted per project (FA-5). Restore on
   // project switch; writes happen synchronously in the toggle handler under the
@@ -84,24 +84,24 @@ export function BeadsPanel(): JSX.Element {
   // Bind the active project to the keyed store actions so the panel stays a pure
   // reader of the active slice.
   const selectActive = (id: string | null): void => {
-    if (activeId) select(activeId, id);
+    if (key) select(key, id);
   };
   const setViewActive = (v: WorkgraphView): void => {
-    if (activeId) setView(activeId, v);
+    if (key) setView(key, v);
   };
   const onFocus = (id: string): void => {
-    if (activeId) setFocus(activeId, id);
+    if (key) setFocus(key, id);
   };
   const onExitFocus = (): void => {
-    if (activeId) setFocus(activeId, null);
+    if (key) setFocus(key, null);
   };
   const onUnpinEpic = (id: string): void => {
-    if (activeId) unpinEpic(activeId, id);
+    if (key) unpinEpic(key, id);
   };
   const onTogglePin = (id: string): void => {
-    if (!activeId) return;
-    if (focusEpicIds.includes(id)) unpinEpic(activeId, id);
-    else pinEpic(activeId, id);
+    if (!key) return;
+    if (focusEpicIds.includes(id)) unpinEpic(key, id);
+    else pinEpic(key, id);
   };
   const pinnedEpicIds = new Set(focusEpicIds);
 
@@ -110,21 +110,30 @@ export function BeadsPanel(): JSX.Element {
   // "Workgraph refresh keeps the view MOUNTED" for why this is safe to call
   // while a graph is already rendered.
   const onRefresh = (): void => {
-    if (activeId) void useBeadsStore.getState().load(activeId);
+    if (key) void useBeadsStore.getState().load(key);
   };
 
   // Escape exits focus (FA-5), in tree or graph view.
   useEffect(() => {
     if (!focusId) return;
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && activeId) setFocus(activeId, null);
+      if (e.key === 'Escape' && key) setFocus(key, null);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [focusId, activeId, setFocus]);
+  }, [focusId, key, setFocus]);
 
   const hasGraph = graph != null && graph.issues.length > 0;
+  const counts = useMemo(() => (graph ? stateCounts(graph) : null), [graph]);
   const focusIssue = focusId && graph ? graph.issues.find((i) => i.id === focusId) ?? null : null;
+
+  /** Shows every state and drops the search: offered when nothing matches the filter. */
+  function clearFilters(): void {
+    const all = new Set<WorkgraphState>(WG_STATES);
+    writeFilter(activeId, all);
+    setVisibleStates(all);
+    setSearchText('');
+  }
 
   function toggleState(group: WorkgraphState): void {
     setVisibleStates((prev) => {
@@ -141,30 +150,33 @@ export function BeadsPanel(): JSX.Element {
 
   return (
     <Panel>
-      <Toolbar>
-        {hasGraph && <ViewToggle view={view} onChange={setViewActive} />}
-        {hasGraph && <StatesDropdown visibleStates={visibleStates} onToggle={toggleState} />}
-        {hasGraph ? (
-          <input
-            aria-label="Search tasks"
-            type="text"
-            value={searchText}
-            onChange={(e) => setSearchText(e.target.value)}
-            placeholder="Search…"
-            className={cn(
-              'h-7 min-w-0 flex-1 rounded border border-edge bg-bg px-2 text-[13px] text-fg',
-              'outline-none placeholder:text-dim hover:border-accent',
-              'focus-visible:ring-2 focus-visible:ring-accent/60',
-            )}
-          />
-        ) : (
-          <ToolbarSpacer />
-        )}
+      {/* The view switch and the panel's actions sit in the group header (docs/design/ui-ux-revamp.md,
+          "Panel groups"); the search keeps a bar of its own under it. */}
+      <PanelHeaderActions label="Workgraph actions">
+        {hasGraph && <ViewSwitch view={view} onChange={setViewActive} />}
         <IconButton label="Refresh tasks" size="sm" disabled={!activeId} onClick={onRefresh}>
-          ⟳
+          <RefreshIcon />
         </IconButton>
-        <PanelFullscreenButton />
+      </PanelHeaderActions>
+      <Toolbar className="flex-nowrap">
+        <LocationChip panel="Workgraph" />
+        {hasGraph && (
+          <label className="flex h-[24px] w-[180px] min-w-[96px] shrink items-center gap-[4px] rounded border border-control-edge bg-bg px-[6px] text-dim hover:border-accent focus-within:outline focus-within:outline-2 focus-within:outline-[var(--color-focus)]">
+            <SearchIcon size={12} />
+            <input
+              aria-label="Search tasks"
+              type="search"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              placeholder="Search title, id or text"
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-dim"
+            />
+          </label>
+        )}
       </Toolbar>
+      {hasGraph && !disconnected && graph && (
+        <StateChips visibleStates={visibleStates} counts={counts!} onToggle={toggleState} />
+      )}
       {focusIssue && (
         <div className="flex items-center gap-2 border-b border-accent/40 bg-accent/10 px-2 py-1 text-[12px] text-fg">
           <span className="shrink-0 text-dim">Focused:</span>
@@ -175,15 +187,16 @@ export function BeadsPanel(): JSX.Element {
             type="button"
             onClick={onExitFocus}
             aria-label="Exit focus"
-            className="shrink-0 rounded px-1.5 py-0.5 text-dim hover:bg-elev hover:text-fg"
+            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-dim outline-none hover:bg-elev hover:text-fg focus-ring"
           >
-            × Exit focus
+            <CloseIcon size={12} />
+            Exit focus
           </button>
         </div>
       )}
       <PanelBody>
         {disconnected ? (
-          <EmptyState title="Disconnected" hint="Reconnect to view tasks." />
+          activeId && <OfflineState projectId={activeId} what="its tasks" />
         ) : (
           renderBody({
             graph,
@@ -202,89 +215,13 @@ export function BeadsPanel(): JSX.Element {
             onUnpin: onUnpinEpic,
             onTogglePin,
             columnsSoftCap,
+            onClearFilters: clearFilters,
+            onRetry: onRefresh,
+            projectId: activeId,
           })
         )}
       </PanelBody>
     </Panel>
-  );
-}
-
-function ViewToggle({
-  view,
-  onChange,
-}: {
-  view: WorkgraphView;
-  onChange: (view: WorkgraphView) => void;
-}): JSX.Element {
-  const OPTIONS: { value: WorkgraphView; label: string; aria: string }[] = [
-    { value: 'flat', label: 'List', aria: 'List view' },
-    { value: 'tree', label: 'Tree', aria: 'Tree view' },
-    { value: 'graph', label: 'Graph', aria: 'Graph view' },
-    { value: 'columns', label: 'Columns', aria: 'Columns view' },
-  ];
-  return (
-    <div role="radiogroup" aria-label="Workgraph view" className="flex gap-0.5">
-      {OPTIONS.map((o) => (
-        <Button
-          key={o.value}
-          size="sm"
-          variant={view === o.value ? 'primary' : 'ghost'}
-          role="radio"
-          aria-checked={view === o.value}
-          aria-label={o.aria}
-          onClick={() => onChange(o.value)}
-        >
-          {o.label}
-        </Button>
-      ))}
-    </div>
-  );
-}
-
-function StatesDropdown({
-  visibleStates,
-  onToggle,
-}: {
-  visibleStates: Set<WorkgraphState>;
-  onToggle: (group: WorkgraphState) => void;
-}): JSX.Element {
-  const allVisible = WG_STATES.every((g) => visibleStates.has(g));
-  const label = allVisible ? 'States ▾' : `States (${visibleStates.size}) ▾`;
-
-  return (
-    <RDropdown.Root>
-      <RDropdown.Trigger asChild>
-        <Button size="sm" variant="ghost" aria-label="Filter by state">
-          {label}
-        </Button>
-      </RDropdown.Trigger>
-      <RDropdown.Portal>
-        <RDropdown.Content
-          className="z-50 min-w-[160px] rounded-md border border-edge bg-panel p-1 text-[13px] text-fg shadow-xl outline-none"
-          sideOffset={4}
-          align="start"
-        >
-          {WG_STATES.map((group) => (
-            <RDropdown.CheckboxItem
-              key={group}
-              checked={visibleStates.has(group)}
-              onCheckedChange={() => onToggle(group)}
-              // Keep the menu open across toggles so several states can be flipped
-              // in one pass; it still closes on Escape / outside click.
-              onSelect={(e) => e.preventDefault()}
-              className="flex cursor-pointer select-none items-center gap-2 rounded px-2 py-1 outline-none data-[highlighted]:bg-accent/20"
-            >
-              <RDropdown.ItemIndicator>
-                <span aria-hidden>✓</span>
-              </RDropdown.ItemIndicator>
-              <span className={!visibleStates.has(group) ? 'opacity-40' : ''}>
-                {WG_STATE_LABEL[group]}
-              </span>
-            </RDropdown.CheckboxItem>
-          ))}
-        </RDropdown.Content>
-      </RDropdown.Portal>
-    </RDropdown.Root>
   );
 }
 
@@ -305,6 +242,9 @@ interface BodyProps {
   onUnpin: (id: string) => void;
   onTogglePin: (id: string) => void;
   columnsSoftCap: number;
+  onClearFilters: () => void;
+  onRetry: () => void;
+  projectId: string | null;
 }
 
 function renderBody({
@@ -324,6 +264,9 @@ function renderBody({
   onUnpin,
   onTogglePin,
   columnsSoftCap,
+  onClearFilters,
+  onRetry,
+  projectId,
 }: BodyProps): JSX.Element {
   // Cold-load spinner ONLY: show it while loading when there is no graph to show
   // yet. A refresh-while-loaded (e.g. after a bead action from Task Detail, or a
@@ -331,20 +274,26 @@ function renderBody({
   // place — unmounting it for a spinner would reset TreeView's per-row collapse
   // state (local useState) and flash a full reload. See CLAUDE.md.
   if (loading && graph == null) {
-    return (
-      <div className="flex h-full items-center justify-center">
-        <Spinner />
-      </div>
-    );
+    return <StateBlock kind="loading" title="Reading tasks…" />;
   }
   if (error != null) {
-    return <EmptyState title="Failed to load workgraph" hint={error} />;
+    return (
+      <StateBlock
+        kind="error"
+        title="Could not load the workgraph"
+        detail={error}
+        logged
+        logsFilter={projectProblemsFilter(projectId)}
+        actions={[{ label: 'Retry', onAction: onRetry }]}
+      />
+    );
   }
   if (graph == null || graph.issues.length === 0) {
     return (
-      <EmptyState
+      <StateBlock
+        kind="empty"
         title="No beads found"
-        hint="This project has no Beads issue database."
+        detail="This project has no Beads issue database."
       />
     );
   }
@@ -360,6 +309,7 @@ function renderBody({
         pinnedEpicIds={pinnedEpicIds}
         onTogglePin={onTogglePin}
         visibleStates={visibleStates}
+        onClearFilters={onClearFilters}
       />
     );
   }
@@ -377,6 +327,7 @@ function renderBody({
         searchNeedle={searchText}
         pinnedEpicIds={pinnedEpicIds}
         onTogglePin={onTogglePin}
+        onClearFilters={onClearFilters}
       />
     );
   }
@@ -407,7 +358,14 @@ function renderBody({
     .filter((g) => g.issues.length > 0);
 
   if (groups.length === 0) {
-    return <EmptyState title="No tasks match the filter" hint="Adjust the state filter or search text." />;
+    return (
+      <StateBlock
+        kind="no-match"
+        title="No tasks match the filter"
+        detail="Adjust the state filter or search text."
+        actions={[{ label: 'Clear filters', onAction: onClearFilters }]}
+      />
+    );
   }
 
   return (
@@ -419,59 +377,30 @@ function renderBody({
             <span>{WG_STATE_LABEL[state]}</span>
             <span className="text-dim/70">{issues.length}</span>
           </div>
-          {issues.map((issue) => {
-            // Secondary, informational signals shown independent of the primary
-            // state color (FR6): both are yellow. A flag-blocked (red) issue with
-            // open deps still shows the count; an in_progress epic shows children.
-            const blockerN = openBlockerCount(graph, issue);
-            const childN = openChildCount(graph, issue);
-            return (
-              <Row
-                key={issue.id}
-                role="listitem"
-                active={issue.id === selectedId}
-                onClick={() => select(issue.id)}
-                prefix={
-                  <Badge tone={STATE_TONE[state]} title={`${issue.issueType} · ${priorityLabel(issue.priority)}`}>
-                    {priorityLabel(issue.priority)} {issue.issueType}
-                  </Badge>
-                }
-                suffix={
-                  issue.issueType === 'epic' || blockerN > 0 || childN > 0 ? (
-                    <span className="flex items-center gap-1">
-                      {blockerN > 0 && (
-                        <Badge tone="warn" aria-label="blocked by open work">
-                          blocked by {blockerN}
-                        </Badge>
-                      )}
-                      {childN > 0 && (
-                        <Badge tone="warn" aria-label="blocked by open children">
-                          {childN} open {childN === 1 ? 'child' : 'children'}
-                        </Badge>
-                      )}
-                      {issue.issueType === 'epic' && (
-                        <PinButton
-                          pinned={pinnedEpicIds.has(issue.id)}
-                          onToggle={() => onTogglePin(issue.id)}
-                          label={`${pinnedEpicIds.has(issue.id) ? 'Unpin' : 'Pin'} epic ${issue.title} (columns)`}
-                        />
-                      )}
-                    </span>
-                  ) : undefined
-                }
-              >
-                <span className="flex min-w-0 items-baseline gap-1.5">
-                  <code
-                    className="shrink-0 rounded bg-elev px-0.5 font-mono text-[9px] text-dim"
-                    title={issue.id}
-                  >
-                    {issue.id.split('-').pop() ?? issue.id}
-                  </code>
-                  <span className="truncate">{issue.title}</span>
+          {issues.map((issue) => (
+            <Row
+              key={issue.id}
+              role="listitem"
+              active={issue.id === selectedId}
+              onClick={() => select(issue.id)}
+              prefix={<TypeTag type={issue.issueType} />}
+              suffix={
+                <span className="flex items-center gap-1">
+                  <StateBadge graph={graph} issue={issue} />
+                  <ExtraWaitBadges graph={graph} issue={issue} />
+                  {issue.issueType === 'epic' && (
+                    <PinButton
+                      pinned={pinnedEpicIds.has(issue.id)}
+                      onToggle={() => onTogglePin(issue.id)}
+                      label={`${pinnedEpicIds.has(issue.id) ? 'Unpin' : 'Pin'} epic ${issue.title} (columns)`}
+                    />
+                  )}
                 </span>
-              </Row>
-            );
-          })}
+              }
+            >
+              <IssueTitle issue={issue} strong={issue.id === selectedId} />
+            </Row>
+          ))}
         </section>
       ))}
     </div>

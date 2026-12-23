@@ -1,355 +1,377 @@
-import { useEffect, useMemo, useState } from 'react';
+/**
+ * Preferences (docs/design/ui-ux-revamp.md, "Preferences redesign"): a two-pane dialog with the categories on the
+ * left and their settings on the right, a search over every setting's name, description and former names, and a
+ * footer that says whether changes were saved and where the file is. Opened with primary+, or the gear; it opens
+ * at Appearance unless an action asked for a category, and closing returns focus to what had it.
+ *
+ * Rows are data (settingsCatalog.ts); each page module renders its rows' controls. Values are global: nothing
+ * here is per project or per host.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { Button, cn, Dialog, IconButton, StateBlock } from '../ui';
+import { AgentsIcon, AlertIcon, CheckIcon, CloseIcon, ErrorIcon, KeyboardIcon, PaletteIcon, PanelsIcon, SearchIcon, ServerIcon, TerminalIcon } from '../ui/icons';
+import type { ReactNode } from 'react';
+import { useConsentStore } from '../agent/consentStore';
+import { useSettingsStore, type SaveState } from './settingsStore';
+import { RowContext, type RowContextValue } from './SettingRow';
 import {
-  DEV_ENV_MODE_OPTIONS,
-  DIAGRAM_WIDTH_OPTIONS,
-  FONT_FAMILY_OPTIONS,
-  FONT_SIZE_OPTIONS,
-  MUX_SCROLLBACK_LINES_MAX,
-  MUX_SCROLLBACK_LINES_MIN,
-  STRUCTURED_FOLD_MAX_MB_MAX,
-  STRUCTURED_FOLD_MAX_MB_MIN,
-  TERMINAL_BACKEND_OPTIONS,
-  TERMINAL_RENDERER_OPTIONS,
-  THEME_OPTIONS,
-  type DevEnvMode,
-  type DiagramWidth,
-  type SelectOptionDef,
-  type TerminalBackend,
-  type TerminalRenderer,
-  type ThemeId,
-} from '@shared/settings';
-import { Button, Dialog, Select, Tooltip, cn } from '../ui';
-import { agentCockpit } from '../providerClient';
-import { switchTerminalBackend, switchTerminalRenderer } from '../terminal/backendSwitch';
-import { useSettingsStore } from './settingsStore';
+  CATEGORIES,
+  hitCounts,
+  searchSettings,
+  sectionsOf,
+  SETTING_BY_ID,
+  type SettingsCategory,
+} from './settingsCatalog';
+import type { RowComponents } from './pages/rows';
+import { APPEARANCE_ROWS } from './pages/AppearancePage';
+import { TERMINAL_ROWS } from './pages/TerminalPage';
+import { AGENTS_ROWS } from './pages/AgentsPage';
+import { PANELS_ROWS } from './pages/PanelsPage';
+import { HOSTS_ROWS } from './pages/HostsPage';
+import { KEYBOARD_ROWS } from './pages/KeyboardPage';
+import { MAINTENANCE_ROWS, useReveal, useSettingsFilePath } from './pages/MaintenancePage';
 
-/** macOS-style Preferences. Opened via ⌘, (or the gear). Changes apply live. */
+/** The control of every catalog row, by id; a row without one renders nothing (a test checks there is none). */
+export const SETTING_ROWS: RowComponents = {
+  ...APPEARANCE_ROWS,
+  ...TERMINAL_ROWS,
+  ...AGENTS_ROWS,
+  ...PANELS_ROWS,
+  ...HOSTS_ROWS,
+  ...KEYBOARD_ROWS,
+  ...MAINTENANCE_ROWS,
+};
+
+const CATEGORY_ICON: Record<SettingsCategory, ReactNode> = {
+  appearance: <PaletteIcon />,
+  terminal: <TerminalIcon />,
+  agents: <AgentsIcon />,
+  panels: <PanelsIcon />,
+  hosts: <ServerIcon />,
+  keyboard: <KeyboardIcon />,
+  maintenance: <AlertIcon />,
+};
+
+function Row({ id }: { id: string }): JSX.Element | null {
+  const C = SETTING_ROWS[id];
+  return C ? <C /> : null;
+}
+
+/**
+ * A path of more than four parts shortened to its first part, `…` and its last two: `~/…/agent-cockpit/config.json`
+ * under the home directory, `/…/agent-cockpit/config.json` outside it (the first part of an absolute path is empty).
+ * The full path is the element's title.
+ */
+export function shortPath(path: string): string {
+  const parts = path.split('/');
+  return parts.length > 4 ? [parts[0], '…', ...parts.slice(-2)].join('/') : path;
+}
+
 export function SettingsDialog(): JSX.Element {
   const open = useSettingsStore((s) => s.open);
   const setOpen = useSettingsStore((s) => s.setOpen);
-  const settings = useSettingsStore((s) => s.settings);
-  const set = useSettingsStore((s) => s.set);
-  const fonts = useSettingsStore((s) => s.fonts);
+  const openCategory = useSettingsStore((s) => s.openCategory);
   const loadFonts = useSettingsStore((s) => s.loadFonts);
-  const [confirmMuxShutdown, setConfirmMuxShutdown] = useState(false);
-  const [muxShutdownMessage, setMuxShutdownMessage] = useState<string | null>(null);
+  const [category, setCategory] = useState<SettingsCategory>(openCategory);
+  const [query, setQuery] = useState('');
+  const [invalid, setInvalid] = useState<string[]>([]);
+  const searchRef = useRef<HTMLInputElement>(null);
 
-  // Enumerate system fonts the first time the dialog opens.
+  // Each opening starts at the asked category with no search (dialog-local state: nothing of it survives).
   useEffect(() => {
-    if (open) void loadFonts();
-  }, [open, loadFonts]);
+    if (!open) return;
+    setCategory(openCategory);
+    setQuery('');
+    setInvalid([]);
+    // Enumerate system fonts and read the approvals the first time the dialog opens.
+    void loadFonts();
+    void useConsentStore.getState().load();
+  }, [open, openCategory, loadFonts]);
 
-  // Prefer the full system font list; fall back to the curated set. Always
-  // include the current value so the Select shows it even if enumeration fails.
-  // Memoized for a stable array identity so the Select's options don't churn
-  // every render (which made Radix flip its controlled state).
-  const fontOptions: SelectOptionDef[] = useMemo(() => {
-    const base: SelectOptionDef[] =
-      fonts.length > 0 ? fonts.map((f) => ({ value: f, label: f })) : FONT_FAMILY_OPTIONS;
-    return base.some((o) => o.value === settings.fontFamily)
-      ? base
-      : [{ value: settings.fontFamily, label: settings.fontFamily }, ...base];
-  }, [fonts, settings.fontFamily]);
+  const reportInvalid = useCallback((id: string, bad: boolean) => {
+    setInvalid((prev) => (bad ? (prev.includes(id) ? prev : [...prev, id]) : prev.filter((x) => x !== id)));
+  }, []);
+  const rowContext: RowContextValue = useMemo(() => ({ query, reportInvalid }), [query, reportInvalid]);
+
+  const hits = useMemo(() => searchSettings(query), [query]);
+  const counts = useMemo(() => hitCounts(hits), [hits]);
+  const searching = query.trim().length > 0;
+
+  const chooseCategory = (id: SettingsCategory): void => {
+    setQuery('');
+    setCategory(id);
+  };
 
   return (
     <Dialog
       open={open}
       onOpenChange={setOpen}
       title="Preferences"
-      description="Settings are saved to your config file."
+      size="wide"
+      bodyClassName="flex min-h-0 overflow-hidden"
+      onEscapeKeyDown={(e) => {
+        const active = document.activeElement;
+        // A number field being edited takes Escape to put its saved value back.
+        if (active instanceof HTMLElement && active.closest('[data-editing]')) {
+          e.preventDefault();
+          return;
+        }
+        // In the search field, Escape first clears the search.
+        if (active === searchRef.current && query) {
+          e.preventDefault();
+          setQuery('');
+        }
+      }}
+      headerExtra={<SearchField inputRef={searchRef} query={query} onChange={setQuery} />}
+      footer={<Footer invalidCount={invalid.length} />}
     >
-      <div className="flex flex-col gap-3">
-        <Field label="Color theme" help="Light or dark color palette for the whole app.">
-          <Select
-            aria-label="Color theme"
-            value={settings.theme}
-            onValueChange={(v) => void set({ theme: v as ThemeId })}
-            options={THEME_OPTIONS}
-          />
-        </Field>
-        <Field label="Font family" help="Monospace font for the terminal and the code/diff views.">
-          <Select
-            aria-label="Font family"
-            value={settings.fontFamily}
-            onValueChange={(v) => void set({ fontFamily: v })}
-            options={fontOptions}
-          />
-        </Field>
-        <Field label="Font size" help="Base monospace text size, in pixels.">
-          <Select
-            aria-label="Font size"
-            value={String(settings.fontSize)}
-            onValueChange={(v) => void set({ fontSize: Number(v) })}
-            options={FONT_SIZE_OPTIONS}
-          />
-        </Field>
-        <Field
-          label="Terminal backend"
-          help="Choose tmux session tabs, tmux control mode, or the Ghostty-backed Cockpit mux for local and remote projects."
+      <CategoryList
+        category={category}
+        counts={searching ? counts : null}
+        onChoose={chooseCategory}
+      />
+      <RowContext.Provider value={rowContext}>
+        <div
+          data-settings-body
+          className="min-h-0 min-w-0 flex-1 overflow-y-auto px-[24px] pb-[16px] pt-[12px]"
+          {...(searching
+            ? { role: 'region', 'aria-label': 'Search results' }
+            : { role: 'tabpanel', id: `settings-panel`, 'aria-labelledby': `settings-tab-${category}` })}
         >
-          <Select
-            aria-label="Terminal backend"
-            value={settings.terminalBackend ?? 'control-mode'}
-            onValueChange={(v) => void switchTerminalBackend(v as TerminalBackend)}
-            options={TERMINAL_BACKEND_OPTIONS}
-          />
-        </Field>
-        <Field
-          label="Cockpit mux daemon"
-          help="Stops existing experimental mux daemons only after their live sessions are explicitly destroyed. This never starts a daemon just to stop it."
-        >
-          <div className="flex items-center gap-2">
-            <Button
-              size="sm"
-              variant="danger"
-              onClick={() => {
-                if (!confirmMuxShutdown) {
-                  setConfirmMuxShutdown(true);
-                  setMuxShutdownMessage(
-                    'Confirm to stop all currently connected Cockpit mux daemons.',
-                  );
-                  return;
-                }
-                void agentCockpit.muxSessions.shutdown().then((failedProjectIds) => {
-                  setConfirmMuxShutdown(false);
-                  setMuxShutdownMessage(
-                    failedProjectIds.length === 0
-                      ? 'Cockpit mux daemons stopped.'
-                      : `Could not stop the mux daemon for ${String(failedProjectIds.length)} project(s).`,
-                  );
-                });
-              }}
-            >
-              {confirmMuxShutdown ? 'Confirm shutdown' : 'Shut down Cockpit mux'}
-            </Button>
-            {muxShutdownMessage && <span className="text-xs text-dim">{muxShutdownMessage}</span>}
-          </div>
-        </Field>
-        <Field
-          label="Persist Cockpit mux scrollback"
-          help="Keep terminal recovery content in Cockpit mux's private database. Turn this off for sensitive hosts: existing stored terminal content is erased the next time a Cockpit mux terminal is opened or reconnected. The optional long-term archive is configured separately."
-        >
-          <input
-            type="checkbox"
-            aria-label="Persist Cockpit mux scrollback"
-            checked={settings.muxPersistScrollback ?? true}
-            onChange={(e) => void set({ muxPersistScrollback: e.target.checked })}
-          />
-        </Field>
-        <Field
-          label="Cockpit mux live scrollback lines"
-          help="Finite history target per pane (default 10,000). Ghostty trims at page boundaries, so the exact retained count can vary slightly."
-        >
-          <input
-            aria-label="Cockpit mux live scrollback lines"
-            type="number"
-            min={MUX_SCROLLBACK_LINES_MIN}
-            max={MUX_SCROLLBACK_LINES_MAX}
-            value={settings.muxScrollbackLines ?? 10_000}
-            onChange={(event) => void set({ muxScrollbackLines: Number(event.target.value) })}
-          />
-        </Field>
-        <Field
-          label="Terminal renderer"
-          help="How terminal panes are drawn. xterm.js DOM is broadly compatible; xterm.js WebGL paints to the GPU (experimental, can briefly show stale cells); wterm renders to the DOM with the libghostty VT core (experimental). Changing this rebuilds the terminal without killing the mux or tmux session."
-        >
-          <Select
-            aria-label="Terminal renderer"
-            value={settings.terminalRenderer ?? 'dom'}
-            onValueChange={(v) => void switchTerminalRenderer(v as TerminalRenderer)}
-            options={TERMINAL_RENDERER_OPTIONS}
-          />
-        </Field>
-        <Field
-          label="Show all files in Changes panel"
-          help="When off, the Changes panel hides .git and .beads entries (internal stores that are noise in the changeset). They are still watched — only hidden from the list."
-        >
-          <input
-            type="checkbox"
-            aria-label="Show all files in Changes panel"
-            checked={settings.showAllChanges ?? false}
-            onChange={(e) => void set({ showAllChanges: e.target.checked })}
-          />
-        </Field>
-        <Field
-          label="Changes panel follows terminal cwd"
-          help="When on, the Changes panel auto-selects the worktree matching the active terminal pane's current directory (longest-prefix match). Updates within ~1.5 s of a cd. Off by default."
-        >
-          <input
-            type="checkbox"
-            aria-label="Changes panel follows terminal cwd"
-            checked={settings.followTerminalCwd ?? false}
-            onChange={(e) => void set({ followTerminalCwd: e.target.checked })}
-          />
-        </Field>
-        <Field
-          label="Deterministic session names (share across machines)"
-          help="Name tmux sessions from a hash of the project root instead of a per-machine id, so opening the same project (especially a remote one) from different client machines attaches to the SAME session. Off by default. Takes effect on the next connect; existing per-machine sessions are left orphaned."
-        >
-          <input
-            type="checkbox"
-            aria-label="Deterministic session names"
-            checked={settings.deterministicSessionNames ?? false}
-            onChange={(e) => void set({ deterministicSessionNames: e.target.checked })}
-          />
-        </Field>
-        <Field
-          label="tmux flow control (pause-mode, experimental)"
-          help="On tmux >= 3.2, let the server pause a pane's output if the client falls behind (refresh-client -fpause-after), bounding memory for a flooding pane; the client resumes and re-seeds the pane on focus. Off by default — it changes the server output path and should be verified per host. No effect on tmux < 3.2. Takes effect on the next connect."
-        >
-          <input
-            type="checkbox"
-            aria-label="tmux flow control (pause-mode)"
-            checked={settings.tmuxPauseMode ?? false}
-            onChange={(e) => void set({ tmuxPauseMode: e.target.checked })}
-          />
-        </Field>
-        <Field
-          label="tmux format subscriptions (titles/mouse, experimental)"
-          help="On tmux >= 3.2, use refresh-client -B subscriptions so tmux pushes pane title and mouse-mode changes, instead of scraping titles and polling for mouse mode. Off by default — experimental and host-dependent. On tmux < 3.2 (or off) the scrape/poll path is used. Takes effect on the next connect."
-        >
-          <input
-            type="checkbox"
-            aria-label="tmux format subscriptions"
-            checked={settings.tmuxFormatSubscriptions ?? false}
-            onChange={(e) => void set({ tmuxFormatSubscriptions: e.target.checked })}
-          />
-        </Field>
-        <Field
-          label="Workgraph side-by-side columns"
-          help="Comfortable number of epic columns in the workgraph Columns view. Up to this many pinned-epic columns fill the panel; pinning more is still allowed but shows a density hint. Raise it (e.g. to 3) if you routinely compare more epics. Default 2."
-        >
-          <input
-            type="number"
-            min={1}
-            max={6}
-            step={1}
-            aria-label="Workgraph side-by-side columns"
-            className="w-20 rounded border border-dim bg-bg px-2 py-1 text-right text-[13px] text-fg"
-            value={settings.workgraphColumnsSoftCap ?? 2}
-            onChange={(e) => void set({ workgraphColumnsSoftCap: Number(e.target.value) })}
-          />
-        </Field>
-        <Field
-          label="Show Run panel"
-          help="Show the Run panel and create its dedicated tmux window. Off by default."
-        >
-          <input
-            type="checkbox"
-            aria-label="Show Run panel"
-            checked={settings.showRunPanel ?? false}
-            onChange={(e) => void set({ showRunPanel: e.target.checked })}
-          />
-        </Field>
-        <Field
-          label="Byobu/screen keybindings"
-          help="Screen-style shortcuts are on by default: Ctrl+a prefix in control-mode, plus Shift+Arrow to move between split panes in either terminal backend. Ctrl+a, then a forwards a literal Ctrl+a to the shell; turn this off to retain readline Ctrl+a. The existing ⌘ shortcuts always work."
-        >
-          <input
-            type="checkbox"
-            aria-label="Byobu/screen keybindings"
-            checked={settings.byobuKeybindings ?? true}
-            onChange={(e) => void set({ byobuKeybindings: e.target.checked })}
-          />
-        </Field>
-        <Field
-          label="Idle session timeout (minutes)"
-          help="Remote sessions left unused this long are disconnected to free SSH/RPC and memory; the project stays in the list and reconnects when re-selected (server-side tmux is untouched). 0 disables. Local sessions are never aged out."
-        >
-          <input
-            type="number"
-            min={0}
-            max={1440}
-            step={1}
-            aria-label="Idle session timeout (minutes)"
-            className="w-20 rounded border border-dim bg-bg px-2 py-1 text-right text-[13px] text-fg"
-            value={settings.sessionIdleTimeoutMin ?? 20}
-            onChange={(e) => void set({ sessionIdleTimeoutMin: Number(e.target.value) })}
-          />
-        </Field>
-        <Field
-          label="Dev environment mode"
-          help="How each remote project's tmux server is launched. systemd scope caps its memory (and all its panes) on capable Linux hosts (requires 'loginctl enable-linger'); straight tmux runs uncapped. Hosts that can't support the scope fall back to tmux automatically (surfaced as 'uncapped' in diagnostics)."
-        >
-          <Select
-            aria-label="Dev environment mode"
-            value={settings.devEnv?.mode ?? 'systemd-scope'}
-            onValueChange={(v) =>
-              void set({ devEnv: { ...settings.devEnv, mode: v as DevEnvMode } })
-            }
-            options={DEV_ENV_MODE_OPTIONS}
-          />
-        </Field>
-        <Field
-          label="Dev environment memory cap (MB)"
-          help="Per-project memory ceiling for systemd scope mode (MemoryMax). A runaway is OOM-killed inside its own scope instead of crashing the host. Default 16384 (16 GB). Ignored in straight-tmux mode."
-        >
-          <input
-            type="number"
-            min={256}
-            step={256}
-            aria-label="Dev environment memory cap (MB)"
-            className="w-24 rounded border border-dim bg-bg px-2 py-1 text-right text-[13px] text-fg"
-            value={settings.devEnv?.memoryMaxMb ?? 16384}
-            onChange={(e) =>
-              void set({ devEnv: { ...settings.devEnv, memoryMaxMb: Number(e.target.value) } })
-            }
-          />
-        </Field>
-        <Field
-          label="Diagram width"
-          help="Default width of inline Mermaid/Graphviz diagrams in the Content panel. Centered (80%) centers the diagram at 80% of the panel width at full height; Natural size fits the diagram (never wider than the panel); Fit panel fills the panel. Each diagram's toolbar can override this for that diagram."
-        >
-          <Select
-            aria-label="Diagram width"
-            value={settings.diagramWidth ?? 'centered'}
-            onValueChange={(v) => void set({ diagramWidth: v as DiagramWidth })}
-            options={DIAGRAM_WIDTH_OPTIONS}
-          />
-        </Field>
-        <Field
-          label="Structural fold max size (MB)"
-          help="Largest JSON/YAML file the Content panel will structurally fold. Above this size the file falls back to the plain syntax-highlighted line view. Default 10."
-        >
-          <input
-            type="number"
-            min={STRUCTURED_FOLD_MAX_MB_MIN}
-            max={STRUCTURED_FOLD_MAX_MB_MAX}
-            step={1}
-            aria-label="Structural fold max size (MB)"
-            className="w-20 rounded border border-dim bg-bg px-2 py-1 text-right text-[13px] text-fg"
-            value={settings.structuredFoldMaxMb ?? 10}
-            onChange={(e) => void set({ structuredFoldMaxMb: Number(e.target.value) })}
-          />
-        </Field>
-      </div>
+          {searching ? (
+            <SearchResults query={query} ids={hits.map((h) => h.def.id)} onClear={() => {
+              setQuery('');
+              searchRef.current?.focus();
+            }} />
+          ) : (
+            <CategoryPage category={category} />
+          )}
+        </div>
+      </RowContext.Provider>
     </Dialog>
   );
 }
 
-function Field({
-  label,
-  help,
-  children,
+function SearchField({
+  inputRef,
+  query,
+  onChange,
 }: {
-  label: string;
-  help?: string;
-  children: React.ReactNode;
+  inputRef: React.RefObject<HTMLInputElement>;
+  query: string;
+  onChange: (q: string) => void;
 }): JSX.Element {
-  const labelEl = (
-    <span
+  return (
+    <div className="relative ml-[16px] w-[min(280px,40%)]">
+      <span className="pointer-events-none absolute left-[8px] top-1/2 -translate-y-1/2 text-dim">
+        <SearchIcon size={12} />
+      </span>
+      <input
+        ref={inputRef}
+        type="search"
+        aria-label="Search settings"
+        placeholder="Search settings"
+        value={query}
+        onChange={(e) => onChange(e.target.value)}
+        className="h-[28px] w-full rounded border border-control-edge bg-panel pl-[28px] pr-[28px] text-[12px] text-fg outline-none hover:border-accent focus-ring [&::-webkit-search-cancel-button]:hidden"
+      />
+      {query ? (
+        <IconButton
+          label="Clear search"
+          size="sm"
+          className="absolute right-[2px] top-1/2 -translate-y-1/2"
+          onClick={() => {
+            onChange('');
+            inputRef.current?.focus();
+          }}
+        >
+          <CloseIcon size={12} />
+        </IconButton>
+      ) : null}
+    </div>
+  );
+}
+
+/** The categories: one Tab stop, arrows move between them (and show each). */
+function CategoryList({
+  category,
+  counts,
+  onChoose,
+}: {
+  category: SettingsCategory;
+  counts: Partial<Record<SettingsCategory, number>> | null;
+  onChoose: (id: SettingsCategory) => void;
+}): JSX.Element {
+  const refs = useRef<Partial<Record<SettingsCategory, HTMLButtonElement | null>>>({});
+  const move = (e: ReactKeyboardEvent, index: number): void => {
+    const last = CATEGORIES.length - 1;
+    const to =
+      e.key === 'ArrowDown' ? (index === last ? 0 : index + 1)
+      : e.key === 'ArrowUp' ? (index === 0 ? last : index - 1)
+      : e.key === 'Home' ? 0
+      : e.key === 'End' ? last
+      : null;
+    if (to === null) return;
+    e.preventDefault();
+    const id = CATEGORIES[to]!.id;
+    onChoose(id);
+    refs.current[id]?.focus();
+  };
+  return (
+    <div className="flex w-[200px] shrink-0 flex-col border-r border-edge bg-panel-2/40 p-[8px]">
+      <div role="tablist" aria-orientation="vertical" aria-label="Categories" className="flex flex-col gap-[2px]">
+        {CATEGORIES.map((c, i) => {
+          const selected = counts === null && c.id === category;
+          const count = counts?.[c.id] ?? 0;
+          return (
+            <button
+              key={c.id}
+              ref={(el) => {
+                refs.current[c.id] = el;
+              }}
+              type="button"
+              role="tab"
+              id={`settings-tab-${c.id}`}
+              aria-selected={selected}
+              aria-controls={selected ? 'settings-panel' : undefined}
+              tabIndex={c.id === category ? 0 : -1}
+              onClick={() => onChoose(c.id)}
+              onKeyDown={(e) => move(e, i)}
+              className={cn(
+                'flex h-[28px] items-center gap-[8px] rounded border-l-2 px-[8px] text-left text-[13px] outline-none focus-ring-inset',
+                selected
+                  ? 'border-accent bg-elev font-semibold text-fg-strong'
+                  : 'border-transparent text-fg hover:bg-elev/60',
+              )}
+            >
+              <span className={selected ? 'text-accent' : 'text-dim'}>{CATEGORY_ICON[c.id]}</span>
+              <span className="min-w-0 flex-1 truncate">{c.label}</span>
+              {counts && count > 0 ? (
+                <>
+                  <span
+                    aria-hidden
+                    className="rounded-full border border-edge-strong px-[6px] text-[10px] leading-[16px] text-fg"
+                  >
+                    {count}
+                  </span>
+                  <span className="sr-only">{`, ${String(count)} ${count === 1 ? 'result' : 'results'}`}</span>
+                </>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+      <p className="mt-auto px-[8px] pt-[16px] text-[11px] text-dim">
+        Settings apply to every project and host.
+      </p>
+    </div>
+  );
+}
+
+function SectionHeading({ section, danger }: { section: string; danger: boolean }): JSX.Element {
+  return (
+    <h3
       className={cn(
-        'text-[13px] text-fg',
-        help && 'cursor-help underline decoration-dotted decoration-dim underline-offset-4',
+        'mb-[4px] mt-[16px] flex items-center gap-[8px] text-[11px] font-semibold uppercase tracking-wide first:mt-[4px]',
+        danger ? 'text-removed' : 'text-dim',
       )}
     >
-      {label}
-    </span>
+      {danger ? <AlertIcon size={12} /> : null}
+      {section}
+    </h3>
   );
+}
+
+function CategoryPage({ category }: { category: SettingsCategory }): JSX.Element {
   return (
-    <label className="flex items-center justify-between gap-4">
-      {help ? <Tooltip content={help}>{labelEl}</Tooltip> : labelEl}
-      {children}
-    </label>
+    <>
+      {sectionsOf(category).map(({ section, rows }) => {
+        const danger = section === 'Danger zone';
+        return (
+          <section key={section} aria-label={section} data-section={section}>
+            <SectionHeading section={section} danger={danger} />
+            <div className={cn(danger && 'rounded border border-removed/55 px-[12px]')}>
+              {rows.map((r) => (
+                <Row key={r.id} id={r.id} />
+              ))}
+            </div>
+          </section>
+        );
+      })}
+    </>
+  );
+}
+
+function SearchResults({ query, ids, onClear }: { query: string; ids: string[]; onClear: () => void }): JSX.Element {
+  if (ids.length === 0) {
+    return (
+      <StateBlock
+        kind="no-match"
+        title={`No setting matches “${query.trim()}”`}
+        detail="Try fewer letters, or browse the categories."
+        actions={[{ label: 'Clear search', onAction: onClear }]}
+      />
+    );
+  }
+  return (
+    <>
+      <h3 className="mb-[4px] mt-[4px] text-[11px] font-semibold uppercase tracking-wide text-dim" role="status">
+        {ids.length === 1 ? '1 result' : `${String(ids.length)} results`} for “{query.trim()}”
+      </h3>
+      {ids.map((id) => (
+        <Row key={id} id={id} />
+      ))}
+    </>
+  );
+}
+
+/** What the footer says about saving. */
+export function saveStatusText(save: SaveState, invalidCount: number, nextConnect: number): string {
+  if (save.kind === 'failed') return `Could not save: ${save.reason}`;
+  if (invalidCount > 0) return invalidCount === 1 ? '1 value not saved' : `${String(invalidCount)} values not saved`;
+  if (save.kind === 'saving') return 'Saving…';
+  if (nextConnect > 0) {
+    return `Saved · ${nextConnect === 1 ? '1 change applies' : `${String(nextConnect)} changes apply`} on the next connect`;
+  }
+  return 'All changes saved';
+}
+
+function Footer({ invalidCount }: { invalidCount: number }): JSX.Element {
+  const save = useSettingsStore((s) => s.save);
+  const savedPaths = useSettingsStore((s) => s.savedPaths);
+  const path = useSettingsFilePath();
+  const { reveal, error } = useReveal();
+  const nextConnect = savedPaths.filter((p) => SETTING_BY_ID.get(p)?.tags?.includes('next-connect')).length;
+  const text = saveStatusText(save, invalidCount, nextConnect);
+  const bad = save.kind === 'failed' || invalidCount > 0;
+  return (
+    <div className="flex min-w-0 flex-1 items-center gap-[12px] text-[12px]">
+      <div
+        data-save-status={save.kind === 'failed' ? 'failed' : invalidCount > 0 ? 'invalid' : save.kind}
+        className={cn('flex min-w-0 flex-1 items-center gap-[8px]', bad ? 'text-removed' : 'text-dim')}
+        {...(save.kind === 'failed' ? { role: 'alert' } : { role: 'status' })}
+      >
+        {bad ? <ErrorIcon size={12} /> : <CheckIcon size={12} />}
+        <span className="min-w-0 truncate" title={text}>
+          {text}
+        </span>
+        {save.kind === 'failed' ? (
+          <Button size="sm" onClick={save.retry}>
+            Retry
+          </Button>
+        ) : null}
+      </div>
+      <div className="flex shrink-0 items-center gap-[8px]">
+        {error ? <span role="alert" className="text-removed">{error}</span> : null}
+        {path ? (
+          <span className="font-mono text-[11px] text-dim" title={path}>
+            {shortPath(path)}
+          </span>
+        ) : null}
+        <Button size="sm" variant="ghost" onClick={reveal} aria-label="Reveal the preferences file">
+          Reveal
+        </Button>
+      </div>
+    </div>
   );
 }

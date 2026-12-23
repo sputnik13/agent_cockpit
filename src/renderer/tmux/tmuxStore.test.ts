@@ -9,6 +9,7 @@ const api = vi.hoisted(() => {
     open: vi.fn().mockResolvedValue('agent-cockpit-proj'),
     close: vi.fn().mockResolvedValue(undefined),
     command: vi.fn().mockResolvedValue({ num: 1, error: false, lines: [] }),
+    commandOnScreen: vi.fn().mockResolvedValue({ num: 1, error: false, lines: [] }),
     input: vi.fn().mockResolvedValue(undefined),
     resize: vi.fn().mockResolvedValue(undefined),
     capturePane: vi.fn().mockResolvedValue([]),
@@ -161,6 +162,16 @@ describe('tmuxStore reducer (pure)', () => {
     v = reduce(v, { type: 'exit', reason: null });
     expect(v.windowOrder).toEqual([]);
     expect(Object.keys(v.windows)).toEqual([]);
+  });
+
+  it('records why the control session ended, so the panel shows an error instead of connecting forever', () => {
+    let v = fold(emptyView(), [singleLayout('@1', '%1')]);
+    v = reduce(v, { type: 'exit', reason: 'server exited' });
+    expect(v.openError).toBe('The tmux control session ended: server exited.');
+    // The process ending after its %exit line carries no reason and keeps the one recorded.
+    v = reduce(v, { type: 'exit', reason: null });
+    expect(v.openError).toBe('The tmux control session ended: server exited.');
+    expect(reduce(emptyView(), { type: 'exit', reason: null }).openError).toBe('The tmux control session ended.');
   });
 
   it('tracks per-pane paused flag on pause/continue', () => {
@@ -407,4 +418,22 @@ describe('tmuxStore output routing + input (per-project)', () => {
     expect(slice?.openError).toBeNull();
   });
 
+});
+
+describe('resumePane is addressed, never the on-screen seam', () => {
+  it('sends refresh-client to its own project', () => {
+    useTmuxStore.getState().reset();
+    const store = useTmuxStore.getState();
+    store.applyNotification('proj-a', singleLayout('@1', '%1'));
+    store.applyNotification('proj-a', { type: 'pause', paneId: '%1' });
+    api.tmuxControl.command.mockClear();
+    api.tmuxControl.commandOnScreen.mockClear();
+
+    useTmuxStore.getState().resumePane('proj-a', '%1');
+
+    expect(api.tmuxControl.command).toHaveBeenCalledTimes(1);
+    expect(api.tmuxControl.command.mock.calls[0]?.[1]).toBe('proj-a');
+    expect(api.tmuxControl.commandOnScreen).not.toHaveBeenCalled();
+    expect(useTmuxStore.getState().byProject['proj-a']?.panes['%1']?.paused).toBe(false);
+  });
 });

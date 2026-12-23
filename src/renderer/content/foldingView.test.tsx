@@ -113,6 +113,9 @@ import {
   __resetFoldingReadCacheForTest,
   __setReadCacheEnabledForTest,
 } from './FoldingView';
+import { keyAt, localProject, seedProjects } from '../testing/locationFixtures';
+
+const K1 = keyAt('/repo');
 
 // Same nested fixture shape as folding/jsonFold.test.ts's primary case:
 //   0/1 '{'
@@ -343,7 +346,9 @@ afterEach(() => {
   // w5x0) seeds this store; resetting it here (rather than per-test) keeps
   // that seeding out of every other test's setup/teardown, mirroring the
   // useNotesStore/useSettingsStore resets above.
-  useWorktreeStore.setState({ byProject: {} });
+  useWorktreeStore.setState({ byLocation: {} });
+  // The active project's panels show its home (step 4, P4.3): FoldingView reads that location's worktrees.
+  seedProjects([localProject('p1', '/repo')], 'p1');
   __resetFoldingReadCacheForTest();
   // Defensive, in addition to any test's own try/finally around
   // `__setReadCacheEnabledForTest(true)`: guarantees the cache is back to
@@ -856,8 +861,8 @@ describe('FoldingView', () => {
       // doc comment in FoldingView.tsx. `worktrees[0]` is the primary/root
       // per worktreeOptions.ts's own documented invariant.
       useWorktreeStore.setState({
-        byProject: {
-          p1: {
+        byLocation: {
+          [K1]: {
             worktrees: [wt('/repo'), wt('/repo/.worktrees/feature', { branch: 'feature' })],
             activeWorktree: '/repo/.worktrees/feature',
             loading: false,
@@ -932,8 +937,8 @@ describe('FoldingView', () => {
       // `worktreePath` tag — this test's positive half is the actual bead AC:
       // a correctly tagged event DOES evict and a re-read shows the edit.
       useWorktreeStore.setState({
-        byProject: {
-          p1: {
+        byLocation: {
+          [K1]: {
             worktrees: [wt('/repo'), wt('/sibling-wt', { branch: 'sibling' })],
             activeWorktree: '/sibling-wt',
             loading: false,
@@ -993,8 +998,8 @@ describe('FoldingView', () => {
       // the SELECTION transition itself — deliberately no dispatchWatch call
       // anywhere in this test.
       useWorktreeStore.setState({
-        byProject: {
-          p1: {
+        byLocation: {
+          [K1]: {
             worktrees: [wt('/repo'), wt('/sibling-wt', { branch: 'sibling' })],
             activeWorktree: '/sibling-wt',
             loading: false,
@@ -1015,8 +1020,8 @@ describe('FoldingView', () => {
         // Selection moves away from '/sibling-wt' (e.g. the user picks the
         // root worktree). No watch event is dispatched.
         useWorktreeStore.setState({
-          byProject: {
-            p1: {
+          byLocation: {
+            [K1]: {
               worktrees: [wt('/repo'), wt('/sibling-wt', { branch: 'sibling' })],
               activeWorktree: '/repo',
               loading: false,

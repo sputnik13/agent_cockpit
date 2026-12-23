@@ -1,0 +1,705 @@
+import type { AgentSessionInfo, HarnessId, MentionSearch } from '@shared/agent/types';
+import { isAgySessionId } from '@shared/agent/agy';
+import { checkMentionFiles } from '@shared/agent/mention';
+import { HELPER_TOO_OLD_FOR_SESSION_ACTIONS, isSessionAction, withActions, type AgentSessionAction } from '@shared/agent/sessionActions';
+import { BROKER_ID_RE, PROFILE_HASH_RE } from './profile';
+import { FrameError, FrameParser, type BrokerEvent, type BrokerReply } from './frames';
+import type { BrokerChannel, BrokerSpawn } from './spawn';
+import { HistoryReadError } from '../historyFailure';
+
+/** What the helper's `agent-start` reads on stdin: the helper builds argv and env itself. */
+export interface BrokerSpec {
+  harness: HarnessId;
+  projectRoot: string;
+  dir: string;
+  sessionId: string;
+  resume: boolean;
+  projectId: string;
+  profileHash: string;
+  /** A label the app shows for the session; the helper stores and lists it. */
+  title?: string;
+  trustKeys?: string[];
+  trustLevel?: string;
+  /**
+   * Claude: start the binary allowing bypass mode. Sent only when true: a helper older than this
+   * field refuses a spec that names it, so every other start works with it unchanged.
+   */
+  allowBypass?: boolean;
+  /**
+   * How long the broker may sit unattached and quiet before it ends itself: minutes, or -1 for never. Sent only when
+   * it is not the helper's default (0): a helper older than this field refuses a spec that names it.
+   */
+  idleMinutes?: number;
+  /** Pi only: the tools it is started with (the helper adds the read-only flags for `tools-read-only`). */
+  toolAccess?: string;
+  /** Pi only: the oldest `pi --version` the helper starts. */
+  minVersion?: string;
+  /**
+   * Claude only: the session this new one is a fork of (`--resume` of it with `--fork-session`; `sessionId` is the
+   * new session's). Sent only for a fork: a helper older than this field refuses a spec that names it.
+   */
+  forkFrom?: string;
+}
+
+export interface BrokerListing {
+  id: string;
+  sessionId: string;
+  projectId: string;
+  root: string;
+  title: string;
+  /** Codex: the project paths the app-server was started trusting, and the level (empty: none). */
+  trustKeys: string[] | null;
+  trustLevel: string;
+  /** Claude: the binary was started allowing bypass mode (absent from an older helper: not allowed). */
+  allowBypass?: boolean;
+  harness: string;
+  startedAt: string;
+  pid: number;
+  live: boolean;
+  reachable: boolean;
+  attached: boolean;
+  exited: boolean;
+  exitCode: number;
+  nextSeq: number;
+}
+
+/**
+ * A stop of a broker that had to SIGKILL its binary, as `agent-list` reports it (`stopRecords`, kept 7 days): a
+ * command the binary was running may still run. Keyed by `id` and `stoppedAt` (a later stop of the id replaces it).
+ */
+export interface BrokerStopRecord {
+  id: string;
+  harness: string;
+  projectId: string;
+  sessionId: string;
+  stoppedAt: string;
+}
+
+/** The well-formed stop records of an `agent-list` answer (an older helper sends none; a malformed one is skipped). */
+export function parseStopRecords(value: unknown): BrokerStopRecord[] {
+  if (!Array.isArray(value)) return [];
+  const out: BrokerStopRecord[] = [];
+  for (const r of value as unknown[]) {
+    if (!r || typeof r !== 'object') continue;
+    const o = r as Record<string, unknown>;
+    const text = (k: string): string | null => (typeof o[k] === 'string' ? (o[k] as string) : null);
+    const id = text('id');
+    const stoppedAt = text('stoppedAt');
+    if (!id || !stoppedAt || o['killed'] !== true) continue;
+    out.push({ id, harness: text('harness') ?? '', projectId: text('projectId') ?? '', sessionId: text('sessionId') ?? '', stoppedAt });
+  }
+  return out;
+}
+
+export type BrokerErrorCode = 'spawn' | 'timeout' | 'refused' | 'protocol' | 'closed';
+
+/**
+ * A helper that predates a subcommand does not report an unknown one: it falls through to its
+ * request server, which logs its own banner on stderr and ends when its input does. So an
+ * ended-without-output channel, or that banner, reads as "not there".
+ */
+export function isUnknownCommand(err: unknown): boolean {
+  return err instanceof BrokerError && (err.code === 'closed' || (err.code === 'refused' && /remote-helper: /.test(err.message)));
+}
+
+/** The usage refusal of `agent-threads` (a harness or an argument this helper does not take). */
+const isThreadsUsage = (err: unknown): boolean =>
+  err instanceof BrokerError && err.code === 'refused' && /usage: agent-threads /.test(err.message);
+
+/** What a rename on a host whose helper predates `agent-rename` says. */
+export const HELPER_TOO_OLD_TO_RENAME = "the project's remote helper is too old to rename sessions; update the remote helper by reconnecting the project";
+
+/** What agy's earlier-sessions list, fork and plan limits say on a host whose helper predates them (wave A3). */
+export const HELPER_TOO_OLD_FOR_AGY_LIST =
+  "This host's helper is older than this app and cannot list earlier Antigravity sessions. Reconnect the project to update it.";
+export const HELPER_TOO_OLD_FOR_AGY_FORK =
+  "This host's helper is older than this app and cannot fork an Antigravity session. Reconnect the project to update it.";
+export const HELPER_TOO_OLD_FOR_AGY_USAGE = "This host's helper is older than this app and cannot read agy's plan limits.";
+
+/** One window of `agy usage` as the helper prints it: the fraction left (0 to 1) and when it resets (epoch seconds). */
+export interface AgyUsageWindow {
+  remaining: number;
+  resetsAt?: number;
+}
+/** One model group of `agy usage` (its name, the models it names, and its two windows), figures only. */
+export interface AgyUsageGroup {
+  name: string;
+  models: string[];
+  fiveHour?: AgyUsageWindow;
+  weekly?: AgyUsageWindow;
+}
+
+const AGY_USAGE_GROUPS_MAX = 20;
+const AGY_USAGE_MODELS_MAX = 50;
+
+function agyUsageWindow(v: unknown): AgyUsageWindow | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const o = v as Record<string, unknown>;
+  const remaining = o['remaining'];
+  if (typeof remaining !== 'number' || !Number.isFinite(remaining)) return undefined;
+  const at = o['resetsAt'];
+  return { remaining: Math.min(1, Math.max(0, remaining)), ...(typeof at === 'number' && Number.isFinite(at) && at > 0 ? { resetsAt: Math.floor(at) } : {}) };
+}
+
+/**
+ * The helper's `agent-usage agy` answer, checked again: at most 20 groups, names plain text. A group with no window this
+ * reads is KEPT (so "the only group" is honest when the model's group is picked; `agy/limits.ts` `groupOf`).
+ */
+export function parseAgyUsage(groups: unknown): AgyUsageGroup[] {
+  if (!Array.isArray(groups)) throw new BrokerError('protocol', 'agent-usage answered with something else');
+  const out: AgyUsageGroup[] = [];
+  for (const raw of groups.slice(0, AGY_USAGE_GROUPS_MAX)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const g = raw as Record<string, unknown>;
+    const fiveHour = agyUsageWindow(g['fiveHour']);
+    const weekly = agyUsageWindow(g['weekly']);
+    const name = typeof g['name'] === 'string' ? g['name'].slice(0, 100) : '';
+    const models = Array.isArray(g['models'])
+      ? (g['models'] as unknown[]).filter((m): m is string => typeof m === 'string' && m.length > 0 && m.length <= 100).slice(0, AGY_USAGE_MODELS_MAX)
+      : [];
+    out.push({ name, models, ...(fiveHour ? { fiveHour } : {}), ...(weekly ? { weekly } : {}) });
+  }
+  return out;
+}
+
+/** What a file search on a host whose helper predates `agent-files` says. */
+export const HELPER_TOO_OLD_FOR_FILES = "This host's helper is older than this app and cannot search files. Reconnect the project to update it.";
+
+export class BrokerError extends Error {
+  constructor(
+    readonly code: BrokerErrorCode,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** A broker that went away before a stop or write reached it: the helper's own words, or its metadata file already gone. */
+export const isNoSuchBroker = (err: unknown): boolean =>
+  err instanceof BrokerError && /no such broker|no such file or directory/i.test(err.message);
+
+export interface AttachHandlers {
+  /** Called after `attach()` has resolved, never before, in the order the broker sent. */
+  onEvent(event: BrokerEvent): void;
+  /**
+   * An attach that had resolved has ended: the bridge exited, the connection dropped, or
+   * the stream broke (`reason`). The session lives on. Never called for an attach that
+   * was rejected.
+   */
+  onClose(reason?: string): void;
+}
+
+export interface BrokerAttach {
+  reply: BrokerReply;
+  /** One input line for the harness (a newline is added; one inside the line is refused). */
+  send(line: string): void;
+  /** Detaches; the session keeps running. Input already sent is delivered first. */
+  close(): void;
+}
+
+const COMMAND_TIMEOUT_MS = 30_000;
+const MAX_OUTPUT = 8 << 20;
+/** After a detach, how long the bridge has to finish on its own before it is ended. */
+const CLOSE_GRACE_MS = 2000;
+
+/**
+ * Stateless: every call asks the helper, which owns the sessions (H12). Nothing is kept
+ * between calls except an open attach the caller holds.
+ */
+export class BrokerClient {
+  constructor(
+    private readonly spawn: BrokerSpawn,
+    readonly profile: string,
+    private readonly timeoutMs = COMMAND_TIMEOUT_MS,
+  ) {
+    if (!PROFILE_HASH_RE.test(profile)) throw new BrokerError('protocol', 'bad profile hash');
+  }
+
+  async start(id: string, spec: BrokerSpec): Promise<{ id: string; pid: number }> {
+    this.checkId(id);
+    if (spec.profileHash !== this.profile) throw new BrokerError('protocol', 'the spec belongs to another profile');
+    // Only the known fields: the helper refuses a spec with anything else.
+    const body: BrokerSpec = {
+      harness: spec.harness,
+      projectRoot: spec.projectRoot,
+      dir: spec.dir,
+      sessionId: spec.sessionId,
+      resume: spec.resume,
+      projectId: spec.projectId,
+      profileHash: spec.profileHash,
+      ...(spec.title ? { title: spec.title } : {}),
+      ...(spec.trustKeys ? { trustKeys: spec.trustKeys } : {}),
+      ...(spec.trustLevel ? { trustLevel: spec.trustLevel } : {}),
+      ...(spec.allowBypass === true ? { allowBypass: true } : {}),
+      ...(typeof spec.idleMinutes === 'number' && Number.isInteger(spec.idleMinutes) && spec.idleMinutes !== 0
+        ? { idleMinutes: spec.idleMinutes }
+        : {}),
+      ...(spec.toolAccess ? { toolAccess: spec.toolAccess } : {}),
+      ...(spec.minVersion ? { minVersion: spec.minVersion } : {}),
+      // A Claude fork: the helper builds `--resume=<forkFrom> --fork-session --session-id=<sessionId>`.
+      ...(spec.forkFrom ? { forkFrom: spec.forkFrom } : {}),
+    };
+    const r = await this.run(['agent-start', '--id', id], JSON.stringify(body));
+    if (r.ok !== true || r.id !== id || !Number.isInteger(r.pid)) throw new BrokerError('protocol', 'agent-start answered with something else');
+    return { id, pid: r.pid as number };
+  }
+
+  async list(): Promise<BrokerListing[]> {
+    return (await this.listing()).brokers;
+  }
+
+  /** {@link list}, with the stop records the helper keeps (`stopRecords`; none from a helper older than them). */
+  async listing(): Promise<{ brokers: BrokerListing[]; stopRecords: BrokerStopRecord[] }> {
+    const r = await this.run(['agent-list', '--profile', this.profile]);
+    if (!Array.isArray(r.brokers)) throw new BrokerError('protocol', 'agent-list returned no list');
+    return { brokers: r.brokers as BrokerListing[], stopRecords: parseStopRecords(r.stopRecords) };
+  }
+
+  async stop(id: string): Promise<void> {
+    this.checkId(id);
+    await this.run(['agent-stop', '--profile', this.profile, '--id', id]);
+  }
+
+  /**
+   * Codex: the process-only trust override a session in `root` must start with, worked out by the
+   * helper next to the binary (a read of the user's own codex config), so a remote helper decides
+   * about its own files.
+   */
+  async trustPlan(root: string): Promise<{
+    override: { key: string; level: 'trusted' | 'untrusted' } | null;
+    keys: string[];
+    level: 'trusted' | 'untrusted';
+    rejection?: string;
+  }> {
+    const r = await this.run(['agent-trust', '--root', root]);
+    const level = r.level;
+    const override = r.override as { key?: unknown; level?: unknown } | null;
+    const okLevel = (v: unknown): v is 'trusted' | 'untrusted' => v === 'trusted' || v === 'untrusted';
+    if (!okLevel(level) || !Array.isArray(r.keys) || !(r.keys as unknown[]).every((k) => typeof k === 'string')) {
+      throw new BrokerError('protocol', 'agent-trust answered with something else');
+    }
+    if (override !== null && !(typeof override?.key === 'string' && okLevel(override.level))) {
+      throw new BrokerError('protocol', 'agent-trust answered with something else');
+    }
+    return {
+      override: override === null ? null : { key: override.key as string, level: override.level as 'trusted' | 'untrusted' },
+      keys: r.keys as string[],
+      level,
+      ...(typeof r.rejection === 'string' ? { rejection: r.rejection } : {}),
+    };
+  }
+
+  /** Whether the helper runs on another machine. */
+  get remote(): boolean {
+    return this.spawn.remote === true;
+  }
+
+  /**
+   * The earlier sessions of a directory on the helper's machine (newest first, at most 50), read
+   * there: Codex asks a throwaway app-server for its thread list, Claude reads its transcripts.
+   * A read only: nothing is started or resumed. A helper too old to know the command lists none.
+   */
+  async threads(harness: HarnessId, cwd: string, opts?: { archived?: boolean }): Promise<AgentSessionInfo[]> {
+    const archived = opts?.archived === true;
+    let r: Record<string, unknown>;
+    try {
+      r = await this.run(['agent-threads', harness, cwd, ...(archived ? ['archived'] : [])]);
+    } catch (err) {
+      // A helper that predates the archived list refuses the extra word with its usage: say so, never "none".
+      if (archived && (isUnknownCommand(err) || isThreadsUsage(err))) throw new BrokerError('refused', HELPER_TOO_OLD_FOR_SESSION_ACTIONS);
+      // agy's list (wave A3): a helper that predates it says so (its usage names claude, codex and pi only).
+      if (harness === 'agy' && (isUnknownCommand(err) || isThreadsUsage(err))) throw new BrokerError('refused', HELPER_TOO_OLD_FOR_AGY_LIST);
+      // One that predates the command, or the Pi list (its usage names only claude and codex), lists none.
+      if (isUnknownCommand(err) || (harness === 'pi' && isThreadsUsage(err))) return [];
+      throw err;
+    }
+    if (!Array.isArray(r.sessions)) throw new BrokerError('protocol', 'agent-threads returned no list');
+    // The actions this helper can do; one that predates them sends none, so its sessions offer none.
+    const supported = Array.isArray(r.actions) ? (r.actions as unknown[]).filter(isSessionAction) : [];
+    const sessions = (r.sessions as Array<Record<string, unknown>>).flatMap((s) =>
+      typeof s.id === 'string' && typeof s.updatedAt === 'number'
+        ? [
+            {
+              id: s.id,
+              title: typeof s.title === 'string' ? s.title : '',
+              updatedAt: s.updatedAt,
+              ...(typeof s.branch === 'string' && s.branch ? { branch: s.branch } : {}),
+              ...(archived ? { archived: true } : {}),
+            },
+          ]
+        : [],
+    );
+    return withActions(sessions, supported);
+  }
+
+  /**
+   * Archive, unarchive or delete an earlier session of a directory on the helper's machine (`archived`: the state the
+   * list showed). The helper finds the session among the directory's own first and refuses any other. A helper that
+   * predates the command is refused with {@link HELPER_TOO_OLD_FOR_SESSION_ACTIONS}.
+   */
+  async threadAction(harness: HarnessId, cwd: string, sessionId: string, action: AgentSessionAction, archived: boolean): Promise<void> {
+    let r: Record<string, unknown>;
+    try {
+      r = await this.run(['agent-thread-action', harness, cwd, sessionId, action, archived ? 'archived' : 'listed']);
+    } catch (err) {
+      if (isUnknownCommand(err)) throw new BrokerError('refused', HELPER_TOO_OLD_FOR_SESSION_ACTIONS);
+      if (err instanceof BrokerError && err.code === 'refused') throw new BrokerError('refused', err.message.replace(/^agent-thread-action: /, ''));
+      throw err;
+    }
+    if (r.ok !== true) throw new BrokerError('protocol', 'agent-thread-action answered with something else');
+  }
+
+  /**
+   * A Claude session's conversation as the helper's machine holds it: the last messages (oldest
+   * first, the shape the SDK's own reader yields) and how many the conversation has in all
+   * (`totalExact` false: at least that many, the helper stopped counting). `found` false: the
+   * session has no transcript there yet, which is not a failure. Anything else throws a
+   * {@link HistoryReadError} naming the reason.
+   */
+  async claudeHistory(
+    cwd: string,
+    sessionId: string,
+  ): Promise<{ messages: unknown[]; total: number; totalExact: boolean; found: boolean }> {
+    let r: Record<string, unknown>;
+    try {
+      r = await this.run(['agent-history', 'claude', cwd, sessionId]);
+    } catch (err) {
+      if (isLegacyNoSession(err)) return { messages: [], total: 0, totalExact: true, found: false };
+      throw legacyHistoryFailure(err);
+    }
+    if (typeof r.error === 'string') {
+      // A helper that types its failures prints `{"error": code, "reason": text}`.
+      if (r.error === 'no-session') return { messages: [], total: 0, totalExact: true, found: false };
+      const reason = typeof r.reason === 'string' ? r.reason : r.error;
+      throw new HistoryReadError(r.error === 'too-large' ? 'too-large' : 'unreadable', reason);
+    }
+    if (!Array.isArray(r.messages) || !Number.isInteger(r.total)) throw new BrokerError('protocol', 'agent-history answered with something else');
+    // An older helper sends no totalExact: its count is always exact.
+    return { messages: r.messages, total: r.total as number, totalExact: r.totalExact !== false, found: true };
+  }
+
+  /**
+   * The newest messages of a Pi session, read by the helper from the session file Pi reported (`get_state`). The
+   * helper checks the path before it opens it (absolute and clean, named for the session, a regular file of its own
+   * user, a Pi header with this id and directory). `found` false: Pi has not written the file yet.
+   */
+  async piHistory(
+    cwd: string,
+    sessionId: string,
+    sessionFile: string,
+  ): Promise<{ messages: unknown[]; total: number; totalExact: boolean; found: boolean }> {
+    let r: Record<string, unknown>;
+    try {
+      r = await this.run(['agent-history', 'pi', cwd, sessionId, sessionFile]);
+    } catch (err) {
+      if (isUnknownCommand(err) || (err instanceof BrokerError && err.code === 'refused' && /usage: agent-history claude/.test(err.message))) {
+        throw new HistoryReadError('helper-too-old', 'the helper does not know agent-history pi');
+      }
+      throw err instanceof BrokerError ? new HistoryReadError('unreadable', err.message.replace(/^agent-history: /, '')) : err;
+    }
+    if (typeof r.error === 'string') {
+      if (r.error === 'no-session') return { messages: [], total: 0, totalExact: true, found: false };
+      const reason = typeof r.reason === 'string' ? r.reason : r.error;
+      throw new HistoryReadError(r.error === 'too-large' ? 'too-large' : 'unreadable', reason);
+    }
+    if (!Array.isArray(r.messages) || !Number.isInteger(r.total)) throw new BrokerError('protocol', 'agent-history answered with something else');
+    return { messages: r.messages, total: r.total as number, totalExact: r.totalExact !== false, found: true };
+  }
+
+  /**
+   * Titles a Claude session where its transcript is, on the helper's machine (the line the SDK's
+   * `renameSession` appends). False: the session has no transcript there yet. A helper too old to
+   * know the command is refused with {@link HELPER_TOO_OLD_TO_RENAME}.
+   */
+  async claudeRename(cwd: string, sessionId: string, title: string): Promise<boolean> {
+    // The title is one argument word (quoted whole); the helper strips control characters itself
+    // and refuses what is left over-long or empty. A NUL cannot be carried in an argument at all.
+    const word = Array.from(title, (ch) => {
+      const c = ch.codePointAt(0)!;
+      return c < 0x20 || (c >= 0x7f && c <= 0x9f) ? ' ' : ch;
+    }).join('');
+    let r: Record<string, unknown>;
+    try {
+      r = await this.run(['agent-rename', 'claude', cwd, sessionId, word]);
+    } catch (err) {
+      if (isUnknownCommand(err)) throw new BrokerError('refused', HELPER_TOO_OLD_TO_RENAME);
+      throw err;
+    }
+    if (r.ok !== true || typeof r.found !== 'boolean') throw new BrokerError('protocol', 'agent-rename answered with something else');
+    return r.found;
+  }
+
+  /**
+   * The text of the host's status-row config file (`found: false` when it has none). The app parses and
+   * validates it; the helper only reads. Throws for a helper that does not know the command.
+   */
+  async harnessConfig(): Promise<{ found: boolean; text: string }> {
+    const r = await this.run(['agent-harness-config']);
+    if (typeof r.found !== 'boolean' || typeof r.text !== 'string') throw new BrokerError('protocol', 'agent-harness-config answered with something else');
+    return { found: r.found, text: r.text };
+  }
+
+  /**
+   * The files and directories of `dir` (a session's directory) whose path matches `query`, for a `@` mention: the
+   * helper searches on the session's host, confined to the resolved directory (no link is listed or followed), and
+   * answers paths relative to it. Checked again here; a helper that predates the command is refused with
+   * {@link HELPER_TOO_OLD_FOR_FILES}.
+   */
+  async files(dir: string, query: string): Promise<MentionSearch> {
+    let r: Record<string, unknown>;
+    try {
+      r = await this.run(['agent-files', dir, query]);
+    } catch (err) {
+      if (isUnknownCommand(err)) throw new BrokerError('refused', HELPER_TOO_OLD_FOR_FILES);
+      throw err;
+    }
+    if (r.ok !== true || !Array.isArray(r.files)) throw new BrokerError('protocol', 'agent-files answered with something else');
+    return { files: checkMentionFiles(r.files), truncated: r.truncated === true };
+  }
+
+  /**
+   * agy: fork `sessionId` of `dir` (a session's directory) on the helper's machine. A short `agy acp` there sends
+   * `session/fork` (no mode, no config option, no `_meta`) and the new session's id is answered: a new conversation
+   * with the source's whole history, which a new broker then loads. A helper that predates it is refused with
+   * {@link HELPER_TOO_OLD_FOR_AGY_FORK}; agy's refusal comes by its code only (its text may name the account).
+   */
+  async agyFork(dir: string, sessionId: string): Promise<string> {
+    if (!isAgySessionId(sessionId)) throw new BrokerError('protocol', 'not an Antigravity session id');
+    let r: Record<string, unknown>;
+    try {
+      r = await this.run(['agent-fork', 'agy', dir, sessionId]);
+    } catch (err) {
+      if (isUnknownCommand(err)) throw new BrokerError('refused', HELPER_TOO_OLD_FOR_AGY_FORK);
+      if (err instanceof BrokerError && err.code === 'refused') throw new BrokerError('refused', err.message.replace(/^agent-fork: /, ''));
+      throw err;
+    }
+    if (r.ok !== true || !isAgySessionId(r.sessionId) || r.sessionId === sessionId) throw new BrokerError('protocol', 'agent-fork answered with something else');
+    return r.sessionId;
+  }
+
+  /**
+   * agy's plan limits on the helper's machine: `agy usage --json` there (outside ACP, no model call), per model group
+   * its five-hour and weekly window, figures only (the helper prints nothing else agy printed). A helper whose own banner
+   * says it predates the command is refused with {@link HELPER_TOO_OLD_FOR_AGY_USAGE}; a channel that ended without
+   * output is not taken for that (it may be a drop) and fails as it came.
+   */
+  async agyUsage(): Promise<AgyUsageGroup[]> {
+    let r: Record<string, unknown>;
+    try {
+      r = await this.run(['agent-usage', 'agy']);
+    } catch (err) {
+      // Only the helper's own banner says it is too old: a channel that ended without output may be a drop, which must
+      // not turn the limits off for the view's life (the next read, after the bound, tries again).
+      if (err instanceof BrokerError && err.code === 'refused' && /remote-helper: /.test(err.message)) {
+        throw new BrokerError('refused', HELPER_TOO_OLD_FOR_AGY_USAGE);
+      }
+      throw err;
+    }
+    if (r.ok !== true) throw new BrokerError('protocol', 'agent-usage answered with something else');
+    return parseAgyUsage(r.groups);
+  }
+
+  /** Records the harness's own session id with the helper, so any later attach can resume it. */
+  async setSession(id: string, sessionId: string): Promise<void> {
+    this.checkId(id);
+    const r = await this.run(['agent-session', '--profile', this.profile, '--id', id, '--session', sessionId]);
+    if (r.ok !== true) throw new BrokerError('protocol', 'agent-session answered with something else');
+  }
+
+  /** Removes this profile's brokers whose binary has ended; returns their ids. */
+  async collect(): Promise<string[]> {
+    const r = await this.run(['agent-collect', '--profile', this.profile]);
+    if (!Array.isArray(r.collected)) throw new BrokerError('protocol', 'agent-collect returned no list');
+    return r.collected as string[];
+  }
+
+  /** Attaches from a sequence number (0 = from the start of what the ring holds). */
+  async attach(id: string, from: number, handlers: AttachHandlers): Promise<BrokerAttach> {
+    this.checkId(id);
+    if (!Number.isSafeInteger(from) || from < 0) throw new BrokerError('protocol', 'bad sequence number');
+    const ch = await this.open(['agent-bridge', '--profile', this.profile, '--id', id, '--from', String(from)]);
+    const parser = new FrameParser();
+    const stderr = collect(ch.stderr);
+    type State = 'pending' | 'open' | 'dead';
+    let state: State = 'pending';
+    let detached = false;
+    let ready = false; // events wait until the caller has the handle
+    let closeNote: { reason?: string } | undefined;
+    const held: BrokerEvent[] = [];
+    return await new Promise<BrokerAttach>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject_(new BrokerError('timeout', 'the broker did not answer the attach'));
+        ch.kill();
+      }, this.timeoutMs);
+      const reject_ = (err: BrokerError): void => {
+        if (state !== 'pending') return;
+        state = 'dead';
+        clearTimeout(timer);
+        reject(err);
+      };
+      const deliver = (ev: BrokerEvent): void => {
+        if (state !== 'open') return;
+        if (ready) handlers.onEvent(ev);
+        else held.push(ev);
+      };
+      const end = (reason?: string): void => {
+        if (state === 'pending') {
+          void stderr().then((m) => reject_(new BrokerError(m.trim() ? 'refused' : 'closed', m.trim() || 'the bridge ended before it answered')));
+          return;
+        }
+        if (state !== 'open') return;
+        state = 'dead';
+        if (ready) handlers.onClose(reason);
+        else closeNote = { reason }; // told once the held events are out
+      };
+      ch.stdout.on('data', (chunk: Uint8Array) => {
+        if (state === 'dead') return;
+        let events: BrokerEvent[];
+        let broken: string | undefined;
+        try {
+          events = parser.feed(chunk);
+        } catch (e) {
+          if (!(e instanceof FrameError)) throw e;
+          events = e.events;
+          broken = e.message;
+        }
+        for (const ev of events) {
+          if (state === 'pending') {
+            // The parser guarantees the first event is the reply.
+            if (ev.type !== 'reply') continue;
+            if (!ev.reply.ok) {
+              reject_(new BrokerError('refused', ev.reply.error ?? 'the broker refused the attach'));
+              ch.kill();
+              return;
+            }
+            state = 'open';
+            clearTimeout(timer);
+            resolve({
+              reply: ev.reply,
+              send: (line) => {
+                if (line.includes('\n')) throw new BrokerError('protocol', 'an input line holds a newline');
+                if (state === 'open' && !detached) ch.stdin.write(`${line}\n`);
+              },
+              close: () => {
+                if (detached) return;
+                detached = true;
+                // End the input and let the bridge finish what it was sent; end it only if it stalls.
+                ch.stdin.end();
+                setTimeout(() => ch.kill(), CLOSE_GRACE_MS).unref();
+              },
+            });
+            // Whatever came in the same chunk is delivered once the caller holds the handle.
+            setImmediate(() => {
+              ready = true;
+              for (const h of held.splice(0)) handlers.onEvent(h);
+              if (closeNote) handlers.onClose(closeNote.reason);
+            });
+            continue;
+          }
+          deliver(ev);
+        }
+        if (broken !== undefined) {
+          if (state === 'pending') reject_(new BrokerError('protocol', broken));
+          else end(broken);
+          ch.kill();
+        }
+      });
+      const finished = (): void => end();
+      ch.stdout.once('end', finished);
+      ch.stdout.once('close', finished);
+      ch.stdout.once('error', finished);
+    });
+  }
+
+  private checkId(id: string): void {
+    if (!BROKER_ID_RE.test(id)) throw new BrokerError('protocol', 'bad session id');
+  }
+
+  private async open(argv: readonly string[]): Promise<BrokerChannel> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      // A remote channel that never opens must not hang the caller.
+      const opened = await Promise.race([
+        this.spawn.open(argv),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('the helper channel did not open')), this.timeoutMs);
+        }),
+      ]);
+      return opened;
+    } catch (e) {
+      throw new BrokerError('spawn', (e as Error).message);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Runs one helper subcommand and returns the JSON object it printed. */
+  private async run(argv: readonly string[], stdin?: string): Promise<Record<string, unknown>> {
+    const ch = await this.open(argv);
+    const out = collect(ch.stdout);
+    const err = collect(ch.stderr);
+    if (stdin !== undefined) ch.stdin.write(stdin);
+    ch.stdin.end();
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<'timeout'>((r) => {
+      timer = setTimeout(() => r('timeout'), this.timeoutMs);
+    });
+    const winner = await Promise.race([out().then(() => 'done' as const), timeout]);
+    clearTimeout(timer);
+    if (winner === 'timeout') {
+      ch.kill();
+      throw new BrokerError('timeout', `${argv[0]} did not finish`);
+    }
+    const text = (await out()).trim();
+    const last = text.split('\n').filter(Boolean).pop() ?? '';
+    let obj: unknown;
+    try {
+      obj = JSON.parse(last);
+    } catch {
+      const msg = (await err()).trim();
+      if (msg) throw new BrokerError('refused', msg); // the helper said why
+      if (text) throw new BrokerError('protocol', `${argv[0]} printed something that is not a result`);
+      throw new BrokerError('closed', `${argv[0]} ended without output`); // the channel dropped
+    }
+    if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) throw new BrokerError('protocol', `${argv[0]} printed no object`);
+    return obj as Record<string, unknown>;
+  }
+}
+
+/**
+ * A history read that failed before the helper typed its answer. A helper that predates
+ * `agent-history` cannot read history at all. One that predates the typed answer said why on
+ * stderr only; its two known texts are fixed in the helpers already deployed, so they are matched
+ * here (a no-transcript session answers empty, not as a failure) and every other text is shown as
+ * the generic reason.
+ */
+function isLegacyNoSession(err: unknown): boolean {
+  return err instanceof BrokerError && err.code === 'refused' && /^agent-history: no such session: /.test(err.message);
+}
+
+function legacyHistoryFailure(err: unknown): unknown {
+  if (isUnknownCommand(err)) return new HistoryReadError('helper-too-old', 'the helper does not know agent-history');
+  if (!(err instanceof BrokerError)) return err;
+  const text = err.message.replace(/^agent-history: /, '');
+  return new HistoryReadError(err.code === 'refused' && /too large to replay/.test(text) ? 'too-large' : 'unreadable', text);
+}
+
+/** Reads a stream to its end as text (bounded); the returned function resolves with it. */
+function collect(stream: NodeJS.ReadableStream): () => Promise<string> {
+  const parts: Buffer[] = [];
+  let size = 0;
+  const finished = new Promise<string>((resolve) => {
+    const end = (): void => resolve(Buffer.concat(parts).toString('utf8'));
+    stream.on('data', (c: Buffer | string) => {
+      const b = typeof c === 'string' ? Buffer.from(c) : c;
+      if (size < MAX_OUTPUT) {
+        parts.push(b);
+        size += b.length;
+      }
+    });
+    stream.once('end', end);
+    stream.once('close', end);
+    stream.once('error', end);
+  });
+  return () => finished;
+}

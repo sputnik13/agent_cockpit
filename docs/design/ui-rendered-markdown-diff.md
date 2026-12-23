@@ -175,7 +175,7 @@ mapper itself). The fallback case (edit inside a link/nested formatting) gets
 the SAME `<details>` detail marker as a fallback list item — same trigger,
 same before/after body, same "not shown on the clean-diff path" rule.
 
-**Tables.** Per-`<tr>` classification, generalizing leaf .1's pairing
+**Tables.** Per-`<tr>` classification, generalizing the list-item pairing
 (`extractListItems`/`pairListItems`/`classifyItems`) from list items to table
 rows: a row's "identity" for pairing purposes is its cell text (row text,
 not item text). An edited row keeps the row-level amber rail (on the row's
@@ -191,7 +191,7 @@ counter, an HTML table has no built-in row-numbering to preserve, so the
 ordinal-preservation mechanism (`renumberOrderedList`) has no table
 analogue and is not needed here.
 
-**Header rows (shipped behavior; REJECT-corrected during review).** A
+**Header rows (shipped behavior; corrected during review).** A
 table's header row (`<thead><tr><th>`) is classified and decorated
 IDENTICALLY to a body row — not left undecorated, which an earlier iteration
 of this work shipped and review rejected. Extraction buckets header and body
@@ -216,7 +216,7 @@ body row. Rejected on review because a header+body edit in the SAME table
 then decorated the body row — which suppresses the table's own legacy
 whole-block wash (`decoratedBlockHtml` having an entry at all for that
 table) — while the header's own real content change got NO visual
-indication anywhere: worse than the pre-leaf behavior (which at least washed
+indication anywhere: worse than the earlier behavior (which at least washed
 the whole table for ANY change), and a failure mode unique to tables (a
 changed sub-unit fully undecorated while the block simultaneously loses its
 own whole-block fallback). Decorating headers identically to body rows
@@ -269,7 +269,7 @@ rationale for choosing word-level despite code not being natural-language
 text. `rehype-highlight`'s syntax-highlighting spans (already applied to
 code blocks today) must be preserved around the diff spans — a diff
 boundary landing inside a syntax-highlight span follows the SAME
-clean/fallback split leaf .2 already established for markdown inline
+clean/fallback split already established for markdown inline
 formatting (link/bold/em/code boundaries): a clean word-level mapping gets
 spans, an unclean one falls back to a whole-block treatment (no per-item
 layer needed here either, a code block is one unit) plus the detail marker.
@@ -282,17 +282,15 @@ not remove or relocate those attributes, so note anchoring is unaffected —
 for every decorated type, the original list item AND the four non-list types
 this record adds.
 
-**Verified in implementation, not assumed** (the closing-leaf standard set by
-local_repo_explorer-rendered-md-per-item-diff-bibv.5 for the list-item epic,
-met here for the non-list extension by
-local_repo_explorer-rendered-md-nonlist-diff-ek7c.5): a dedicated test suite
+**Verified in implementation, not assumed** (the standard set for list items,
+met here for the non-list types): a dedicated test suite
 (`src/renderer/content/markdown.test.tsx`) confirms, for EVERY decorated
 type, that the hover "+" affordance resolves to that unit's OWN source line —
 each its own test, all five in the file's
-"RenderedMarkdown — integration verification
-(local_repo_explorer-rendered-md-nonlist-diff-ek7c.5)" describe block's
-"note-anchoring compatibility" nested block (mirroring the pre-existing
-list-item tests in the "...bibv.5" block earlier in the same file):
+"RenderedMarkdown — integration verification" describe block for the
+non-list types, in its "note-anchoring compatibility" nested block
+(mirroring the list-item tests in the list-item integration block earlier in
+the same file):
 
 - Paragraph — "hovering a DECORATED edited paragraph resolves the '+'
   affordance to that paragraph's own source line"
@@ -304,7 +302,7 @@ list-item tests in the "...bibv.5" block earlier in the same file):
   affordance to that row's own source line"
 - Blockquote child — "hovering a DECORATED edited blockquote child resolves
   the '+' affordance to that child's own source line"
-- List item (pre-existing, bibv.5) — "hovering a DECORATED edited item
+- List item (pre-existing) — "hovering a DECORATED edited item
   resolves the '+' affordance to that item's own source line" (plus the
   added-item sibling test)
 
@@ -332,8 +330,8 @@ ghost/placeholder output at all (permanently out of scope — see "Decision —
 Extension: Non-List Block Types", "Blockquotes"), so it has no anchor
 mechanism to test in the first place.
 
-**Code-block `startLine`/`endLine` gap — pre-existing, found during .2's own
-review, fixed in this leaf (ek7c.5).** `markdown.tsx`'s render loop computed
+**Code-block `startLine`/`endLine` gap — pre-existing, found during review of
+the code-block decoration, now fixed.** `markdown.tsx`'s render loop computed
 each block's GENERAL (non-decoration) `startLine`/`endLine` — the values
 driving `changed`, `blockChanged`, the click cursor, AND `BlockView`'s
 note-anchoring (`canAnchor`, `threadLines`) — by reading
@@ -342,15 +340,14 @@ element. For a fenced code block (`<pre>`), that attribute pair lives on the
 `:scope > code` CHILD instead (mdast-util-to-hast's default `code` handler
 applies the mdast node's own hProperties to the generated `<code>` element,
 never the wrapping `<pre>` — see `codeBlockStartLine`'s doc comment in
-`markdown.tsx`). Leaf .2 already found and fixed this for its OWN decoration
-lookup (`decoratedBlockHtml.get(...)`), but explicitly scoped its fix to
-ONLY that lookup, leaving the GENERAL lookup unfixed as outside its own
-guardrails (fixing it would have changed
+`markdown.tsx`). The code-block decoration first fixed this only for its OWN
+decoration lookup (`decoratedBlockHtml.get(...)`), leaving the GENERAL lookup
+unfixed (fixing it changes
 `changed`/`blockChanged`/`onBlockClick`/note-anchoring for every code block
 in the app). The practical effect: a code block's general `startLine` read 0
 independent of whether the block was ALSO decorated — no legacy whole-block
 wash, no click cursor, no note-gutter anchor, ever, for any code block
-(decorated or not). This leaf fixes the general lookup too, via the same
+(decorated or not). The general lookup now goes through the same
 `codeBlockStartLine` helper plus a new sibling `codeBlockEndLine` (identical
 `:scope > code` indirection, reading `data-end-line`) — restoring
 changed/blockChanged/click/note-anchoring parity for code blocks with every
@@ -490,22 +487,20 @@ diagrams).
   values, which routes through this record's own existing "nothing to
   classify against" degrade (every per-item memo already early-returns
   `null` on `!changedLineSet`) rather than a second code path inside
-  `markdown.tsx`. Surfaced as a checkbox next to Wrap in the Content panel
-  header, shown only for the rendered-markdown view.
+  `markdown.tsx`. Surfaced as "Highlight changes" in the Content panel's
+  View menu, listed only for the rendered-markdown view.
 
-**Known upstream limitations affecting these inputs (verified during
-integration testing against the real built app; both pre-existing, both
-outside this record's own code, neither fixed here):**
+**Upstream limitations that affected these inputs (found during integration
+testing against the real built app, outside this record's own code; both
+fixed since in that code):**
 
-- The Content panel's default diff target ("Working tree vs HEAD") does not
-  populate `oldContent` at all: `electron/main/providers/local/index.ts`'s
-  `getDiffBundle` only reads the old side when a `baseline` is supplied, and
-  `src/renderer/changes/changesStore.ts` passes `baseline: undefined` for
-  that target. This entire per-item treatment therefore stays on the legacy
-  whole-block behavior until the user explicitly selects "Branch point" as
-  the diff target (which resolves a real merge-base ref) — confirmed against
-  the real built app. Tracked as local_repo_explorer-1jpc, outside this
-  record's scope.
+- Resolved: the default diff target ("Compare with HEAD") once left
+  `oldContent` empty, so the per-item treatment fell back to whole-block
+  until "Branch point" was chosen. `getDiffBundle` now reads the old side at
+  `HEAD` when no `baseline` is supplied, on both transports
+  (`electron/main/providers/local/locationReads.ts`; the helper's
+  `getDiffBundle` in `remote-helper/commands.go`), so the default target
+  gets the per-item treatment too.
 - `changedLineSet` itself is not always accurate: `src/renderer/content/hunkMap.ts`'s
   `nearestNewContext` (which maps a deleted line to its nearest surviving
   context line, in the new file, to decide what counts as "changed") mixes
@@ -514,8 +509,9 @@ outside this record's own code, neither fixed here):**
   live during integration testing (an unrelated, genuinely-unchanged sibling
   item was swept into `changedLineSet` and rendered the edited-fallback
   treatment with reason "no word-level change detected"). Per-item
-  classification is only as accurate as this upstream set. Tracked as
-  local_repo_explorer-nhjf.
+  classification is only as accurate as this upstream set. Resolved since:
+  `nearestNewContext` now compares old-file distances only (it tracks the
+  best candidate's old and new line together).
 
 ## Responsive Behavior
 
@@ -534,13 +530,11 @@ existing scroll container rather than introducing a new one. A ghost `<tr>`
 must not force the table wider than its content already would.
 
 **Verified in implementation, not assumed — wide table with decorations AND
-a ghost row present (REJECT-corrected):** this leaf's first mutation pass
-captured real-app evidence for a wide (8-column) table only with an edited
-row, no removed row, leaving the ghost-row half of this conjunct
-unevidenced — flagged on review and closed by re-running the same
-Playwright/fixture harness with a row present on the old side only. The
-recaptured screenshots (solarized-dark and solarized-light, both attached to
-this leaf's tracker comment) show the `## Wide Table` section's table still
+a ghost row present:** the first real-app capture of a wide (8-column) table
+had only an edited row, no removed row, leaving the ghost-row half
+unevidenced; it was closed by re-running the same Playwright/fixture harness
+with a row present on the old side only. The recaptured screenshots
+(solarized-dark and solarized-light; not committed to the repository) show the `## Wide Table` section's table still
 extending past the Content panel's right edge (its final column clipped,
 the panel's own horizontal scrollbar visible) with the edited row's
 intraline diff AND the ghost row's dashed removed-rail/mini-tag/

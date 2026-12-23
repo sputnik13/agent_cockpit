@@ -46,7 +46,27 @@ type muxUpgradeRequest struct {
 func main() {
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "cockpit-mux:", err)
-		os.Exit(1)
+		os.Exit(exitCode(err))
+	}
+}
+
+// Exit codes of a refused daemon start (any other failure exits 1).
+const (
+	// exitDaemonRunning: a daemon already serves the socket; it was left untouched.
+	exitDaemonRunning = 3
+	// exitSocketStateUnknown: the socket's state could not be determined (probe
+	// timeout or error, or the start lock stayed held); nothing was removed.
+	exitSocketStateUnknown = 4
+)
+
+func exitCode(err error) int {
+	switch {
+	case errors.Is(err, daemon.ErrDaemonRunning):
+		return exitDaemonRunning
+	case errors.Is(err, daemon.ErrSocketStateUnknown):
+		return exitSocketStateUnknown
+	default:
+		return 1
 	}
 }
 
@@ -138,6 +158,17 @@ func runContext(parentContext context.Context, arguments []string) (runErr error
 	if err != nil {
 		return err
 	}
+	// Refuse before any side effect on the home: a second start must not
+	// overwrite a live daemon's recorded source hash (the launchers' upgrade
+	// decision) or touch its state.db, and must never remove its socket.
+	guard, err := daemon.AcquireStartGuard(runtime)
+	if err != nil {
+		return err
+	}
+	defer guard.Release()
+	if guard.Unlocked {
+		fmt.Fprintln(os.Stderr, "cockpit-mux: start lock unsupported on this filesystem; concurrent starts are not serialized")
+	}
 	if _, err := daemon.ConfigureTerminfo(runtime); err != nil {
 		return err
 	}
@@ -153,7 +184,8 @@ func runContext(parentContext context.Context, arguments []string) (runErr error
 			}
 		}
 	}()
-	server, err := daemon.Listen(runtime)
+	server, err := guard.Listen()
+	guard.Release()
 	if err != nil {
 		return err
 	}
@@ -433,10 +465,7 @@ func upgradeMux(parentContext context.Context, runtime daemon.Home, server *daem
 	}
 	defer listenerFile.Close()
 	manifest := prepared.Manifest
-	manifest.ListenerIndex = 0
-	for index := range manifest.Panes {
-		manifest.Panes[index].MasterIndex++
-	}
+	manifest.PlaceListenerFirst()
 	descriptors := append([]*os.File{listenerFile}, prepared.Masters...)
 	parent, child, err := handoffSocketPair()
 	if err != nil {
@@ -816,12 +845,20 @@ func listMuxSessions(socket string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	for _, session := range listed.Sessions {
+	return writeSessionList(output, listed.Sessions)
+}
+
+func writeSessionList(output io.Writer, sessions []daemon.SessionListItem) error {
+	for _, session := range sessions {
 		state := "live"
 		if session.Exited {
 			state = "exited"
 		}
-		if _, err := fmt.Fprintf(output, "%s\t%s\t%s\t%s\t%s\n", session.SessionID, session.Key, session.PaneID, state, session.ProjectID); err != nil {
+		kind := session.Kind
+		if kind == "" {
+			kind = "terminal"
+		}
+		if _, err := fmt.Fprintf(output, "%s\t%s\t%s\t%s\t%s\t%s\n", session.SessionID, session.Key, session.PaneID, state, session.ProjectID, kind); err != nil {
 			return fmt.Errorf("write session list: %w", err)
 		}
 	}
@@ -884,7 +921,8 @@ func attachMuxSession(socket, requestedSession, requestedPane string, input *os.
 func selectLiveSession(sessions []daemon.SessionListItem, requested, requestedPane string) (daemon.SessionListItem, error) {
 	var live []daemon.SessionListItem
 	for _, session := range sessions {
-		if !session.Exited {
+		// An agent pane has no terminal to attach to.
+		if !session.Exited && session.Kind != "agent" {
 			live = append(live, session)
 		}
 	}

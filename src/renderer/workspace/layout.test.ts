@@ -13,6 +13,10 @@ describe('layout keys', () => {
   it('keys the active view per project', () => {
     expect(activeViewKey('p1')).toBe('agent-cockpit:view:p1');
   });
+
+  it('never bumps the layout version for the Agents panel removal (it would discard every saved layout)', () => {
+    expect(LAYOUT_VERSION).toBe(8);
+  });
 });
 
 describe('sideColumnWidths (left:center:right split)', () => {

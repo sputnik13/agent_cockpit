@@ -1,0 +1,226 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"syscall"
+)
+
+// Earlier Pi sessions of a directory (`agent-threads pi <cwd>`). Pi has no listing command over
+// RPC, so the helper reads Pi's own session directory for that directory: the one Pi itself uses
+// for it (PI_CODING_AGENT_SESSION_DIR, else `<agent dir>/sessions/--<cwd>--`, the agent dir being
+// PI_CODING_AGENT_DIR or ~/.pi/agent). A `sessionDir` in Pi's settings file is not followed: the
+// cockpit never reads Pi's files beyond its sessions. Only READ, and only what a session of THIS
+// directory is: the session directory a real directory of this user (never a link), each file
+// `<timestamp>_<uuid>.jsonl`, a regular file of this user (never a link, opened without following
+// one and without blocking, the same regular file that was checked), whose first line is a Pi session header with the uuid of
+// its name and this directory as its cwd. Each file is read only at its edges (threadEdge bytes
+// at each end), the newest maxThreadScan files at most. The app resumes one with `--session-id`.
+
+var piSessionFileRE = regexp.MustCompile(`^[^/]+_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$`)
+
+// piExpandHome is Pi's tilde expansion of a directory setting: `~` and `~/...` only.
+func piExpandHome(p string) string {
+	home, _ := os.UserHomeDir()
+	if p == "~" {
+		return home
+	}
+	if strings.HasPrefix(p, "~/") {
+		return filepath.Join(home, p[2:])
+	}
+	return p
+}
+
+// piSessionDir is the directory Pi keeps root's sessions in, as Pi computes it (getDefaultSessionDirPath:
+// the resolved cwd without its leading separator, every `/`, `\` and `:` made `-`, between `--`).
+func piSessionDir(root string) string {
+	// Pi resolves a relative directory against its own working directory, which is root.
+	resolve := func(p string) string {
+		p = piExpandHome(p)
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(root, p)
+		}
+		return filepath.Clean(p)
+	}
+	if d := os.Getenv("PI_CODING_AGENT_SESSION_DIR"); d != "" {
+		return resolve(d)
+	}
+	agent := os.Getenv("PI_CODING_AGENT_DIR")
+	if agent == "" {
+		home, _ := os.UserHomeDir()
+		agent = filepath.Join(home, ".pi", "agent")
+	}
+	agent = resolve(agent)
+	enc := root
+	if strings.HasPrefix(enc, "/") || strings.HasPrefix(enc, "\\") {
+		enc = enc[1:]
+	}
+	enc = strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(enc)
+	return filepath.Join(agent, "sessions", "--"+enc+"--")
+}
+
+type piFile struct {
+	path  string
+	id    string
+	mtime int64
+}
+
+// piThreads lists the Pi sessions whose header names one of dirs (the directory as given and as
+// resolved), newest first. A missing session directory is no sessions; one that is not a real
+// directory of this user is refused.
+func piThreads(root string, dirs []string) ([]threadInfo, error) {
+	dir := piSessionDir(root)
+	st, err := os.Lstat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errors.New("the Pi session directory cannot be read")
+	}
+	if !st.IsDir() {
+		return nil, errors.New("the Pi session directory is not a directory")
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); !ok || int(sys.Uid) != os.Getuid() {
+		return nil, errors.New("the Pi session directory belongs to another user")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, errors.New("the Pi session directory cannot be read")
+	}
+	var files []piFile
+	for _, e := range entries {
+		m := piSessionFileRE.FindStringSubmatch(e.Name())
+		// ReadDir's type is the entry's own (a link is a link, never its target).
+		if m == nil || !e.Type().IsRegular() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, piFile{filepath.Join(dir, e.Name()), m[1], info.ModTime().UnixMilli()})
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mtime > files[j].mtime })
+	if len(files) > maxThreadScan {
+		files = files[:maxThreadScan]
+	}
+	var list []threadInfo
+	for _, f := range files {
+		if len(list) >= maxThreads {
+			break
+		}
+		if info, ok := piThreadOf(f, dirs); ok {
+			list = append(list, info)
+		}
+	}
+	return list, nil
+}
+
+// piThreadOf reads one session file's edges after the checks piThreads names. The title is the
+// last session name the file records (a later empty one clears it), else the first user message.
+func piThreadOf(pf piFile, dirs []string) (threadInfo, bool) {
+	lst, err := os.Lstat(pf.path)
+	if err != nil || ownRegularFile(lst) != nil {
+		return threadInfo{}, false
+	}
+	// O_NONBLOCK: a FIFO swapped in after the check must not block the open (it is then refused below).
+	f, err := os.OpenFile(pf.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return threadInfo{}, false
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || !os.SameFile(st, lst) {
+		return threadInfo{}, false
+	}
+	hl, tl, err := readFileEdges(f, st.Size())
+	if err != nil || len(hl) == 0 {
+		return threadInfo{}, false
+	}
+	var h struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+		Cwd  string `json:"cwd"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(hl[0]), &h) != nil || h.Type != "session" || h.ID != pf.id {
+		return threadInfo{}, false
+	}
+	if !slices.Contains(dirs, h.Cwd) {
+		return threadInfo{}, false
+	}
+	type entry struct {
+		Type    string  `json:"type"`
+		Name    *string `json:"name"`
+		Message *struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	parse := func(lines [][]byte) []entry {
+		var out []entry
+		for _, l := range lines {
+			var e entry
+			if len(bytes.TrimSpace(l)) > 0 && json.Unmarshal(l, &e) == nil {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	head, tail := parse(hl[1:]), parse(tl)
+	title, named := "", false
+	for _, set := range [][]entry{tail, head} {
+		for i := len(set) - 1; i >= 0 && !named; i-- {
+			if set[i].Type == "session_info" {
+				named = true
+				if set[i].Name != nil {
+					title = strings.TrimSpace(*set[i].Name)
+				}
+			}
+		}
+	}
+	if title == "" {
+		for _, e := range head {
+			if e.Type == "message" && e.Message != nil && e.Message.Role == "user" {
+				if t := piMessageText(e.Message.Content); t != "" {
+					title = t
+					break
+				}
+			}
+		}
+	}
+	title = clipRunes(oneLine(title), maxTitleRunes)
+	if title == "" {
+		return threadInfo{}, false
+	}
+	return threadInfo{ID: pf.id, Title: title, UpdatedAt: pf.mtime}, true
+}
+
+// piMessageText is a Pi message's text: a string, or its text blocks joined by a space.
+func piMessageText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s)
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return ""
+	}
+	var parts []string
+	for _, b := range blocks {
+		if b.Type == "text" {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, " "))
+}

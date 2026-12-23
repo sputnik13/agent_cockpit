@@ -110,6 +110,36 @@ describe.skipIf(!tmuxInstalled)('local session-per-tab opener argv', () => {
     // (The helper additionally strips anything inherited; see tmuxServer.test.ts.)
   });
 
+  // HT10 for the session-per-tab backend: the harness is ONE quoted command string after the session options,
+  // the directory is the validated spec's (not a renderer cwd), and a bad id starts nothing.
+  it('runs a harness as a single quoted command in the spec directory', () => {
+    new LocalTerminalManager('/tmp', 'tok', { socket: 'sock-a' }).open({
+      cols: 80,
+      rows: 24,
+      key: 'k2',
+      cwd: '/ignored',
+      harness: { harness: 'claude', cwd: '/proj', resume: 'abc-1' },
+    });
+    expect(rec.spawns[0]!.args).toEqual([
+      '-L', 'sock-a', 'new-session', '-A', '-s', 'agent-cockpit-terminal-tok-k2', '-c', '/proj',
+      `'claude' '--resume' 'abc-1'`,
+    ]);
+    expect(rec.spawns[0]!.opts.cwd).toBe('/proj');
+  });
+
+  it('refuses a harness with a metacharacter id before any tmux process starts', () => {
+    expect(() =>
+      new LocalTerminalManager('/tmp', 'tok', { socket: 'sock-a' }).open({
+        cols: 80,
+        rows: 24,
+        key: 'k3',
+        harness: { harness: 'claude', cwd: '/proj', resume: "x';touch /tmp/y;'" },
+      }),
+    ).toThrow('invalid session id');
+    expect(rec.spawns).toEqual([]);
+    expect(rec.servers).toEqual([]);
+  });
+
   it('spawns the client with the values in its ENVIRONMENT, and `new-session -A` alone in its argv', () => {
     open({ callbackEnvironment: () => ENV });
     const client = rec.spawns[0]!;
@@ -128,6 +158,18 @@ describe.skipIf(!tmuxInstalled)('local session-per-tab opener argv', () => {
     expect(client.opts.env['COCKPIT_CALLBACK_VERSION']).toBe('1');
     expect(client.opts.env['COCKPIT_CLI']).toBe(VALUES.COCKPIT_CLI);
     expect(client.opts.env['TERM']).toBe('xterm-256color');
+  });
+
+  it("escapes '#' in the start directory (tmux format-expands -c) but spawns the pty in the raw directory", () => {
+    new LocalTerminalManager('/tmp', 'tok', { socket: 'sock-a' }).open({
+      cols: 80,
+      rows: 24,
+      key: 'k2',
+      cwd: '/tmp/C#/#(touch x)/#S',
+    });
+    const client = rec.spawns[0]!;
+    expect(client.args[client.args.indexOf('-c') + 1]).toBe('/tmp/C##/##(touch x)/##S');
+    expect(client.opts.cwd).toBe('/tmp/C#/#(touch x)/#S');
   });
 
   it('never uses -e, a typed NAME=value, a start-server chain or any value in the client argv', () => {
@@ -177,6 +219,13 @@ describe.skipIf(!tmuxInstalled)('local control-mode opener argv', () => {
       rows: 24,
     });
   };
+
+  it("escapes '#' in the -CC new-session start directory but spawns the pty in the raw directory", () => {
+    new LocalTmuxControlManager('tok', '/tmp/C#/#(x)/#S', 'sock-b').open({ cols: 80, rows: 24 });
+    const client = rec.spawns[0]!;
+    expect(client.args.slice(client.args.indexOf('-c'))).toEqual(['-c', '/tmp/C##/##(x)/##S']);
+    expect(client.opts.cwd).toBe('/tmp/C#/#(x)/#S');
+  });
 
   it('starts the server FIRST, variable-free, then spawns the -CC client with the values in its environment', () => {
     process.env['COCKPIT_CALLBACK_SOCK'] = '/leak/outer.sock';

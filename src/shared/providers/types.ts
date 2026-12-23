@@ -15,6 +15,7 @@
  *
  * See docs/proposals/_active_agent-cockpit-local-remote.md (#workspaceprovider-interface-if-1).
  */
+import type { HarnessTerminalSpec } from '../agent/terminalCommand';
 import type {
   BeadsComment,
   BeadsCreateInput,
@@ -71,9 +72,45 @@ export interface ConnectionStatus {
  */
 export type TerminalKind = 'terminal' | 'run';
 
+/**
+ * What the caller checked before asking for a resume: the stored spec read a second time inside the provider must
+ * name the same harness and session, and the process starts in `cwd` (the consent-resolved real path), never in
+ * the stored, unchecked directory.
+ */
+export interface ResumeExpectation {
+  harness: HarnessTerminalSpec['harness'];
+  sessionId: string;
+  cwd: string;
+  /** Pi: the session's recorded tool level, read by main (the window never stores it). */
+  toolAccess?: HarnessTerminalSpec['toolAccess'];
+}
+
+/**
+ * What a project's terminal backend can do for a harness session as a terminal window. `open`: the backend can
+ * run the harness TUI in a window (cockpit-mux, session-per-tab, local projects). `resume`: a recovered window
+ * can be started again (the mux daemon has `pane.respawn`). Both false hides every harness-terminal affordance.
+ */
+export interface HarnessTerminalSupport {
+  /** True when whether the daemon can resume could not be told (a transient failure): `resume` is false but not a verdict. */
+  resumeUnknown?: boolean;
+  open: boolean;
+  resume: boolean;
+}
+
+/** The recorded harness session of a terminal window, re-validated by main. */
+export interface HarnessTerminalInfo {
+  harness: HarnessTerminalSpec['harness'];
+  sessionId: string;
+  cwd: string;
+  /** The process is gone (the mux recovered the pane after a restart): Resume applies. */
+  recovered: boolean;
+}
+
 export interface TerminalOpenOptions {
   /** Working directory; defaults to the project root. */
   cwd?: string;
+  /** Run a harness session in this window instead of the shell (mux only); main builds and validates the command. */
+  harness?: HarnessTerminalSpec;
   cols: number;
   rows: number;
   /**
@@ -125,6 +162,12 @@ export interface TerminalExitInfo {
 /** Origin of bytes written to a terminal. Mux broadcast forwards only input. */
 export type TerminalWriteKind = 'input' | 'reply';
 
+/** A tmux pane's input-routing state: synchronized panes type into several panes, a mode (copy-mode) takes keys as commands. */
+export interface TerminalPaneState {
+  synchronized: boolean;
+  inMode: boolean;
+}
+
 /** PTY output is text for legacy backends and raw bytes for cockpit-mux. */
 export type TerminalData = string | Uint8Array;
 export type TerminalDataHandler = (data: TerminalData) => void;
@@ -153,7 +196,13 @@ export interface MuxSessionInfo {
   broadcastScope: 'window' | 'session';
   /** Recovery import failed; the exited pane remains available for explicit cleanup. */
   recoveryDiagnostic: string | null;
+  /** `agent`: an identity placed in the topology, no pty (an older daemon answers `terminal`). */
+  kind: MuxPaneKind;
+  /** The app's reference to an agent pane's session host; null for a terminal pane. */
+  hostRef: string | null;
 }
+
+export type MuxPaneKind = 'terminal' | 'agent';
 
 /** Content-free daemon snapshot for Cockpit's native mux window/pane surface. */
 export interface MuxTopologyPane {
@@ -166,6 +215,10 @@ export interface MuxTopologyPane {
 	  /** Kernel-reported live PTY size; distinct from the persisted requested geometry. */
 	  actualCols: number;
 	  actualRows: number;
+	  /** `agent`: an identity placed in the topology, no pty; an older daemon answers `terminal`. */
+	  kind: MuxPaneKind;
+	  /** The app's reference to an agent pane's session host; null for a terminal pane. */
+	  hostRef: string | null;
 }
 
 export interface MuxTopologyLayoutNode {
@@ -204,6 +257,43 @@ export interface MuxTopologySnapshot {
   /** The daemon-selected logical session for this project, if one exists. */
   activeSessionId?: string | null;
   sessions: MuxTopologySession[];
+}
+
+/** The outcome of one project's explicit mux shutdown (see `WorkspaceProvider.shutdownMux`). */
+export type MuxShutdownOutcome = 'stopped' | 'not-running' | 'not-open';
+
+/** Where `pane.createAgent` placed an agent pane. */
+export interface AgentPanePlacement {
+  sessionId: string;
+  paneId: string;
+  logicalSessionId: string;
+  windowId: string;
+}
+
+/**
+ * The slice of a local cockpit-mux project main uses to place agent panes (the daemon owns placement; this is
+ * the only way an agent pane is created or destroyed). `createAgentPane` rejects with an
+ * `AgentPanesUnsupportedError` (remembered per connection) when the daemon predates the operation.
+ */
+export interface MuxAgentPaneApi {
+  /** False once the daemon is known not to support agent panes on this connection. */
+  supported(): boolean;
+  /** True once the daemon created an agent pane on this connection (it is known to have the operation). */
+  created(): boolean;
+  topology(): Promise<MuxTopologySnapshot>;
+  createAgentPane(req: {
+    key: string;
+    hostRef: string;
+    /** A new window of this logical session; with `paneId`, ignored. Neither: the project's active session. */
+    sessionId?: string;
+    /** A split of this pane. */
+    paneId?: string;
+    direction?: 'horizontal' | 'vertical';
+    ratio?: number;
+  }): Promise<AgentPanePlacement>;
+  /** Destroy one pane (by its own session id); its neighbour takes the space. */
+  destroyPane(paneSessionId: string): Promise<void>;
+  selectWindow(logicalSessionId: string, windowId: string): Promise<unknown>;
 }
 
 // ---- Filesystem (read-only) ------------------------------------------------
@@ -346,9 +436,28 @@ export interface WorkspaceProvider {
     id: string,
     direction?: 'horizontal' | 'vertical',
   ): Promise<TerminalHandle>;
-  newMuxWindow(sourceId: string, id: string): Promise<TerminalHandle>;
+  /** `cwd`: the window's directory; absent = the source pane's. */
+  newMuxWindow(
+    sourceId: string,
+    id: string,
+    cwd?: string,
+    harness?: HarnessTerminalSpec,
+  ): Promise<TerminalHandle>;
+  /** Whether this project's terminal backend can run a harness in a terminal window, and resume one. */
+  harnessTerminalSupport(): Promise<HarnessTerminalSupport>;
+  /** The harness session a terminal window was started for; null for a plain terminal or an unknown one. */
+  harnessTerminalInfo(id: string): Promise<HarnessTerminalInfo | null>;
+  /** Start the recorded harness session again in a recovered terminal window (refused when it is still running). */
+  resumeHarnessTerminal(id: string, expected?: ResumeExpectation): Promise<void>;
   writeTerminal(id: string, data: string, kind?: TerminalWriteKind): Promise<void>;
   resizeTerminal(id: string, cols: number, rows: number): Promise<void>;
+  /**
+   * What the tmux pane a session-per-tab terminal's input reaches is doing (`#{pane_synchronized}`,
+   * `#{pane_in_mode}`), asked of tmux for exactly that session. `null` when it cannot be known (no tmux,
+   * the session is gone, a remote project, a mux terminal): a caller that must not type into the wrong
+   * place treats that as a refusal.
+   */
+  terminalPaneState(id: string): Promise<TerminalPaneState | null>;
   setTerminalBroadcast(id: string, enabled: boolean): Promise<void>;
   setTerminalBroadcastScope(id: string, scope: 'window' | 'session'): Promise<void>;
   scrollbackTerminal(id: string, before: number, count: number): Promise<TerminalScrollbackLine[]>;
@@ -374,7 +483,19 @@ export interface WorkspaceProvider {
   destroyMuxWindow(sessionId: string, windowId: string): Promise<MuxTopologySnapshot>;
   destroyMuxSession(sessionId: string): Promise<void>;
   pinMuxSession(sessionId: string, pinned: boolean): Promise<void>;
-  shutdownMux(): Promise<void>;
+  /**
+   * The explicit mux shutdown (Settings). `stopped`: this project's channel (or, locally, a probe of a daemon that was
+   * already running) stopped the daemon; `not-running`: a local probe found no daemon; `not-open`: no channel, nothing
+   * reached. Rejects when the daemon refused. Leaves the project latched (no on-demand daemon start) until
+   * {@link releaseMuxShutdown} or the next connect.
+   */
+  shutdownMux(): Promise<MuxShutdownOutcome>;
+  /** Lift the shutdown latch: the daemon this project shares was not stopped. */
+  releaseMuxShutdown(): void;
+  /** Set the shutdown latch: another project stopped the daemon this one shares. */
+  latchMuxShutdown(): void;
+  /** Names the daemon this project's mux channel reaches; projects with the same key share one daemon. */
+  muxDaemonKey(): string;
 
   // Git (read-only)
   listWorktrees(): Promise<WorktreeRecord[]>;
@@ -475,20 +596,21 @@ export interface WorkspaceProvider {
    */
   exportFile(path: string, destAbsPath: string, opts?: { worktreePath?: string }): Promise<void>;
 
-  // Beads (read-only)
-  detectBeads(): Promise<boolean>;
-  getTaskGraph(): Promise<BeadsTaskGraph>;
-  getTask(issueId: string): Promise<BeadsIssue | null>;
+  // Beads (read-only). Every beads call takes an optional `base`: an absolute directory (the active
+  // worktree or an agent tab's directory) whose `.beads` is read / whose `br` is run. Absent = the project root.
+  detectBeads(base?: string): Promise<boolean>;
+  getTaskGraph(base?: string): Promise<BeadsTaskGraph>;
+  getTask(issueId: string, base?: string): Promise<BeadsIssue | null>;
 
   // Beads (write — through the `br` CLI: audit trail, policy gates, WAL, JSONL
   // sync). Supported on local AND remote (remote runs `br` over the helper exec
   // RPC). `br` is always invoked with argv (no shell). Reads stay on SQLite/jsonl.
-  beadsClose(issueId: string, reason?: string): Promise<void>;
-  beadsReopen(issueId: string): Promise<void>;
-  beadsComment(issueId: string, message: string): Promise<void>;
+  beadsClose(issueId: string, reason?: string, base?: string): Promise<void>;
+  beadsReopen(issueId: string, base?: string): Promise<void>;
+  beadsComment(issueId: string, message: string, base?: string): Promise<void>;
   /** Create a child issue; resolves to the new issue id when `br` reports it. */
-  beadsCreate(input: BeadsCreateInput): Promise<string | null>;
-  beadsListComments(issueId: string): Promise<BeadsComment[]>;
+  beadsCreate(input: BeadsCreateInput, base?: string): Promise<string | null>;
+  beadsListComments(issueId: string, base?: string): Promise<BeadsComment[]>;
 
   // Watch
   subscribeWatch(globs: string[], handler: WatchHandler): Promise<WatchSubscription>;

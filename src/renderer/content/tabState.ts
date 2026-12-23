@@ -23,6 +23,12 @@ export const EMPTY_TABS: ContentTabsSlice = Object.freeze({
 
 /** Tab identity: the fully-qualified path, independent of how it was opened. */
 export function tabIdFor(selection: ContentSelection, project: ProjectInfo | null): string {
+  // A tab at a location away from the home (P4.3) resolves against that location (its root when no worktree is
+  // selected), and names the host: the same path at the home, or on another host, is another tab.
+  if (selection.location) {
+    const abs = resolveAbsolutePath(selection.path, selection.worktreePath || selection.location.root, project);
+    return `${selection.location.hostId}|${abs}`;
+  }
   return resolveAbsolutePath(selection.path, selection.worktreePath, project);
 }
 
@@ -116,6 +122,12 @@ export function storageKey(projectId: string): string {
   return `${STORAGE_PREFIX}${projectId}`;
 }
 
+function isLocation(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const v = value as Record<string, unknown>;
+  return typeof v['hostId'] === 'string' && typeof v['root'] === 'string';
+}
+
 function isSelection(value: unknown): value is ContentSelection {
   if (typeof value !== 'object' || value === null) return false;
   const v = value as Record<string, unknown>;
@@ -124,7 +136,8 @@ function isSelection(value: unknown): value is ContentSelection {
     typeof v['worktreePath'] === 'string' &&
     (v['kind'] === 'change' || v['kind'] === 'file' || v['kind'] === 'external-file') &&
     (v['baseline'] === undefined || typeof v['baseline'] === 'string') &&
-    (v['oldPath'] === undefined || v['oldPath'] === null || typeof v['oldPath'] === 'string')
+    (v['oldPath'] === undefined || v['oldPath'] === null || typeof v['oldPath'] === 'string') &&
+    (v['location'] === undefined || isLocation(v['location']))
   );
 }
 

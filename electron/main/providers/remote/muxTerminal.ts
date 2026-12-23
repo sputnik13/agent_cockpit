@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { agentIdOfPaneKey } from '@shared/agent/panes';
 import {
   callbackMuxOperands,
   NO_CALLBACK_ENVIRONMENT,
@@ -12,11 +13,19 @@ import type {
   TerminalHandle,
   TerminalOpenOptions,
   TerminalScrollbackLine,
+  AgentPanePlacement,
   MuxSessionInfo,
   MuxTopologySnapshot,
   MuxTopologyLayoutNode,
   TerminalWriteKind,
 } from '../types';
+import {
+  encodeResumeSpec,
+  harnessTerminalTail,
+  parseResumeSpec,
+  validateTerminalDir,
+  type HarnessTerminalSpec,
+} from '@shared/agent/terminalCommand';
 import { resolveCallbackEnvironment } from '../../callback/resolveEnvironment';
 import type { MuxClient } from './muxClient';
 import type { RemoteMuxConnectionManager } from './muxConnection';
@@ -52,6 +61,91 @@ interface MuxConnection {
 interface CreateSessionResponse {
   session_id: string;
   pane_id: string;
+}
+
+interface CreateAgentPaneResponse {
+  session_id: string;
+  pane_id: string;
+  logical_session_id: string;
+  window_id: string;
+}
+
+/** The daemon of this connection does not know `pane.createAgent`: agent tabs stay as they were. */
+export class AgentPanesUnsupportedError extends Error {
+  constructor() {
+    super('this mux daemon does not support agent panes');
+    this.name = 'AgentPanesUnsupportedError';
+  }
+}
+
+/**
+ * The daemon of this connection does not know `window.move` (step 4, P4.6): it predates it. A reconnect of the project
+ * updates it (the app's live upgrade); nothing was moved.
+ */
+/** The Run panel's private tty key (its own one-pane logical session; never a workspace tab). */
+export const MUX_RUN_KEY = 'run';
+
+export class MuxMoveUnsupportedError extends Error {
+  constructor() {
+    super("this host's mux daemon is older than this app and cannot move a window; reconnect the project to update it");
+    this.name = 'MuxMoveUnsupportedError';
+  }
+}
+
+/** What `window.move` answers (cockpit-mux/daemon/window_move.go `MoveWindowResponse`). */
+interface MoveWindowResponse {
+  window_id: string;
+  target_project_id: string;
+  logical_session_id: string;
+  created_session: boolean;
+  moved_session_ids?: string[];
+  source: TopologyResponse;
+  target: TopologyResponse;
+}
+
+/** A moved mux window, as the manager of its old project saw the move. */
+export interface MuxWindowMoved {
+  source: MuxTopologySnapshot;
+  target: MuxTopologySnapshot;
+  /** The app's pane keys of the terminal panes that left this project. */
+  movedKeys: string[];
+}
+
+/** The daemon's `ErrRecoveryConflict` text (cockpit-mux/daemon/operations.go), followed by its diagnostic. */
+const RECOVERY_CONFLICT_PREFIX = 'mux recovery record must be explicitly destroyed before creating a session';
+
+/**
+ * The daemon refuses every new pane while it holds a recovery record it cannot restore (forced boundary, another
+ * engine version, an unreadable catalog). That is deliberate: the record is never overwritten or deleted without an
+ * explicit `session.destroy` of `recovered-session`. This error names the record and the user action that clears
+ * it (the Sessions dialog lists it as a "cold restart required" row with a destroy button). Nothing is deleted here.
+ */
+export class MuxRecoveryConflictError extends Error {
+  readonly diagnostic: string;
+  constructor(diagnostic: string, cause: unknown) {
+    super(
+      'The cockpit-mux daemon on this host holds a terminal recovery record it cannot restore' +
+        (diagnostic ? ` (${diagnostic})` : '') +
+        ', so it refuses new terminals until that record is removed. Nothing has been deleted. To start ' +
+        'terminals again, open Sessions and destroy the row "recovered-session" marked "cold restart required"; ' +
+        'this discards the unrestorable record.',
+      { cause },
+    );
+    this.name = 'MuxRecoveryConflictError';
+    this.diagnostic = diagnostic;
+  }
+}
+
+/** Turn the daemon's recovery refusal into {@link MuxRecoveryConflictError}; any other error is returned as is. */
+export function explainRecoveryConflict(error: unknown): unknown {
+  const message = error instanceof Error ? error.message : String(error);
+  const at = message.indexOf(RECOVERY_CONFLICT_PREFIX);
+  if (at < 0) return error;
+  const diagnostic = message
+    .slice(at + RECOVERY_CONFLICT_PREFIX.length)
+    .replace(/^:\s*/, '')
+    .trim();
+  return new MuxRecoveryConflictError(diagnostic, error);
 }
 
 interface AttachSessionResponse {
@@ -100,6 +194,8 @@ interface ListedSession {
   window_id?: string;
   broadcast_scope?: 'window' | 'session';
   recovery_diagnostic?: string;
+  kind?: 'terminal' | 'agent';
+  host_ref?: string;
 }
 
 interface TopologyPane {
@@ -111,6 +207,11 @@ interface TopologyPane {
 	rows: number;
 	actual_cols?: number;
 	actual_rows?: number;
+  /** The opaque spec a harness window stored (absent for a plain terminal). */
+  resume_spec?: Uint8Array;
+  /** Absent from a daemon that predates agent panes. */
+  kind?: 'terminal' | 'agent';
+  host_ref?: string;
 }
 
 interface TopologyWindow {
@@ -193,8 +294,16 @@ export class RemoteMuxTerminalManager {
     string,
     Pick<MuxTerminal, 'sessionId' | 'paneId' | 'nextSequence' | 'recovered'>
   >();
+  /** Whether this connection's daemon knows `pane.createAgent`: null until an answer says. */
+  private agentPanesSupported: boolean | null = null;
   /** Stable keys deliberately destroyed in this manager lifetime. */
   private readonly retired = new Set<string>();
+  /**
+   * Keys whose window moved to another project (step 4, P4.6): never created again here (a remount would otherwise
+   * start a second shell under the same key in this project); attached again whenever this project lists them (the
+   * window moved back: the inventory is read before this set).
+   */
+  private readonly movedAway = new Set<string>();
 
   /**
    * `callbackEnvironment` is the PER-PROVIDER environment of this manager's
@@ -213,6 +322,8 @@ export class RemoteMuxTerminalManager {
     private readonly callbackEnvironment: CallbackEnvironmentSource = NO_CALLBACK_ENVIRONMENT,
   ) {
     connection.onAttached.add(() => {
+      // A new channel can reach a new daemon (an upgrade): ask again.
+      this.agentPanesSupported = null;
       void this.reconfigureAndReattach();
     });
     connection.onStolen?.add((sessionId, byKind) => {
@@ -238,10 +349,114 @@ export class RemoteMuxTerminalManager {
    * identity. Used by ALL THREE creation call sites (`session.create`,
    * `pane.split`, `window.new`).
    */
-  private shellArgs(key: string): string[] {
+  /**
+   * The trampoline argv. A harness window replaces the shell with the harness argv, built and validated here
+   * (never taken from the renderer as a command line); the environment operands are the same.
+   */
+  private shellArgs(key: string, harness?: HarnessTerminalSpec): string[] {
     const environment = resolveCallbackEnvironment(this.callbackEnvironment, `mux key=${key}`);
     const operands = environment ? callbackMuxOperands(environment, key) : undefined;
-    return [...COCKPIT_SHELL_ENV, ...(operands ?? []), ...COCKPIT_SHELL_EXEC];
+    return [...COCKPIT_SHELL_ENV, ...(operands ?? []), ...(harness ? harnessTerminalTail(harness) : COCKPIT_SHELL_EXEC)];
+  }
+
+  /** The `resume_spec` field of a create request: present only for a harness window that records its session. */
+  private resumeField(harness?: HarnessTerminalSpec): { resume_spec?: Uint8Array } {
+    const spec = harness ? encodeResumeSpec(harness) : undefined;
+    return spec ? { resume_spec: spec } : {};
+  }
+
+  /**
+   * The harness session this terminal's pane was started for, read from the daemon's stored spec and
+   * re-validated here; null for a plain terminal, an older daemon (no spec), a spec that fails validation, or a key
+   * the daemon does not list. A pane this process has not attached yet (after an app restart a background window is
+   * only listed) is answered from the daemon's own inventory, like `scrollback`.
+   */
+  async harnessInfo(id: string): Promise<(HarnessTerminalSpec & { recovered: boolean }) | null> {
+    const term = this.terminals.get(id);
+    await this.connection.open();
+    let known: Pick<MuxTerminal, 'paneId' | 'recovered'> | undefined = term && term.sessionId !== '' ? term : undefined;
+    if (!known) {
+      known = this.detached.get(id);
+      if (!known) {
+        await this.hydrateDetached();
+        known = this.detached.get(id);
+      }
+    }
+    if (!known) return null;
+    const topology = await this.connection.current().request<TopologyResponse>('session.topology', {});
+    for (const session of topology.sessions ?? []) {
+      for (const window of session.windows ?? []) {
+        const pane = window.panes.find((candidate) => candidate.pane_id === known.paneId);
+        if (!pane) continue;
+        const spec = parseResumeSpec(pane.resume_spec);
+        return spec ? { ...spec, recovered: known.recovered || pane.exited } : null;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Whether the daemon knows `pane.respawn`: true, false, or null when it could not be told. An empty command is
+   * refused with the daemon's own "command is required" before any pane lookup by a daemon that has the
+   * operation (the one answer taken as support), and is an unknown operation for one that does not. Any other
+   * error (a dropped channel, a timeout) says nothing about the daemon and is reported as unknown, so a caller
+   * neither shows Resume on a guess nor remembers a transient failure as a verdict. Nothing is started either way.
+   */
+  async canRespawn(): Promise<boolean | null> {
+    try {
+      await this.connection.open();
+      await this.connection.current().request('pane.respawn', { pane_id: '', command: '' });
+      return true;
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      if (/unknown mux operation/i.test(text)) return false;
+      return /command is required/i.test(text) ? true : null;
+    }
+  }
+
+  /**
+   * Resume a harness window whose process is gone (a recovered pane after a daemon restart): main rebuilds the
+   * command from the stored spec, re-validates it, and asks the daemon to start it in the pane's place. The pane
+   * keeps its screen and history. A daemon without the operation is a typed refusal, never a different pane.
+   */
+  async resumeHarness(
+    id: string,
+    expected?: { harness: HarnessTerminalSpec['harness']; sessionId: string; cwd: string; toolAccess?: HarnessTerminalSpec['toolAccess'] },
+  ): Promise<void> {
+    const term = this.require(id);
+    const info = await this.harnessInfo(id);
+    if (!info) throw new Error('this terminal has no recorded harness session to resume');
+    // The caller approved a specific harness, session and (resolved) directory: this second read of the stored
+    // spec must still be that one, and the process starts in the approved path, never the stored one.
+    if (expected && (info.harness !== expected.harness || (info.resume ?? '') !== expected.sessionId)) {
+      throw new Error('the recorded harness session changed while it was being approved; try again');
+    }
+    if (!info.recovered) throw new Error('the harness is still running in this terminal');
+    const supported = await this.canRespawn();
+    if (supported === null) throw new Error('could not tell whether this mux daemon can resume a pane; try again');
+    if (!supported) throw new Error('this mux daemon cannot resume a pane; restart the mux to update it');
+    const { recovered: _recovered, ...stored } = info;
+    // A Pi level is never stored with the window: main reads it from the session's record (without it, Pi refuses).
+    const spec = expected ? { ...stored, cwd: expected.cwd, ...(expected.toolAccess ? { toolAccess: expected.toolAccess } : {}) } : stored;
+    await this.connection.current().request('pane.respawn', {
+      pane_id: term.paneId,
+      command: COCKPIT_SHELL,
+      args: this.shellArgs(id, spec),
+      cwd: validateTerminalDir(spec.cwd),
+    });
+    term.recovered = false;
+    this.detached.set(id, {
+      sessionId: term.sessionId,
+      paneId: term.paneId,
+      nextSequence: term.nextSequence,
+      recovered: false,
+    });
+    // The screen the renderer shows is the pane's own recorded one; only output after the respawn is new.
+    this.startPolling(term);
+    // While recovered the pane took no resize (see `resize`): the harness would otherwise run at the daemon's old
+    // size until the next layout change. Send the size the terminal kept. A failure is logged there and does not
+    // undo the resume (the process already runs).
+    await this.resize(id, term.cols, term.rows).catch(() => undefined);
   }
 
   // The UI preference belongs to Cockpit, while the daemon owns durability.
@@ -263,7 +478,8 @@ export class RemoteMuxTerminalManager {
       .current()
       .request<{ sessions: ListedSession[] }>('session.list', {});
     for (const session of listed.sessions ?? []) {
-      if (!session.key) continue;
+      // An agent pane has no terminal: it is never a terminal key to attach to.
+      if (!session.key || session.kind === 'agent') continue;
       this.detached.set(session.key, {
         sessionId: session.session_id,
         paneId: session.pane_id,
@@ -325,6 +541,8 @@ export class RemoteMuxTerminalManager {
 
   async open(opts: TerminalOpenOptions): Promise<TerminalHandle> {
     const id = opts.key ?? randomUUID();
+    // An agent pane's key (`agent:<id>`) names a pane with no terminal: never attach to it or create a shell under it.
+    if (agentIdOfPaneKey(id) !== null) throw new Error(`mux key ${id} is an agent pane and has no terminal`);
     if (this.retired.has(id)) {
       if (!opts.createIfMissing)
         throw new Error(`mux terminal ${id} was closed and cannot be reattached`);
@@ -418,16 +636,21 @@ export class RemoteMuxTerminalManager {
         // the local `retired` set, so inventory absence is the only durable
         // evidence that a pane was deliberately closed. Never turn that stale
         // restoration request into a new shell with the retired identity.
+        if (this.movedAway.has(id)) throw new Error(`mux terminal ${id} moved to another project`);
         if (opts.createIfMissing === false)
           throw new Error(`mux terminal ${id} is absent and cannot be reattached`);
         const created = await this.connection
           .current()
           .request<CreateSessionResponse>('session.create', {
             command: COCKPIT_SHELL,
-            args: this.shellArgs(id),
-            cwd: term.cwd,
+            args: this.shellArgs(id, opts.harness),
+            cwd: opts.harness ? validateTerminalDir(opts.harness.cwd) : term.cwd,
             key: id,
+            ...this.resumeField(opts.harness),
             ...(this.broadcastGroup ? { broadcast_group: this.broadcastGroup } : {}),
+          })
+          .catch((error: unknown) => {
+            throw explainRecoveryConflict(error);
           });
         term.sessionId = created.session_id;
         term.paneId = created.pane_id;
@@ -456,6 +679,7 @@ export class RemoteMuxTerminalManager {
     sourceId: string,
     id: string,
     direction: 'horizontal' | 'vertical' = 'horizontal',
+    harness?: HarnessTerminalSpec,
   ): Promise<TerminalHandle> {
     const source = this.require(sourceId);
     if (this.terminals.has(id)) throw new Error(`mux terminal ${id} already exists`);
@@ -464,16 +688,22 @@ export class RemoteMuxTerminalManager {
     const created = await this.connection.current().request<CreateSessionResponse>('pane.split', {
       pane_id: source.paneId,
       command: COCKPIT_SHELL,
-      args: this.shellArgs(id),
-      cwd: source.cwd,
+      args: this.shellArgs(id, harness),
+      cwd: harness ? validateTerminalDir(harness.cwd) : source.cwd,
       key: id,
+      ...this.resumeField(harness),
       direction,
       ratio: 0.5,
     });
     return this.attachCreated(id, created, source);
   }
 
-  async newWindow(sourceId: string, id: string): Promise<TerminalHandle> {
+  async newWindow(
+    sourceId: string,
+    id: string,
+    cwd?: string,
+    harness?: HarnessTerminalSpec,
+  ): Promise<TerminalHandle> {
     const source = this.require(sourceId);
     if (this.terminals.has(id)) throw new Error(`mux terminal ${id} already exists`);
     await this.connection.open();
@@ -481,11 +711,57 @@ export class RemoteMuxTerminalManager {
     const created = await this.connection.current().request<CreateSessionResponse>('window.new', {
       session_id: source.sessionId,
       command: COCKPIT_SHELL,
-      args: this.shellArgs(id),
-      cwd: source.cwd,
+      args: this.shellArgs(id, harness),
+      cwd: harness ? validateTerminalDir(harness.cwd) : (cwd ?? source.cwd),
       key: id,
+      ...this.resumeField(harness),
     });
     return this.attachCreated(id, created, source);
+  }
+
+  /** Whether agent panes are known to be unsupported on this connection (null: not asked yet). */
+  agentPanesKnown(): boolean | null {
+    return this.agentPanesSupported;
+  }
+
+  /**
+   * Place an agent pane (no pty): a new window of the logical session `sessionId`, or a split of `paneId`; neither
+   * addresses the project's active session. A daemon that answers the operation as unknown is remembered for this
+   * connection and every later call refuses at once with {@link AgentPanesUnsupportedError} (nothing else fails).
+   */
+  async createAgentPane(req: {
+    key: string;
+    hostRef: string;
+    sessionId?: string;
+    paneId?: string;
+    direction?: 'horizontal' | 'vertical';
+    ratio?: number;
+  }): Promise<AgentPanePlacement> {
+    if (this.agentPanesSupported === false) throw new AgentPanesUnsupportedError();
+    await this.connection.open();
+    let created: CreateAgentPaneResponse;
+    try {
+      created = await this.connection.current().request<CreateAgentPaneResponse>('pane.createAgent', {
+        key: req.key,
+        host_ref: req.hostRef,
+        ...(req.paneId ? { pane_id: req.paneId } : req.sessionId ? { session_id: req.sessionId } : {}),
+        ...(req.paneId && req.direction ? { direction: req.direction } : {}),
+        ...(req.paneId && req.ratio !== undefined ? { ratio: req.ratio } : {}),
+      });
+    } catch (error) {
+      if (/unknown mux operation/i.test(error instanceof Error ? error.message : String(error))) {
+        this.agentPanesSupported = false;
+        throw new AgentPanesUnsupportedError();
+      }
+      throw explainRecoveryConflict(error);
+    }
+    this.agentPanesSupported = true;
+    return {
+      sessionId: created.session_id,
+      paneId: created.pane_id,
+      logicalSessionId: created.logical_session_id,
+      windowId: created.window_id,
+    };
   }
 
   async write(id: string, data: string, kind: TerminalWriteKind = 'input'): Promise<void> {
@@ -507,6 +783,9 @@ export class RemoteMuxTerminalManager {
     const term = this.require(id);
     term.cols = cols;
     term.rows = rows;
+    // A recovered pane whose process exited is a read-only screen: the daemon has no pty to resize, and the request
+    // only failed (and logged) on every layout change. The size is kept for a resume.
+    if (term.recovered) return;
     const generation = ++term.resizeGeneration;
     // Flex layout and WTerm's own grid reconciliation can report several
     // measurements in one event turn. Request ordering is not guaranteed by
@@ -673,7 +952,8 @@ export class RemoteMuxTerminalManager {
       .current()
       .request<{ sessions: ListedSession[] }>('session.list', {});
     for (const session of listed.sessions ?? []) {
-      if (!session.key) continue;
+      // An agent pane has no terminal: the renderer must never open (and so attach) one for it.
+      if (!session.key || session.kind === 'agent') continue;
       this.detached.set(session.key, {
         sessionId: session.session_id,
         paneId: session.pane_id,
@@ -686,7 +966,7 @@ export class RemoteMuxTerminalManager {
     // Run panel can reattach after reload, while withholding it from the
     // renderer's terminal inventory (which otherwise selects keys[0]).
     return [...new Set([...this.detached.keys(), ...this.terminals.keys()])].filter(
-      (key) => key !== 'run',
+      (key) => key !== MUX_RUN_KEY,
     );
   }
 
@@ -708,6 +988,8 @@ export class RemoteMuxTerminalManager {
       windowId: session.window_id ?? session.session_id,
       broadcastScope: session.broadcast_scope === 'session' ? 'session' : 'window',
       recoveryDiagnostic: session.recovery_diagnostic ?? null,
+      kind: session.kind === 'agent' ? 'agent' : 'terminal',
+      hostRef: session.host_ref ?? null,
     }));
   }
 
@@ -850,6 +1132,58 @@ export class RemoteMuxTerminalManager {
     return topology;
   }
 
+  /**
+   * Move one window of this project to `targetProjectId` on the same daemon (`window.move`, step 4 P4.6). The daemon
+   * does it in one transaction and answers both projects' topologies. Its terminal panes leave this manager without an
+   * exit (their shells live on in the other project, whose manager attaches them by key) and are never created again
+   * here. Every live poll is paused around the request, as for `window.destroy`. A daemon that predates the operation
+   * refuses with {@link MuxMoveUnsupportedError}.
+   */
+  async moveWindow(windowId: string, targetProjectId: string): Promise<MuxWindowMoved> {
+    await this.connection.open();
+    const paused = [...this.terminals.values()].filter((term) => !term.closed);
+    const resumePolling = new Set(paused.filter((term) => this.canPoll(term)));
+    for (const term of paused) this.stopPolling(term);
+    let response: MoveWindowResponse;
+    try {
+      response = await this.connection.current().request<MoveWindowResponse>('window.move', {
+        window_id: windowId,
+        target_project_id: targetProjectId,
+        // The Run panel's tty is not a workspace tab: it never moves, and its session is never the destination.
+        private_keys: [MUX_RUN_KEY],
+      });
+    } catch (error) {
+      for (const term of resumePolling) {
+        if (!term.closed && this.terminals.get(term.id) === term) this.startPolling(term);
+      }
+      if (/unknown mux operation/i.test(error instanceof Error ? error.message : String(error))) {
+        throw new MuxMoveUnsupportedError();
+      }
+      throw error;
+    }
+    const moved = new Set(response.moved_session_ids ?? []);
+    const movedKeys: string[] = [];
+    for (const term of paused) {
+      if (this.terminals.get(term.id) !== term) continue;
+      if (moved.has(term.sessionId)) {
+        movedKeys.push(term.id);
+        this.movedAway.add(term.id);
+        term.closed = true;
+        this.terminals.delete(term.id);
+        this.detached.delete(term.id);
+      } else if (resumePolling.has(term)) {
+        this.startPolling(term);
+      }
+    }
+    for (const [key, detached] of [...this.detached]) {
+      if (!moved.has(detached.sessionId)) continue;
+      movedKeys.push(key);
+      this.movedAway.add(key);
+      this.detached.delete(key);
+    }
+    return { source: topologySnapshot(response.source), target: topologySnapshot(response.target), movedKeys };
+  }
+
   async destroySession(sessionId: string): Promise<void> {
     await this.connection.open();
     // Quiesce a matching live attachment before sending destruction. A pending
@@ -914,7 +1248,8 @@ export class RemoteMuxTerminalManager {
       // finalization. Leaving its retry timer alive can reopen a connection
       // after the provider deliberately shut it down.
       if (term.finalizingExit) this.abandonExitFinalization(term);
-      else void this.close(term.id);
+      // A detach that cannot be sent (the channel is already gone) has nothing left to undo: the terminal is closed.
+      else void this.close(term.id).catch(() => undefined);
     }
   }
 
@@ -1254,6 +1589,8 @@ function topologySnapshot(response: TopologyResponse): MuxTopologySnapshot {
 		rows: pane.rows,
 		actualCols: pane.actual_cols ?? pane.cols,
 		actualRows: pane.actual_rows ?? pane.rows,
+        kind: pane.kind === 'agent' ? 'agent' : 'terminal',
+        hostRef: pane.host_ref ?? null,
       })),
     })),
   })) };

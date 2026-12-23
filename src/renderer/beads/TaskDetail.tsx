@@ -1,38 +1,73 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Badge, Button, EmptyState, Panel, PanelBody, PanelHeader, Row, cn } from '../ui';
+import {
+  Badge,
+  Button,
+  Dialog,
+  DropdownMenu,
+  Field,
+  IconButton,
+  Panel,
+  StateBlock,
+  PanelBody,
+  PanelHeaderActions,
+  Row,
+  cn,
+  showToast,
+} from '../ui';
 import { useActiveBeads, useBeadsStore } from './beadsStore';
 import {
   childrenOf,
-  deriveState,
   edgesFor,
   isTerminal,
   openChildCount,
   priorityLabel,
-  STATE_TONE,
+  stateWord,
   type IssueEdges,
 } from './graphSelectors';
-import type { BeadsComment, BeadsIssue } from '@shared/ipc/channels';
+import type { BeadsComment, BeadsIssue, BeadsTaskGraph } from '@shared/ipc/channels';
 import { RenderedMarkdown } from '../content';
-import { useProjectsStore } from '../providerClient';
+import { MoreIcon, PlusIcon } from '../ui/icons';
+import { ExtraWaitBadges, ShortId, StateBadge, TypeTag } from './StateBadge';
+import { useActiveKey, useActiveProjectId } from '../workspace/navigationStore';
 
 /** Shared inline error line (D-2: br's message shown verbatim next to the
  *  control that failed). */
 function InlineError({ message }: { message: string }): JSX.Element {
-  return <p className="whitespace-pre-wrap break-words text-[11px] text-removed">{message}</p>;
+  return <p className="whitespace-pre-wrap break-words text-[12px] text-removed">{message}</p>;
 }
 
 const INPUT_CLASS = cn(
-  'w-full rounded border border-edge bg-bg px-2 py-1 text-[13px] text-fg',
-  'outline-none placeholder:text-dim hover:border-accent focus-visible:ring-2 focus-visible:ring-accent/60',
+  'w-full rounded border border-control-edge bg-bg px-2 py-1 text-[13px] text-fg',
+  'outline-none placeholder:text-dim hover:border-accent focus-ring',
 );
 
-/** Detail view for the issue selected in the workgraph panel. */
+/** A stored timestamp in the reader's locale ("Dec 19, 10:31"); the stored text when it does not parse. */
+export function formatWhen(iso: string): string {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return iso;
+  return new Date(t).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+/** The bead as Markdown, for "Copy as Markdown": title, a facts line, then the description. */
+export function issueMarkdown(graph: BeadsTaskGraph, issue: BeadsIssue): string {
+  const facts = [`\`${issue.id}\``, issue.issueType, priorityLabel(issue.priority), stateWord(graph, issue)];
+  const body = issue.body.trim();
+  return `# ${issue.title}\n\n${facts.join(' · ')}\n${body ? `\n${body}\n` : ''}`;
+}
+
+/**
+ * Detail view for the issue selected in the workgraph panel. It reads as a document with a 680px reading width
+ * (docs/design/ui-ux-revamp.md, "Workgraph and task detail"): type, id and parent; the title; a row of state and
+ * metadata; then Description, Depends on, Blocks, Children and Comments. "Close bead…" (or "Reopen bead" once it
+ * is closed) sits in the header with a menu for the other actions.
+ */
 export function TaskDetail(): JSX.Element {
+  const key = useActiveKey();
   const { graph, selectedId } = useActiveBeads();
   const selectAction = useBeadsStore((s) => s.select);
-  const activeId = useProjectsStore((s) => s.activeId);
+  const activeId = useActiveProjectId();
   const select = (id: string): void => {
-    if (activeId) selectAction(activeId, id);
+    if (key) selectAction(key, id);
   };
 
   const issue =
@@ -40,130 +75,253 @@ export function TaskDetail(): JSX.Element {
       ? graph.issues.find((i) => i.id === selectedId) ?? null
       : null;
 
-  if (issue == null) {
+  if (graph == null || issue == null) {
     return (
       <Panel>
-        <PanelHeader title="Task" />
         <PanelBody>
-          <EmptyState title="No task selected" hint="Select an issue from the workgraph." />
+          <StateBlock kind="empty" title="No task selected" detail="Select an issue from the workgraph." />
         </PanelBody>
       </Panel>
     );
   }
 
-  const edges = graph != null ? edgesFor(graph, issue.id) : { blocks: [], blockedBy: [], parents: [] };
-  const children = graph != null ? childrenOf(graph, issue.id) : [];
-  const openChildren = graph != null ? openChildCount(graph, issue) : 0;
-  const statusTone = graph != null ? STATE_TONE[deriveState(graph, issue)] : 'accent';
+  const edges = edgesFor(graph, issue.id);
+  const children = childrenOf(graph, issue.id);
+  const openChildren = openChildCount(graph, issue);
 
   return (
     <Panel>
-      <PanelHeader title={issue.id} />
-      <PanelBody className="flex flex-col gap-3 p-2">
-        <header className="flex flex-col gap-1">
-          <h2 className="text-sm font-semibold text-fg">{issue.title}</h2>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Badge tone={statusTone}>{issue.status}</Badge>
-            <Badge>{priorityLabel(issue.priority)}</Badge>
-            <Badge>{issue.issueType}</Badge>
-          </div>
-        </header>
+      {/* The task's actions sit in the group header, beside the "Task" tab (docs/design/ui-ux-revamp.md,
+          "Panel groups"). */}
+      <PanelHeaderActions label="Task actions">
+        <TaskActions graph={graph} issue={issue} />
+      </PanelHeaderActions>
+      <PanelBody>
+        <article aria-label={`Task ${issue.id}`} className="flex max-w-[680px] flex-col gap-[12px] px-[20px] py-[16px]">
+          <header className="flex flex-col gap-[6px]">
+            <div className="flex min-w-0 flex-wrap items-center gap-[6px] text-[12px] text-dim">
+              <TypeTag type={issue.issueType} />
+              <code className="font-mono text-[11px]">{issue.id}</code>
+              {edges.parents.map((parent) => (
+                <span key={parent.id} className="flex min-w-0 items-center gap-[4px]">
+                  <span>in</span>
+                  <button
+                    type="button"
+                    onClick={() => select(parent.id)}
+                    title={parent.id}
+                    className="min-w-0 truncate rounded-sm text-accent underline-offset-2 outline-none hover:underline focus-ring"
+                  >
+                    {parent.title}
+                  </button>
+                </span>
+              ))}
+            </div>
+            <h2 className="text-[15px] font-semibold leading-snug text-fg-strong">{issue.title}</h2>
+            <dl aria-label="Facts" className="flex flex-wrap items-center gap-x-[14px] gap-y-[4px] text-[12px]">
+              <div className="flex items-center gap-[4px]">
+                <dt className="sr-only">State</dt>
+                <dd className="flex items-center gap-[4px]">
+                  <StateBadge graph={graph} issue={issue} />
+                  <ExtraWaitBadges graph={graph} issue={issue} />
+                </dd>
+              </div>
+              <Fact name="Priority">{priorityLabel(issue.priority)}</Fact>
+              {issue.updatedAt && <Fact name="Updated">{formatWhen(issue.updatedAt)}</Fact>}
+              {issue.externalRef && <Fact name="Ref"><span className="font-mono">{issue.externalRef}</span></Fact>}
+            </dl>
+            {issue.labels.length > 0 && (
+              <div aria-label="Labels" role="group" className="flex flex-wrap items-center gap-[6px]">
+                {issue.labels.map((label) => (
+                  <Badge key={label}>{label}</Badge>
+                ))}
+              </div>
+            )}
+          </header>
 
-        {issue.labels.length > 0 && (
-          <section aria-label="Labels" className="flex flex-wrap items-center gap-1.5">
-            {issue.labels.map((label) => (
-              <Badge key={label}>{label}</Badge>
-            ))}
-          </section>
-        )}
+          {issue.body.trim().length > 0 && (
+            <section aria-label="Description" className="flex flex-col gap-[4px]">
+              <SectionTitle>Description</SectionTitle>
+              <RenderedMarkdown source={issue.body} compact linkContext={{ projectId: activeId }} />
+            </section>
+          )}
 
-        {issue.body.trim().length > 0 && (
-          <section aria-label="Description">
-            <RenderedMarkdown source={issue.body} compact linkContext={{ projectId: activeId }} />
-          </section>
-        )}
+          <EdgeList title="Depends on" graph={graph} issues={edges.blockedBy} onSelect={select} markComplete />
+          <EdgeList title="Blocks" graph={graph} issues={edges.blocks} onSelect={select} />
+          <EdgeList
+            title="Children"
+            count={openChildren > 0 ? `${openChildren} open` : undefined}
+            graph={graph}
+            issues={children}
+            onSelect={select}
+          />
 
-        <EdgeList title="Blocked by" issues={edges.blockedBy} onSelect={select} markComplete />
-        <EdgeList title="Blocks" issues={edges.blocks} onSelect={select} />
-        <EdgeList title="Parent" issues={edges.parents} onSelect={select} />
-        <EdgeList
-          title={openChildren > 0 ? `Children (${openChildren} open)` : 'Children'}
-          issues={children}
-          onSelect={select}
-        />
-
-        <LifecycleSection issue={issue} />
-        <CommentsSection issueId={issue.id} />
-        <AddChildSection parentId={issue.id} />
+          <CommentsSection issueId={issue.id} />
+          <AddChildSection parentId={issue.id} />
+        </article>
       </PanelBody>
     </Panel>
   );
 }
 
-/** Section heading used by the write sections. */
-function SectionTitle({ children }: { children: React.ReactNode }): JSX.Element {
-  return <div className="text-[11px] uppercase tracking-wide text-dim">{children}</div>;
+/** One "Name value" pair in the facts row. */
+function Fact({ name, children }: { name: string; children: React.ReactNode }): JSX.Element {
+  return (
+    <div className="flex items-baseline gap-[4px]">
+      <dt className="text-dim">{name}</dt>
+      <dd className="text-fg">{children}</dd>
+    </div>
+  );
 }
 
-/** Close (with optional reason) or Reopen the bead, depending on status. */
-function LifecycleSection({ issue }: { issue: BeadsIssue }): JSX.Element | null {
-  const activeId = useProjectsStore((s) => s.activeId);
-  const beadsClose = useBeadsStore((s) => s.beadsClose);
+/**
+ * The header's actions: "Close bead…" for a bead that is not closed (it asks for an optional reason), "Reopen
+ * bead" for a closed one, and a menu with Copy id and Copy as Markdown.
+ */
+function TaskActions({ graph, issue }: { graph: BeadsTaskGraph; issue: BeadsIssue }): JSX.Element | null {
+  const activeId = useActiveProjectId();
+  const beadsKey = useActiveKey();
   const beadsReopen = useBeadsStore((s) => s.beadsReopen);
+  const [closing, setClosing] = useState(false);
+  const [reopening, setReopening] = useState(false);
+
+  // A different bead never inherits an open close dialog.
+  useEffect(() => setClosing(false), [issue.id]);
+
+  if (!activeId || !beadsKey) return null;
+  const closed = isTerminal(issue.status);
+
+  const reopen = async (): Promise<void> => {
+    setReopening(true);
+    const err = await beadsReopen(beadsKey, issue.id);
+    setReopening(false);
+    if (err) showToast({ tone: 'error', message: `Could not reopen ${issue.id}`, detail: err });
+  };
+
+  const copy = async (text: string, what: string): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast({ tone: 'success', message: `Copied ${what}` });
+    } catch (err) {
+      showToast({ tone: 'error', message: `Could not copy ${what}`, detail: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  return (
+    <>
+      {closed ? (
+        <Button size="sm" disabled={reopening} onClick={() => void reopen()}>
+          {reopening ? 'Reopening…' : 'Reopen bead'}
+        </Button>
+      ) : (
+        <Button size="sm" onClick={() => setClosing(true)}>
+          Close bead…
+        </Button>
+      )}
+      <DropdownMenu
+        label="Task actions"
+        trigger={
+          <IconButton size="sm" label="More task actions">
+            <MoreIcon />
+          </IconButton>
+        }
+        items={[
+          { label: 'Copy id', onSelect: () => void copy(issue.id, 'the id') },
+          { label: 'Copy as Markdown', onSelect: () => void copy(issueMarkdown(graph, issue), 'the task as Markdown') },
+        ]}
+      />
+      {!closed && <CloseDialog open={closing} onOpenChange={setClosing} issue={issue} beadsKey={beadsKey} />}
+    </>
+  );
+}
+
+/** Asks for an optional reason, then closes the bead; br's refusal shows in place of the field's help. */
+function CloseDialog({
+  open,
+  onOpenChange,
+  issue,
+  beadsKey,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  issue: BeadsIssue;
+  /** The location key of the workgraph the task is in. */
+  beadsKey: string;
+}): JSX.Element {
+  const beadsClose = useBeadsStore((s) => s.beadsClose);
   const [reason, setReason] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  if (!activeId) return null;
-  const closed = isTerminal(issue.status);
+  useEffect(() => {
+    if (!open) return;
+    setReason('');
+    setError(null);
+  }, [open]);
 
-  const run = async (fn: () => Promise<string | null>): Promise<void> => {
+  const submit = async (): Promise<void> => {
     setPending(true);
     setError(null);
-    const err = await fn();
+    const err = await beadsClose(beadsKey, issue.id, reason.trim() || undefined);
     setPending(false);
     if (err) setError(err);
-    else setReason('');
+    else onOpenChange(false);
   };
 
   return (
-    <section aria-label="Lifecycle" className="flex flex-col gap-1.5 border-t border-edge pt-2">
-      <SectionTitle>Lifecycle</SectionTitle>
-      {closed ? (
-        <Button
-          size="sm"
-          disabled={pending}
-          onClick={() => void run(() => beadsReopen(activeId, issue.id))}
-        >
-          {pending ? 'Reopening…' : 'Reopen bead'}
-        </Button>
-      ) : (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!pending) onOpenChange(next);
+      }}
+      title={`Close ${issue.id}?`}
+      description={issue.title}
+      footer={
         <>
-          <input
-            aria-label="Close reason"
-            value={reason}
-            onChange={(e) => setReason(e.target.value)}
-            placeholder="Reason (optional)"
-            className={INPUT_CLASS}
-          />
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={pending}
-            onClick={() => void run(() => beadsClose(activeId, issue.id, reason.trim() || undefined))}
-          >
+          <Button variant="ghost" disabled={pending} onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button variant="primary" disabled={pending} onClick={() => void submit()}>
             {pending ? 'Closing…' : 'Close bead'}
           </Button>
         </>
-      )}
-      {error && <InlineError message={error} />}
-    </section>
+      }
+    >
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <Field
+          label="Reason"
+          hint="optional"
+          help="Recorded with the bead, e.g. Fixed in the refund handler."
+          {...(error ? { error } : {})}
+        >
+          {(props) => (
+            <input
+              {...props}
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              disabled={pending}
+              className={INPUT_CLASS}
+            />
+          )}
+        </Field>
+      </form>
+    </Dialog>
   );
+}
+
+/** Section heading used by the write sections. */
+function SectionTitle({ children }: { children: React.ReactNode }): JSX.Element {
+  return <div className="flex items-center text-[11px] font-semibold uppercase tracking-wide text-dim">{children}</div>;
 }
 
 /** Lists comments and offers an inline add form. */
 function CommentsSection({ issueId }: { issueId: string }): JSX.Element | null {
-  const activeId = useProjectsStore((s) => s.activeId);
+  const activeId = useActiveProjectId();
+  const beadsKey = useActiveKey();
   const beadsComment = useBeadsStore((s) => s.beadsComment);
   const beadsListComments = useBeadsStore((s) => s.beadsListComments);
   const [comments, setComments] = useState<BeadsComment[]>([]);
@@ -173,11 +331,11 @@ function CommentsSection({ issueId }: { issueId: string }): JSX.Element | null {
   const [error, setError] = useState<string | null>(null);
 
   const reload = useCallback(async (): Promise<void> => {
-    if (!activeId) return;
-    const res = await beadsListComments(activeId, issueId);
+    if (!activeId || !beadsKey) return;
+    const res = await beadsListComments(beadsKey, issueId);
     setComments(res.comments);
     setLoadError(res.error);
-  }, [activeId, issueId, beadsListComments]);
+  }, [activeId, beadsKey, issueId, beadsListComments]);
 
   // Reload comments whenever the selected issue changes.
   useEffect(() => {
@@ -186,14 +344,14 @@ function CommentsSection({ issueId }: { issueId: string }): JSX.Element | null {
     void reload();
   }, [reload]);
 
-  if (!activeId) return null;
+  if (!activeId || !beadsKey) return null;
 
   const submit = async (): Promise<void> => {
     const message = text.trim();
     if (!message) return;
     setPending(true);
     setError(null);
-    const err = await beadsComment(activeId, issueId, message);
+    const err = await beadsComment(beadsKey, issueId, message);
     setPending(false);
     if (err) setError(err);
     else {
@@ -203,8 +361,11 @@ function CommentsSection({ issueId }: { issueId: string }): JSX.Element | null {
   };
 
   return (
-    <section aria-label="Comments" className="flex flex-col gap-1.5 border-t border-edge pt-2">
-      <SectionTitle>Comments</SectionTitle>
+    <section aria-label="Comments" className="flex flex-col gap-[6px]">
+      <SectionTitle>
+        Comments
+        {comments.length > 0 && <Badge className="ml-[6px] tracking-normal">{comments.length}</Badge>}
+      </SectionTitle>
       {loadError && <InlineError message={loadError} />}
       {comments.length === 0 && !loadError ? (
         <p className="text-[12px] text-dim">No comments yet.</p>
@@ -214,7 +375,7 @@ function CommentsSection({ issueId }: { issueId: string }): JSX.Element | null {
             <li key={c.id} className="rounded border border-edge bg-panel px-2 py-1">
               <div className="flex items-center gap-2 text-[11px] text-dim">
                 <span className="font-medium text-fg">{c.author || 'unknown'}</span>
-                {c.createdAt && <span>{c.createdAt}</span>}
+                {c.createdAt && <span title={c.createdAt}>{formatWhen(c.createdAt)}</span>}
               </div>
               <p className="whitespace-pre-wrap break-words text-[12px] text-fg">{c.text}</p>
             </li>
@@ -241,7 +402,8 @@ function CommentsSection({ issueId }: { issueId: string }): JSX.Element | null {
 
 /** Inline form to create a child bead under the selected issue. */
 function AddChildSection({ parentId }: { parentId: string }): JSX.Element | null {
-  const activeId = useProjectsStore((s) => s.activeId);
+  const activeId = useActiveProjectId();
+  const beadsKey = useActiveKey();
   const beadsCreate = useBeadsStore((s) => s.beadsCreate);
   const [open, setOpen] = useState(false);
   const [title, setTitle] = useState('');
@@ -258,14 +420,14 @@ function AddChildSection({ parentId }: { parentId: string }): JSX.Element | null
     setError(null);
   }, [parentId]);
 
-  if (!activeId) return null;
+  if (!activeId || !beadsKey) return null;
 
   const submit = async (): Promise<void> => {
     const t = title.trim();
     if (!t) return;
     setPending(true);
     setError(null);
-    const err = await beadsCreate(activeId, {
+    const err = await beadsCreate(beadsKey, {
       title: t,
       parent: parentId,
       priority,
@@ -282,11 +444,12 @@ function AddChildSection({ parentId }: { parentId: string }): JSX.Element | null
   };
 
   return (
-    <section aria-label="Add child bead" className="flex flex-col gap-1.5 border-t border-edge pt-2">
+    <section aria-label="Add child bead" className="flex flex-col gap-[6px] border-t border-edge pt-[12px]">
       <SectionTitle>Add child bead</SectionTitle>
       {!open ? (
-        <Button size="sm" onClick={() => setOpen(true)}>
-          + Add child
+        <Button size="sm" className="self-start" onClick={() => setOpen(true)}>
+          <PlusIcon size={12} />
+          Add child
         </Button>
       ) : (
         <>
@@ -337,19 +500,25 @@ function AddChildSection({ parentId }: { parentId: string }): JSX.Element | null
 
 interface EdgeListProps {
   title: string;
+  /** Shown after the title ("2 open"). */
+  count?: string;
+  graph: BeadsTaskGraph;
   issues: IssueEdges['blocks'];
   onSelect: (id: string) => void;
   /** Strike through + dim items whose status is terminal (a completed blocker no
-   *  longer blocks). Used by the "Blocked by" list. */
+   *  longer blocks). Used by the "Depends on" list. */
   markComplete?: boolean;
 }
 
-function EdgeList({ title, issues, onSelect, markComplete = false }: EdgeListProps): JSX.Element | null {
+function EdgeList({ title, count, graph, issues, onSelect, markComplete = false }: EdgeListProps): JSX.Element | null {
   if (issues.length === 0) return null;
   return (
-    <section aria-label={title}>
-      <div className="px-2 py-1 text-[11px] uppercase tracking-wide text-dim">{title}</div>
-      <div role="list">
+    <section aria-label={title} className="flex flex-col gap-[2px]">
+      <SectionTitle>
+        {title}
+        {count ? <span className="ml-[6px] normal-case tracking-normal">{count}</span> : null}
+      </SectionTitle>
+      <div role="list" className="-mx-[8px]">
         {issues.map((dep: BeadsIssue) => {
           const done = markComplete && isTerminal(dep.status);
           return (
@@ -358,9 +527,13 @@ function EdgeList({ title, issues, onSelect, markComplete = false }: EdgeListPro
               role="listitem"
               onClick={() => onSelect(dep.id)}
               className={cn(done && 'opacity-60')}
-              prefix={<Badge>{dep.id}</Badge>}
+              prefix={<TypeTag type={dep.issueType} />}
+              suffix={<StateBadge graph={graph} issue={dep} />}
             >
-              <span className={cn(done && 'line-through')}>{dep.title}</span>
+              <span className="flex min-w-0 items-baseline gap-[6px]">
+                <span className={cn('truncate', done && 'line-through')}>{dep.title}</span>
+                <ShortId id={dep.id} />
+              </span>
             </Row>
           );
         })}

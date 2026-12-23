@@ -1,3 +1,4 @@
+import type { Location } from '@shared/hostProject/keys';
 /**
  * Shared file-row context-menu substrate, consumed by the Changes and
  * Explorer panels (each dependent leaf wires this in; this module renders
@@ -29,10 +30,10 @@
  * cross-panel, domain-aware helper getting its own directory instead of
  * living under `ui/`.
  */
-import { useCallback, useState } from 'react';
 import type { ProjectInfo } from '@shared/ipc/channels';
-import type { MenuItemDef } from '../ui';
-import { agentCockpit, logDiagnostic } from '../providerClient';
+import { openLogs, SHOW_IN_LOGS, showToast, type MenuEntry, type MenuItemDef } from '../ui';
+import { agentCockpit, logDiagnostic, projectLogScope, projectProblemsFilter } from '../providerClient';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 // ---- Path resolution --------------------------------------------------------
 
@@ -120,6 +121,10 @@ export interface FileRowDescriptor {
   isDir: boolean;
   downloadable: boolean;
   relativeAvailable?: boolean;
+  /** The location the row's file is at, when the panels show a location other than the project's home (step 4,
+   *  P4.3): Download then streams it from that location (main serves it by SFTP of a connected project on its
+   *  host). Absent: the project, as before. */
+  location?: Location | null;
 }
 
 /** Context the builder needs beyond the row itself. */
@@ -128,9 +133,9 @@ export interface FileRowMenuContext {
    *  `resolveAbsolutePath` and the local-vs-remote distinction. Null when no
    *  project is active. */
   activeProject: ProjectInfo | null;
-  /** D3 feedback: called with a short human-readable message after a copy or
-   *  download action completes successfully. Optional — a caller with no
-   *  rendering slot for feedback may omit it (see `useRowMenuFeedback`). */
+  /** Called with a short human-readable message after a copy or download
+   *  action completes successfully; the panels pass `notifyRowAction` (a
+   *  success toast). Optional — a caller may omit it. */
   onActionComplete?: (message: string) => void;
 }
 
@@ -143,7 +148,12 @@ export function buildFileRowMenuItems(
   descriptor: FileRowDescriptor,
   ctx: FileRowMenuContext,
 ): MenuItemDef[] {
-  const absPath = resolveAbsolutePath(descriptor.relPath, descriptor.worktreePath, ctx.activeProject);
+  // A row at a location away from the home resolves against that location (its root when no worktree is selected).
+  const absPath = resolveAbsolutePath(
+    descriptor.relPath,
+    descriptor.worktreePath || descriptor.location?.root,
+    ctx.activeProject,
+  );
   const canDownload = !descriptor.isDir && descriptor.downloadable;
   const canCopyRelative = descriptor.relativeAvailable !== false;
 
@@ -170,20 +180,45 @@ export function buildFileRowMenuItems(
       label: DOWNLOAD_LABEL,
       disabled: !canDownload,
       title: canDownload ? undefined : descriptor.isDir ? DOWNLOAD_DIR_TITLE : DOWNLOAD_UNAVAILABLE_TITLE,
-      onSelect: () => {
-        void downloadRow(descriptor, ctx.activeProject)
-          .then((saved) => {
-            if (saved) ctx.onActionComplete?.('Downloaded');
-          })
-          .catch((err: unknown) => {
-            // No toast system (D3) to surface this through; log it so it is
-            // at least discoverable in the diagnostics/log viewer instead of
-            // vanishing as an unhandled rejection.
-            logDiagnostic('error', 'rowMenu', `Download failed for ${descriptor.relPath}: ${String(err)}`);
-          });
-      },
+      onSelect: () => downloadWithFeedback(descriptor, ctx),
     },
   ];
+}
+
+/**
+ * The row menu as the panels show it: the same items in sections, the copy actions apart from
+ * Download (docs/design/ui-ux-revamp.md, "Changes and Explorer").
+ */
+export function fileRowMenu(descriptor: FileRowDescriptor, ctx: FileRowMenuContext): MenuEntry[] {
+  const [copyAbsolute, copyRelative, download] = buildFileRowMenuItems(descriptor, ctx);
+  return [copyAbsolute!, copyRelative!, { type: 'separator' }, download!];
+}
+
+/**
+ * Download a file and say how it went: `onActionComplete('Downloaded')` once saved (nothing on a cancelled save
+ * dialog), and on failure an error toast with "Show in Logs" plus a log entry. The one download action shared by
+ * the row menus and the Content viewer's Download button.
+ */
+export function downloadWithFeedback(descriptor: FileRowDescriptor, ctx: FileRowMenuContext): void {
+  void downloadRow(descriptor, ctx.activeProject)
+    .then((saved) => {
+      if (saved) ctx.onActionComplete?.('Downloaded');
+    })
+    .catch((err: unknown) => {
+      // Say so where the user is (a failure toast stays until dismissed), and write it to the app log, which
+      // the toast's "Show in Logs" opens on.
+      const projectId = ctx.activeProject?.id ?? null;
+      logDiagnostic('error', 'rowMenu', `Download failed for ${descriptor.relPath}: ${String(err)}`, {
+        event: 'files.download.failed',
+        scope: projectLogScope(projectId),
+      });
+      showToast({
+        tone: 'error',
+        message: `Could not download ${basename(descriptor.relPath)}`,
+        detail: ipcErrorText(err),
+        actions: [{ label: SHOW_IN_LOGS, onAction: () => openLogs(projectProblemsFilter(projectId)) }],
+      });
+    });
 }
 
 // ---- Actions -----------------------------------------------------------------
@@ -228,40 +263,28 @@ export async function downloadRow(
   descriptor: FileRowDescriptor,
   activeProject: ProjectInfo | null,
 ): Promise<string | null> {
+  if (descriptor.location) {
+    return agentCockpit.location.saveAs(descriptor.location, descriptor.relPath, {
+      worktreePath: descriptor.worktreePath ?? undefined,
+      suggestedName: basename(descriptor.relPath),
+    });
+  }
+  // The home is downloaded through its project; with none there is nothing to address (never main's ambient project).
+  if (!activeProject) throw new Error('no project to download from');
   return agentCockpit.files.saveAs(descriptor.relPath, {
     worktreePath: descriptor.worktreePath ?? undefined,
-    projectId: activeProject?.id,
+    projectId: activeProject.id,
     suggestedName: basename(descriptor.relPath),
   });
 }
 
-// ---- D3: transient action feedback ------------------------------------------
-
-const FEEDBACK_CLEAR_MS = 1500;
+// ---- D3: action feedback ----------------------------------------------------
 
 /**
- * D3 (copy/download feedback): these are dense list rows with no obvious
- * home for NotesPanel's inline "Copied" label, and there is no toast
- * primitive in `src/renderer/ui` (only `EmptyState`/`Spinner` in
- * feedback.tsx). The smallest thing that still satisfies ui-standards'
- * action-feedback expectation is a transient message string a caller renders
- * wherever it has room (e.g. the panel's toolbar/header) — this generalizes
- * NotesPanel's `copied` boolean + `setTimeout` clear to an arbitrary
- * message instead of one fixed label. Wiring this into a panel is out of
- * scope for this leaf; a caller passes `notify` as
+ * D3 (copy/download feedback): a copy or download that finished is confirmed
+ * with a toast (the shared toast in `ui/Toast.tsx`). Panels pass this as
  * `FileRowMenuContext.onActionComplete`.
  */
-export function useRowMenuFeedback(clearAfterMs: number = FEEDBACK_CLEAR_MS): {
-  message: string | null;
-  notify: (message: string) => void;
-} {
-  const [message, setMessage] = useState<string | null>(null);
-  const notify = useCallback(
-    (msg: string) => {
-      setMessage(msg);
-      setTimeout(() => setMessage((cur) => (cur === msg ? null : cur)), clearAfterMs);
-    },
-    [clearAfterMs],
-  );
-  return { message, notify };
+export function notifyRowAction(message: string): void {
+  showToast({ tone: 'success', message });
 }

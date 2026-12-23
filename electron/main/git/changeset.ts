@@ -58,6 +58,8 @@ export async function computeChangeset(
       isGenerated: classifyGenerated(newPath),
       sizeBytes: sizeBytes(worktreePath, newPath),
       staged: false,
+      // The size of the change: a text file's line counts from the same diff (git reports none for a binary).
+      ...(f.binary ? {} : { linesAdded: f.insertions, linesRemoved: f.deletions }),
     });
   }
 

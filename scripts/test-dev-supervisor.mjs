@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { persistResources } from './dev-persist.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const testRoot = mkdtempSync(join(tmpdir(), 'agent-cockpit-dev-supervisor-test-'));
@@ -36,10 +37,10 @@ async function waitFor(predicate, timeoutMs) {
   return predicate();
 }
 
-async function runScenario(isolated, stopWhenAppExits = false) {
+async function runScenario(isolated, stopWhenAppExits = false, persistDir = null) {
   const scenarioRoot = join(
     testRoot,
-    stopWhenAppExits ? 'app-exit' : isolated ? 'isolated' : 'normal',
+    persistDir ? 'persist' : stopWhenAppExits ? 'app-exit' : isolated ? 'isolated' : 'normal',
   );
   mkdirSync(scenarioRoot);
   const readyFile = join(scenarioRoot, 'ready');
@@ -49,8 +50,10 @@ async function runScenario(isolated, stopWhenAppExits = false) {
   const args = [join(root, 'scripts/run-dev.mjs'), '--self-test-supervisor'];
   if (stopWhenAppExits) args.push('--self-test-app-exit');
   if (isolated) args.push('--isolated');
+  if (persistDir) args.push('--persist', persistDir);
   const childEnv = { ...process.env };
   for (const key of resourceVariables) delete childEnv[key];
+  delete childEnv.AC_DEV_DEBUG_PORT;
   Object.assign(childEnv, {
     AC_DEV_TEST_READY_FILE: readyFile,
     AC_DEV_TEST_CHILD_PID: childPidFile,
@@ -81,7 +84,22 @@ async function runScenario(isolated, stopWhenAppExits = false) {
     const launch = JSON.parse(readFileSync(launchFile, 'utf8'));
     childPid = Number(readFileSync(childPidFile, 'utf8'));
     runRoot = readFileSync(runRootFile, 'utf8');
-    if (isolated) {
+    if (persistDir) {
+      const kept = persistResources(persistDir);
+      if (!launch.commandArgs.includes(`--user-data-dir=${kept.profile}`))
+        throw new Error('persistent dev launch did not receive its kept profile');
+      if (
+        launch.environment.AC_TMUX_SOCKET !== kept.tmuxSocket ||
+        launch.environment.COCKPIT_MUX_HOME !== kept.muxHome
+      )
+        throw new Error('persistent dev launch did not receive its kept tmux socket and mux home');
+      if (launch.environment.AC_TMUX_EPHEMERAL || launch.environment.COCKPIT_MUX_EPHEMERAL)
+        throw new Error('persistent dev launch must not end its sessions on quit');
+      if (launch.cleanupSocket !== null)
+        throw new Error('persistent dev cleanup must not target a tmux socket');
+    } else if (isolated) {
+      if (launch.commandArgs.includes('--remoteDebuggingPort'))
+        throw new Error('isolated dev launch must not open a debug port unless asked');
       if (!launch.commandArgs.some((arg) => arg.startsWith('--user-data-dir=')))
         throw new Error('isolated dev launch did not receive a temporary user-data directory');
       if (!launch.environment.AC_TMUX_SOCKET?.startsWith('ac-dev-'))
@@ -98,6 +116,9 @@ async function runScenario(isolated, stopWhenAppExits = false) {
       if (launch.cleanupSocket !== launch.environment.AC_TMUX_SOCKET)
         throw new Error('isolated dev cleanup target does not match its unique tmux socket');
     } else {
+      const portAt = launch.commandArgs.indexOf('--remoteDebuggingPort');
+      if (portAt < 0 || launch.commandArgs[portAt + 1] !== '9222')
+        throw new Error('normal dev launch must open the debug port 9222');
       if (launch.commandArgs.some((arg) => arg.startsWith('--user-data-dir=')))
         throw new Error('normal dev launch must not override Electron userData');
       if (resourceVariables.some((key) => launch.environment[key] !== null))
@@ -157,6 +178,46 @@ try {
   await runScenario(false);
   await runScenario(true);
   await runScenario(false, true);
+  // Whatever is not understood is refused. `--self-test-supervisor` keeps Electron
+  // out even if it were not: nothing here can launch on a real profile.
+  const stray = join(testRoot, 'stray');
+  const refused = [
+    [['--persist', stray]],
+    [['--cleanup', stray]],
+    [[`--persist=${stray}`]],
+    [['--isolated', `--cleanup=${stray}`]],
+    [['--isolate']],
+    [['--isolated', '--persit', stray]],
+    [[stray]],
+    [['--isolated', stray]],
+    // What `npm run dev[:isolated] --persist <dir>` leaves behind.
+    [[stray], { npm_config_persist: 'true' }],
+    [[], { npm_config_persist: stray }],
+    [['--isolated', stray], { npm_config_cleanup: 'true' }],
+    [[], { npm_config_isolated: 'true' }],
+  ];
+  const cleanEnv = { ...process.env, AC_DEV_TEST_CHILD_PID: join(testRoot, 'stray.pid') };
+  for (const name of ['persist', 'cleanup', 'isolated']) delete cleanEnv[`npm_config_${name}`];
+  for (const [flags, env = {}] of refused) {
+    const run = spawnSync(process.execPath, [join(root, 'scripts/run-dev.mjs'), '--self-test-supervisor', '--self-test-app-exit', ...flags], {
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: { ...cleanEnv, ...env },
+    });
+    if (run.status !== 2 || !run.stderr.includes('--isolated'))
+      throw new Error(`run-dev accepted ${JSON.stringify([flags, env])} (status ${run.status})`);
+  }
+  // Short enough for agent sockets, and not under a temporary directory an agent may write.
+  // Only the directory made here is removed.
+  const kept = mkdtempSync(join(homedir(), '.acp-'));
+  try {
+    await runScenario(true, false, kept);
+    if (!existsSync(persistResources(kept).profile)) throw new Error('persistent profile was removed on exit');
+    execFileSync(process.execPath, [join(root, 'scripts/run-dev.mjs'), '--isolated', '--cleanup', kept]);
+    if (existsSync(kept)) throw new Error('cleanup left the persistent directory behind');
+  } finally {
+    rmSync(kept, { recursive: true, force: true });
+  }
   console.log(
     'Dev supervisor tests passed: launcher is Dock-hidden; normal launches preserve default resources; isolated launches clean unique resources; app quit and controller SIGKILL both reap supervised processes.',
   );

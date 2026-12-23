@@ -4,24 +4,22 @@
  * pure-JS regex engine scans it. Built as an ES-module worker (vite
  * `worker.format: 'es'`) because {@link tokenizeInline} lazy-imports grammars.
  *
- * Protocol: the client posts `{ id, code, lang, theme }`; the worker replies with
+ * Protocol: the client posts `{ id, code, lang }`; the worker replies with
  * `{ id, result }` on success or `{ id, error }` on failure. The client
  * (highlighter.ts) correlates by id and caches the result.
  */
 import { tokenizeInline } from './tokenizeCore';
 import type { LangId } from './languages';
-import type { ThemeId } from '@shared/settings';
 
 interface TokenizeRequest {
   id: number;
   code: string;
   lang: LangId;
-  theme: ThemeId;
 }
 
 self.onmessage = (e: MessageEvent<TokenizeRequest>): void => {
-  const { id, code, lang, theme } = e.data;
-  tokenizeInline(code, lang, theme).then(
+  const { id, code, lang } = e.data;
+  tokenizeInline(code, lang).then(
     (result) => {
       (self as unknown as Worker).postMessage({ id, result });
     },

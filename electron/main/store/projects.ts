@@ -313,23 +313,29 @@ export function computeRemoteLabel(
 }
 
 /**
- * Return true if `label` is already in name-first form for this remote project.
+ * Return true if `label` is one of the labels the builds before the name-first fix (e15eaa0) wrote for this remote
+ * project: `host:basename`, `user@host:basename`, the same two with the whole remote path, or the raw remote path.
  *
- * A label is "name-first" when it begins with `base` (the `basename` of the
- * remote path). Labels in the old format look like `host:basename`,
- * `user@host:basename`, or the raw remote path — none of which start with the
- * bare project name.
+ * Only these are relabeled. Any other label is the user's (a rename, or a name typed when the project was added) or
+ * already name-first, and is never touched: this runs at every launch, so a rule like "does not start with the
+ * basename" rewrote every rename of a remote project back to its directory name on the next start.
  */
-function isAlreadyNameFirst(label: string, base: string): boolean {
-  // Exact match (no conflict suffix) or starts with "base (" (with suffix).
-  return label === base || label.startsWith(`${base} (`);
+export function isLegacyRemoteLabel(label: string, conn: Pick<RemoteConnectionSpec, 'host' | 'user' | 'remotePath'>): boolean {
+  const base = remotePosixBasename(conn.remotePath);
+  return (
+    label === conn.remotePath ||
+    label === `${conn.host}:${base}` ||
+    label === `${conn.user}@${conn.host}:${base}` ||
+    label === `${conn.host}:${conn.remotePath}` ||
+    label === `${conn.user}@${conn.host}:${conn.remotePath}`
+  );
 }
 
 /**
- * One-time idempotent relabel of all remote projects whose stored label is NOT
- * already in name-first form. Local project labels are untouched. The relabeled
- * projects are processed in sort_order / created_at order so conflict suffixes
- * are deterministic (same order across runs).
+ * One-time idempotent relabel of the remote projects whose stored label is still a legacy form
+ * ({@link isLegacyRemoteLabel}); every other label (local, name-first, or a name the user gave) is untouched. The
+ * relabeled projects are processed in sort_order / created_at order so conflict suffixes are deterministic (same
+ * order across runs).
  *
  * Returns the number of projects relabeled.
  */
@@ -348,16 +354,13 @@ export function relabelRemoteProjectsOn(db: DB): number {
   const update = db.prepare('UPDATE agent_cockpit_projects SET label = ? WHERE id = ?');
 
   // Track labels assigned during this pass so conflicts within the batch are
-  // resolved correctly (projects that already had the correct label still hold
-  // their label slot).
+  // resolved correctly (projects that keep their label still hold their slot).
   const assignedLabels = new Set<string>();
 
-  // First pass: register labels of projects that are already name-first so
-  // they "occupy" their slot before we recompute the others.
+  // First pass: every label that is kept occupies its slot before the others are recomputed.
   for (const row of rows) {
     const conn = JSON.parse(row.connection_json) as RemoteConnectionSpec;
-    const base = remotePosixBasename(conn.remotePath);
-    if (isAlreadyNameFirst(row.label, base)) {
+    if (!isLegacyRemoteLabel(row.label, conn)) {
       assignedLabels.add(row.label);
     }
   }
@@ -366,11 +369,11 @@ export function relabelRemoteProjectsOn(db: DB): number {
   return db.transaction(() => {
     for (const row of rows) {
       const conn = JSON.parse(row.connection_json) as RemoteConnectionSpec;
-      const base = remotePosixBasename(conn.remotePath);
-      if (isAlreadyNameFirst(row.label, base)) {
-        // Already correct; its label is already in assignedLabels from pass 1.
+      if (!isLegacyRemoteLabel(row.label, conn)) {
+        // Kept; its label is already in assignedLabels from pass 1.
         continue;
       }
+      const base = remotePosixBasename(conn.remotePath);
       // Compute the new name-first label, avoiding collisions with labels
       // already assigned in this pass.
       const newLabel = computeRemoteLabel(base, conn.user, conn.host, assignedLabels);

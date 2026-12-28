@@ -12,6 +12,7 @@ import type { AgentPaneEntry, AgentPanesReport } from '@shared/agent/panes';
 import { HARNESS_LABELS } from '@shared/agent/types';
 import { agentCockpit, useSessionStore } from '../providerClient';
 import { useHarnessStore } from './harnessStore';
+import { withoutKey } from '../lib/recordOps';
 
 interface AgentPanesState {
   byProject: Record<string, AgentPanesReport>;
@@ -27,13 +28,6 @@ interface AgentPanesState {
   evict: (projectId: string) => void;
 }
 
-const without = <T>(m: Record<string, T>, projectId: string): Record<string, T> => {
-  if (!(projectId in m)) return m;
-  const next = { ...m };
-  delete next[projectId];
-  return next;
-};
-
 export const useAgentPanesStore = create<AgentPanesState>((set) => ({
   byProject: {},
   pending: {},
@@ -42,11 +36,11 @@ export const useAgentPanesStore = create<AgentPanesState>((set) => ({
     set((s) =>
       pending === !!s.pending[projectId]
         ? s
-        : { pending: pending ? { ...s.pending, [projectId]: true } : without(s.pending, projectId) },
+        : { pending: pending ? { ...s.pending, [projectId]: true } : withoutKey(s.pending, projectId) },
     ),
   clearForDisconnect: (projectId) =>
-    set((s) => ({ byProject: without(s.byProject, projectId), pending: without(s.pending, projectId) })),
-  evict: (projectId) => set((s) => ({ byProject: without(s.byProject, projectId), pending: without(s.pending, projectId) })),
+    set((s) => ({ byProject: withoutKey(s.byProject, projectId), pending: withoutKey(s.pending, projectId) })),
+  evict: (projectId) => set((s) => ({ byProject: withoutKey(s.byProject, projectId), pending: withoutKey(s.pending, projectId) })),
 }));
 
 const EMPTY: ReadonlyMap<string, AgentPaneEntry> = new Map();

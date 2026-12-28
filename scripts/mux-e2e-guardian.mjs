@@ -1,45 +1,13 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isAppOrMuxExecutable, processTable } from './lib/process-table.mjs';
 
-const [runRoot, socket, reportPath] = process.argv.slice(2);
+const [runRoot, reportPath] = process.argv.slice(2);
 
 function report(message) {
   if (reportPath) appendFileSync(reportPath, `${message}\n`);
-}
-
-function processTable() {
-  return execFileSync('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,lstart=,command='], {
-    encoding: 'utf8',
-  })
-    .split('\n')
-    .map((line) => {
-      const match = line
-        .trim()
-        .match(
-          /^([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+(\S+)\s+(\w+\s+\w+\s+[0-9]+\s+[0-9:]+\s+[0-9]+)\s+(.*)$/,
-        );
-      return match
-        ? {
-            pid: Number(match[1]),
-            ppid: Number(match[2]),
-            pgid: Number(match[3]),
-            state: match[4],
-            started: match[5],
-            command: match[6],
-          }
-        : null;
-    })
-    .filter(Boolean);
-}
-
-function isAppOrMuxExecutable(entry) {
-  return (
-    /(?:^|[\/\s])cockpit-mux(?:-[^/\s]+)?(?:\s|$)/.test(entry.command) ||
-    entry.command.includes('Agent Cockpit.app/Contents/MacOS/Agent Cockpit')
-  );
 }
 
 function readJson(path, fallback) {
@@ -136,10 +104,6 @@ async function stopTestRunner() {
   }
   report(`remaining owned processes after KILL: ${JSON.stringify(matches())}`);
 
-  try {
-    execFileSync('tmux', ['-L', socket, 'kill-server'], { stdio: 'ignore' });
-  } catch {}
-
   const scopedProcesses = () =>
     processTable().filter(
       (entry) => entry.command.includes(basename(runRoot)) && isAppOrMuxExecutable(entry),
@@ -161,8 +125,8 @@ async function stopTestRunner() {
   rmSync(runRoot, { recursive: true, force: true });
 }
 
-if (!runRoot || !socket) {
-  throw new Error('mux e2e guardian requires a run root and isolated tmux socket');
+if (!runRoot) {
+  throw new Error('mux e2e guardian requires a run root');
 }
 
 appendFileSync(`${runRoot}/guardian.log`, `started pid=${process.pid}\n`);

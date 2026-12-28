@@ -60,7 +60,7 @@ import * as registry from './terminalRegistry';
 import { XtermView } from './XtermView';
 import { useTerminalEpochStore } from './terminalEpochStore';
 import { useSettingsStore } from '../settings';
-import { XtermPaneRenderer } from '../tmux/paneRenderer/xtermAdapter';
+import { XtermPaneRenderer } from './paneRenderer/xtermAdapter';
 import { registerHandoffHost, useAskAgentStore } from '../workspace/handoff';
 import { muxWindowCloseTarget, orderedMuxWindows } from './TerminalPanel';
 
@@ -129,7 +129,7 @@ describe('terminalRegistry', () => {
     registry.dispose('projA', 'terminal', 'idem1');
   });
 
-  it('opens a session-per-tab harness terminal with its spec once, never inheriting it under a reused key', async () => {
+  it('opens a harness terminal with its spec once, never inheriting it under a reused key', async () => {
     const spec = { harness: 'claude' as const, cwd: '/repo', resume: 'sess-1' };
     registry.setTerminalHarness('projH', 'h1', spec);
     registry.acquire('projH', 'terminal', 'h1');
@@ -169,17 +169,6 @@ describe('terminalRegistry', () => {
     registry.clearTerminalHarness('projO', 'o2');
   });
 
-  it('numbers each creation of a reusable key, so a reused key is told apart from the tab that held it', () => {
-    const spec = { harness: 'claude' as const, cwd: '/repo', resume: 'sess-1' };
-    registry.setTerminalHarness('projG', 'g1', spec);
-    const first = registry.openGeneration('projG', 'g1');
-    expect(first).toBeDefined();
-    registry.clearTerminalHarness('projG', 'g1'); // closed
-    registry.setTerminalHarness('projG', 'g1', spec); // a new tab reuses the key
-    expect(registry.openGeneration('projG', 'g1')).not.toBe(first);
-    registry.clearTerminalHarness('projG', 'g1');
-  });
-
   it('announces provider-open completion with its terminal identity', async () => {
     const opened = vi.fn();
     window.addEventListener(registry.TERMINAL_OPENED_EVENT, opened);
@@ -213,7 +202,7 @@ describe('terminalRegistry', () => {
   it('uses the xterm adapter for a Cockpit mux session when the renderer is dom', async () => {
     const previous = useSettingsStore.getState().settings;
     useSettingsStore.setState({
-      settings: { ...previous, terminalBackend: 'cockpit-mux', terminalRenderer: 'dom' },
+      settings: { ...previous, terminalRenderer: 'dom' },
     });
     const entry = registry.acquire('projMuxXterm', 'terminal', 'mux-xterm');
     await settleRendererOpen();
@@ -228,10 +217,10 @@ describe('terminalRegistry', () => {
     useSettingsStore.setState({ settings: previous });
   });
 
-  it('rehydrates a retained mux renderer from daemon history without replaying legacy terminals', async () => {
+  it('rehydrates a retained mux renderer from daemon history', async () => {
     const previous = useSettingsStore.getState().settings;
     useSettingsStore.setState({
-      settings: { ...previous, terminalBackend: 'cockpit-mux', terminalRenderer: 'dom' },
+      settings: { ...previous, terminalRenderer: 'dom' },
     });
     const entry = registry.acquire('projMuxHistory', 'terminal', 'history-pane');
     await settleRendererOpen();
@@ -246,14 +235,6 @@ describe('terminalRegistry', () => {
       'projMuxHistory',
     );
     registry.dispose('projMuxHistory', 'terminal', 'history-pane');
-
-    useSettingsStore.setState({ settings: { ...previous, terminalBackend: 'control-mode' } });
-    const legacy = registry.acquire('projLegacyHistory', 'terminal', 'legacy-pane');
-    await settleRendererOpen();
-    api.terminal.open.mockClear();
-    await registry.rehydrateMuxTerminal(legacy);
-    expect(api.terminal.open).not.toHaveBeenCalled();
-    registry.dispose('projLegacyHistory', 'terminal', 'legacy-pane');
     useSettingsStore.setState({ settings: previous });
   });
 
@@ -352,14 +333,14 @@ describe('terminalRegistry reset + reaping', () => {
     api.terminal.close.mockClear();
 
     await registry.reset('projR', 'terminal', 'rst1');
-    // Detach the old node-pty (kill:false keeps the tmux session) before re-open,
+    // Detach the old attachment (kill:false keeps the mux session) before re-open,
     // so the reattach is a single clean client like a fresh app launch.
     expect(api.terminal.close).toHaveBeenCalledWith('rst1', false, 'projR');
 
     const fresh = registry.acquire('projR', 'terminal', 'rst1');
     expect(fresh).not.toBe(entry);
     await settleRendererOpen();
-    expect(api.terminal.open).toHaveBeenCalledTimes(1); // reopened -> reattaches tmux
+    expect(api.terminal.open).toHaveBeenCalledTimes(1); // reopened -> reattaches the mux session
     registry.dispose('projR', 'terminal', 'rst1');
   });
 
@@ -446,7 +427,7 @@ describe('XtermView failed open (shared state blocks)', () => {
 
   it('does not draw the failure over a hidden terminal', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    api.terminal.open.mockRejectedValueOnce(new Error('no tmux'));
+    api.terminal.open.mockRejectedValueOnce(new Error('no mux'));
     render(<XtermView projectId="projF" terminalKey="f2" visible={false} />);
     await vi.waitFor(() => expect(registry.openOutcome('projF', 'terminal', 'f2')?.state).toBe('failed'));
     // The open reached main, which logs every open it refuses: the failure counts as logged.
@@ -535,9 +516,33 @@ describe('terminal geometry pushes (UT13)', () => {
   });
 });
 
-describe('XtermView hand-off entry (UT9, session-per-tab and mux terminals)', () => {
+describe('a hidden host never sizes (default xterm renderer)', () => {
+  it('a zero-box (display:none) host gets no fit and no geometry push; a laid-out one does', async () => {
+    const entry = registry.acquire('projH', 'terminal', 'hid1');
+    await settleRendererOpen();
+    await vi.waitFor(() => expect(entry.opened).toBe(true));
+    const fit = vi.spyOn(entry.renderer, 'fit');
+    const sync = vi.spyOn(entry, 'syncGeometry');
+    api.terminal.resize.mockClear();
+    // jsdom has no layout: clientWidth/clientHeight are 0, as for a display:none host.
+    registry.fit(entry);
+    expect(fit).not.toHaveBeenCalled();
+    expect(sync).not.toHaveBeenCalled();
+    expect(api.terminal.resize).not.toHaveBeenCalled();
+    // Shown: a non-zero box is fitted and its size pushed.
+    Object.defineProperty(entry.container, 'clientWidth', { configurable: true, value: 800 });
+    Object.defineProperty(entry.container, 'clientHeight', { configurable: true, value: 400 });
+    registry.fit(entry);
+    expect(fit).toHaveBeenCalledTimes(1);
+    expect(sync).toHaveBeenCalledTimes(1);
+    registry.dispose('projH', 'terminal', 'hid1');
+  });
+});
+
+describe('XtermView hand-off entry (UT9, mux terminals)', () => {
   const host = {
     terminalTabs: () => [],
+    terminalHostNote: () => null,
     agentTabs: () => [],
     activeTerminalLabel: () => 'tab one',
     canStartAgent: () => true,

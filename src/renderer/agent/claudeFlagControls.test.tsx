@@ -4,57 +4,14 @@
  * "Claude output style, advisor and auto-compact"; agent-harness-inventory.md ranks 7 and 13). They are the generic
  * settings pickers fed by the adapter's `settings` event; a view without them (an older host) shows none.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { fireEvent, screen, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { emptyAgentView, foldAgentEvent, type AgentSnapshot } from '@shared/agent/fold';
+import { LOCAL, agentApi as api, flush, mountAgentPane, setupAgentPaneTest } from '../testing/agentPaneHarness';
+
 import type { AgentEvent, AgentSetting, HarnessCapabilities } from '@shared/agent/types';
 
-// `agentCockpit` captures `window.api` at import time: install the fake first.
-const api = vi.hoisted(() => {
-  const fake = {
-    homeDir: vi.fn(),
-    provider: { listDir: vi.fn().mockResolvedValue([]), resolvePath: vi.fn() },
-    agent: {
-      attach: vi.fn(),
-      close: vi.fn(),
-      send: vi.fn(),
-      rename: vi.fn(),
-      compact: vi.fn(),
-      goal: vi.fn(),
-      interrupt: vi.fn(),
-      setModel: vi.fn(),
-      setSetting: vi.fn(),
-      sendQueuedNow: vi.fn(),
-      cancelQueued: vi.fn(),
-      harnessStatus: vi.fn(),
-      snapshot: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
-
-import { useProjectsStore } from '../providerClient';
-import { resetAgentStoreForTest } from './agentStore';
-import { AgentPane } from './AgentPane';
-import { useHarnessStatusStore } from './harnessStatusStore';
-
-const LOCAL = 'p-local';
 const ref = { projectId: LOCAL, agentId: 'ag' };
-
-const flush = async (): Promise<void> => {
-  await act(async () => {
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-  });
-};
 
 const claudeSession: AgentEvent = {
   type: 'session',
@@ -105,27 +62,9 @@ const COMPACT: AgentSetting = {
 };
 const IDLE: AgentEvent = { type: 'status', state: 'idle' };
 
-async function mount(events: AgentEvent[]) {
-  let view = emptyAgentView('e');
-  events.forEach((event, i) => (view = foldAgentEvent(view, { epoch: 'e', seq: i + 1, event })));
-  const snap: AgentSnapshot = { ...view, agentId: 'ag', cwd: '/repo', harness: 'claude', link: 'attached', linkDetail: null };
-  api.agent.snapshot.mockResolvedValue(snap);
-  const r = render(<AgentPane projectId={LOCAL} agentId="ag" active />);
-  await flush();
-  return r;
-}
+const mount = (events: AgentEvent[]) => mountAgentPane(events, { harness: 'claude' });
 
-beforeEach(() => {
-  for (const fn of Object.values(api.agent)) {
-    fn.mockReset();
-    fn.mockResolvedValue(undefined);
-  }
-  resetAgentStoreForTest();
-  useHarnessStatusStore.setState({ byProject: {} });
-  useProjectsStore.setState({ projects: [{ id: LOCAL, label: LOCAL, kind: 'local', connection: { kind: 'local', rootPath: '/repo' } }] as never, activeId: LOCAL });
-});
-
-afterEach(() => cleanup());
+setupAgentPaneTest();
 
 describe("Claude's flag-layer pickers", () => {
   it('shows Style, Advisor and Compact at, and sends a pick as that setting for this session only', async () => {

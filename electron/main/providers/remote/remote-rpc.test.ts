@@ -4,12 +4,12 @@
  * gitStatus -> FileChangeStatus mapping / Changeset assembly.
  *
  * These exercise the protocol in isolation over an in-memory duplex stream;
- * upload/launch (helper.ts) and tmux terminal (tmux.ts) integration require a
+ * upload/launch (helper.ts) and terminal (muxTerminal.ts) integration require a
  * live SSH host and a built helper binary and are deferred to the integration
  * phase.
  */
 import { PassThrough } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   FrameDecoder,
   HelperRpcClient,
@@ -20,6 +20,7 @@ import {
 import {
   assembleChangeset,
   mapGitStatus,
+  readFileBytesOverTransport,
   toDiffBundle,
   toFileBytesResult,
   toFileReadResult,
@@ -326,6 +327,33 @@ describe('HelperRpcClient correlation', () => {
     pushEvent('watch', { token: 'other', paths: ['/x'] });
     await new Promise((r) => setImmediate(r));
     expect(received).toHaveLength(0);
+  });
+});
+
+describe('a non-regular file on the host (never opened)', () => {
+  it('toFileReadResult nulls content and carries notRegular from the helper', () => {
+    const res: ReadFileResult = { content: '', truncated: false, isBinary: false, sizeBytes: 0, notRegular: true };
+    expect(toFileReadResult(res)).toEqual({ content: null, truncated: false, isBinary: false, sizeBytes: 0, notRegular: true });
+  });
+
+  it('an older helper (no notRegular) reads exactly as before', () => {
+    const res: ReadFileResult = { content: 'x', truncated: false, isBinary: false, sizeBytes: 1 };
+    expect(toFileReadResult(res)).toEqual({ content: 'x', truncated: false, isBinary: false, sizeBytes: 1 });
+  });
+
+  it('the SFTP byte read refuses a non-regular file from its stat, before any stream is opened', async () => {
+    const createReadStream = vi.fn();
+    const transport = {
+      stat: async () => ({ exists: true, size: 0, isDir: false, mtime: null, isFile: false }),
+      createReadStream,
+    };
+    expect(await readFileBytesOverTransport(transport as never, '/srv/example/pipe')).toEqual({
+      bytesBase64: null,
+      sizeBytes: 0,
+      exists: true,
+      reason: 'not-regular',
+    });
+    expect(createReadStream).not.toHaveBeenCalled();
   });
 });
 

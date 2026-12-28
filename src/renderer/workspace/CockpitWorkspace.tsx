@@ -8,7 +8,7 @@ import { activeViewKey, layoutKey } from './layoutKeys';
 import { readFocus, writeFocus } from './focusMemory';
 import { PanelIds, type PanelId } from './panelIds';
 import { revealContentWithoutFocus, type RevealOutcome } from './panelReveal';
-import { activatePanel } from './activatePanel';
+import { activatePanel, revealPanel } from './activatePanel';
 import { useProjectsStore } from '../providerClient';
 import { focusPanel, focusPanelForce, setFocusSuppressed } from './panelFocus';
 import { useWorkspaceControlsStore } from './workspaceControlsStore';
@@ -280,6 +280,11 @@ export function CockpitWorkspace(): JSX.Element {
       focusActivePanel: () => {
         const active = apiRef.current?.activePanel?.id as PanelId | undefined;
         if (active) focusPanelForce(active);
+      },
+      showPanel: (id) => {
+        const api = apiRef.current;
+        const panel = api?.getPanel(id);
+        if (api && panel) revealPanel(api, panel);
       },
     });
     return () => useWorkspaceControlsStore.setState({ available: false, openPanels: [] });

@@ -88,18 +88,20 @@ describe('Settings: agent permission defaults', () => {
     expect(api.settings.set).not.toHaveBeenCalled();
   });
 
-  it('saves an Auto-review Codex default through the confirmed channel with its reviewer', async () => {
+  it('a profile that stored Ask saves an Auto-review Codex default through the confirmed channel with its reviewer', async () => {
     const { DEFAULT_SETTINGS } = await import('@shared/settings');
-    useSettingsStore.setState({ settings: DEFAULT_SETTINGS });
+    const { ASK_PERMISSIONS } = await import('@shared/agent/permissions');
+    useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS, agentPermissions: ASK_PERMISSIONS } });
     api.agent.setPermissionDefaults.mockImplementation(async (agentPermissions: unknown) => ({ ...DEFAULT_SETTINGS, agentPermissions }));
     render(<TooltipProvider><SettingsDialog /></TooltipProvider>);
+    expect((await screen.findByLabelText('Codex permissions') as HTMLSelectElement).value).toBe('ask');
     fireEvent.change(await screen.findByLabelText('Codex permissions'), { target: { value: 'auto-review' } });
     expect(api.agent.setPermissionDefaults).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Confirm Auto-review' }));
     await waitFor(() =>
       expect(api.agent.setPermissionDefaults).toHaveBeenCalledWith(
         {
-          ...DEFAULT_SETTINGS.agentPermissions,
+          ...ASK_PERMISSIONS,
           codex: { approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'auto_review' },
         },
         true,
@@ -109,14 +111,32 @@ describe('Settings: agent permission defaults', () => {
     expect(api.settings.set).not.toHaveBeenCalled();
   });
 
+  it('a fresh profile shows Auto on every agent as saved (no confirm pending), and an unrelated change keeps the shipped Auto-review unconfirmed', async () => {
+    const { DEFAULT_SETTINGS } = await import('@shared/settings');
+    useSettingsStore.setState({ settings: DEFAULT_SETTINGS });
+    api.agent.setPermissionDefaults.mockImplementation(async (agentPermissions: unknown) => ({ ...DEFAULT_SETTINGS, agentPermissions }));
+    render(<TooltipProvider><SettingsDialog /></TooltipProvider>);
+    expect((await screen.findByLabelText('Claude permission mode') as HTMLSelectElement).value).toBe('auto');
+    expect((screen.getByLabelText('Codex permissions') as HTMLSelectElement).value).toBe('auto-review');
+    expect((screen.getByLabelText('Antigravity permissions') as HTMLSelectElement).value).toBe('auto');
+    expect(document.querySelector('[data-pi-permission-default]')).toHaveTextContent(/^Pi: Pi never asks/);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(api.agent.setPermissionDefaults).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('Antigravity permissions'), { target: { value: 'default' } });
+    await waitFor(() =>
+      expect(api.agent.setPermissionDefaults).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS.agentPermissions, agy: { agyLevel: 'default' } }, false),
+    );
+    expect(api.settings.set).not.toHaveBeenCalled();
+  });
+
   it('a refused save leaves the shown value as saved', async () => {
     const { DEFAULT_SETTINGS } = await import('@shared/settings');
     useSettingsStore.setState({ settings: DEFAULT_SETTINGS });
     api.agent.setPermissionDefaults.mockRejectedValue(new Error('this permission default needs an explicit confirmation'));
     render(<TooltipProvider><SettingsDialog /></TooltipProvider>);
-    fireEvent.change(await screen.findByLabelText('Claude permission mode'), { target: { value: 'auto' } });
+    fireEvent.change(await screen.findByLabelText('Claude permission mode'), { target: { value: 'plan' } });
     await waitFor(() => expect(api.agent.setPermissionDefaults).toHaveBeenCalled());
-    expect((screen.getByLabelText('Claude permission mode') as HTMLSelectElement).value).toBe('default');
+    expect((screen.getByLabelText('Claude permission mode') as HTMLSelectElement).value).toBe('auto');
   });
 });
 

@@ -1,5 +1,5 @@
 /**
- * Windows from deleted projects (step 4, P4.6; plan 2.2): a project deleted with "Keep them" leaves its windows on
+ * Windows from deleted projects (step 4; plan 2.2): a project deleted with "Keep them" leaves its windows on
  * their hosts, still running, with no project. Main lists them (`windows:list-orphans`) until the user acts on each.
  *
  * - {@link OrphanNotice}: a one-time line under the top bar while an orphan has not been acknowledged. Dismiss (or
@@ -20,12 +20,12 @@ import { TerminalIcon } from '../ui/icons';
 import { useHostsStore } from '../hosts/hostsStore';
 import { useNameOnlyProjectsStore, useOrphansStore } from './projectsAsNames';
 import { applyMoveResult, moveTargets, projectLabel } from './windowMove';
+import { ipcErrorText } from '../providerClient/ipcError';
 
-const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 
 function useHostName(hostId: string): string {
-  return useHostsStore((s) => s.hosts.find((h) => h.hostId === hostId)?.name ?? (hostId === LOCAL_HOST_ID ? LOCAL_HOST_NAME : 'another host'));
+  return useHostsStore((s) => s.hosts.find((h) => h.hostId === hostId)?.name ?? (hostId === LOCAL_HOST_ID ? LOCAL_HOST_NAME : 'a host'));
 }
 
 /** An orphan's name: its title, else its harness or "Terminal", with its directory's basename. */
@@ -46,7 +46,7 @@ async function acknowledgeOrphans(ids: string[]): Promise<void> {
     const result = await useOrphansStore.getState().acknowledge(ids);
     if (result.ok) return;
   } catch (e) {
-    detail = msg(e);
+    detail = ipcErrorText(e);
   }
   showToast({ tone: 'error', message: ACKNOWLEDGE_FAILED, ...(detail ? { detail } : {}) });
 }
@@ -151,8 +151,8 @@ function OrphanRow({ orphan }: { orphan: OrphanWindowInfo }): JSX.Element {
   const legend = useId();
   const label = orphanLabel(orphan);
   const targets = useMemo(
-    () => moveTargets(orphan.formerProjectId, orphan.hostId, projects, nameOnly),
-    [orphan.formerProjectId, orphan.hostId, projects, nameOnly],
+    () => moveTargets(orphan.formerProjectId, projects, nameOnly),
+    [orphan.formerProjectId, projects, nameOnly],
   );
   const chosen = targets.find((t) => t.projectId === target);
 
@@ -174,7 +174,7 @@ function OrphanRow({ orphan }: { orphan: OrphanWindowInfo }): JSX.Element {
       await useOrphansStore.getState().refresh();
       showToast({ tone: 'success', message: `Moved “${label}” to ${projectLabel(chosen.projectId)}.`, detail: 'It is the last tab there.' });
     } catch (e) {
-      setProblem(`The window could not be moved: ${msg(e)}`);
+      setProblem(`The window could not be moved: ${ipcErrorText(e)}`);
     } finally {
       setBusy(false);
     }
@@ -187,7 +187,7 @@ function OrphanRow({ orphan }: { orphan: OrphanWindowInfo }): JSX.Element {
       const result = await useOrphansStore.getState().forget(orphan.id);
       if (!result.ok) setProblem(result.reason === 'memory-failed' ? FORGET_MEMORY_FAILED : 'That window is no longer listed.');
     } catch (e) {
-      setProblem(`The window could not be forgotten: ${msg(e)}`);
+      setProblem(`The window could not be forgotten: ${ipcErrorText(e)}`);
     } finally {
       setBusy(false);
     }
@@ -238,7 +238,7 @@ function OrphanRow({ orphan }: { orphan: OrphanWindowInfo }): JSX.Element {
                   onChange={() => setTarget(t.projectId)}
                 />
                 <span className="min-w-0 flex-1 truncate">{t.label}</span>
-                {t.refusal ? <span className="text-[12px] text-dim">on another host</span> : null}
+                {t.refusal ? <span className="text-[12px] text-dim">{t.refusal}</span> : null}
               </label>
             ))}
           </fieldset>

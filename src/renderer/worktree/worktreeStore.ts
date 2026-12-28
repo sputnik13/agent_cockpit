@@ -11,10 +11,11 @@ import {
   useNavigationStore,
   useShownKey,
 } from '@renderer/workspace/navigationStore';
+import { withoutKey } from '../lib/recordOps';
 
 /**
  * Renderer store for per-LOCATION worktree state — the single authoritative owner of `(worktrees, activeWorktree)`,
- * keyed by location key (`byLocation`, step 4 P4.3: a location is a host and a directory; see
+ * keyed by location key (`byLocation`: a location is a host and a directory; see
  * `workspace/navigationStore.ts`). Every panel that needs to know "which worktree is being inspected" (Changes,
  * Explorer, Workgraph) derives from this one store rather than owning a private copy, so they never disagree. Two
  * projects whose panels show the same location share its slice (one selection per location).
@@ -126,8 +127,7 @@ export const useWorktreeStore = create<WorktreeState>((set, get) => {
     evict: (key) =>
       set((s) => {
         if (!(key in s.byLocation)) return s;
-        const next = { ...s.byLocation };
-        delete next[key];
+        const next = withoutKey(s.byLocation, key);
         return { byLocation: next };
       }),
   };

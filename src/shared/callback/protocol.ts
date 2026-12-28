@@ -56,7 +56,7 @@ export type CallbackErrorCode = (typeof CALLBACK_ERROR_CODES)[number];
 
 /** Which terminal a request came from. Attribution metadata: main cannot verify it. */
 export interface CallbackPane {
-  kind: 'tmux' | 'mux';
+  kind: 'mux';
   id: string;
 }
 
@@ -153,7 +153,7 @@ function isPaneId(value: unknown): value is string {
 function parsePane(raw: unknown): CallbackPane | null {
   if (!isRecord(raw)) return null;
   const { kind, id } = raw;
-  if ((kind !== 'tmux' && kind !== 'mux') || !isPaneId(id)) return null;
+  if (kind !== 'mux' || !isPaneId(id)) return null;
   return { kind, id };
 }
 
@@ -187,8 +187,12 @@ export function parseCallbackEnvelope(raw: unknown): EnvelopeResult {
   }
   const paneRaw = raw['pane'];
   if (paneRaw === undefined || paneRaw === null) return { ok: true, id, op, args: raw['args'] };
+  // A pane of any other kind (one an older build sent included) is no pane, not a refusal.
+  if (isRecord(paneRaw) && typeof paneRaw['kind'] === 'string' && paneRaw['kind'] !== 'mux') {
+    return { ok: true, id, op, args: raw['args'] };
+  }
   const pane = parsePane(paneRaw);
-  if (!pane) return { ok: false, id, message: 'pane must be {kind: "tmux" | "mux", id: string}' };
+  if (!pane) return { ok: false, id, message: 'pane must be {kind: "mux", id: string}' };
   return { ok: true, id, op, pane, args: raw['args'] };
 }
 
@@ -226,25 +230,22 @@ export function parseOpenArgs(
 
 /**
  * The pane identity a client reads from its own environment (the reference the
- * Go CLI mirrors): the app-chosen mux key WINS when present, because an app
- * launched from a tmux pane makes its mux daemon inherit a stale `TMUX_PANE`;
- * otherwise tmux's `TMUX_PANE`; otherwise none (a missing `pane` is accepted).
+ * Go CLI mirrors): the app-chosen mux key when present; otherwise none (a
+ * missing `pane` is accepted). No other variable is read.
  */
 export function paneFromEnv(
   env: Readonly<Record<string, string | undefined>>,
 ): CallbackPane | undefined {
   const muxKey = env[CALLBACK_MUX_KEY_ENV];
   if (isPaneId(muxKey)) return { kind: 'mux', id: muxKey };
-  const tmuxPane = env['TMUX_PANE'];
-  if (isPaneId(tmuxPane)) return { kind: 'tmux', id: tmuxPane };
   return undefined;
 }
 
 /**
  * Whether `value` may be injected into a terminal environment. Values are never
  * restricted by charset (spaces and shell metacharacters are legal; they travel
- * as argv or quoted tmux arguments), only rejected when they contain NUL or a
- * line break, which cannot survive an environment block or a tmux command line.
+ * as argv), only rejected when they contain NUL or a line break, which cannot
+ * survive an environment block or a command line.
  */
 export function isInjectableEnvValue(value: string): boolean {
   return !/[\0\r\n]/.test(value);

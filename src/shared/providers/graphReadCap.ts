@@ -26,6 +26,6 @@
  * `electron/main/providers/remote/index.ts`).
  *
  * Precedent for a single shared constant module: `FILE_BYTES_CAP` in
- * `./fileBytesCap.ts`, `TERMINAL_SCROLLBACK` in `src/shared/tmux/scrollback.ts`.
+ * `./fileBytesCap.ts`, `TERMINAL_SCROLLBACK` in `src/shared/terminal/scrollback.ts`.
  */
 export const GRAPH_READ_MAX_BYTES = 10 * 1024 * 1024;

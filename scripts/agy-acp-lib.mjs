@@ -1,6 +1,6 @@
 // Shared parts of the opt-in agy test tooling (scripts/agy-acp-probe.mjs, scripts/agy-acp-live.mjs):
 // the sandbox profile, one `agy acp` process under it, a fake model endpoint, the sandbox denial log and
-// the process audit. docs/proposals/_active_agy-harness.md, "Live testing under an operating-system sandbox".
+// the process audit. docs/design/agent-pane-controls.md, "Live testing under an operating-system sandbox".
 // macOS only. Nothing here runs in an automated suite (scripts/test-agy-sandbox-tooling.mjs checks the
 // confinement parts with stand-in binaries, never agy).
 //

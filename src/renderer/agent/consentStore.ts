@@ -7,6 +7,7 @@
 import { create } from 'zustand';
 import type { AgentConsentEntry } from '@shared/ipc/channels';
 import { agentCockpit } from '../providerClient';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 interface ConsentState {
   entries: AgentConsentEntry[];
@@ -16,7 +17,6 @@ interface ConsentState {
   remove: (entry: AgentConsentEntry) => Promise<void>;
 }
 
-const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export const useConsentStore = create<ConsentState>((set) => ({
   entries: [],
@@ -26,14 +26,14 @@ export const useConsentStore = create<ConsentState>((set) => ({
     try {
       set({ entries: await agentCockpit.agent.consentList(), loaded: true, error: null });
     } catch (e) {
-      set({ error: msg(e) });
+      set({ error: ipcErrorText(e) });
     }
   },
   remove: async (entry) => {
     try {
       set({ entries: await agentCockpit.agent.consentRemove(entry.harness, entry.path), error: null });
     } catch (e) {
-      set({ error: msg(e) });
+      set({ error: ipcErrorText(e) });
     }
   },
 }));

@@ -13,6 +13,7 @@
  *   (oldest evicted).
  */
 import type { LangId } from './languages';
+import { createWorkerClient } from '../workerClient';
 import { tokenizeInline, resetTokenizeCore, type TokenizeResult } from './tokenizeCore';
 
 export type { ThemedToken, TokenLine, TokenizeResult } from './tokenizeCore';
@@ -20,57 +21,11 @@ export type { ThemedToken, TokenLine, TokenizeResult } from './tokenizeCore';
 const MAX_TOKEN_CACHE_ENTRIES = 32;
 const tokenCache = new Map<string, TokenizeResult>();
 
-// Worker lifecycle. `workerDisabled` latches true under test (no functional
-// Worker in the vitest environment) or if the worker ever fails to start/run, so
-// we permanently fall back to inline tokenize rather than hang.
-let worker: Worker | null = null;
-let workerDisabled = import.meta.env?.MODE === 'test';
-let seq = 0;
-const pending = new Map<number, (r: TokenizeResult | null) => void>();
-
-async function ensureWorker(): Promise<Worker | null> {
-  if (workerDisabled) return null;
-  if (worker) return worker;
-  try {
-    // Dynamic import so the `?worker` virtual module is never evaluated under
-    // test (where vite's worker transform isn't wired up).
-    const { default: TokenizeWorker } = await import('./tokenizeWorker?worker');
-    const w = new TokenizeWorker();
-    w.onmessage = (e: MessageEvent<{ id: number; result?: TokenizeResult; error?: string }>): void => {
-      const resolve = pending.get(e.data.id);
-      if (!resolve) return;
-      pending.delete(e.data.id);
-      resolve(e.data.error != null ? null : (e.data.result ?? null));
-    };
-    w.onerror = (): void => {
-      // Worker crashed: disable it, and unblock anything waiting (null → inline).
-      workerDisabled = true;
-      worker = null;
-      for (const resolve of pending.values()) resolve(null);
-      pending.clear();
-    };
-    worker = w;
-    return w;
-  } catch {
-    workerDisabled = true;
-    return null;
-  }
-}
-
-/** Tokenize via the worker; resolves null on any worker-side failure so the
- *  caller can fall back to inline. */
-function tokenizeViaWorker(w: Worker, code: string, lang: LangId): Promise<TokenizeResult | null> {
-  return new Promise<TokenizeResult | null>((resolve) => {
-    const id = (seq += 1);
-    pending.set(id, resolve);
-    try {
-      w.postMessage({ id, code, lang });
-    } catch {
-      pending.delete(id);
-      resolve(null);
-    }
-  });
-}
+const client = createWorkerClient<{ code: string; lang: LangId }, TokenizeResult>(
+  // Dynamic import so the `?worker` virtual module is never evaluated under test.
+  async () => new (await import('./tokenizeWorker?worker')).default(),
+  (data) => data.result as TokenizeResult | undefined,
+);
 
 /**
  * Tokenize `code` for `lang`. Served from the content-addressed
@@ -83,8 +38,7 @@ export async function tokenizeLines(code: string, lang: LangId): Promise<Tokeniz
   const cached = tokenCache.get(cacheKey);
   if (cached) return cached;
 
-  const w = await ensureWorker();
-  const fromWorker = w ? await tokenizeViaWorker(w, code, lang) : null;
+  const fromWorker = await client.request({ code, lang });
   const out = fromWorker ?? (await tokenizeInline(code, lang));
 
   // Re-insert at the end for insertion-order eviction of the oldest entry.

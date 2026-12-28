@@ -1,17 +1,54 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { TmuxSessionInfo } from '@shared/ipc/channels';
 import type { MuxSessionInfo } from '@shared/providers/types';
 import { agentCockpit } from '../providerClient';
 import { isOrphanAgentPane } from '../agent/orphanAgentPanes';
-import { Badge, Button, Dialog, IconButton, StateBlock, Tooltip } from '../ui';
+import { Badge, Button, Dialog, IconButton, StateBlock } from '../ui';
 import { CloseIcon, StarIcon } from '../ui/icons';
+import { ipcErrorText } from '../providerClient/ipcError';
+import { useHostsStore } from '../hosts/hostsStore';
+
+/** A listed session: on a host other than its project's own folder's it names that host and its terminal scope. */
+type SessionRow = MuxSessionInfo & { projectId: string; hostId?: string; scopeId?: string };
+
+/** What a row's destroy and pin are addressed by: its terminal scope (the project id on the project folder's host). */
+const addressOf = (s: SessionRow): string => s.scopeId ?? s.projectId;
+/** A row's list key: never the scope id itself (it holds a NUL). */
+const rowKey = (s: SessionRow): string => `${s.projectId}:${s.hostId ?? ''}:${s.sessionId}`;
+
+/** A host's name for a row that is not on its project's own folder's host. */
+const useRowHostName = (hostId: string): string =>
+  useHostsStore((st) => st.hosts.find((h) => h.hostId === hostId)?.name ?? 'a host');
+
+/** The host of a session that is not on its project's own folder's host, by name. */
+function RowHost({ hostId }: { hostId: string }): JSX.Element {
+  const name = useRowHostName(hostId);
+  return <Badge tone="neutral" data-session-host={hostId}>{`on ${name}`}</Badge>;
+}
 
 /**
- * Management modal for every tmux session on the agentCockpit socket — including
- * orphans from removed projects. Each can be attached manually (copy the command
- * into your own terminal) or killed; "Kill detached" cleans up everything not
- * currently attached. Opened from the Terminal panel header (mirrors Manage
- * Projects); refreshes its list each time it opens.
+ * A row's Pin and Destroy. Session ids repeat on another host's daemon, so a row on another host says its host in
+ * the control's name, and both act on the row's own address.
+ */
+function RowActions({ row, onPin, onDestroy }: { row: SessionRow; onPin: () => void; onDestroy: () => void }): JSX.Element {
+  const hostName = useRowHostName(row.hostId ?? '');
+  const where = row.hostId ? ` on ${hostName}` : '';
+  return (
+    <>
+      <IconButton label={`${row.pinned ? 'Unpin' : 'Pin'} mux session ${row.sessionId}${where}`} size="sm" onClick={onPin}>
+        <StarIcon filled={row.pinned} />
+      </IconButton>
+      <IconButton label={`Destroy mux session ${row.sessionId}${where}`} size="sm" variant="danger" onClick={onDestroy}>
+        <CloseIcon />
+      </IconButton>
+    </>
+  );
+}
+
+/**
+ * Management modal for the Cockpit mux sessions of EVERY presence (each open project's sessions on its own folder's
+ * host and on every other host it is attached to), and for the agent panes no session of this app runs in
+ * (orphans). A mux session can be pinned or destroyed; an orphan agent pane can only be removed. Opened from
+ * the Terminal panel header (mirrors Manage Projects); refreshes its list each time it opens.
  */
 export function SessionsDialog({
   open,
@@ -20,29 +57,25 @@ export function SessionsDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }): JSX.Element {
-  const [sessions, setSessions] = useState<TmuxSessionInfo[]>([]);
-  const [muxSessions, setMuxSessions] = useState<Array<MuxSessionInfo & { projectId: string }>>([]);
-  const [orphans, setOrphans] = useState<Array<MuxSessionInfo & { projectId: string }>>([]);
+  const [muxSessions, setMuxSessions] = useState<SessionRow[]>([]);
+  const [orphans, setOrphans] = useState<SessionRow[]>([]);
   /** The orphan pane whose removal waits for its confirmation. */
   const [confirming, setConfirming] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [copied, setCopied] = useState<string | null>(null);
   /** Why the last destroy did not happen (main refused, or the pane is no longer an orphan). */
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const [tmux, mux] = await Promise.all([
-        agentCockpit.sessions.list(),
-        agentCockpit.muxSessions.list(),
-      ]);
-      setSessions(tmux);
+      const mux: SessionRow[] = await agentCockpit.muxSessions.list();
       // An agent pane is not a terminal session: destroying it here would end the pane without stopping its agent
       // session (an agent is closed app-first, from its tab). It is managed from the strip, not listed here, unless
       // it is an orphan (no tab here and not in this profile's report): then only its pane can be removed.
       setMuxSessions(mux.filter((s) => s.kind !== 'agent'));
-      setOrphans(mux.filter((s) => s.kind === 'agent' && isOrphanAgentPane(s.projectId, s)));
+      // Only on the project folder's host: the report an orphan is judged against is that host's, and pane ids
+      // repeat on another host's daemon.
+      setOrphans(mux.filter((s) => s.kind === 'agent' && !s.scopeId && isOrphanAgentPane(s.projectId, s)));
       setConfirming(null);
     } finally {
       setLoading(false);
@@ -54,27 +87,17 @@ export function SessionsDialog({
     if (open) void refresh();
   }, [open, refresh]);
 
-  const copy = async (s: TmuxSessionInfo): Promise<void> => {
-    try {
-      await navigator.clipboard.writeText(s.attachCommand);
-      setCopied(s.name);
-      setTimeout(() => setCopied((c) => (c === s.name ? null : c)), 1500);
-    } catch {
-      /* clipboard unavailable */
-    }
-  };
-
   /** A destroy, then a fresh list; a failure is shown, never swallowed. */
-  const destroy = (projectId: string, sessionId: string): void => {
+  const destroy = (address: string, sessionId: string): void => {
     setError(null);
-    void agentCockpit.muxSessions.destroy(projectId, sessionId).then(refresh, (e: unknown) => {
-      setError(e instanceof Error ? e.message : String(e));
+    void agentCockpit.muxSessions.destroy(address, sessionId).then(refresh, (e: unknown) => {
+      setError(ipcErrorText(e));
       void refresh();
     });
   };
 
   /** The orphan check is repeated at the click: a report or a tab may have claimed the pane since the list was read. */
-  const removeOrphan = (s: MuxSessionInfo & { projectId: string }): void => {
+  const removeOrphan = (s: SessionRow): void => {
     if (!isOrphanAgentPane(s.projectId, s)) {
       setError('This agent pane now belongs to an agent of this app; close it from its tab.');
       void refresh();
@@ -83,26 +106,17 @@ export function SessionsDialog({
     destroy(s.projectId, s.sessionId);
   };
 
-  const detached = sessions.filter((s) => !s.attached).length;
-
   return (
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
       title="Sessions"
-      description={`${sessions.length} tmux session(s) · ${muxSessions.length} mux session(s) · ${detached} detached. Killing a session also ends any agent sessions running in its panes.`}
+      description={`${muxSessions.length} mux session(s). Destroying a session also ends any agent sessions running in its panes.`}
       className="w-[min(92vw,560px)]"
       footer={
         <>
           <Button onClick={() => void refresh()}>
             Refresh
-          </Button>
-          <Button
-            variant="danger"
-            disabled={detached === 0}
-            onClick={() => void agentCockpit.sessions.killDetached().then(refresh)}
-          >
-            Kill detached
           </Button>
           <Button onClick={() => onOpenChange(false)}>
             Close
@@ -118,46 +132,16 @@ export function SessionsDialog({
       <div className="max-h-[50vh] overflow-auto rounded border border-edge">
         {loading ? (
           <StateBlock kind="loading" title="Reading sessions…" />
-        ) : sessions.length === 0 && muxSessions.length === 0 && orphans.length === 0 ? (
+        ) : muxSessions.length === 0 && orphans.length === 0 ? (
           <StateBlock kind="empty" title="No terminal sessions" detail="Open a terminal to start one." />
-        ) : (
-          sessions.map((s) => (
-            <div
-              key={s.name}
-              className="flex items-center gap-2 border-b border-edge px-2 py-1.5 last:border-b-0"
-            >
-              <Badge tone={s.attached ? 'added' : 'neutral'}>
-                {s.attached ? 'attached' : 'detached'}
-              </Badge>
-              <span
-                className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg"
-                title={s.name}
-              >
-                {s.name}
-              </span>
-              <span className="text-[10px] text-dim">{s.windows}w</span>
-              <Tooltip content={s.attachCommand}>
-                <Button size="sm" onClick={() => void copy(s)}>
-                  {copied === s.name ? 'Copied ✓' : 'Copy attach'}
-                </Button>
-              </Tooltip>
-              <IconButton
-                label={`Kill ${s.name}`}
-                size="sm"
-                variant="danger"
-                onClick={() => void agentCockpit.sessions.kill(s.name).then(refresh)}
-              >
-                <CloseIcon />
-              </IconButton>
-            </div>
-          ))
-        )}
+        ) : null}
         {muxSessions.map((s) => (
           <div
-            key={`${s.projectId}:${s.sessionId}`}
+            key={rowKey(s)}
             className="flex items-center gap-2 border-b border-edge px-2 py-1.5 last:border-b-0"
           >
             <Badge tone={s.exited ? 'neutral' : 'added'}>{s.exited ? 'exited' : 'live'}</Badge>
+            {s.hostId ? <RowHost hostId={s.hostId} /> : null}
             {s.attachedKind === 'tty' && <Badge tone="neutral">attached from terminal</Badge>}
             {s.recoveryDiagnostic && (
               <Badge tone="warn" title={s.recoveryDiagnostic}>
@@ -176,23 +160,11 @@ export function SessionsDialog({
             <span className="text-[10px] text-dim" title={s.windowId}>
               {s.projectId.slice(0, 8)} · {s.windowId}
             </span>
-            <IconButton
-              label={`${s.pinned ? 'Unpin' : 'Pin'} mux session ${s.sessionId}`}
-              size="sm"
-              onClick={() =>
-                void agentCockpit.muxSessions.pin(s.projectId, s.sessionId, !s.pinned).then(refresh)
-              }
-            >
-              <StarIcon filled={s.pinned} />
-            </IconButton>
-            <IconButton
-              label={`Destroy mux session ${s.sessionId}`}
-              size="sm"
-              variant="danger"
-              onClick={() => destroy(s.projectId, s.sessionId)}
-            >
-              <CloseIcon />
-            </IconButton>
+            <RowActions
+              row={s}
+              onPin={() => void agentCockpit.muxSessions.pin(addressOf(s), s.sessionId, !s.pinned).then(refresh)}
+              onDestroy={() => destroy(addressOf(s), s.sessionId)}
+            />
           </div>
         ))}
         {orphans.map((s) => {

@@ -321,6 +321,38 @@ export const migrations: Migration[] = [
       );
     `,
   },
+  {
+    version: '0020_agent_cockpit_recent_folders',
+    sql: `
+      -- Folders a terminal or an agent session was started in, newest use kept, per profile and per host
+      -- (docs/DESIGN.md "Folders (persisted data)"): the quick picks of the Host and Folder controls.
+      -- host_id is 'local' or an agent_cockpit_hosts id (no foreign key, as for every table from 0015 on).
+      -- Written only by this build and bounded per host; a row names a directory, nothing else.
+      CREATE TABLE IF NOT EXISTS agent_cockpit_recent_folders (
+        host_id TEXT NOT NULL,
+        directory TEXT NOT NULL,
+        used_at TEXT NOT NULL,
+        PRIMARY KEY (host_id, directory)
+      );
+    `,
+  },
+  {
+    version: '0021_agent_cockpit_terminal_folders',
+    sql: `
+      -- The folder a terminal pane on its project folder's host was created in, by the app's pane key
+      -- (docs/DESIGN.md "Folders (persisted data)"). A window on another host keeps its folder in its window
+      -- record; a window on the project folder's host has no record, so its folder is kept here. No foreign key.
+      -- A row leaves when its window is closed or moved; an older build ignores the table.
+      CREATE TABLE IF NOT EXISTS agent_cockpit_terminal_folders (
+        project_id TEXT NOT NULL,
+        host_id TEXT NOT NULL,
+        pane_key TEXT NOT NULL,
+        directory TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, host_id, pane_key)
+      );
+    `,
+  },
 ];
 
 /** The first step-4 migration: a verified backup is taken before it is applied (store/backup.ts). */
@@ -328,7 +360,8 @@ export const STEP4_FIRST_MIGRATION = '0015_agent_cockpit_windows';
 
 /**
  * The step-4 migrations and every create-only one after them (asserted by a static test). `0019` (host addresses,
- * package H5) follows the same rules, so it is listed here and checked with them.
+ * package H5) and `0020`/`0021` (recent folders, a terminal's folder) follow the same rules, so they are listed here
+ * and checked with them.
  */
 export const STEP4_MIGRATIONS = [
   STEP4_FIRST_MIGRATION,
@@ -336,4 +369,6 @@ export const STEP4_MIGRATIONS = [
   '0017_agent_cockpit_note_locations',
   '0018_agent_cockpit_model_meta',
   '0019_agent_cockpit_host_addresses',
+  '0020_agent_cockpit_recent_folders',
+  '0021_agent_cockpit_terminal_folders',
 ] as const;

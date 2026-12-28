@@ -19,3 +19,19 @@ export function activatePanel(api: DockviewApi, panel: IDockviewPanel): void {
   if (api.hasMaximizedGroup() && !panel.api.isMaximized()) api.exitMaximizedGroup();
   panel.group.api.setActive();
 }
+
+/** Whether `panel` is on screen: its group's shown tab, with no other group maximized over it. */
+export function isPanelShown(api: DockviewApi, panel: IDockviewPanel): boolean {
+  return panel.group.activePanel === panel && !(api.hasMaximizedGroup() && !panel.api.isMaximized());
+}
+
+/**
+ * Bring `panel` on screen when it is not (a background tab of its group, or behind another maximized group), through
+ * `activatePanel`; a panel already on screen is left exactly as it is (no activation, so no focus move). Returns
+ * whether it was brought on screen.
+ */
+export function revealPanel(api: DockviewApi, panel: IDockviewPanel): boolean {
+  if (isPanelShown(api, panel)) return false;
+  activatePanel(api, panel);
+  return true;
+}

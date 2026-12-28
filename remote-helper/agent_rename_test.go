@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,7 +54,7 @@ func TestAgentRenameAppendsTheSDKLineAndListsTheNewTitle(t *testing.T) {
 	if got := after[len(before):]; got != want {
 		t.Fatalf("appended %q, want %q", got, want)
 	}
-	list, _, _ := runThreads(t, "claude", cwd)
+	list, _, _ := threadsOf(t, "claude", cwd)
 	if len(list.Sessions) != 1 || list.Sessions[0].Title != `fix <login> & "auth"` {
 		t.Fatalf("listed %+v", list.Sessions)
 	}
@@ -78,6 +79,63 @@ func TestAgentRenameStripsControlAndFormatCharacters(t *testing.T) {
 	}
 }
 
+// The app cleans a title with the same rule before it sends one (src/shared/agent/sessionTitle.ts):
+// both replay one fixture, and a title the app cleaned is stored unchanged here.
+func TestAgentRenameTitleMatchesTheAppsRule(t *testing.T) {
+	var fx struct {
+		Limit int `json:"limit"`
+		Cases []struct {
+			Name    string   `json:"name"`
+			Input   *string  `json:"input"`
+			RawPart [][2]any `json:"parts"`
+			Title   *string  `json:"title"`
+			Same    bool     `json:"same"`
+			Refused string   `json:"refused"`
+		} `json:"cases"`
+	}
+	readFixture(t, "../../agent/fixtures/session-title.json", &fx)
+	if fx.Limit != maxRenameUnits {
+		t.Fatalf("fixture limit %d, helper %d", fx.Limit, maxRenameUnits)
+	}
+	if len(fx.Cases) == 0 {
+		t.Fatal("no cases")
+	}
+	for _, c := range fx.Cases {
+		var input string
+		if c.Input != nil {
+			input = *c.Input
+		} else {
+			for _, p := range c.RawPart {
+				input += strings.Repeat(p[0].(string), int(p[1].(float64)))
+			}
+		}
+		got, err := renameTitle(input)
+		switch c.Refused {
+		case "empty":
+			if !errors.Is(err, errTitleEmpty) {
+				t.Errorf("%s: got %q, %v; want refused empty", c.Name, got, err)
+			}
+			continue
+		case "too-long":
+			if !errors.Is(err, errTitleTooLong) {
+				t.Errorf("%s: got %q, %v; want refused too long", c.Name, got, err)
+			}
+			continue
+		}
+		want := input
+		if !c.Same {
+			want = *c.Title
+		}
+		if err != nil || got != want {
+			t.Errorf("%s: got %q, %v; want %q", c.Name, got, err, want)
+			continue
+		}
+		if again, err := renameTitle(want); err != nil || again != want {
+			t.Errorf("%s: a cleaned title is stored as %q, %v", c.Name, again, err)
+		}
+	}
+}
+
 func TestAgentRenameRefusesBadInput(t *testing.T) {
 	cwd := realPathOf(t.TempDir())
 	dir := claudeHome(t, cwd)
@@ -92,7 +150,7 @@ func TestAgentRenameRefusesBadInput(t *testing.T) {
 		"relative cwd":    {"claude", "srv/x", renameID, "t"},
 		"missing cwd":     {"claude", filepath.Join(cwd, "nope"), renameID, "t"},
 		"empty title":     {"claude", cwd, renameID, " \n\t​ "},
-		"too long":        {"claude", cwd, renameID, strings.Repeat("é", maxRenameRunes+1)},
+		"too long":        {"claude", cwd, renameID, strings.Repeat("é", maxRenameUnits+1)},
 		"invalid utf8":    {"claude", cwd, renameID, "bad\xff"},
 		"nul in cwd":      {"claude", cwd + "\x00", renameID, "t"},
 		"extra arguments": {"claude", cwd, renameID, "t", "u"},
@@ -106,7 +164,7 @@ func TestAgentRenameRefusesBadInput(t *testing.T) {
 		t.Fatal("a refused rename wrote")
 	}
 	// The longest accepted title is stored whole.
-	if _, code, msg := runRename(t, "claude", cwd, renameID, strings.Repeat("é", maxRenameRunes)); code != 0 {
+	if _, code, msg := runRename(t, "claude", cwd, renameID, strings.Repeat("é", maxRenameUnits)); code != 0 {
 		t.Fatalf("code %d: %s", code, msg)
 	}
 }

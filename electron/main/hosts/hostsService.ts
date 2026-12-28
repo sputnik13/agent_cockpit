@@ -29,7 +29,7 @@
  * A host added by mistake is removed (`remove`) only while nothing uses it: no project, window record, panel pin or
  * note location, and not connected; the store re-checks that in the transaction that deletes its stored address.
  *
- * Windows on other hosts (step 4, P4.5, plan Q7): a host is also listed while a window record of an existing
+ * Windows on other hosts (step 4): a host is also listed while a window record of an existing
  * project names it, with that window's typed address when no project and no stored address gives one, so a host
  * never disappears while a window still runs there (the project that named it removed, the window another
  * project's). Connect and Disconnect also act on each project's attachment to the host (its windows there).
@@ -107,7 +107,7 @@ export interface HostsServiceDeps {
   /** The projects changed (an address edit rewrote some): tell the windows. */
   projectsChanged(): void;
   /**
-   * Window records of existing projects on hosts other than their home (P4.5), oldest first, with the typed address
+   * Window records of existing projects on hosts other than their home, oldest first, with the typed address
    * a remote one was created under (null for this computer) and its directory. Absent: none.
    */
   windowUses?(): ReadonlyArray<{ hostId: string; projectId: string; address: HostAddress | null; directory: string }>;
@@ -231,7 +231,7 @@ export class HostsService {
     const records = this.deps.records.ensure(groups.map((g) => g.key));
     const stored = this.deps.records.addresses();
     const byKey = new Map(groups.map((g) => [g.key, g]));
-    // Hosts that windows of existing projects use besides the projects' homes (P4.5): the first window's address.
+    // Hosts that windows of existing projects use besides the projects' homes: the first window's address.
     const windowUses = this.deps.windowUses?.() ?? [];
     const byWindow = new Map<string, { address: HostAddress | null; projectIds: string[] }>();
     for (const w of windowUses) {
@@ -325,7 +325,7 @@ export class HostsService {
    */
   async connect(hostId: string): Promise<HostActionResult> {
     const host = this.remoteHost(hostId, 'connected or disconnected');
-    // The projects with windows on the host besides their home (P4.5), each by its first window's directory there.
+    // The projects with windows on the host besides their home, each by its first window's directory there.
     const attached = new Map<string, string>();
     for (const w of this.deps.windowUses?.() ?? []) {
       if (w.hostId === hostId && !attached.has(w.projectId)) attached.set(w.projectId, w.directory);
@@ -354,7 +354,7 @@ export class HostsService {
    */
   async disconnect(hostId: string): Promise<HostActionResult> {
     const host = this.remoteHost(hostId, 'connected or disconnected');
-    // Each project's attachment to the host (its windows there) goes with it (P4.5): the host lets go with the last.
+    // Each project's attachment to the host (its windows there) goes with it: the host lets go with the last.
     const open = [...host.projectIds, ...(this.deps.attachmentsOn?.(hostId) ?? [])].filter((id) =>
       this.deps.sessions.isOpen(id),
     );
@@ -436,7 +436,7 @@ export class HostsService {
     });
     const storedNext = stored ? { ...stored, user: next.user, host: next.host, port: next.port } : undefined;
     const to = formatHostAddress(next);
-    // A host listed only because other projects' windows run there (P4.5) has nothing an edit could rewrite: its
+    // A host listed only because other projects' windows run there has nothing an edit could rewrite: its
     // address is the one those windows were created with, kept in their records.
     if (projects.length === 0 && !stored) {
       throw new Error(
@@ -487,7 +487,7 @@ export class HostsService {
       )
       .digest('hex');
     // ... and the token the user confirms: that state plus exactly the projects the preview says will disconnect,
-    // including each project whose windows reach the host through an attachment (P4.5): an attachment built on the
+    // including each project whose windows reach the host through an attachment: an attachment built on the
     // old address must not outlive the edit.
     const disconnects = [...new Set(this.openOn(hostId, host.projectIds).map(projectOfScope))];
     const token = createHash('sha256').update(canonical({ stateKey, disconnects })).digest('hex');
@@ -520,7 +520,7 @@ export class HostsService {
 
   /**
    * Apply an address edit the user confirmed (`token` from `previewEdit`). Every open project of the host, and every
-   * project's attachment to it (its windows there, P4.5), is disconnected first, through its session (the normal disconnect edge; the host goes down with its last
+   * project's attachment to it (its windows there), is disconnected first, through its session (the normal disconnect edge; the host goes down with its last
    * project), and its cached session is dropped, so nothing keeps a connection to the old address. Only then are
    * the projects' connections and the host's rows written, in one transaction. A state that changed since the
    * preview, a disconnect that failed, or a project that kept reconnecting writes nothing. Projects are not

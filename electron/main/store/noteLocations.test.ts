@@ -1,5 +1,5 @@
 /**
- * Note locations (step 4, P4.1): a side table, so the notes table and an older build's note edits are
+ * Note locations: a side table, so the notes table and an older build's note edits are
  * untouched; a note without a side row is at its project's home; an orphan side row is ignored.
  */
 import Database from 'better-sqlite3';

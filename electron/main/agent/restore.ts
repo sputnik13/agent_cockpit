@@ -11,8 +11,10 @@
  * keyed by, so all of them apply again without being copied. The helper learns nothing about tabs: it is asked what
  * it still runs and to start a session, as for any start.
  *
- * The memory is keyed by host underneath (`agentWindowFacts.ts`: the project's home host in step 4) and every tab is
- * a window record; nothing here removes a tab because a listing lacks it (an empty, failed or disconnected listing
+ * The memory is keyed by host underneath (`agentWindowFacts.ts`) and every tab is a window record. A project is
+ * restored PER PRESENCE: its agents on the project folder's host on that presence's own connect, and its agents on any
+ * other host it is present on (`hostId`) on THAT presence's connect, each with its own pass, marks and reasons, so one
+ * host going or coming back never touches another host's sessions; nothing here removes a tab because a listing lacks it (an empty, failed or disconnected listing
  * removes nothing). A tab leaves only by its close or by the plan's `forget` (nothing can resume it, or another tab
  * shows its session), which also removes its record.
  *
@@ -36,6 +38,7 @@
  *  - single-flight per agent id: from the moment a pass is asked for until that session's start settled, nothing
  *    else starts it (the manager refuses a Restart, a Close and a resume of the same harness session).
  */
+import { CLAUDE_SDK_NAME, CLAUDE_SDK_REQUIRED, isClaudeSdkRequired } from '@shared/agent/claudeSdk';
 import { HARNESS_LABELS, isConsentRequired, resumesWithoutTurn, type AgentHostInfo, type HarnessId } from '@shared/agent/types';
 import { isStartInFlight, type ListedSession, type PaneRef, type RecalledSession, type SessionMemory } from './brokerManager';
 import { conversedBefore, type RememberedSession, type ResumeFactsStore } from './resumeFacts';
@@ -101,10 +104,17 @@ export function planRestore(
 }
 
 export interface RestoreDeps {
-  /** The app's memory of the tabs (the resume facts file). */
+  /** The app's memory of the tabs (the resume facts file), on the project folder's host. */
   store: ResumeFactsStore;
-  /** What the project's helper lists now. */
-  sessions: (projectId: string) => Promise<ListedSession[]>;
+  /** The same memory over the project's agents on another host (a presence there). Absent: one host only. */
+  storeOn?: (hostId: string) => ResumeFactsStore;
+  /**
+   * The host of an address as this module keys it: undefined on the project folder's own host; else the host named,
+   * or (none named) the host main's own window record of the agent names. Absent: every project has one host.
+   */
+  presenceHost?: (projectId: string, hostId: string | undefined, agentId?: string) => string | undefined;
+  /** What the project's helper lists now (`hostId`: the helper of its presence on another host). */
+  sessions: (projectId: string, hostId?: string) => Promise<ListedSession[]>;
   /**
    * Start a remembered session again under its own id (the manager's `revive`, with consent enforced for the
    * directory): rejects when it may not or cannot start.
@@ -121,8 +131,9 @@ export interface RestoreDeps {
    */
   recheck?: (ref: PaneRef) => void;
   /** A pass that had sessions to restore ended (any outcome): what was shown while they were restoring is read again. */
-  passSettled?: (projectId: string) => void;
-  isConnected: (projectId: string) => boolean;
+  passSettled?: (projectId: string, hostId?: string) => void;
+  /** Whether the presence (the project folder's, or the one on `hostId`) is connected now. */
+  isConnected: (projectId: string, hostId?: string) => boolean;
   /** A remembered session could not be started again (it is now `halted` with this reason): the attention inbox's problem. */
   onStartFailed?: (ref: PaneRef, reason: string) => void;
   warn?: (message: string) => void;
@@ -130,24 +141,48 @@ export interface RestoreDeps {
 }
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-const refKey = (ref: PaneRef): string => `${ref.projectId} ${ref.agentId}`;
+/** The key of a presence in this module's maps: the project id on its own folder's host, else project and host. */
+const presenceKey = (projectId: string, hostId: string | undefined): string => (hostId === undefined ? projectId : `${projectId}\0${hostId}`);
 
 export class SessionRestorer implements SessionMemory {
-  /** The pass of each project's current connection: every caller shares it. */
+  /** The pass of each presence's current connection: every caller shares it. All maps here are keyed by presence. */
   private readonly passes = new Map<string, Promise<void>>();
-  /** The newest pass of each project, of any connection: the next one starts only after it settled. */
+  /** The newest pass of each presence, of any connection: the next one starts only after it settled. */
   private readonly tails = new Map<string, Promise<void>>();
-  /** Rises when a project's connection ends: a pass of an earlier connection stops before its next start. */
+  /** Rises when a presence's connection ends: a pass of an earlier connection stops before its next start. */
   private readonly connection = new Map<string, number>();
   /** Why a tab is not running that is not kept across connections (consent can be given at any time). */
   private readonly reasons = new Map<string, string>();
   /**
-   * Per project, the agent ids whose automatic start is planned or in flight on its current connection. One set per
+   * Per presence, the agent ids whose automatic start is planned or in flight on its current connection. One set per
    * pass: a pass of an earlier connection only ever empties its own set, never the current one.
    */
   private readonly inFlight = new Map<string, Set<string>>();
 
   constructor(private readonly deps: RestoreDeps) {}
+
+  /** The host as this module addresses it: undefined for the project folder's own host, whatever the caller named. */
+  private hostOf(projectId: string, hostId: string | undefined, agentId?: string): string | undefined {
+    return this.deps.presenceHost?.(projectId, hostId, agentId);
+  }
+
+  /** The host of the agent `ref` names (the one it carries, else the one main's record of it names). */
+  private hostOfRef(ref: PaneRef): string | undefined {
+    return this.hostOf(ref.projectId, ref.hostId, ref.agentId);
+  }
+
+  /** The tab memory of the presence. */
+  private storeOf(hostId: string | undefined): ResumeFactsStore {
+    return hostId === undefined ? this.deps.store : (this.deps.storeOn?.(hostId) ?? this.deps.store);
+  }
+
+  private refOf(projectId: string, agentId: string, hostId: string | undefined): PaneRef {
+    return hostId === undefined ? { projectId, agentId } : { projectId, agentId, hostId };
+  }
+
+  private refKey(ref: PaneRef): string {
+    return `${presenceKey(ref.projectId, this.hostOfRef(ref))} ${ref.agentId}`;
+  }
 
   /**
    * Start again the remembered sessions of a project whose broker is gone. Once per connection of the project:
@@ -155,71 +190,79 @@ export class SessionRestorer implements SessionMemory {
    * connection going is not kept either (the next call tries again). The sessions it may start are `restoring` from
    * this call on (synchronously), so a listing or a tab that asks right after sees them so.
    */
-  restore(projectId: string): Promise<void> {
-    const running = this.passes.get(projectId);
+  restore(projectId: string, hostId?: string): Promise<void> {
+    const host = this.hostOf(projectId, hostId);
+    const k = presenceKey(projectId, host);
+    const store = this.storeOf(host);
+    const running = this.passes.get(k);
     if (running) return running;
     // Not a connection to restore in (a late call after a disconnect): nothing is done, and nothing is kept of it.
-    if (!this.deps.isConnected(projectId)) return Promise.resolve();
-    const connection = this.connection.get(projectId) ?? 0;
-    const current = (): boolean => (this.connection.get(projectId) ?? 0) === connection && this.deps.isConnected(projectId);
+    if (!this.deps.isConnected(projectId, host)) return Promise.resolve();
+    const connection = this.connection.get(k) ?? 0;
+    const current = (): boolean => (this.connection.get(k) ?? 0) === connection && this.deps.isConnected(projectId, host);
     // Before the helper is asked, every remembered tab that could be started is held back (the plan with nothing
     // listed); the pass narrows this to what it does start once it knows what the helper runs.
     const marks = new Set(
-      planRestore(this.read(() => this.deps.store.tabs(projectId), []), [], this.deps.maxStarts)
+      planRestore(this.read(() => store.tabs(projectId), []), [], this.deps.maxStarts)
         .filter((step) => step.kind === 'resume')
         .map((step) => step.agentId),
     );
     // Whether this pass ever held a session back (the pass may add one the helper still lists as a dead broker).
     const held = { any: marks.size > 0 };
-    this.inFlight.set(projectId, marks);
-    const pass: Promise<void> = (this.tails.get(projectId) ?? Promise.resolve())
-      .then(() => this.pass(projectId, current, marks, held))
+    this.inFlight.set(k, marks);
+    const pass: Promise<void> = (this.tails.get(k) ?? Promise.resolve())
+      .then(() => this.pass(projectId, host, current, marks, held))
       .finally(() => {
         // Whatever the outcome: nothing of this pass is restoring any more once it is answered.
-        for (const agentId of [...marks]) this.unmark(projectId, marks, agentId);
-        if (this.inFlight.get(projectId) === marks) this.inFlight.delete(projectId);
-        if (held.any) this.notify(() => this.deps.passSettled?.(projectId));
+        for (const agentId of [...marks]) this.unmark(projectId, host, marks, agentId);
+        if (this.inFlight.get(k) === marks) this.inFlight.delete(k);
+        if (held.any) this.notify(() => (host === undefined ? this.deps.passSettled?.(projectId) : this.deps.passSettled?.(projectId, host)));
       })
       .then((done) => {
         // Cut short because the connection went or wavered (a `reconnecting` has no disconnect edge): not kept as
         // this connection's pass, so the next call goes on from where it stopped.
-        if (!done && this.passes.get(projectId) === pass) this.passes.delete(projectId);
+        if (!done && this.passes.get(k) === pass) this.passes.delete(k);
       });
     const settled = pass.then(
       () => undefined,
       (err: unknown) => {
-        if (this.passes.get(projectId) === pass) this.passes.delete(projectId);
+        if (this.passes.get(k) === pass) this.passes.delete(k);
         this.deps.warn?.(`remembered agent sessions not restored: ${errorText(err)}`);
       },
     );
-    this.passes.set(projectId, pass);
-    this.tails.set(projectId, settled);
+    this.passes.set(k, pass);
+    this.tails.set(k, settled);
     void settled.then(() => {
-      if (this.tails.get(projectId) === settled) this.tails.delete(projectId);
+      if (this.tails.get(k) === settled) this.tails.delete(k);
     });
     return pass;
   }
 
-  /** The project's connection ended (disconnect, failed, eviction): its next connect restores afresh. */
-  forgetProject(projectId: string): void {
-    this.passes.delete(projectId);
-    this.inFlight.delete(projectId);
-    this.connection.set(projectId, (this.connection.get(projectId) ?? 0) + 1);
-    const prefix = `${projectId} `;
-    for (const k of [...this.reasons.keys()]) if (k.startsWith(prefix)) this.reasons.delete(k);
+  /**
+   * A presence's connection ended (disconnect, failed, eviction): its next connect restores afresh. Only that
+   * presence: the project's sessions on its other hosts keep their pass, marks and reasons.
+   */
+  forgetProject(projectId: string, hostId?: string): void {
+    const k = presenceKey(projectId, this.hostOf(projectId, hostId));
+    this.passes.delete(k);
+    this.inFlight.delete(k);
+    this.connection.set(k, (this.connection.get(k) ?? 0) + 1);
+    const prefix = `${k} `;
+    for (const key of [...this.reasons.keys()]) if (key.startsWith(prefix)) this.reasons.delete(key);
   }
 
-  /** Whether this session's automatic start is planned or in flight on its project's current connection. */
+  /** Whether this session's automatic start is planned or in flight on its presence's current connection. */
   restoring(ref: PaneRef): boolean {
-    return this.inFlight.get(ref.projectId)?.has(ref.agentId) === true;
+    return this.inFlight.get(presenceKey(ref.projectId, this.hostOfRef(ref)))?.has(ref.agentId) === true;
   }
 
-  /** Whether a session of the project being started again resumes this harness session. */
-  restoringSession(projectId: string, harness: HarnessId, sessionId: string): boolean {
-    const marks = this.inFlight.get(projectId);
+  /** Whether a session of the presence being started again resumes this harness session. */
+  restoringSession(projectId: string, harness: HarnessId, sessionId: string, hostId?: string): boolean {
+    const host = this.hostOf(projectId, hostId);
+    const marks = this.inFlight.get(presenceKey(projectId, host));
     if (!marks) return false;
     for (const agentId of marks) {
-      const kept = this.read(() => this.deps.store.entry(projectId, agentId), null);
+      const kept = this.read(() => this.storeOf(host).entry(projectId, agentId), null);
       if (kept?.harness === harness && kept.sessionId === sessionId) return true;
     }
     return false;
@@ -230,9 +273,10 @@ export class SessionRestorer implements SessionMemory {
    * started again, or not running: their tabs say which). A remembered tab the pass forgets (another running
    * session runs its harness session, or there is nothing to resume) is not listed: it would never come up.
    */
-  tabs(projectId: string, listed: readonly ListedSession[]): AgentHostInfo[] {
+  tabs(projectId: string, listed: readonly ListedSession[], hostId?: string): AgentHostInfo[] {
     const have = new Set(listed.map((h) => h.agentId));
-    const remembered = this.read(() => this.deps.store.tabs(projectId), []);
+    const store = this.storeOf(this.hostOf(projectId, hostId));
+    const remembered = this.read(() => store.tabs(projectId), []);
     const forgotten = new Set(
       planRestore(remembered, listed, this.deps.maxStarts)
         .filter((step) => step.kind === 'forget')
@@ -252,7 +296,7 @@ export class SessionRestorer implements SessionMemory {
   }
 
   recall(ref: PaneRef): RecalledSession | null {
-    const kept = this.deps.store.entry(ref.projectId, ref.agentId);
+    const kept = this.storeOf(this.hostOfRef(ref)).entry(ref.projectId, ref.agentId);
     if (!kept?.tab) return null;
     return {
       harness: kept.harness,
@@ -260,13 +304,23 @@ export class SessionRestorer implements SessionMemory {
       sessionId: kept.sessionId,
       title: kept.title,
       conversed: kept.conversed === true,
-      reason: this.reasons.get(refKey(ref)) ?? kept.halted,
+      reason: this.reasons.get(this.refKey(ref)) ?? kept.halted,
     };
   }
 
+  /**
+   * The session now belongs in `root` (a `/cd`): what it is resumed in from here, also when the start there fails.
+   * Only an agent with an entry; nothing else of it changes.
+   */
+  moved(ref: PaneRef, root: string): void {
+    const store = this.storeOf(this.hostOfRef(ref));
+    const kept = store.get(ref.projectId, ref.agentId);
+    if (kept) store.record(ref.projectId, ref.agentId, { ...kept, cwd: root });
+  }
+
   started(ref: PaneRef, facts: { harness: HarnessId; root: string; sessionId: string | null; title: string; resumed: boolean }): void {
-    this.reasons.delete(refKey(ref));
-    const { store } = this.deps;
+    this.reasons.delete(this.refKey(ref));
+    const store = this.storeOf(this.hostOfRef(ref));
     // A resumed session has a conversation only when the session it resumes had one.
     const conversed = facts.resumed && conversedBefore(store, ref.projectId, facts.harness, facts.sessionId);
     store.openTab(
@@ -278,21 +332,27 @@ export class SessionRestorer implements SessionMemory {
   }
 
   seen(ref: PaneRef, state: 'up' | 'ended', conversed: boolean): void {
-    const { store } = this.deps;
+    const store = this.storeOf(this.hostOfRef(ref));
     if (conversed) store.noteTurn(ref.projectId, ref.agentId);
     if (state === 'ended') {
       store.mark(ref.projectId, ref.agentId, { halted: REASON_ENDED });
       return;
     }
-    this.reasons.delete(refKey(ref));
+    this.reasons.delete(this.refKey(ref));
     store.mark(ref.projectId, ref.agentId, { halted: null, tries: 0 });
   }
 
   /** One pass. False when it was cut short because the connection went. */
-  private async pass(projectId: string, current: () => boolean, marks: Set<string>, held: { any: boolean }): Promise<boolean> {
+  private async pass(
+    projectId: string,
+    host: string | undefined,
+    current: () => boolean,
+    marks: Set<string>,
+    held: { any: boolean },
+  ): Promise<boolean> {
     if (!current()) return false;
-    const { store } = this.deps;
-    const listed = await this.deps.sessions(projectId);
+    const store = this.storeOf(host);
+    const listed = await (host === undefined ? this.deps.sessions(projectId) : this.deps.sessions(projectId, host));
     if (!current()) return false;
     // Every session the helper lists has a tab: remember it (one started before the memory existed is adopted here).
     for (const l of listed) {
@@ -307,37 +367,37 @@ export class SessionRestorer implements SessionMemory {
     // Only what is started stays restoring; each is attached now, so its tab shows it restoring without being
     // mounted, and turns running or not running when its start settles.
     const resuming = new Set(steps.filter((step) => step.kind === 'resume').map((step) => step.agentId));
-    for (const agentId of [...marks]) if (!resuming.has(agentId)) this.unmark(projectId, marks, agentId);
+    for (const agentId of [...marks]) if (!resuming.has(agentId)) this.unmark(projectId, host, marks, agentId);
     for (const agentId of resuming) {
       marks.add(agentId);
       held.any = true;
-      this.attachTo({ projectId, agentId });
+      this.attachTo(this.refOf(projectId, agentId, host));
     }
     for (const step of steps) {
-      const ref = { projectId, agentId: step.agentId };
+      const ref = this.refOf(projectId, step.agentId, host);
       if (step.kind === 'forget') this.write(() => store.forget(projectId, step.agentId));
-      else if (step.kind === 'halted') this.reasons.set(refKey(ref), step.reason);
+      else if (step.kind === 'halted') this.reasons.set(this.refKey(ref), step.reason);
       else if (step.kind === 'resume') {
         // The connection went: that says nothing about the sessions; its next connect goes on from here.
         if (!current()) return false;
         const up = await this.resume(ref, step.sessionId, current);
         if (up) here.add(step.agentId);
-        this.unmark(projectId, marks, step.agentId);
+        this.unmark(projectId, host, marks, step.agentId);
       }
     }
     if (!current()) return false;
     // A tab that stays not running is attached to as well, so its status (ended) reaches the strip unmounted.
     for (const tab of this.read(() => store.tabs(projectId), [])) {
       if (here.has(tab.agentId) || resuming.has(tab.agentId)) continue;
-      this.attachTo({ projectId, agentId: tab.agentId });
+      this.attachTo(this.refOf(projectId, tab.agentId, host));
     }
     return true;
   }
 
   /** The session is no longer restoring (by this pass): main looks at it again. */
-  private unmark(projectId: string, marks: Set<string>, agentId: string): void {
+  private unmark(projectId: string, host: string | undefined, marks: Set<string>, agentId: string): void {
     if (!marks.delete(agentId)) return;
-    this.notify(() => this.deps.recheck?.({ projectId, agentId }));
+    this.notify(() => this.deps.recheck?.(this.refOf(projectId, agentId, host)));
   }
 
   private attachTo(ref: PaneRef): void {
@@ -359,7 +419,7 @@ export class SessionRestorer implements SessionMemory {
 
   /** Start one remembered session again. True when the helper runs it afterwards. */
   private async resume(ref: PaneRef, sessionId: string, current: () => boolean): Promise<boolean> {
-    const { store } = this.deps;
+    const store = this.storeOf(this.hostOfRef(ref));
     const tab = this.read(() => store.entry(ref.projectId, ref.agentId), null);
     if (!tab) return false;
     const tries = tab.tries + 1;
@@ -380,7 +440,13 @@ export class SessionRestorer implements SessionMemory {
     } catch (err) {
       if (isConsentRequired(err)) {
         // Nothing is started and nothing is written: the tab asks, as a restart of it does.
-        this.reasons.set(refKey(ref), `${HARNESS_LABELS[tab.harness]} is not approved to run in its directory; restart it to approve`);
+        this.reasons.set(this.refKey(ref), `${HARNESS_LABELS[tab.harness]} is not approved to run in its directory; restart it to approve`);
+        return false;
+      }
+      if (isClaudeSdkRequired(err)) {
+        // A restore never asks for the SDK download: nothing is started or written (no `halted`), so the tab's
+        // Restart, which may ask, starts it; so does the next connect once the SDK is installed.
+        this.reasons.set(this.refKey(ref), `${CLAUDE_SDK_REQUIRED}: ${CLAUDE_SDK_NAME} is not installed; restart the tab to install it`);
         return false;
       }
       this.deps.warn?.(`remembered agent session not started again: ${errorText(err)}`);

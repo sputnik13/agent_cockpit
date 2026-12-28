@@ -1,61 +1,19 @@
 // @vitest-environment jsdom
 /**
- * agy's controls in the pane (docs/proposals/_active_agy-harness.md wave A1, AT-A1-7): the `/` list with its cost and
+ * agy's controls in the pane (docs/design/agent-pane-controls.md wave A1, AT-A1-7): the `/` list with its cost and
  * risk hints and a refused `/goal`, the model and thinking pickers, the context meter with no cost, and the plan with
  * skipped and failed steps. Generic pane plumbing fed by the adapter's events.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { emptyAgentView, foldAgentEvent, type AgentSnapshot } from '@shared/agent/fold';
+import { LOCAL, agentApi as api, flush, mountAgentPane, setupAgentPaneTest } from '../testing/agentPaneHarness';
+
 import { AGY_GOAL_REFUSAL } from '@shared/agent/agy';
+import { settingMenuEntries } from './SessionPickers';
 import { THINKING_SETTING, type AgentEvent, type HarnessCapabilities } from '@shared/agent/types';
 
-// `agentCockpit` captures `window.api` at import time: install the fake first.
-const api = vi.hoisted(() => {
-  const fake = {
-    homeDir: vi.fn(),
-    provider: { listDir: vi.fn().mockResolvedValue([]), resolvePath: vi.fn() },
-    agent: {
-      attach: vi.fn(),
-      close: vi.fn(),
-      send: vi.fn(),
-      rename: vi.fn(),
-      compact: vi.fn(),
-      goal: vi.fn(),
-      interrupt: vi.fn(),
-      setModel: vi.fn(),
-      setSetting: vi.fn(),
-      sendQueuedNow: vi.fn(),
-      cancelQueued: vi.fn(),
-      harnessStatus: vi.fn(),
-      snapshot: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
-
-import { useProjectsStore } from '../providerClient';
-import { resetAgentStoreForTest } from './agentStore';
-import { AgentPane } from './AgentPane';
-import { useHarnessStatusStore } from './harnessStatusStore';
-
-const LOCAL = 'p-local';
 const ref = { projectId: LOCAL, agentId: 'ag' };
-
-const flush = async (): Promise<void> => {
-  await act(async () => {
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-  });
-};
 
 const agySession: AgentEvent = {
   type: 'session',
@@ -98,29 +56,11 @@ const SETTINGS: AgentEvent = {
   ],
 };
 
-async function mount(events: AgentEvent[]) {
-  let view = emptyAgentView('e');
-  events.forEach((event, i) => (view = foldAgentEvent(view, { epoch: 'e', seq: i + 1, event })));
-  const snap = { ...view, agentId: 'ag', cwd: '/repo', harness: 'agy', link: 'attached', linkDetail: null } as AgentSnapshot;
-  api.agent.snapshot.mockResolvedValue(snap);
-  const r = render(<AgentPane projectId={LOCAL} agentId="ag" active />);
-  await flush();
-  return r;
-}
+const mount = (events: AgentEvent[]) => mountAgentPane(events, { harness: 'agy' });
 
 const box = (r: ReturnType<typeof render>): HTMLTextAreaElement => r.getByRole('textbox') as HTMLTextAreaElement;
 
-beforeEach(() => {
-  for (const fn of Object.values(api.agent)) {
-    fn.mockReset();
-    fn.mockResolvedValue(undefined);
-  }
-  resetAgentStoreForTest();
-  useHarnessStatusStore.setState({ byProject: {} });
-  useProjectsStore.setState({ projects: [{ id: LOCAL, label: LOCAL, kind: 'local', connection: { kind: 'local', rootPath: '/repo' } }] as never, activeId: LOCAL });
-});
-
-afterEach(() => cleanup());
+setupAgentPaneTest();
 
 describe("agy's / list", () => {
   it("lists agy's commands with their cost or risk hint, and /goal as not run from the pane", async () => {
@@ -243,5 +183,105 @@ describe("agy's plan limits (wave A3, AT-A3-2)", () => {
     });
     const r = await mount([agySession, IDLE, LIMITS]);
     expect(r.container.querySelector('[data-agent-limits]')).toBeNull();
+  });
+});
+
+describe("agy's Permissions picker: a restart only when nothing would be cut", () => {
+  const LEVELS = (current: string): AgentEvent => ({
+    type: 'settings',
+    settings: [
+      {
+        id: 'agyLevel',
+        label: 'Permissions',
+        current,
+        choices: [
+          { id: 'plan', label: 'Plan', tone: 'changed' },
+          { id: 'default', label: 'Ask' },
+          { id: 'auto', label: 'Auto', tone: 'changed' },
+          { id: 'skip-permissions', label: 'Skip permissions', tone: 'danger' },
+        ],
+      },
+    ],
+  });
+  const APPROVAL: AgentEvent = {
+    type: 'approval',
+    requestId: 'perm-1',
+    kind: 'tool',
+    title: 'echo placeholder',
+    detail: 'echo placeholder',
+    choices: [
+      { id: 'allow', label: 'Allow', scope: 'once' },
+      { id: 'deny', label: 'Deny', scope: 'deny' },
+    ],
+  };
+  const open = (r: ReturnType<typeof render>): HTMLElement => {
+    fireEvent.pointerDown(r.container.querySelector('[data-agent-setting="agyLevel"]')!, { button: 0, ctrlKey: false });
+    return screen.getByRole('menu');
+  };
+  const choice = (menu: HTMLElement, name: string): HTMLElement => within(menu).getByRole('menuitemcheckbox', { name });
+
+  it('idle: Skip permissions is offered, and picking it is its confirm', async () => {
+    const r = await mount([agySession, IDLE, LEVELS('auto')]);
+    const skip = choice(open(r), 'Skip permissions');
+    expect(skip).not.toHaveAttribute('data-disabled');
+    fireEvent.click(skip);
+    expect(api.agent.setSetting).toHaveBeenCalledWith(ref, 'agyLevel', 'skip-permissions', true);
+  });
+
+  it('agy asking for an approval: Skip permissions is disabled with what to do, and the modes stay offered', async () => {
+    const r = await mount([agySession, IDLE, LEVELS('auto'), { type: 'status', state: 'waiting' }, APPROVAL]);
+    const menu = open(r);
+    const skip = choice(menu, 'Skip permissions');
+    expect(skip).toHaveAttribute('data-disabled');
+    expect(skip).toHaveAccessibleDescription('Switching to Skip permissions restarts agy on this session: answer or stop the pending request first.');
+    fireEvent.click(skip);
+    expect(api.agent.setSetting).not.toHaveBeenCalled();
+    // A mode is agy's own set_mode, no restart: still offered.
+    expect(choice(menu, 'Plan')).not.toHaveAttribute('data-disabled');
+    fireEvent.click(choice(menu, 'Plan'));
+    expect(api.agent.setSetting).toHaveBeenCalledWith(ref, 'agyLevel', 'plan');
+  });
+
+  it('a turn running, or agy still starting: disabled with the reason', async () => {
+    const running = await mount([agySession, IDLE, LEVELS('default'), { type: 'status', state: 'running' }]);
+    expect(choice(open(running), 'Skip permissions')).toHaveAccessibleDescription(
+      'Switching to Skip permissions restarts agy on this session: wait for the turn to end, or interrupt it.',
+    );
+    running.unmount();
+    const starting = await mount([agySession, LEVELS('default')]);
+    expect(choice(open(starting), 'Skip permissions')).toHaveAccessibleDescription(
+      'Switching to Skip permissions restarts agy on this session: wait until agy has finished starting.',
+    );
+  });
+
+  it('at Skip permissions with a turn running, leaving it is disabled for every mode', async () => {
+    const r = await mount([agySession, IDLE, LEVELS('skip-permissions'), { type: 'status', state: 'running' }]);
+    const menu = open(r);
+    for (const name of ['Plan', 'Ask', 'Auto']) {
+      expect(choice(menu, name)).toHaveAttribute('data-disabled');
+      expect(choice(menu, name)).toHaveAccessibleDescription('Leaving Skip permissions restarts agy on this session: wait for the turn to end, or interrupt it.');
+    }
+  });
+
+  it('a blocked choice sends nothing even if its menu item is selected (the entry itself refuses, not only the menu)', () => {
+    const picked: string[] = [];
+    const settings = (LEVELS('auto') as Extract<AgentEvent, { type: 'settings' }>).settings[0]!;
+    const entries = settingMenuEntries(settings, 'Antigravity', (v) => picked.push(v), 'turn');
+    const skip = entries.find((e) => 'label' in e && e.label === 'Skip permissions' && 'onSelect' in e) as { onSelect: () => void; disabled?: boolean };
+    expect(skip.disabled).toBe(true);
+    skip.onSelect();
+    expect(picked).toEqual([]);
+  });
+
+  it("a change main still refuses (a race) reads as main's words, never Electron's wrapper", async () => {
+    const r = await mount([agySession, IDLE, LEVELS('auto')]);
+    api.agent.setSetting.mockRejectedValueOnce(
+      new Error(
+        "Error invoking remote method 'agent:set-setting': Error: Switching to Skip permissions restarts agy on this session: answer or stop the pending request first.",
+      ),
+    );
+    fireEvent.click(choice(open(r), 'Skip permissions'));
+    await flush();
+    expect(r.getByRole('alert')).toHaveTextContent(/^Switching to Skip permissions restarts agy on this session: answer or stop the pending request first\.$/);
   });
 });

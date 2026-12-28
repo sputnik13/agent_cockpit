@@ -15,7 +15,7 @@ import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { AGENT_CONSENT_REQUIRED, HARNESS_IDS, HARNESS_LABELS, type HarnessId } from '@shared/agent/types';
 import type { AgentConsentEntry } from '@shared/ipc/channels';
-import { DEFAULT_AGENT_PERMISSIONS, newlyDangerous, parseAgentPermissions } from '@shared/agent/permissions';
+import { dangerousDefaults, parseAgentPermissions } from '@shared/agent/permissions';
 import type { AgentConsent, AppSettings } from '@shared/settings';
 
 export interface ConsentStore {
@@ -121,7 +121,9 @@ export async function listConsent(store: ConsentStore): Promise<AgentConsentEntr
 /**
  * A settings patch without the consent key: only this module writes consent records. A patch that
  * names agent permission defaults must name valid ones: an unknown value is refused, not saved as the
- * default (the stored file is still normalized on read).
+ * default (the stored file is still normalized on read). A patch that holds ANY dangerous value is
+ * refused, the shipped default's Codex Auto-review included, whatever is in force: a dangerous default
+ * is written only by `agent:set-permission-defaults`.
  */
 export function withoutConsent(patch: Partial<AppSettings>): Partial<AppSettings> {
   const { agentConsent: _owned, ...rest } = patch;
@@ -130,7 +132,7 @@ export function withoutConsent(patch: Partial<AppSettings>): Partial<AppSettings
     const parsed = parseAgentPermissions(rest.agentPermissions);
     if (!parsed) throw new Error('invalid agent permission defaults');
     // A dangerous default needs the user's confirm, which only agent:set-permission-defaults carries.
-    if (newlyDangerous(parsed, DEFAULT_AGENT_PERMISSIONS).length > 0) {
+    if (dangerousDefaults(parsed).length > 0) {
       throw new Error('a dangerous agent permission default needs an explicit confirmation');
     }
     rest.agentPermissions = parsed;

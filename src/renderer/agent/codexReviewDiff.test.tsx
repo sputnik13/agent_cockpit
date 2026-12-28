@@ -6,19 +6,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
+import '../testing/agentApiFake'; // before anything that loads `providerClient`
 import { emptyAgentView, foldAgentEvent } from '@shared/agent/fold';
 import { selectSubagents } from '@shared/agent/subagents';
 import type { AgentEvent, AgentSetting } from '@shared/agent/types';
-
-vi.hoisted(() => {
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = { events: { onTmux: () => () => {}, onAgent: () => () => {} } };
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-});
 
 import { Transcript } from './Transcript';
 import { SettingPicker } from './SessionPickers';

@@ -5,18 +5,17 @@
  * check are tested on their own. Each page renders the control of a row by its id.
  *
  * The tags come from how each setting is read today, not from the mockup:
- * - Applies on next connect: read when a project's connection or terminals start (devEnv resolves the launcher
- *   at connect; the session-name hash is taken with the provider or control manager that names the session; tmux
- *   pause mode is enabled when a control session opens; format subscriptions when a pane is acquired). The
- *   descriptions say exactly when.
+ * - Applies on next connect: read when a project's connection starts (devEnv resolves the launcher at connect).
+ *   The descriptions say exactly when.
  * - New sessions only: given to an agent session when it starts (idle period, permission defaults).
- * - Rebuilds terminals now: the renderer switch tears down and re-acquires this project's panes, under tmux
- *   control mode only (TerminalPage shows the tag only on that backend).
- * - Experimental: the tmux switches that change how tmux talks to the app.
+ * - Experimental: a setting whose behaviour may still change (no row carries it now).
  * The Cockpit mux scrollback pair has no tag: main sends it to the daemon before every topology read (polled for
  * the project on screen), create and reattach, and the daemon applies it at once.
+ *
+ * Cockpit mux is the only terminal backend, so the backend has no row: it is a legacy mirror
+ * ({@link LEGACY_MIRROR_KEYS}), like `theme`.
  */
-import { DEFAULT_SETTINGS, type AppSettings } from '@shared/settings';
+import { DEFAULT_SETTINGS, LEGACY_MIRROR_KEYS, type AppSettings } from '@shared/settings';
 
 export type SettingsCategory = 'appearance' | 'terminal' | 'agents' | 'panels' | 'hosts' | 'keyboard' | 'maintenance';
 
@@ -35,12 +34,11 @@ export const CATEGORY_LABEL = Object.fromEntries(CATEGORIES.map((c) => [c.id, c.
   string
 >;
 
-export type SettingTag = 'next-connect' | 'new-sessions' | 'rebuilds-now' | 'experimental';
+export type SettingTag = 'next-connect' | 'new-sessions' | 'experimental';
 
 export const TAG_LABEL: Record<SettingTag, string> = {
   'next-connect': 'Applies on next connect',
   'new-sessions': 'New sessions only',
-  'rebuilds-now': 'Rebuilds terminals now',
   experimental: 'Experimental',
 };
 
@@ -60,8 +58,8 @@ export interface SettingDef {
   tags?: SettingTag[];
   /**
    * Whether the row is a stored value with one fixed default (dot and Reset). False for an action, a list, and
-   * a value whose default depends on the install (the terminal backend and renderer: a new profile starts on
-   * Cockpit mux and wterm, an older one stayed on tmux control mode and DOM).
+   * a value whose default depends on the install (the renderer: a new profile starts on wterm, an older one
+   * stayed on DOM).
    */
   resettable: boolean;
 }
@@ -131,7 +129,7 @@ export const SETTINGS: SettingDef[] = [
     section: 'Behaviour',
     name: "Changes follows the terminal's directory",
     description:
-      "Changes and Explorer switch to the worktree that holds the active terminal pane's directory, within about 1.5 seconds of a cd.",
+      "Showing an agent tab switches Changes and Explorer to the worktree that holds the agent session's directory.",
     formerNames: ['Changes panel follows terminal cwd'],
   }),
   row({
@@ -144,22 +142,12 @@ export const SETTINGS: SettingDef[] = [
     formerNames: ['Byobu/screen keybindings', 'Screen keybindings'],
   }),
   row({
-    id: 'terminalBackend',
-    category: 'terminal',
-    section: 'Backend',
-    name: 'Terminal backend',
-    description: 'How terminals run. Changing it ends running terminals; the confirm lists which.',
-    resettable: false,
-  }),
-  row({
     id: 'terminalRenderer',
     category: 'terminal',
-    section: 'Backend',
+    section: 'Renderer',
     name: 'Renderer',
-    description:
-      "How terminal text is drawn. With tmux control mode, changing it rebuilds this project's terminals now without ending their sessions, and other projects use it when their terminals next load. With Cockpit mux, terminals opened afterwards use it. Session per tab always uses DOM.",
+    description: 'How terminal text is drawn. Terminals opened afterwards use it.',
     formerNames: ['Terminal renderer'],
-    tags: ['rebuilds-now'],
     resettable: false,
   }),
   row({
@@ -179,36 +167,6 @@ export const SETTINGS: SettingDef[] = [
     description:
       "Cockpit mux keeps terminal content in its private database on the host so it can recover it. Turning it off erases that stored content as soon as a connected Cockpit mux project receives the setting: within a moment for the project on screen, for other connected projects when you switch to them or open a terminal there, and on other hosts when they next connect. Turning it off asks first.",
     formerNames: ['Persist Cockpit mux scrollback', 'Persist mux scrollback'],
-  }),
-  row({
-    id: 'tmuxPauseMode',
-    category: 'terminal',
-    section: 'Advanced',
-    name: 'Pause output when a pane falls behind',
-    description:
-      "tmux 3.2 or later. tmux pauses a flooding pane when the app falls behind, and the app catches the pane up when it is focused. It changes how tmux sends output, so check it on each host. Turning it on takes effect the next time a project's tmux control session opens (switching to the project); turning it off, when that session is next started (a reconnect).",
-    formerNames: ['tmux flow control (pause-mode, experimental)', 'tmux pause mode'],
-    tags: ['next-connect', 'experimental'],
-  }),
-  row({
-    id: 'tmuxFormatSubscriptions',
-    category: 'terminal',
-    section: 'Advanced',
-    name: 'Let tmux push pane titles and mouse mode',
-    description:
-      'tmux 3.2 or later. tmux reports title and mouse-mode changes itself, instead of the app reading titles from the screen and asking for the mouse mode. It applies to panes opened or loaded afterwards.',
-    formerNames: ['tmux format subscriptions (titles/mouse, experimental)', 'tmux format subscriptions'],
-    tags: ['next-connect', 'experimental'],
-  }),
-  row({
-    id: 'deterministicSessionNames',
-    category: 'terminal',
-    section: 'Advanced',
-    name: 'Share tmux sessions across computers',
-    description:
-      "Name tmux sessions after the project's directory instead of this computer's id, so the same project opened from another computer attaches to the same session. Sessions named the old way are left running. The cockpit command does not work inside those terminals. It applies when a project's connection is rebuilt (the Reconnect button, an idle remote project coming back, or an app restart); a local project that was only disconnected and selected again keeps the old names.",
-    formerNames: ['Deterministic session names (share across machines)', 'Deterministic session names', 'Predictable session names'],
-    tags: ['next-connect'],
   }),
 
   // ---- Agents
@@ -237,7 +195,7 @@ export const SETTINGS: SettingDef[] = [
     section: 'Sessions',
     name: 'Default permissions',
     description:
-      "What a new session may do without asking. A pane can change it for its running session only. Nothing is written to Claude's or Codex's own settings.",
+      "What a new session may do without asking; the default is Auto on every agent. A pane can change it for its running session only. Nothing is written to Claude's or Codex's own settings.",
     formerNames: ['Agent permission defaults', 'Claude permission mode', 'Codex permissions'],
     tags: ['new-sessions'],
   }),
@@ -259,7 +217,7 @@ export const SETTINGS: SettingDef[] = [
     section: 'Layout',
     name: 'Show the Run panel',
     description:
-      "Puts the Run panel in a view's layout when the layout is reset, and creates its tmux window when a project connects. The Layout menu opens it at any time.",
+      "Puts the Run panel in a view's layout when the layout is reset. The Layout menu opens it at any time.",
     formerNames: ['Show Run panel'],
   }),
   row({
@@ -328,7 +286,7 @@ export const SETTINGS: SettingDef[] = [
     section: 'Limits on each remote host',
     name: 'How terminals start on a host',
     description:
-      "A systemd scope holds a remote host's terminals under the memory and process limits below (Linux with lingering enabled). Straight tmux runs them without limits. A host that cannot use the scope uses straight tmux and says so in Logs.",
+      "A systemd scope holds a remote host's terminals under the memory and process limits below (Linux with lingering enabled). No cap runs them without limits. A host that cannot use the scope runs them without limits and says so in Logs.",
     formerNames: ['Dev environment mode'],
     tags: ['next-connect'],
   }),
@@ -406,7 +364,7 @@ export const SETTINGS: SettingDef[] = [
     section: 'Danger zone',
     name: 'Reset all preferences',
     description:
-      'Back to the defaults. The terminal backend and renderer, approved directories, projects and layouts are kept.',
+      'Back to the defaults. The terminal renderer, approved directories, projects and layouts are kept.',
     formerNames: ['Restore defaults'],
     resettable: false,
   }),
@@ -446,20 +404,19 @@ export function resetPatch(def: SettingDef, s: AppSettings): Partial<AppSettings
 }
 
 /**
- * Every stored setting back to its default, except what Reset all keeps: the terminal backend and renderer
- * (their defaults depend on the install, and a backend change has its own confirm), approved directories
- * (Forget approved directories) and the permission defaults (saved through their own channel by the caller).
+ * Every stored setting back to its default, except what Reset all keeps: the terminal renderer (its default
+ * depends on the install), approved directories (Forget approved directories) and the permission defaults (saved
+ * through their own channel by the caller), and the legacy mirrors ({@link LEGACY_MIRROR_KEYS}: derived again by
+ * main, written for older builds only).
  */
 export function resetAllPatch(): Partial<AppSettings> {
   const {
-    // Derived again by main from the scheme (written for older builds only).
-    theme: _legacyTheme,
-    terminalBackend: _backend,
     terminalRenderer: _renderer,
     agentConsent: _consent,
     agentPermissions: _permissions,
     ...rest
   } = DEFAULT_SETTINGS;
+  for (const key of LEGACY_MIRROR_KEYS) delete (rest as Record<string, unknown>)[key];
   return rest;
 }
 

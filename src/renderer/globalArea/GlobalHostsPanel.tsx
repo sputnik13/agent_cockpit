@@ -15,7 +15,7 @@
  *   row. Nothing here takes focus on its own; a row that leaves the list while it has the keyboard gives it to the
  *   list, not the page, and a row the keyboard already left for the page (a click on nothing) does not.
  */
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { HostInfo } from '@shared/hosts';
 import { hostProblemsFilter, useProjectsStore } from '../providerClient';
 import { Button, cn, openLogs, Panel, SHOW_IN_LOGS, StateBlock } from '../ui';
@@ -25,6 +25,7 @@ import { useHostsStore } from '../hosts/hostsStore';
 import { hostsShortcutLabel } from '../hosts/useHostsShortcut';
 import { usePanelFocusOverride } from '../workspace/panelFocusContext';
 import { isMacPlatform } from '../workspace/tabShortcuts';
+import { useKeepKeyboardInList } from '../workspace/useKeepKeyboardInList';
 
 /** How often durations ("Connected · 5m") move, as in the dialog. */
 const DURATION_TICK_MS = 30_000;
@@ -77,14 +78,7 @@ export function GlobalHostsPanel(): JSX.Element {
   });
 
   // A row (or a control in it) that leaves the list while it has the keyboard gives it to the list, never the page.
-  const focusedRef = useRef<HTMLElement | null>(null);
-  useLayoutEffect(() => {
-    const root = rootRef.current;
-    const was = focusedRef.current;
-    if (!root || !was || was.isConnected) return;
-    focusedRef.current = null;
-    if (!document.activeElement || document.activeElement === document.body) root.focus({ preventScroll: true });
-  }, [hosts, load]);
+  const keyboardKeep = useKeepKeyboardInList(rootRef);
 
   const mac = isMacPlatform();
   let body: JSX.Element;
@@ -130,23 +124,7 @@ export function GlobalHostsPanel(): JSX.Element {
       ref={rootRef}
       tabIndex={-1}
       className="h-full min-h-0 outline-none"
-      onFocus={(e) => {
-        focusedRef.current = e.target as HTMLElement;
-      }}
-      onBlur={(e) => {
-        const to = e.relatedTarget as Node | null;
-        if (to) {
-          if (!e.currentTarget.contains(to)) focusedRef.current = null;
-          return;
-        }
-        // To the page: a click on nothing focusable, or the element being removed. After this task, a removal has
-        // been handled (the layout effect above); an element still there means the user left the list, so a later
-        // removal must not take the keyboard back into the area (as InboxList).
-        const was = focusedRef.current;
-        queueMicrotask(() => {
-          if (was?.isConnected && focusedRef.current === was) focusedRef.current = null;
-        });
-      }}
+      {...keyboardKeep}
     >
       <Panel data-hosts-panel="all-projects">
         <div className="flex shrink-0 flex-wrap items-center gap-[6px] border-b border-edge px-[10px] py-[6px] text-[12px]">

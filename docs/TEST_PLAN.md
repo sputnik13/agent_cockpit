@@ -8,7 +8,7 @@ Unit-first for transport-agnostic logic (the provider contract, patch/hunk
 mapping, the helper protocol codec, the session state machine), integration
 tests for the `LocalProvider` against a temp git repo, Go tests for the remote
 helper, and jsdom render tests for renderer panels and primitives. Live remote
-integration (real ssh2 against a loopback host, helper upload, tmux
+integration (real ssh2 against a loopback host, helper upload, mux
 attach/reattach) is deferred; the remote codec and result-mapping logic are
 covered by unit tests that exercise `RemoteProvider`/`HelperRpcClient` over an
 in-memory stream instead. Renderer tests use a fake `WorkspaceProvider` so
@@ -40,8 +40,8 @@ panels never touch a real transport.
   `assembleChangeset`, and `parseBeadsJsonl` against fixture inputs.
 - Renderer beads graph selectors/layout and content-mode selection.
 - Persisted-profile continuity: `electron/main/config.test.ts` loads a populated
-  prior profile and asserts the saved terminal backend, renderer, font size,
-  config bytes, and profile marker remain unchanged; the Electron-ABI
+  prior profile and asserts Cockpit mux is in force while the saved renderer, font
+  size, config bytes, and profile marker remain unchanged (nothing written at load); the Electron-ABI
   `electron/main/store/projects.test.ts` migration fixture verifies existing
   local/remote project IDs, connection data, and ordering survive later schema
   migrations. `scripts/test-dev-supervisor.mjs` protects normal development's
@@ -52,14 +52,6 @@ panels never touch a real transport.
   historical profile and persistent resources, isolated dev cleans only its
   unique resources, and a simulated Electron-main exit reaps the Vite process
   group and supervisor.
-- tmux control-mode shared protocol
-  ([src/shared/tmux/parser.test.ts](../src/shared/tmux/parser.test.ts),
-  [codec.test.ts](../src/shared/tmux/codec.test.ts),
-  [layout.test.ts](../src/shared/tmux/layout.test.ts)): framing,
-  `%begin`/`%end`/`%error` reply correlation, `%output` octal decode (including
-  raw-byte preservation through the `Uint8Array` path), notification typing,
-  and window-layout-string → tree parsing for single/h-split/v-split/nested
-  layouts. Pure; no tmux required.
 - Local PTY process ownership: production daemon launch omits the owner pipe and
   survives Electron quit; `COCKPIT_MUX_EPHEMERAL=1` opts isolated tests/dev into
   owner-pipe EOF shutdown. Owned-pane tests prove natural shell exit cleans
@@ -78,17 +70,22 @@ panels never touch a real transport.
   closed attachment. Multi-pane logical-session shutdown finalizes every pane
   before reaping the shared catalog rows, so foreign-key dependencies remain
   valid through final keyframe writes.
-- Real local tmux integration uses a per-test `-L ac-test-*` socket and kills
-  only that server during teardown. It must never connect to the developer's
-  default `agent-cockpit` socket.
-- Renderer control-mode reducer/UI
-  ([src/renderer/tmux/tmuxStore.test.ts](../src/renderer/tmux/tmuxStore.test.ts),
-  [controlTerminal.test.tsx](../src/renderer/tmux/controlTerminal.test.tsx),
-  [extractScreenTitle.test.ts](../src/renderer/tmux/extractScreenTitle.test.ts)):
-  notification sequences reduce into the correct per-project windows/panes/
-  layout state, pane output writes to the bound xterm, input emits the right
-  `tmuxControl:input` hex command, and SCREEN-style title sequences extract
-  cleanly across chunk boundaries.
+- Real local mux integration uses a private `COCKPIT_MUX_HOME` per test and stops
+  only the daemon it started; it never connects to the developer's default mux home.
+  The live-daemon cases of `mux.test.ts` and `mux.injection.test.ts` skip, saying so,
+  when `cockpit-mux/dist` holds no artifact manifest.
+- No test, script or app run starts, queries or stops a process of the removed
+  terminal multiplexer: the leftover
+  gate ([src/shared/leftoverGate.static.test.ts](../src/shared/leftoverGate.static.test.ts))
+  fails on any occurrence of the removed multiplexer's names, or of its two backend
+  values, in `electron`, `src`, `scripts`, `tests`, `remote-helper`, `cockpit-mux`,
+  `bin` and the root config files, outside the approved files, each with its
+  approved line count. Comments count. The approved files are environment scrubs
+  (the agent host's `scrubHostEnv` in `electron/main/agent/hostEnv.ts`, the compat
+  harness, the agy test tooling's refuse-list and the screenshot driver drop, blank
+  or refuse the removed multiplexer's two pane variables, so nothing they start believes it runs
+  inside the terminal the app or the script was started from) and the persisted
+  values of older builds that the compatibility and normalizer tests feed.
 - Renderer live-refresh orchestration (`panelDataSync`): a per-session
   `connected` status loads the Changes + Workgraph slices of the location that
   project shows; a watch event refreshes the slice of the location it was
@@ -124,20 +121,20 @@ panels never touch a real transport.
   `sessionIdleTimeoutMin = 0` off switch; isolates a per-session `close()` error
   and continues; reads status from `statusOf` (the machine), never a renderer
   enum. `normalizeSettings` clamps `sessionIdleTimeoutMin` (default 20, `0` =
-  disabled, negatives/non-numbers → default, upper bound).
-- **Reserved-window reconcile** (`reconcile` in
-  `src/renderer/tmux/controlSession.ts`): clean session → no-op; missing reserved
-  → create; duplicates → kill extras keep the lowest-id of each class; survivor
-  `run-N` renamed to `run-1`; empty `list-windows` → `{bail:true}` (no create, no
-  init); all-hidden → create first terminal; single-flight acquire shares one
-  ensure promise and a bail does not consume the init guard. Pure, no I/O.
+  disabled, negatives/non-numbers → default, upper bound). Over a real
+  `SessionManager`, an attachment of a project navigated to again, or active
+  until a minute ago, survives a sweep a minute later, and both still age out
+  once idle past the threshold after leaving.
 - **Remote transport conformance** (`Ssh2Transport`, ssh2 stubbed via the
   `createClient()` seam): `connect` builds the expected config for privateKey and
   agent fallback and errors when neither is available; the `hostVerifier` rejects
-  a mismatched key with `phase:'hostkey'`; `exec` captures stdout/stderr
+  a mismatched key with `phase:'hostkey'`, an unknown host connects only after
+  the user's yes recorded its key, and is refused without a question under
+  `tofu: false`; `exec` captures stdout/stderr
   separately, returns `code` (`null` on signal), never rejects on non-zero,
-  rejects when not connected; `openPty`/`openShell`/`execStream` deliver raw bytes
-  (a `>0x7E` powerline fixture arrives unmodified). The whole suite runs twice:
+  rejects when not connected; `execStream` delivers raw bytes (a `>0x7E`
+  powerline fixture arrives unmodified); the transport has no PTY or shell channel
+  (`openPty`, `openShell` absent, pinned on both transports). The whole suite runs twice:
   against `Ssh2Transport` and against `SharedHostTransport` over a host pool of
   `Ssh2Transport`s (what the factory returns). `Ssh2Transport` also maps a
   `keepalive` option to ssh2 (none without it), destroys the connection on an
@@ -146,6 +143,37 @@ panels never touch a real transport.
   connection, keeps the budget at 8 afterwards and sends later opens to the
   second connection, not back to the refused one. ESLint
   `no-restricted-imports` bans `ssh2` outside the impl.
+- **SSH host keys**
+  ([knownHosts.test.ts](../electron/main/providers/remote/knownHosts.test.ts),
+  [transport.hostkey.test.ts](../electron/main/providers/remote/transport.hostkey.test.ts);
+  key and hashed-name fixtures written by the real `ssh-keygen`, ssh2 stubbed at
+  `createClient()`, a temporary pin file, an injected answer): a hashed entry
+  with a different key is refused and with the same key connects; wildcard and
+  negated patterns are evaluated (a negation takes the host out of the line); the
+  `[host]:port` form names its port only, and a key recorded under the plain
+  name verifies another port while another key there is a new host, not a change;
+  a `@revoked` key is refused even when a plain line records it, also for an
+  unknown host and under the plain name; a `@cert-authority` line, a line for the
+  host that cannot be read, an unreadable revocation and a known-hosts file that
+  cannot be read each refuse and are never taken for an unknown host; a host
+  recorded with other key types only is refused; the client asks first for the
+  recorded key types (an RSA key under all three signature algorithms). First
+  use: the question carries the SHA256 fingerprint `ssh-keygen -lf` prints; a yes
+  appends one line to the app's file, leaves the user's `known_hosts` byte for
+  byte and no temporary file, and the second handshake is checked against it (a
+  host that presents another key after the yes is refused); once recorded there
+  is no question and a different key is refused; a no, a failed dialog and any
+  answer that is not `true` record nothing, refuse with `phase: 'hostkey'` and
+  run no second handshake; concurrent offers of one key ask once; a host name
+  that is a pattern, a list, a hash or a marker is never asked about or
+  recorded; a failed write refuses and leaves no partial file; the state stays
+  `connecting` during the question and a disconnect then cancels the connect.
+  The refusal comes from the verifier's verdict, not ssh2's error text ("Host
+  denied (verification failed)"). The native dialog (electron mocked): Cancel is
+  button 0, the default and the dismiss answer, and only button 1 records. A pin
+  and each refusal write a log line; a pin and a refusal other than the user's no
+  show a notice, a refusal's once a minute per host and reason. Each rule is
+  mutation-verified (49 mutations, each failing a test).
 - **Shared SSH connection per host**
   ([hostLink.test.ts](../electron/main/providers/remote/hostLink.test.ts), fake
   physical connections, no network): two projects connecting at once share one
@@ -179,14 +207,46 @@ panels never touch a real transport.
   identities or host-key policies do not.
 - **Reattach over the shared pool**
   ([sharedTransport.reattach.test.ts](../electron/main/providers/remote/sharedTransport.reattach.test.ts),
-  real `RemoteProvider` wiring over a pool of fakes): a control channel reopened on
-  a new pooled connection after a refusal raises epoch 2 and nothing else (no
-  transport state event, machine `reconnecting -> connected` only through the
-  manager hooks, the other project on the host sees nothing); the same for a mux
-  bridge reopened on a new connection; a drop of the shared connection is reported
-  once per project, and a dropped project's control manager never reattaches on
-  the connection another project re-established while that project's own manager
-  does, with a fresh epoch.
+  real `RemoteProvider` wiring over a pool of fakes): a mux bridge reopened on a
+  new pooled connection raises a fresh epoch and nothing else (the other project on
+  the host sees nothing); a drop of the shared connection is reported once per
+  project, and a dropped project's bridge never reattaches on the connection
+  another project re-established while the reconnected project's own bridge does,
+  with a fresh epoch.
+- **Connection loss on the wire**
+  ([connectionLoss.wire.test.ts](../electron/main/providers/remote/connectionLoss.wire.test.ts):
+  the real `Ssh2Transport`, pool, host connection and two `RemoteProvider`s against
+  an ssh2 server in the test process
+  ([ssh2TestServer.ts](../electron/main/providers/remote/ssh2TestServer.ts), on
+  127.0.0.1 with keys made for the run; no sshd and no remote host), with zlib
+  negotiated and without, the connection ended three ways (an SSH disconnect
+  message, the socket ended with no message, the socket reset); the test replaces
+  the runner's uncaught-exception and unhandled-rejection listeners and fails on
+  either): with the helper RPC, both projects' callback binds, the shared mux
+  bridge, an agent channel, a project's own channel and a byte read open, the host
+  and both projects go `connecting`, `connected`, `disconnected` and nothing else,
+  nothing is thrown or raised, a late `write`/`end`/`close`/`kill`/`destroy` by a
+  channel's owner does not throw, a request on the dead bridge rejects, and each
+  project's reconnect makes a new connection and a new helper and is `connected`
+  with helper RPC and the mux answering; the same loss report holds with the
+  transport's channel guard turned off (channels that throw as ssh2 makes them); a
+  project's channel on a second connection of the pool gets EOF and that connection
+  closes; on the bare transport, a channel ended before the connection died raises
+  nothing when Node destroys it later, a provisioning `mkdir` in flight rejects, a
+  helper upload in flight rejects and does not hang, a provisioning request made
+  after the loss is refused at once, a download with a read in flight fails and
+  leaves no file, an open byte stream with no read in flight fails with the
+  connection, an exec in flight resolves with no exit code, and an ended
+  provisioning session or byte stream leaves no listener on its connection. Unit
+  level, over fakes: `MuxClient.close()` with an `end()` that throws
+  ([muxClient.test.ts](../electron/main/providers/remote/muxClient.test.ts)); a
+  consumer that throws on its loss keeps no other consumer from being told
+  ([hostLink.test.ts](../electron/main/providers/remote/hostLink.test.ts)); a state
+  handler or a channel teardown that throws
+  ([transport.conformance.test.ts](../electron/main/providers/remote/transport.conformance.test.ts));
+  the bridge close and the helper channel close both throwing
+  ([hostConnection.test.ts](../electron/main/providers/remote/hostConnection.test.ts)).
+  Each rule is mutation-verified.
 - **The host owns the connection**
   ([hostConnection.test.ts](../electron/main/providers/remote/hostConnection.test.ts),
   real `RemoteProvider`s and `SessionManager` on the shared pool of fakes and a fake
@@ -203,9 +263,17 @@ panels never touch a real transport.
   helper; a dropped host connection disconnects each of its projects once with
   `host connection lost` while another host is untouched; the helper ending alone
   is a host loss; a project that was `reconnecting` ends `failed`; a drop during a
-  bind fails that connect and another project's reconnect does not revive it; a
-  declined backend switch fails host and project and ends the helper. The
-  projection and the walk along legal edges are tested alone (no new edge).
+  bind fails that connect and another project's reconnect does not revive it;
+  selecting a project the host loss took down (`activate`, `navigate`) rebuilds and
+  connects that project only (one new handshake and helper; the other project on the
+  host stays down), a rebuild that fails is one attempt per selection with no retry
+  of its own, through `activate` and through `navigate` alike (exactly one handshake,
+  none after a settle delay), and a selected project `reconnecting` on its mux bridge
+  is left to that reconnect (each rule mutation-verified: `activate` or `navigate`
+  back to bare `open()`, `navigate` retrying a failed connect once, at once or later,
+  and `connect()` evicting in any state each fail a test); the
+  launcher is given only the transport, the scope unit and the host (no backend, no
+  server to start, no confirm). The projection and the walk along legal edges are tested alone (no new edge).
 - **The host owns the mux bridge**
   ([hostMux.test.ts](../electron/main/providers/remote/hostMux.test.ts), real
   `RemoteProvider`s and `HostConnection`s on the shared pool of fakes, a fake helper
@@ -239,10 +307,11 @@ panels never touch a real transport.
   (`sharedRestoreSessions` over a real `BrokerAgentManager.listed` with its listing
   argument) keeps each project's own sessions without asking the project's client
   ([sharedListing.test.ts](../electron/main/agent/sharedListing.test.ts)).
-- **Control-mode scrollback single-source** (`src/shared/tmux`):
-  `capturePane(id, { startLine: TERMINAL_SCROLLBACK })` emits `-S -N` and an
-  omitted `startLine` preserves the no-`-S` form; the local opener sets `-g
-history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
+- **Terminal scrollback single-source** (`src/shared/terminal/scrollback.ts`):
+  `TERMINAL_SCROLLBACK` is the daemon policy's `max_lines`
+  (`cockpit-mux/daemon/scrollback-policy.json`), and both pane renderers are built
+  with it (`xtermAdapter.test.ts` `scrollback`, `wtermAdapter.test.ts`
+  `scrollbackLimit`).
 - **Changes surface filter**: `isHiddenFromChanges` hides `.git/**` and
   `.beads/**` when `showAll = false`; reveals them when `showAll = true`;
   non-hidden working-tree paths pass through in both modes.
@@ -279,11 +348,9 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   consistent (`clobberPrefix` override). A `<pre>`/`<code>` code-block pair
   never both carry the anchor (only `<pre>` never does).
 
-- **Terminal & Workgraph feature batch**: the `tmuxStore` reducer records
-  `isZoomed`/`visibleLayout` from a zoomed `%layout-change` and clears them on an
-  unzoomed one; `normalizeSettings` defaults/coerces `byobuKeybindings`;
-  `withNativeArch` returns the `arch -arm64` prefix only when translated **and** the
-  probe succeeds (identity otherwise; memoized); `focusedSubgraph(Infinity)`,
+- **Terminal & Workgraph feature batch**: `normalizeSettings` defaults/coerces
+  `byobuKeybindings`; `muxKeyboard.test.ts` maps the Byobu prefix and the zoom key
+  to mux actions; `focusedSubgraph(Infinity)`,
   `ancestorsOf` (root-first, cycle-safe), and `findTreeNode` for tree focus; the
   beads `runner` argv builders (P0 not dropped; shell-looking title stays an inert
   literal) + `parseComments`/`parseCreatedId`/`beadsErrorMessage`; the `beadsStore`
@@ -291,7 +358,7 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   of IPC noise); `PanelHeader` renders the maximize control only inside a host and
   toggles via context; `TaskDetail` strikes a completed blocked-by item and a
   related-bead click re-points the shared selection.
-- **Control-mode renderer (`PaneRenderer`)**: `createPaneRenderer` selects the
+- **Pane renderer (`PaneRenderer`, `src/renderer/terminal/paneRenderer/`)**: `createPaneRenderer` selects the
   xterm adapter for `dom`/`webgl` and the wterm adapter for `wterm` (both adapters
   mocked); the `XtermPaneRenderer` reproduces the prior behavior (its
   `repaintFromBuffer` clears the atlas + refreshes; `write` forwards a `Uint8Array`
@@ -309,8 +376,8 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
 - **Cockpit-mux backend:** focused Go tests cover the standalone daemon,
   persistence/recovery, PTY handoff, protocol framing, and platform artifacts;
   focused TypeScript tests cover manifest selection/checksums, local and remote
-  launchers/reattach, raw-byte terminal transport, copy-mode/broadcast/session
-  controls, and silent preservation of the saved backend for existing installs.
+  launchers/reattach, raw-byte terminal transport, broadcast/session
+  controls, and any stored backend value reading as Cockpit mux.
   The remote daemon start script (`ensureDaemonCommand`) runs in real `sh`, `bash` and
   `zsh` in a private `$HOME` with stubbed `pgrep` and `uname` and a stub binary whose
   `ls` really connects (`mux.test.ts` "ensureDaemonCommand (real shell: …)"): a stale
@@ -320,10 +387,35 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   decoy on stdout), a failing or hung `pgrep` are never touched and a hung one is
   bounded; a starting daemon is waited for and never started twice; an exiting one is
   replaced once it is gone; the build check (`42`) is unchanged; per-host checks never
-  overlap and the cleanup logs a WARN naming the host. `hostBackend.test.ts` expands
+  overlap and the cleanup logs a WARN naming the host. `muxDaemonMatch.test.ts` expands
   `MUX_DAEMON_PGREP`'s regex in the three shells for a `$HOME` full of ERE
   metacharacters and trailing slashes, and finds a real process with real `pgrep`
   (each mutation-verified).
+  A local daemon of another build that holds no pane (`muxIdleRestart.test.ts`: the old
+  and the new daemon are fakes on real Unix sockets at a throwaway mux home, `spawn`
+  replaced, nothing signalled): on exactly the daemon's idle answer to `mux.upgrade` it
+  gets `mux.shutdown` on that connection, and the same launch starts the new build's
+  daemon and attaches, so a create over the returned channel succeeds; the start has
+  the ordinary arguments and the environment without callback variables; two launches
+  at once stop and start it once; an ephemeral run's lease moves to the new daemon; a
+  socket file the stopped daemon left is removed before the start; a shutdown answer
+  lost with the channel counts only once nothing answers on the socket; a pending
+  pre-spec marker is settled against the new daemon. Every other rejection (an exited
+  pane, a manifest version, a text that only contains the idle one, a handoff never
+  answered) stays an error with no shutdown sent, the old daemon serving and nothing
+  started; a daemon with a pane is handed off as before; a refused shutdown (a pane
+  appeared) is the error and leaves the daemon serving; a daemon that accepted and
+  still answers, or whose socket cannot be told stopped, is an error with nothing
+  started. The recognized text is pinned against `handoff_prepare.go`, the unwrapped
+  return in `main.go` and the shutdown guard's text. Fifteen rule mutations (the fourteen
+  of the implementation plus the marker settled against the new daemon, not cleared), each
+  killed. `muxIdleRestart.live.test.ts` (opt-in: `COCKPIT_MUX_IDLE_LIVE_OLD` and
+  `COCKPIT_MUX_IDLE_LIVE_NEW` name two real builds) starts a real idle daemon on a
+  throwaway home and opens a terminal through `LocalProvider`: executed on macOS arm64
+  with two builds of different source hash, it fails with the idle text without the
+  restart and passes with it (the old daemon exits 0 by itself, the new build's
+  terminal prints). Not run: a launched app, Linux, a remote host's idle restart
+  against a real host.
   A staged macOS package was
   verified after code signing by rechecking each embedded mux artifact checksum
   and the outer-app signature. A Playwright-driven, isolated Electron run verifies
@@ -335,6 +427,34 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   chunks and caps an individual `pane.output` response at 8 MiB, leaving framing
   headroom below the 16 MiB wire limit; its deterministic stream test covers both
   bounds and sequence continuity.
+- **One rule, one source, shared by both sides.** The local mux socket path:
+  [muxSocketPath.test.ts](../electron/main/providers/local/muxSocketPath.test.ts) and
+  `cockpit-mux/daemon/home_fixture_test.go` replay one fixture
+  (`cockpit-mux/daemon/testdata/socket_path.json`), including a home that fits the limit in
+  UTF-16 units but not in bytes, since the app starts the daemon with `--home` only and dials
+  the path it derives itself. The local daemon's environment
+  ([muxDaemonEnv.test.ts](../electron/main/providers/local/muxDaemonEnv.test.ts), spawn
+  replaced): no callback variable, the mux overrides and everything else kept. Shell quoting
+  ([shellQuoteSites.test.ts](../electron/main/providers/remote/shellQuoteSites.test.ts)):
+  every remote call site (the broker's remote command, the directory probe, the scope wrap,
+  the mux daemon start, the mux bridge) quotes with the one POSIX single-quote rule, against an
+  oracle written without the code under test, over adversarial inputs. A session title
+  ([sessionTitle.test.ts](../src/shared/agent/sessionTitle.test.ts) over the fixture
+  `remote-helper/agent_rename_test.go` replays too) and the one agent tab rename the pane's
+  `/rename` and the strip both call
+  ([renameAgentTab.test.ts](../src/renderer/agent/renameAgentTab.test.ts): the tab and the
+  session get the same cleaned title; a session that refuses, or is not open in this window,
+  leaves the tab renamed and says so; a refused name renames nothing). The worktree of a
+  directory ([worktreeForCwd.test.ts](../src/renderer/worktree/worktreeForCwd.test.ts): longest
+  match on a path-segment boundary). The Go helper's tests share one polling wait
+  (`remote-helper/poll_test.go`).
+- **Terminal creation waits for the callback socket**
+  ([terminalCreationWiring.test.ts](../electron/main/ipc/terminalCreationWiring.test.ts), the
+  real `registerIpc` with recorders): a local terminal open, mux split and mux new window run
+  only after the ADDRESSED project's bind settled (another project still binding holds nothing
+  back; a remote session is never held back); a failed or guard-refused open is logged and
+  still rejects; a mux topology read failure is logged once until a read succeeds, and not at
+  all while the project is not connected.
 - Bounded file export (Download): `writeStreamToDest` temp-then-rename
   semantics (success renames into place; any failure unlinks the temp and
   leaves the destination untouched) in `exportWrite.test.ts`; `localExportFile`
@@ -416,6 +536,47 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   (`scripts/screenshots/verify-content-tabs.mjs`, isolated profile) opens files from Changes,
   checks reuse, filename label and full-path title, closing, and restoration after a full app
   restart.
+- **Content tab copy items and Cmd/Ctrl+W** ([ARCHITECTURE.md](ARCHITECTURE.md) "Content Panel
+  Tabs"): in `contentPanelHost.test.tsx` ("content tab context menu (copy path)", "primary+W in the
+  Content panel"): Copy path and Copy relative path of a project file (under the project folder),
+  a Changes tab under a selected worktree, a tab at a location on another host (under that
+  location's root; with a worktree selected there, under the worktree, as the tab's id resolves), a remote project's file (its host's path), an external file (its own path, no
+  relative item) and a relative path with no root (only the relative item); Cmd+W (macOS) and
+  Ctrl+W (elsewhere) with the keyboard on the active tab, on the panel root and on the panel's
+  header actions closes the active tab and prevents the key, the keyboard moving to the tab now in
+  front (then a second press closes it) or, after the last, to the panel through the focus seam;
+  the other platform's modifier, a held key, Shift, Alt and IME composition do not close; a key from another panel
+  (a terminal stand-in), from a `textarea` or behind an open dialog is not taken; with no tab open
+  the key is not taken, from the panel or its header. Mutation-checked: 18 of 18 rules (tab paths
+  under worktree, location and project folder; the worktree before the location's root; no
+  relative path for an external file; the no-root guard; the items in the menu; the panel and
+  header containment; the text-field and dialog exclusions; the held key; IME composition; the
+  platform modifier; `preventDefault`; the refocus to the
+  next tab, to the panel, and not when the keyboard survived; no key taken with no tab). Live run 7
+  ("Cross-Host Scenarios"), in the launched app on this computer with input sent by Playwright: a
+  right-click on a Content tab offered Copy path and Copy relative path and each copied its path, a
+  right-click on a link in rendered Markdown offered Copy path and copied the resolved path, and
+  Meta+W in Content closed the active Content tab, then the next, leaving the terminal tabs, while
+  Meta+W in a terminal closed that terminal tab. Not verified: that a key typed on a real keyboard
+  reaches the renderer before the native application menu as Playwright's did (the
+  renderer-before-menu key order is Electron's).
+- **Link right-click menu** ([ARCHITECTURE.md](ARCHITECTURE.md) "Link routing"): in
+  `src/renderer/links/openLinkTarget.test.ts` ("linkPathFor"), `src/renderer/links/linkMenu.test.tsx`
+  and `src/renderer/agent/agentPanes.test.tsx` ("a right-click on a link offers Copy path"):
+  Copy path asks `resolvePath` exactly what a click asks (same target, base and project) and copies
+  its absolute path, opens and reveals nothing and tells no `onOutcome`; a remote project's path is
+  the host's; an untrusted (agent) link is cleaned first (suffix, percent-encoding, normalized
+  path); a missing path is still copied; a provider that cannot answer gives an error toast and
+  copies nothing; a web link offers Copy link address (as written) and resolves nothing; a link
+  whose scheme a click refuses offers Copy link address only; a fragment, a local link with no link
+  context and text that is not a link open no menu and leave the event alone; a handled
+  right-click prevents the platform menu and does not reach an enclosing handler; a left click
+  still opens the file; closing the menu puts the keyboard back on the link; in an agent message
+  the path is the session directory's. Mutation-checked: 9 of 9 rules (`preventDefault`,
+  `stopPropagation`, the cleaned target, the base, the absolute rather than relative path, the
+  web item, no menu without a link context, the refused scheme's item, the focus return). Not
+  verified: a right-click on a terminal (OSC 8) link, which has no menu (xterm's own right-click
+  is left alone).
 - **CSV/TSV table view** (`src/renderer/content/tabular/`, `CsvView.tsx`):
   the pure engine (`tabularCore.test.ts`) — RFC-4180 parsing (quoted
   delimiters/newlines/doubled quotes, CRLF/lone CR, BOM, ragged rows, blank
@@ -442,29 +603,27 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
 
 - **Terminal callback socket** (`src/shared/callback/`, `electron/main/callback/`,
   `electron/main/providers/**`, `remote-helper/callback_*`): the wire codec round trip and
-  caps, with shared fixture files replayed by the Go mirror; identity (`TMUX_PANE` / the mux
-  key, the project derived from the receiving socket); envelope and argument validation; the
+  caps, with shared fixture files replayed by the Go mirror; identity (the mux key, the project
+  derived from the receiving socket; a pane of any other kind reads as no pane); envelope and argument validation; the
   broker's decision order (allowlist, rate limit, status gate, `dispatched` before
   classification); socket-path derivation and `lstat` checks; listener lifecycle, takeover and
   inode-checked unlink; path classification; the startup environment scrub; and the injection
-  contracts (the `update-environment` element indices, mux operands, the shared-session gate,
-  explicit project addressing, ordering before `attached`). Scenario matrix and evidence:
+  contracts (mux operands at the three creation sites, explicit project addressing, the
+  listener bind awaited before any terminal attach, `muxInjectionEndToEnd.test.ts`). Scenario matrix and evidence:
   [docs/test/terminal-callback-socket.md](test/terminal-callback-socket.md).
 - **Unified terminal and agent tabs** (FR-16, NFR-8; `src/renderer/workspace/`, `src/renderer/agent/`,
   `src/shared/agent/`, `electron/main/agent/`, `electron/main/ipc/`): strip composition and
   pruning only against authoritative lists (`workspaceTabsStore.test.ts`,
-  `useUnifiedStrip.test.tsx`), the three backend adapters (`terminalTabsSource.test.ts`), the strip
-  and workspace in jsdom (`unifiedTabStrip.test.tsx`, `unifiedTabStripLive.test.tsx`,
-  `terminalWorkspace.test.tsx`), consent in main with the settings-patch strip (`consent.test.ts`,
+  `useUnifiedStrip.test.tsx`), the mux tab source (`terminalTabsSource.test.ts`), the strip
+  and workspace in jsdom (`unifiedTabStrip.test.tsx`, `terminalWorkspace.test.tsx`), consent in main with the settings-patch strip (`consent.test.ts`,
   `ipc.test.ts`, `settingsConsent.test.ts`, `harnessTerminal.test.ts`) and in the renderer
   (`pendingAgent.test.ts`, `AgentLauncher.test.tsx`, `settingsConsent.test.tsx`), attention folding,
   publication and notification (`attention.test.ts`, `brokerManager.test.ts`, `notify.test.ts`,
   `attentionStore.test.ts`, `attentionNotifier.test.ts`, `attentionUi.test.tsx`), drafts
   (`draftStore.test.tsx`), the hand-off text rules and pane-state refusals (`handoff.test.ts`,
   `terminalInput.test.ts`, `handoffChoosers.test.tsx`, `handoffWorkspace.test.tsx`,
-  `askAgentAffordance.test.tsx`, `paneXtermAsk.test.tsx`, `terminalPaneState.test.ts`), the
-  two-views ordering and rollback (`twoViews.test.ts`), hidden-host sizing (`hiddenHost.test.tsx`,
-  `hostVisibility.test.ts`, `terminal.test.tsx`), the shortcuts (`tabShortcuts.test.ts`), the
+  `askAgentAffordance.test.tsx`), the two-views ordering and rollback (`twoViews.test.ts`),
+  hidden-host sizing (`terminal.test.tsx`), the shortcuts (`tabShortcuts.test.ts`), the
   layout migration (`layout.test.ts`, `workspace.test.tsx`) and the local soft disconnect
   (`sessionManager.test.ts`, `panelDataSync.test.ts`), and the project's memory of its agent sessions with
   their restart on connect and the helper's idle period (`restore.test.ts`, `resumeFacts.test.ts`,
@@ -473,7 +632,7 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   [docs/test/unified-tabs.md](test/unified-tabs.md).
 - **Attention inbox** (FR-18; scenarios T21 to T24 and T27): the ledger's
   needs, events, visibility, expected ends, disconnect and removal rules and coverage
-  (`attentionLedger.test.ts`, T21 to T23 in main), its IPC with id validation
+  (`attentionLedger.test.ts`, T21 to T23 in main; per-presence coverage in `inboxCoverage.test.ts`), its IPC with id validation
   (`attentionIpc.test.ts`), the `waiting` reason (`attention.test.ts`), a failed restart reported
   and a consent refusal not (`restore.test.ts`), a close and a Pi level change announced before
   the stop (`ipc.test.ts`); in the renderer the button, project-tab marks, sections, dismiss rules,
@@ -503,7 +662,8 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   `CONFIRM_ARM_MS`, ignores repeats, a second Enter keeps the host, Escape keeps it and the dialog,
   an armed click removes with the shown address and focus goes to Add host, and a refusal is
   shown in the row.
-  `remoteAddDialog.test.tsx` pins the Edit dialog's title ("Edit the connection of <project>").
+  `remoteAddDialog.test.tsx` pins the Edit dialog's title ("Edit the project folder of <project>"), its
+  Folder field and the sentence saying what a change disconnects.
   Each rule was mutation-checked (14 mutations, each seen failing, then restored).
 - **All projects area** (FR-20; [the UI record](design/ui-global-area.md)). In
   `globalArea.test.tsx` (a real Dockview for the area): the saved value's round trip under its one
@@ -532,14 +692,13 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   the area writes no project focus memory; showing, hiding and resetting change no project layout
   and write only the one key; a saved layout holding the project Attention panel is restored
   unrewritten beside the area's own; maximising a project group leaves the area. **The real
-  terminal and agent panels on a switch:** `tmux/controlAreaFocus.test.tsx` (control mode: the
-  real `ControlTerminalPanel`, `PaneXterm`, pane registry and xterm; the switch, mount and
-  becoming-active focus), `terminal/terminalAreaFocus.test.tsx` (Cockpit mux and session-per-tab:
-  the real `TerminalPanel` and `XtermView`; the restored-selection focus, a terminal finishing its
+  terminal and agent panels on a switch:** `terminal/terminalAreaFocus.test.tsx` (the real
+  `TerminalPanel` and `XtermView`; the restored-selection focus, a terminal finishing its
   open, a late selection reply), `terminal/terminalOpenFocus.test.tsx` (the registry's late-open
-  re-focus), `agent/agentPanes.test.tsx` "the keyboard in the All projects area" and
+  re-focus), `terminal/muxGeometryFocus.test.tsx` (a topology read that only resizes the selected
+  pane takes no focus from another panel; one that selects another pane still focuses it), `agent/agentPanes.test.tsx` "the keyboard in the All projects area" and
   `agent/pendingAgentBodyFocus.test.tsx`: each leaves the keyboard in the area, still takes it with
-  the keyboard elsewhere, and Ctrl+` still moves it; `tmux/paneRenderer/wtermAdapter.test.ts`: a
+  the keyboard elsewhere, and Ctrl+` still moves it; `terminal/paneRenderer/wtermAdapter.test.ts`: a
   focus asked for before wterm booted is not taken from the area. `globalArea.test.tsx` also covers
   "This project only" on: a switch that removes the focused row leaves the keyboard on the list (and
   after the keyboard left for the page, a later removal does not take it). `topBar.test.tsx` covers
@@ -643,8 +802,8 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
 - **Host and project model persisted data** (scenarios T14 and T15; DESIGN.md
   "Projects and windows (persisted data)"). Fixtures are synthetic profiles written by
   `electron/main/store/testing/step4Fixture.ts` at three schema vintages (`0009`, `0013`, `0014`)
-  and three settings variants (control mode, session-per-tab with "Follow terminal cwd" on, Cockpit
-  mux): local projects with real directories including one named `a b#c` and one that is not a
+  and three settings variants (the two terminal backend values older builds stored, one with
+  "Follow terminal cwd" on, and Cockpit mux): local projects with real directories including one named `a b#c` and one that is not a
   repository, six remote projects (two on one host, an SSH alias, another identity file, another
   user and port), duplicate and gapped orders, run commands, an active project, notes of every
   target kind (line-anchored, resolved, one of a removed project), host rows (one with no
@@ -671,7 +830,7 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   tolerance of rows a newer build wrote (unknown kind, unparseable address, unknown harness) and
   removal of a project by the store code every older build runs keeping its windows.
   `modelKeys.test.ts`: golden strings for the location key, the host link key, the agent pane
-  key, the callback socket hash and path, the control session name, the model-meta keys and the
+  key, the callback socket hash and path, the mux namespace key (the project id), the model-meta keys and the
   backup names. Mutation-checked: a migration that alters an old table, a foreign key from
   windows to projects (with and without cascade), dropping the backup's verification or its
   source-changed check, a fixed backup directory, no backup required, migrating before the
@@ -693,8 +852,8 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   attachment ends on its edge, not the home's; `navigate` is active at once and does not reconnect a
   connected session), `providers/sessionReaper.test.ts` "attachments to other hosts" (an attachment
   of the active project is never aged out, another project's is), `windows/createWindow.test.ts`
-  (T18 second tmux host refused under control mode and session-per-tab before anything connects;
-  agent window off the home refused; T19 unknown project or host; a host that does not connect and
+  (a terminal on another host attaches it and answers the scope; one at the home answers the
+  project's own scope; an agent window on another host attaches it and is checked against that presence's approval on the resolved path; T19 unknown project or host; a host that does not connect and
   a missing directory; T26 consent on the resolved path; the request shape),
   `windows/terminalRecords.test.ts` (recorded once by the first terminal pane key with the typed
   address and the created directory; a listing never removes, including empty, partial, another
@@ -711,12 +870,15 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   `providers/registry.test.ts` (an attachment, remote or local, is built with no callback handler
   or environment; a home session keeps both), and `ipc/scopeWiring.test.ts` over the real
   `registerIpc` and a real `SessionManager` of fake providers (a terminal by scope id runs on the
-  attachment and its data carries the scope id; tmux control refuses a scope id; a harness terminal
+  attachment and its data carries the scope id; every non-terminal call refuses a scope id; a harness terminal
   is refused off the home; an attachment's status goes on `evt:scope-status` only and its eviction
   leaves the home's terminals live; `nav:set` answers before the connect and is active at once, and
-  under Cockpit mux only attaches each recorded host off the home once; every `projects:*` call
+  attaches each recorded host off the home once; every `projects:*` call
   refuses a scope id; removing a project or changing its connection closes its attachments, a label
-  edit does not; the Settings mux shutdown holds and latches an attachment; terminal subscriptions
+  edit does not; `ipc/projectEditAttachments.test.ts`: a save whose connection equals the stored one
+  closes nothing and sends no status, a patch the store refuses closes nothing, a changed connection
+  sends the home and the attachment a final `disconnected` each, and the attachment's, fed to the
+  renderer's real feed (`scopeStatusStore.ts`), retires its terminals and lists; the Settings mux shutdown holds and latches an attachment; terminal subscriptions
   are keyed by scope on open, re-open and close; `terminal:new-window` refuses a harness off the
   home; a listing is recorded and only a confirmed destroy removes the record).
   `sessionManager.scopes.test.ts` also pins the review fixes: an attachment is built as one; `attach`
@@ -736,10 +898,30 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   window-only host refuses an edit with its reason; a joins-host edit closes the old host's
   attachments) and `scopeWiring.test.ts` (`nav:set` skips closed-marked records). Each rule was
   mutation-checked (each mutation fails a test).
+- **Recorded hosts are attached on a user switch, `projects:activate` and the startup restore**
+  (FR-22; ARCHITECTURE.md "Windows on Other Hosts"). `ipc/coldStartAttach.test.ts` over the real `registerIpc` and a real
+  `SessionManager` of fake providers: a project restored as active by `projects:get-active` (no
+  `nav:set` sent) gets the hosts of its open terminal records and agent windows attached, their
+  status on `evt:scope-status`, and another project's records connect nothing; a host that does
+  not answer leaves the restore answered, logs one WARN naming the host and is attached by a
+  later attach; a slow host does not delay the answer; records that cannot be read are a WARN and
+  the project is still restored; a project with no record on another host builds no other
+  provider; a failed restore attaches nothing; overlapping restores start one attach; `nav:set`
+  attaches once and the read of the active project that follows attaches nothing again;
+  `projects:activate` attaches once without waiting and never fails for unreadable records, and
+  one that failed attaches nothing; `nav:set` with unreadable records is still refused, and its
+  WARN for a host that does not answer is logged under its own route.
+  `providers/activeRestore.test.ts` (the restore alone: once per restore, nothing for a live
+  project, none after a failed restore, a throwing attach reported) and
+  `providers/recordedHosts.test.ts` (the derivation: order and seed directory, closed records,
+  the project folder's host, a project with no folder; the attach returns at once and reports a
+  rejected host). Each rule was mutation-checked (20 mutations, each fails a test). Not run: a
+  launched app, a real remote host.
 - **Windows on other hosts, renderer** (FR-22; ARCHITECTURE.md "Windows on Other Hosts").
   `renderer/windows/scopeStatusStore.test.ts` (a push wins over a one-shot read answering after it;
-  a home scope id is never recorded; an attachment's drop retires and clears only its own scope and
-  its next connect re-acquires it, the home untouched), `renderer/windows/terminalWindows.test.ts`
+  a home scope id is never written; an attachment's drop retires and clears only its own scope and
+  its next connect re-acquires it, the home untouched; its status is an entry of the one presence
+  store, see "One Status per Presence"), `renderer/windows/terminalWindows.test.ts`
   (scope helpers; off-home tab ids name the record and hold no NUL; the record's daemon window; a
   failed read keeps the slice; only attachments get a body; records are read on activation and on
   `evt:windows-changed` and evicted with the project; a failed activation read is retried on the
@@ -769,21 +951,22 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   for (bounded, and only that failure is waited on); rename and pruning; the chip and strike-through
   drawn), `renderer/workspace/offHomeWorkspace.test.tsx` (the offline card and its Reconnect; the
   home body hidden and keyboard-inactive; the record's window selected once; "here" on that host
-  and its refusals; closing offline asks then forgets; ⇧⌘O defaults; New window routing: a home
-  terminal in main's directory, another host's attachment, a refusal kept in the dialog, an agent
-  needing approval as a pending tab; hand-offs offer only home terminal tabs and "type in a new
-  terminal" waits for the new home tab; a hidden attachment body is hidden, none mounts under tmux,
-  no scope id or NUL in any attribute; closing it while connecting or reconnecting shows the reason
+  and its refusals; closing offline asks then forgets; "New terminal in another folder…" starting
+  from that window's host and folder, a home terminal in the folder main resolved, a missing folder
+  keeping Open disabled and main's refusal kept in the dialog; New agent from it opening the dialog on
+  the project's own folder; hand-offs offer only home terminal tabs and "type in a new
+  terminal" waits for the new home tab; a hidden attachment body is hidden, no scope id or NUL in
+  any attribute; closing it while connecting or reconnecting shows the reason
   and no dialog, while failed asks first, while connected ends it at once; the ⌘W harness closer
-  matches home tabs only; with it shown a hand-off's new terminal and new agent start in the home's
-  directory; a home create awaited while an off-home tab is shown still
+  matches home tabs only; with it shown a hand-off with no agent behind it starts its new terminal and
+  new agent in the project folder; a home create awaited while an off-home tab is shown still
   focuses the new home tab; an off-home create finishing after a switch away writes nothing into the
-  project now shown), `renderer/workspace/terminalInput.test.ts` (a window on another host is
-  refused before anything is read or typed), and
+  project now shown), `renderer/workspace/terminalInput.test.ts` (a window on another host with no
+  record is refused before anything is read or typed; with one it is typed through its own presence,
+  see "Projects as names in the UI"), and
   `renderer/windows/navigateAndShortcuts.test.ts` (`navigate` shows the project before `nav:set`
-  answers, restores only on a refusal unless the user moved on, falls back to `activate`; the
-  request the dialog builds; the ⇧⌘O chord). The existing terminal suites (`terminal`, `workspace`,
-  `tmux`, `panelDataSync`) pass unmodified. Mutation-checked: 54 of 59 rule mutations fail a test.
+  answers, restores only on a refusal unless the user moved on, falls back to `activate`). The existing terminal suites (`terminal`, `workspace`,
+  `panelDataSync`) passed unmodified when these landed. Mutation-checked: 54 of 59 rule mutations fail a test.
   The five that pass are equivalent or result-equivalent: the home source not owning off-home ids
   (a saved id is dropped only when every source owning it is authoritative and the records' source
   decides it); a home create's `before` set leaving out off-home tabs (a superset only stops an
@@ -793,7 +976,344 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   active (the check after the list answers gives the same result; the pre-check only saves the
   request); and `terminalsStore.remove` leaving an attachment's key out of the saved names and
   order (nothing is ever saved under a scope id: clearing an absent name writes nothing, and the
-  order is changed only when it holds the id).
+  order is changed only when it holds the id). The counts above are of that work as it landed; the
+  create path it tested (the renderer creating through a mounted body, the New window dialog and
+  its ⇧⌘O chord) was replaced, see the next entry.
+- **One create path** (FR-16, FR-22; ARCHITECTURE.md "Windows on Other Hosts"; scenarios under
+  "One Create Path Scenarios"). Main: `windows/createTerminal.test.ts` (a local session's callback
+  bind is awaited before the pane exists and never for a remote one; the folder is kept; the recent
+  folder goes to the window's host; off the home the answer is the window's own record and never
+  another window's; a failed listing leaves the window and answers without a record; a failed
+  recent-folder write never fails the create; a refused create records nothing),
+  `windows/createWindow.test.ts` (a terminal request creates and answers, `connectOnly` makes no
+  window and is refused for an agent, a host's refusal is `failed`),
+  `providers/remote/muxTerminal.createWindow.test.ts` (the real manager over a fake daemon:
+  `window.new` into the interactive session with the directory and key, the callback operands read
+  at that moment, `session.create` when there is no terminal, never the Run session or an agent
+  pane's, a duplicate, Run or agent key refused, a later `open` attaching with no second create
+  even when the inventory it reads is stale, a split starting in the window's own directory; two
+  creates at once on a project with no terminal making one `session.create` and one `window.new`,
+  a failed create not stopping the one queued behind it, a create waiting for a view that is
+  opening the project's first terminal and joining its session, an open that fails releasing the
+  create, the Run panel's session never joined while it is being opened),
+  `windows/folderCheck.test.ts` (the refusal order: shape before any lookup, unknown project,
+  unknown host, another host never read, not connected never connecting, missing, unreadable; the
+  real path answered; git best effort; the deepest worktree's branch), `store/folders.test.ts`
+  (both migrations create-only with no foreign key; recent folders ordered, deduplicated across a
+  trailing slash, capped at 20 per host, validated, an unusable row skipped; terminal folders by
+  project, host and pane key, deleted, capped at 500, validated),
+  `windows/terminalRecords.test.ts` "a terminal's folder on the project folder's host" (kept by
+  pane key with no window record; a split takes its source's; it leaves on a user close; it follows
+  a move only onto the target project's own folder's host; a store failure is a WARN),
+  `windows/windowsWiring.test.ts` "the folder channels" and "the folder check wiring" (only a
+  connected session answers a check), `agent/ipc.test.ts` "agent:start with the
+  dialog's options" and "agent:start-choices" (another host refused before consent; an approval the
+  harness does not offer, any for Pi, anything but Ask for an agy resume; a dangerous approval
+  needing `approvalConfirmed === true` exactly; the default writing nothing; a model or effort not
+  reported; the accepted approval passed on as the permission record; the resolved folder becoming
+  a recent folder), `agent/brokerManager.test.ts` "a start with the dialog's options" (the real
+  helper with a stand-in codex: the chosen approval is the session's record, an unreported model
+  is refused before anything starts, a reported model is applied to the started session) and "a
+  resume that joins the running session says so" (`attached`, with every named option told back),
+  "the effort it was started with or last took is set again" in its remembered-session block and its `/cd`
+  effort case (the real helper with a stand-in codex and a stand-in claude whose binary runs `high` unless its
+  own flag layer names another: the effort a session took is set again on a restore, across an app restart
+  through `agent-efforts.json`, on a restart of an ended session and on a `/cd`; one the new view does not list is
+  not set and the pane says so; nothing is sent before a late model list arrives; a pick made while it waits is
+  what is sent; a level dropped by a model change while it waits is neither sent nor told; a refused set is not
+  recorded; a model change to a model without the level drops the record, Claude to a model with no levels and
+  Codex away and back without a pick, while one that offers it keeps it; a close forgets it), `agent/effortRecord.test.ts` (only `{effort}` is read, an
+  unreadable entry is kept as it is, an unreadable file is never written over),
+  `agent/piManager.test.ts` "a start that names permissions" (a Pi start past the handler's check
+  still starts at full access and writes no record),
+  `src/shared/agent/startOptions.test.ts`, `src/shared/folders.test.ts`. Renderer:
+  `windows/createTerminal.test.ts` (main is asked; the answered key is adopted and marked as the
+  app's own; the tab is named from one topology read; nothing is touched once the project is no
+  longer shown; a failed read leaves the tab to the next listing), `workspace/terminalWorkspace.test.tsx`
+  and `workspace/offHomeWorkspace.test.tsx` (the `+` button and primary+T create at once in the
+  active tab's folder, on the home and on another host; never behind a dialog; the new tab takes
+  focus only when it is the shown one; an off-home tab whose host is not live is refused; Reconnect
+  sends `connectOnly`; the old per-harness and New window chords create nothing; the empty strip's
+  three entries; the create chords wherever the window has the keyboard: with nothing focused and no
+  tab open, from the panel host's root (after a click on the empty strip's text or the offline card),
+  after a cancelled dialog and from another panel's control, and never from an input, textarea,
+  contenteditable, text box or select outside the workspace, another panel's terminal, an open dialog
+  or menu, the All projects area, a hidden body, a key already handled, IME composition, a held key or
+  another modifier; a key the chords take brings the Terminal panel on screen first and only then
+  creates; with `workspace/activatePanel.test.tsx` "revealPanel" (real Dockview: a background tab and
+  a panel behind another maximized group are shown, a panel on screen is left with no activation) and
+  `workspace/callbackOpenWorkspace.test.tsx` "primary+T from outside a Terminal panel that is not on
+  screen" (the real workbench and workspace: both chords show a background Terminal tab; one on screen
+  leaves the active group and the focus seam alone). Mutation-checked: 21 rules, each failing a test
+  (in `createChordTarget.ts`: nothing focused, the panel host and other panels, the dialog, open-menu,
+  in-menu, hidden-body, All projects area, text-field and input checks, the composer and terminal
+  exception, its limit to this workspace, the terminal part of it; in the listener: the handled-key and
+  IME checks, the reveal, the reveal before the create, no reveal for a key not taken; in
+  `revealPanel`: a shown panel left alone, the maximized-group and background-tab tests; the workbench
+  publishing it). Not mutation-covered: the attribute form of `contenteditable` and the
+  `stopPropagation`), `workspace/unifiedTabStrip.test.tsx` (the `+` button, the chevron menu's entries,
+  the folder hint drawn with its accessible text), `workspace/tabShortcuts.test.ts` (primary+Shift+T
+  is the dialog; Alt+digit by the physical key; which produced characters stay a text field's), `folders/HostFolderControl.test.tsx` and
+  `folders/folderPath.test.ts` (completion from the typed path's parent, Tab only while the list is
+  open, Esc closing the list first, ↵ completing only after the arrows, ⌥↑, Browse, quick picks that
+  only fill, the check and its stale-answer guards, nothing listed or checked on another host, a
+  failed check read as refused), `windows/NewTerminalDialog.test.tsx` (defaults, a queued ↵, an
+  edit dropping the queue, the refusal kept, focus handed over only after a create),
+  `agent/AgentLauncher.test.tsx` "New agent dialog: agent, options and keys" (every field
+  defaulted and ↵ starting exactly that; a queued ↵; a refused folder blocking Start; Esc starting
+  nothing; Alt+digit choosing only an available harness; the harness used last under the versioned
+  key, written merged and only after a start, an unknown stored id ignored; approval: the
+  Preferences default, a dangerous one needing the confirm, the confirm withdrawn on a change, never
+  carried to another harness, none for Pi, an agy resume fixed at Ask; model and effort offered only
+  when reported and sent only when chosen; the `unapplied` toast; quick picks only filling),
+  `workspace/tabHints.test.ts`, `workspace/useUnifiedStrip.test.tsx` (a terminal's folder from
+  main's memory by its first terminal pane, the hint following the store, `launchDirectory` from the
+  active terminal's folder), `windows/terminalFoldersStore.test.ts`. Mutation-checked: 102 rule
+  mutations, 101 failing a test. The one that passes is equivalent: the workspace's own "the project
+  is no longer shown" check after a create, which repeats the check the create function makes after
+  every await (that one fails a test when removed). Not covered by a test: the launched app (no
+  Electron run was made with the new create path); `tests/e2e/project-names.spec.ts` was edited for
+  the empty strip's new entries and not run. The folder check and listing rules named in this
+  entry were later replaced by the next entry's (a check on another host is now read, not refused).
+- **Folders on any host** (FR-16, NFR-9; ARCHITECTURE.md "Windows on Other Hosts", "Choosing a
+  folder"; DESIGN.md "Folder listing and check on a host"; scenarios T-CH16 and T-CH17). Helper
+  (`remote-helper/folders_test.go`, `go test -run Folder ./...`): folder names only (no file, no
+  link to a file, no dangling link, no pipe, no name with a control character); a dot folder only
+  once a dot is typed; narrowing by the typed name; a link listed and never entered, and a named
+  link listed; the cap of 500 with `entries`, exactly 500 whole, a narrowed listing whole; the time
+  limit (a walk past its deadline answers what it has with `time`; a stopped walk adds nothing; the
+  bound constants); missing, a file, a dangling link and an unreadable folder; a named pipe not
+  waited on; a relative path, a control character, an over-long path and a typed name that is not
+  one name refused; the check (usable, missing, a file, a link, unreadable, the branch, a detached
+  head, only `status`, `git` and `branch` on the wire); both methods dispatched and an unknown
+  method keeping its `unknown method` answer. Main: `windows/folderList.test.ts` (the refusal
+  order: host id, path shape and typed name before any lookup, an unlisted host, a host that is
+  not connected read by nothing; an older helper, a slow host and any other failure each told
+  apart; missing and unreadable; the answer cut to the cap and to `name` and `link`),
+  `windows/folderCheck.test.ts` (the same order with the project; a host other than the project
+  folder's read like any other; which refusals defer to the create; git `unknown`),
+  `windows/hostFolders.test.ts` (one suite over this computer's reader and the real helper: names
+  only, the dot rule, narrowing, links, why a path cannot be listed, a pipe, the check, a
+  detached head and git's own directory (no branch claimed); this computer's cap and time limit; the helper's cap through main; an older
+  helper recognized only by `unknown method` for the method asked; a helper that says it timed
+  out and one that never answers; the request carrying the path and typed name only; a helper's
+  answer read as untrusted: bad names dropped, the dot rule, the typed name and the cap applied
+  again, an answer that is no listing an error, a branch that is not plain text not shown),
+  `windows/windowsWiring.test.ts` "the folder read wiring (never connects)" (this computer always
+  read; another host only through `peek` and only when up; the connecting lookup never called)
+  and "the folder channels" (`folders:list` registered and passing its request through),
+  `src/shared/folders.test.ts` (the path, name and typed-name shapes; matching). Renderer:
+  `folders/HostFolderControl.test.tsx` (the list asked by host id and path, never by project;
+  one listing serving every name typed in a folder, also into a folder and back; a cut-short
+  listing saying so and asked again narrowed; a link marked; another host listed and checked
+  with its own id; a host that is not connected, an older helper and no host disabling Browse and
+  deferring the check; a slow host deferring the check with Browse left on),
+  `agent/DirectoryTree.test.tsx` (the tree asking by host id; links marked; `node_modules`
+  hidden; the cut-short, slow and refused notes), `windows/NewTerminalDialog.test.tsx`,
+  `agent/AgentLauncher.test.tsx`, `workspace/terminalWorkspace.test.tsx` and
+  `workspace/offHomeWorkspace.test.tsx` (the dialogs over the new calls; a dialog opened from a
+  tab on another host asks main about that host). Mutation-checked: 64 rule mutations, 61
+  failing a test (the cap, the time limit, the dot rule, files and links to files, each part of
+  the path and typed-name shape, the missing and unreadable answers, the pipe, the git answers,
+  the dispatch; main's refusal order, the unlisted host, `peek` swapped for the connecting
+  lookup, the up check, the older-helper mapping for the list and the check, the silent helper,
+  the helper answer's name check, dot rule and cap; the renderer's host addressing, cache,
+  cut-short re-ask, link mark and deferrals). The three that pass: each of the helper walk's two
+  stop checks alone (either one ends the walk; removing both fails a test), and the helper
+  check's read of one entry to prove the folder can be listed (an unreadable folder already
+  fails at open on the test machine; the branch covers a folder that opens but cannot be read).
+  Not covered by a test: a real remote host, a filesystem call that never returns (the helper's
+  answer from its second goroutine), the launched app.
+- **One status per presence** (FR-22; ARCHITECTURE.md "One Status per Presence"; scenarios under
+  "One Status Scenarios"). Renderer, pure rules: `renderer/presence/presence.test.ts` (the key of a
+  presence; a status read by the project and host named and never another's; a write changes one
+  entry and keeps every other object, and the same status again is the same map; only project
+  folder presences are project entries; a project's presences, its folder's host first, never
+  another project's; when the offline card shows and when a tab is struck through, for each state
+  and for a host never reported, on the project folder's host and on another; the project tab's
+  dot and badge for every combination named in the architecture). Stores and feeds:
+  `renderer/providerClient/sessionStore.test.ts` (the session store is the presence store; a
+  project's own status event leaves its presence on another host and another project untouched; a
+  repeated status changes nothing), `renderer/windows/scopeStatusStore.test.ts` (a push wins over
+  the one-shot read; a plain project id is refused and runs no teardown; a write leaves every
+  other presence's object as it was; a drop retires and clears only its own scope, with the
+  project folder's and a third host's untouched; a removed project's presences on other hosts
+  leave the store and nothing else does), `renderer/workspace/panelDataSync.test.ts` "the one
+  presence store also holds presences on other hosts" (a presence on another host connecting
+  loads nothing and its drop tears nothing down; the project folder's own drop tears down that
+  project only and leaves the other host's status). Surfaces, over the real stores and a fake of
+  main's bridge: `renderer/shell/presenceSurfaces.test.tsx` (a project on three hosts with one
+  down: the host list names every host with this project's own state and offers Reconnect only on
+  the one that is down; the state is never another project's on that host or the host link's; a
+  row's Reconnect is one connect-only request for that host; one presence going down changes no
+  other row; the status bar line reads the tab its own project published and never another
+  project's; Disconnect only for a remote project's own folder's host, after a confirm; the
+  project tab's badge and dot follow the project's own presences whichever project is shown; the
+  offline card is the same component for both kinds of presence and reads only its own status;
+  Reconnect is the same call for both), `renderer/shell/topBar.test.tsx` (a failed one-host
+  project shows the badge and still no host code or name in sight),
+  `renderer/workspace/offHomeStrip.test.tsx` (one host of three down strikes through only its
+  tabs, and each host's own change moves only its own; another project's presence on the same
+  host changes nothing; a tab that waits is in the strip with its folder, cannot be closed while
+  its terminal opens and closes without a forget), `renderer/workspace/offHomeWorkspace.test.tsx`
+  (the project folder's presence down shows the same card over its tab with its own reason, and
+  its Reconnect is the connect-only request for that host; another host down puts no card over a
+  tab on the connected project folder's host; a terminal on a host that is down is accepted as a
+  waiting tab with the card and only the connect is asked; it opens when its own presence
+  connects and never when another presence of the project does, once, taking the tab's slot and
+  selection; a missing folder ends it with main's sentence and Close tab leaves nothing; the
+  workspace publishes the shown tab's name, host and folder under its own project),
+  `renderer/sessions/SessionsDialog.test.tsx` (a session on another host names its host and its
+  Pin and Destroy go to that presence's scope while the project folder's row goes to the project
+  id; no scope id in the DOM; an agent pane on another host is never offered as an orphan). Main:
+  `ipc/scopeWiring.test.ts` "mux-sessions:list" (without the flag, and with anything but the
+  literal flag, another host's rows are never listed and its provider is not asked; with it, a
+  row on another host carries the real project id, its host and its scope, and the project
+  folder's row is unchanged; another host's unreadable inventory never marks the project
+  unread). Mutation-checked: 26 rules, each failing a test (a project tab reading the active
+  project's presences; a status read ignoring the host; a record tab's strike-through or the
+  workspace card read from the project folder's presence; another project's statuses taken as
+  this project's hosts; a write rewriting other entries; `panelDataSync` running a project's load
+  or teardown for a presence on another host, at its subscription and at its start; the other-host feed accepting a project
+  id, running no teardown, or also retiring the project's own terminals; Reconnect without
+  `connectOnly`; a host list row reconnecting another host; a waiting tab opening on the project
+  folder's presence, a create not waiting, a refused waiting tab dropped silently, a waiting tab
+  closable while opening; the listing ignoring the flag, giving a scope id as the project, or
+  marking the project unread; the dialog addressing by project id or offering another host's
+  agent pane; the card shown through a reconnect; a never-reported project folder presence
+  struck through; the badge naming a connecting or simply disconnected host; the status bar
+  showing another project's tab). Not covered: a launched app, a real second or third host, a
+  real drop of one host's link (the status events are fed to the real stores by the tests), the
+  host list and badge at narrow widths, and a waiting tab across a renderer reload (it is memory
+  only and is lost).
+- **Agents on any host** (FR-22, FR-23; ARCHITECTURE.md "Agents on Any Host"; scenarios under
+  "Agents on Any Host Scenarios"). Main, over the real Go helper built from this tree and run on
+  this computer over pipes with a stand-in codex, two helpers standing for two hosts:
+  `agent/agentsOnAnyHost.test.ts` (nothing spawns before that host's approval and the approval is
+  that host's only; a restart, a fork and a resume there are checked and run on that host, a resume
+  joining only a live session of that host; a remembered agent is restored on that presence's own
+  connect, once, under its own agent id, and found again on a new start from the record and the
+  memory; model and effort are checked against what the harness reported on that host; a host with
+  no live presence, and a host that differs from main's record, start and change nothing; and, with
+  a third client over the SAME broker state standing for a second host record of one account: a
+  session of one record is never listed, watched, attached or adopted through the other, in either
+  direction, its one view keeps working, a resume through the other record is refused, a
+  remembered session is not started again while the other record's tab runs its conversation, and
+  a broker with no record is taken only by the project folder's presence). Main,
+  over fakes: `agent/ipc.test.ts` (the host of every call taken from main's record; a named host
+  for a call with no session checked; consent check, consent record, start, restart, fork, rewind,
+  dangerous mode, shell, Pi level, agy level, `/cd` and the session-hold gates each asking the
+  session's host), `agent/presenceWiring.test.ts` (the real wiring module over the real store in a
+  temporary profile: the consent scope and the helper of a presence, the refusal with no live
+  presence, the host from the window record, what a presence ending tears down (also after a
+  connection edit stored a new home), a restore asking THAT host's approval through the production
+  restorer, and the Pi tool level of a terminal read from the tabs of the host it runs on),
+  `agent/agentWindowFacts.presence.test.ts` (an entry on another host is kept under that host with
+  its record, never written to the older builds' file, closed on its own host only, and not placed
+  for a host main does not know), `agent/restore.test.ts`, `agent/sharedListing.test.ts`,
+  `agent/muxPanes.test.ts`, `agent/attentionLedger.test.ts`, `agent/notify.test.ts` (state kept per
+  presence: one going down forgets, detaches and drops only its own), `ipc/scopeWiring.test.ts`
+  (`nav:set` attaches the hosts the project's agent windows are recorded on; an attachment's status
+  edge ends only the agents on its host; its eviction does the same and closes those agents' OS
+  notifications; a Pi terminal opened, opened as a new window or resumed on a presence gets the
+  level of that host), `agent/agentWindowFacts.test.ts` (the registry says when an agent's record
+  is on another host; an entry already under the project folder's host is never overwritten by a
+  copy that would follow it), `windows/windowsWiring.test.ts` and
+  `windows/createWindow.test.ts` (an agent request on another host is checked under that host's
+  approval), `windows/moveWindow.test.ts`, `windows/moveWiring.test.ts` and
+  `agent/agentWindowMove.test.ts` (an agent window moves into a project whose folder is on another
+  host and stays on its own host). Renderer (jsdom, the real stores and components over a fake of
+  main's bridge): `agent/agentsOnAnotherHost.test.ts` (which presence a tab is on; each presence
+  lists and forgets only its own tabs; a status and a first status read are taken only while the
+  session's own presence is connected; the waiting agent tab), `workspace/panelDataSync.test.ts`
+  (the project folder's host going down leaves an agent on another host),
+  `agent/AgentLauncher.test.tsx` (the Host selector takes any listed host and the start names it; a
+  host that is down makes a waiting tab and asks main nothing), `workspace/offHomeWorkspace.test.tsx`,
+  `workspace/offHomeStrip.test.tsx`, `workspace/unifiedTabStrip.test.tsx` (the tab of an agent on
+  another host, its strike-through when that host is down, "New ... in..." for an agent tab),
+  `windows/windowMove.test.tsx`, `windows/moveWorkspace.test.tsx`, `windows/orphans.test.tsx`,
+  `shell/manageProjectAgents.test.tsx`. Older builds: `store/step4Migration.test.ts` through
+  `npm run test:compat` (an agent record and memory entry on another host across six older builds
+  and three profile vintages). Mutation-checked: 94 rules, each failing a test (69 in main, 25 in
+  the renderer; among them the one-account rules (a record on another host, the origin label only at
+  the project's own folder's host, the registry's answer, the resume refusal, the restore's
+  second-writer check, the kept entry in `settle`; with the owner rule put back as it was, five of
+  the one-account tests fail), the restore's consent scope in the production wiring, the Pi level
+  at each of the three terminal sites and in the store it is read from, the eviction teardown, a
+  teardown compared with the stored home, every consent scope listed above read from the project folder's host,
+  the host taken from the renderer, the two refusals, the helper and the consent scope of the
+  wiring taken from the home, the live-holder lookup on another host, the restorer keyed by project
+  alone, the mirror written for another host, a presence ending that also ends another presence's
+  agents, the hold gates asking the home's helper, an agent split left inside a window moved to
+  another home, a waiting tab opening on the project folder's connect, and a start or approval that
+  does not name the host). One mutation survives: keying the manager's sessions by agent id alone
+  instead of host and agent id, which no test can tell apart because agent ids are unique across
+  hosts; the host in the key is defence in depth. Not covered: see "Known Verification Gaps: Agents
+  on Any Host".
+- **Projects as names in the UI** (FR-23, NFR-8; ARCHITECTURE.md "Projects as Names in the UI";
+  scenarios under "Projects as Names in the UI Scenarios"). Renderer only, in jsdom over a fake of
+  main's bridge. `shell/projectFolderDialog.test.tsx`: New project asks for a name and, with the Host
+  and Folder controls, a folder on any listed host or this computer; it creates the project by name
+  and then asks main for its first terminal with exactly the project id, host id, kind and trimmed
+  folder, in that order, and shows the project; an empty name is the folder's, counted past a taken
+  one; the folder is checked by listing it with no project named (main's project check is not asked)
+  and a folder that is not there keeps Create off for the button and for ↵; no folder typed says so;
+  a host that cannot be asked now defers and the create goes ahead; a first tab main refuses stays in
+  the dialog and a retry asks again in the same project (created once, renamed when the name
+  changed); cancelling then removes that project with `keep`, a removal that fails is said, and
+  cancelling before anything was asked creates and removes nothing; a name main refuses asks for no
+  tab; ↵ in the name goes to the folder and ↵ during the check creates once; with a project given
+  (Choose folder…) only the folder is asked and nothing is created, renamed or deleted; the change of
+  a project folder on this computer starts on the stored folder with the host stated, saves another
+  folder through `projects.update` with only the connection, cannot save an unchanged, missing or
+  unchecked folder, and keeps main's refusal in the dialog. `shell/projectFolders.test.tsx`: the pure
+  grouping (the project folder first on its host; each tab's folder once per host with its counts;
+  the same path on two hosts is two folders; records naming no host or folder skipped) and the list
+  (the project folder shown before main answers; every host from agent windows, terminal windows and
+  terminal folders, each read for the project; a host over SSH first for a project there; Change… on
+  the project folder only; read again on that project's `evt:windows-changed` and not another's; a
+  failed read said with the rest kept; an answer for a project no longer shown dropped; an older main
+  with none of the reads). `shell/manageProjectAgents.test.tsx`: the folder list under each Manage
+  projects row, read per project; Change… on a host over SSH opens the project edit prefilled and
+  saves that project only, returning to Manage; Change… on this computer saves through the same
+  edit; a cancelled change asks nothing; Choose folder… for a project with no tab; the Add project
+  menu's three entries, New project… from the menu and from Manage, and "New project from folder…"
+  in one step. `shell/remoteAddDialog.test.tsx`: the edit's title, Folder field and consequence.
+  Hand-offs by host: `workspace/offHomeWorkspace.test.tsx` "the hand-off's host rule" over the real
+  workspace and strip with the typing seam faked (only the agent's host's terminal tabs listed, with
+  the note; no note when all are on that host; a tab whose host is down not offered; typing into a
+  tab on the agent's host names that presence's scope and the recorded pane key; a tab on the
+  project folder's host names none; a tab on another host than the agent's refused at send in both
+  directions with nothing typed; a new terminal for an agent on another host asked of main on that
+  host in the agent's folder and typed there, never created on the project folder's host; an unknown
+  folder opens nothing; a refused create said; an agent nothing places on a host lists and types
+  nothing), `workspace/terminalInput.test.ts` over the real typing seam with the topology store, the
+  listing and the renderer registry faked (the active pane of the recorded window typed through the
+  renderer of its scope; no record refused with nothing read; broadcast on refused; a row of another
+  presence or of the project folder's presence with the same pane key never used; a failed listing
+  and a gone window refused) and `workspace/handoffChoosers.test.tsx` (the chooser asks for its
+  agent's tabs and note and shows the note). Wording: `wording.static.test.ts` (every string literal,
+  template and JSX text of the non-test renderer sources against the banned words; the scan itself
+  checked against sample strings). Mutation-checked: 38 rule mutations, each failing a test (the
+  retry's project reuse, the cancel's removal, a given project never created, the unusable folder,
+  the check by listing, the deferred host, the trimmed folder, the deduped name, a refused name,
+  the grouping by host, the project folder first, skipped records, the per-project re-read, the
+  failed-read note, the dropped late answer twice, Change… on the project folder only, the local
+  and the remote edit, the two save conditions, the host filter, the send-time refusal, the
+  unplaced source, the new terminal's host, the presence typed through, the offline tab, the unknown
+  folder, the broadcast row's scope, unknown broadcast, broadcast on, a failed listing, a tab with
+  no record, the scope's renderer, the chooser's note and its source, and two banned strings put
+  back). On the first run 36 failed a test, one was not applied (the check's own anchor matched two
+  places; corrected, it fails a test) and one survived: the chooser's note asked without its agent,
+  after which the chooser test records the source of that call too. End to end:
+  `tests/e2e/project-names.spec.ts` (`npm run test:e2e:projects`: the built app on this computer with
+  its own profile, HOME and mux home and an ephemeral mux daemon): New project from Manage projects
+  with a name and a folder (a folder that is not there keeps Create project disabled; the created
+  project is selected with one terminal tab and no dialog left open; Manage projects then lists the
+  folder as its project folder), and a New project whose folder is removed between the check and
+  Create (main's refusal shown, no project tab, and after Cancel the listed and name-only project
+  counts are as before); the cancel case fails with the dialog's removal taken out. Not
+  covered: see "Known Verification Gaps: Projects as Names in the UI".
 - **Moving windows between projects, main side and daemon** (FR-23; ARCHITECTURE.md
   "Moving Windows Between Projects"). Daemon (`cockpit-mux/daemon/window_move_test.go`,
   `window_move_review_test.go` and `window_move_handoff_test.go`, `go test -tags libghostty ./daemon -run
@@ -829,7 +1349,7 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   target name-only again; a target that stays located after a failed demote is announced, on both paths; a name-only target is located before the daemon move and made name-only
   again when the daemon refuses, a failed locate refuses before the daemon; a mux window is found by
   pane key, never by the hint, over the union of its window's keys; the Run panel's tty refused by key
-  and by window; tmux backends, a scope not connected, another host; the daemon's refusals typed,
+  and by window; a host not connected, a pane no window holds, another host; the daemon's refusals typed,
   including exited and target-exited and the legacy message naming the first session's tabs; an older
   daemon as `mux-update-required`; an agent split moves with its window),
   `providers/remote/muxTerminal.move.test.ts` (the request names the Run key private; moved panes leave
@@ -838,7 +1358,7 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   "a window moved into a project" (an agent record sharing a backend reference names no owner),
   `agent/muxPanes.test.ts` (a moved-away pane is destroyed, never reported, even when its destroy fails,
   its memory is never forgotten, and the session is never stopped), `callback/broker.test.ts` (a moved
-  mux pane's open goes to its record's project, only while connected; a tmux pane is never redirected),
+  mux pane's open goes to its record's project, against its root, only while connected),
   `windows/projectLifecycle.test.ts` (create; delete needs a disposition; move, close and keep; a window
   that remains keeps the project and the reply counts what moved and closed; a first-tab refusal is
   retried after the other tabs and reported when no pass makes progress; an agent the project no longer
@@ -846,9 +1366,15 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   target is accepted; merge; the orphan notice, its typed refusal of bad input, and forget, whose tab
   memory failure is its own reason `memory-failed`),
   `windows/moveWiringCore.test.ts` (the wiring's pure parts: a callback owner only on the home host and
-  only for a terminal record; a delete never lists the Run window or a Run record, and under tmux lists
-  only agents; a close refuses a host not connected; an orphan's tab memory is forgotten before its
-  record and a failure keeps the record), `windows/moveIpc.test.ts` (moves, deletes and merges run one
+  only for a terminal record; a delete lists agents, the home's terminal windows and off-home
+  records, never the Run window or a Run record; a close refuses a host not connected; an orphan's tab memory is forgotten before its
+  record and a failure keeps the record; a keep records the home scope's terminal windows and throws
+  with no home location), `windows/keepDelete.wiring.test.ts` (a keep through the production deps over
+  the real recorder and store: a failed insert, a remote directory stored as a relative path, and a home
+  location that no longer resolves each refuse with nothing removed and nothing half recorded),
+  `windows/terminalRecords.test.ts` "keptAtHome" (all or nothing; a failure after a move is still only
+  logged), `ipc/projectsRemotePath.test.ts` and `shell/remoteAddDialog.test.tsx` (a relative remote path
+  is refused at add and edit, an edit before anything is closed), `windows/moveIpc.test.ts` (moves, deletes and merges run one
   at a time, and the queue continues after a refusal and after a run that throws), `store/projectMeta.test.ts` (a promotion just
   made is undone under the same id, label and order; a project with a window is never demoted),
   `agent/brokerMoveView.test.ts`, and `store/step4Migration.test.ts` with `npm run test:compat` (a tab
@@ -864,26 +1390,55 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   orphan input check, memory forget and its typed failure). One mutation survives as equivalent:
   chaining the IPC queue with `then` instead of `then(run, run)`, since its tail never rejects (the
   throwing-run test kills it together with dropping the tail's `catch`).
+- **Naming projects, a first window, and a terminal moved to a project on another host** (FR-23;
+  ARCHITECTURE.md "Moving Windows Between Projects", "Windows on Other Hosts"). Main:
+  `windows/projectLifecycle.test.ts` "projects:rename" (a listed and a name-only project renamed to one
+  trimmed line; a bad name, no project and an unknown project refused, changing nothing);
+  `store/projects.test.ts` (every legacy remote label relabeled; a name the user gave never, across
+  launches); `store/projectMeta.test.ts` (a homeless project renamed in place; a located one is not
+  renamed there); `windows/createWindow.test.ts` "a name-only project is located by its first window"
+  (a terminal places it as a home window; an agent waiting for approval keeps it located; a refused
+  window makes it name-only again; an unknown host refuses before anything is placed);
+  `windows/moveWindow.test.ts` (a mux terminal window moves into a project homed on another host and is
+  that project's window there; one showing an agent first has the agent taken out of the window, and
+  the agent arrives as a tab on its own host; a view that cannot be taken out refuses the move with
+  nothing moved). Renderer:
+  `shell/manageProjectAgents.test.tsx` "Rename a project" (main's rename, nothing closed; a double-click,
+  F2 and Rename… open it; main's refusal shown) and "A project with a name and no tab yet: its folder"
+  (Choose folder… asks main for its first terminal and the project opens; a refusal stays in the dialog
+  and the project stays listed; see "Projects as names in the UI"), `windows/windowMove.test.tsx` (a
+  terminal window and an agent window take any target; the moved tab is named only at the target's
+  home), `windows/moveWorkspace.test.tsx` (another host's project enabled for a terminal window and
+  for one that runs a harness: main decides, nothing is refused in the renderer), `workspace/terminalWorkspace.test.tsx`
+  (the empty strip; it now offers New terminal, New agent… and New terminal in another folder…, see
+  "One create path"). Mutation-checked: 15 rules, each failing a test (the legacy-only
+  relabel, rename validation, the homeless-only rename, the locate, unlocate and approval-pending rules,
+  the terminal move to another home, the agent split taken out first, the target kind in the list and the dialog,
+  the moved tab id, the empty-strip button, F2 and the Manage first-window entry, now Choose folder…). End to end:
+  `tests/e2e/project-names.spec.ts` (`npm run test:e2e:projects`, the built app, a remote project at a
+  loopback port nothing listens on; its restart case fails with the old launch-time relabel). Not
+  covered by a test: that the main wiring's rename closes no session (it calls `updateProject`, never
+  `projects:update`).
 - **Moving windows between projects, renderer** (FR-23; ARCHITECTURE.md "Moving Windows Between
-  Projects", "Renderer side"). `src/renderer/windows/windowMove.test.tsx`: a tmux tab is never offered;
-  an agent, a home mux and an off-home tab each name their window (a pending agent, an unlisted window
-  and a host that is not connected are disabled with the reason); the targets (another host refused
-  with the reason, a name-only project always taking it); the follow-up of every refusal reason
+  Projects", "Renderer side"). `src/renderer/windows/windowMove.test.tsx`: an agent, a home mux and
+  an off-home tab each name their window (a pending agent, an unlisted window
+  and a host that is not connected are disabled with the reason); the targets (a project of another
+  host and a name-only project both take it); the follow-up of every refusal reason
   (`exited` Refresh tabs, `target-exited` Choose another project, `run-window` none) and the renderer's
   sentence for a blank message; Refresh tabs reading and committing the scope; the window refusals
   (including `run-window` and `exited`) remembered per tab until the topology or status object is
-  replaced, a target's (`other-host`, `target-exited`) never; a drop's follow-up for an older daemon
+  replaced, a target's (`target-exited`) never; a drop's follow-up for an older daemon
   (Open Hosts for a window on another host, Reconnect to update at the home);
   a failed call as a `failed` refusal; the apply after a move showing the window in exactly one strip in
   every render (the target's topology answering late), the tab's name following it and a moved agent's
   tab leaving the source. `src/renderer/windows/moveWorkspace.test.tsx` (the real `TerminalWorkspace`):
-  the item after Move right; the dialog with nothing chosen, another host disabled with its action
-  (switches there and opens a terminal once that workspace is up), a name-only target; the move with
-  both scopes read again and the success toast; a new project created first; each of main's fourteen
+  the item after Move right; the dialog with nothing chosen, a project of another host enabled (for a terminal window and for
+  one that runs a harness), a name-only target; the move with
+  both scopes read again and the success toast; a new project created first; each of main's twelve
   refusal reasons with its sentence and follow-up; Refresh tabs closing the dialog and reading the scope;
   Choose another project keeping the dialog with the refused project disabled with the reason and the
   choice cleared; a first-tab, `run-window` and `exited` refusal then disabling the item with main's
-  reason; a drag onto a project (success toast; another host refused without asking main; a refusal and
+  reason; a drag onto a project (success toast; a project of another host asked of main like any other; a refusal and
   a disconnected host told with Reconnect; `target-exited` offering Choose another project, which opens
   the dialog; `exited` offering Refresh tabs; its own project a no-op);
   New project… created once (a retry after a refusal creates nothing more and targets the same
@@ -892,10 +1447,11 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   (shown, no focus request, the keyboard left there); a drop of a tab no longer in the strip said; the
   drag ended by an unmount and by a page drop; a held new tab opened only once the workspace is
   connected, and dropped with a toast after 10 s. `src/renderer/workspace/unifiedTabStrip.test.tsx`: a
-  tmux tab starts no window drag, a mux tab does, and the drag ends when that tab leaves the strip.
-  `src/renderer/shell/manageProjectAgents.test.tsx`: Manage projects rows (Edit, Merge into…, Delete…;
-  no host chip, code, host or user), the name-only section, the orphans footer, New project from Add
-  project; New project (empty name, main's refusal); Delete (HT12: the windows counted, nothing chosen,
+  tab that can never move starts no window drag, a movable one does, and the drag ends when that tab
+  leaves the strip.
+  `src/renderer/shell/manageProjectAgents.test.tsx`: Manage projects rows (Merge into…, Delete…;
+  no host chip, code, host or user, and no Edit of their own), the name-only section, the orphans footer,
+  the Add project menu and the folder list with Change… (see "Projects as names in the UI"); Delete (HT12: the windows counted, nothing chosen,
   the safe button focused; close, move with its target, keep; `windows-remain` listing each window that
   stayed and keeping the dialog, with how many moved or closed before it stopped and how many remain
   (and the lists read again), for a delete and a merge; remaining terminal windows told apart by position and name; close not
@@ -918,44 +1474,69 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   delivered held select without clearing its timer (the timer checks it is still the held one).
 - **Explicit addressing** (NFR-9; scenario T20; ARCHITECTURE.md "Explicit addressing at the IPC
   boundary"). `electron/main/ipc/addressing.test.ts` drives the real `registerIpc` with a live
-  ACTIVE project whose provider records every call: every provider read, beads write, Download,
-  terminal, mux topology listing and tmux control call (open, close, command, input, resize,
-  capture-pane) that names no project, scope or location is refused `address-required` and main
-  never reads the active project; a sweep over every registered channel with an empty request
-  never reaches the active provider; a named project is served by that project; a tmux command
-  with `onScreen: true` runs against the active project and is the only call that does; a named
-  project wins over the marker. `electron/main/ipc/addressing.static.test.ts` lints a sample
-  through the repo's real ESLint config (`activeProvider` is an error in any file but
-  `electron/main/ipc/index.ts`) and checks the source: `activeProvider()` has one caller
-  (`onScreenControl`), `sessionManager.getActive()` is read only inside it, the resolvers take a
-  required id, no provider, Download, terminal, mux topology or tmux control contract entry has an
-  optional project, the renderer API's only optional projects are the two consent calls, and
-  only the preload sends the marker and only the single-shot user-action files call
-  `commandOnScreen`. `controlManagerWiring.test.ts` refuses a control-mode open that names no
-  project with a project active. Renderer: the content, Explorer, row-menu, settings and
-  control-terminal suites assert each read and terminal call carries its project. Thirteen
-  mutations (an ambient fallback in `readsFor`, in a terminal handler and in `requireAddress`; an
-  optional resolver id; a second active-project read; the marker accepted without `onScreen`, or
-  overriding a named project; the lint rule disabled or widened to all of `ipc/`; an optional
-  project in the API or the contract; a new `commandOnScreen` caller; a second marker sender)
-  each fail a test.
+  ACTIVE project whose provider records every call: every handler that can act through a provider
+  (provider reads, beads writes, Download, terminal and mux topology calls) refuses a request that
+  names no project, scope or location `address-required`, main never asks which project is active,
+  and a request marked `onScreen` is refused like any other; a named project is served by that
+  project; main registers only the listed channel families (no terminal control surface and no
+  session inventory beside the mux). `electron/main/ipc/addressing.static.test.ts` lints a sample
+  through the repo's real ESLint config (`activeProvider` is an error in every file, the IPC entry
+  included) and checks the source: no file under `electron/` holds the name; the IPC entry never
+  reads the active project; the resolvers take a required id; no channel reads an on-screen
+  marker; no provider, Download, terminal or mux topology request has an optional project; the
+  renderer API's only optional projects are the two consent calls; no file in main, preload,
+  shared, renderer, e2e or scripts names an on-screen form (only the refusal test sends it); the
+  preload bridge exposes exactly the renderer API's groups; every e2e and script call passes its
+  project; and only the listed modules read the active project. Renderer: the content, Explorer,
+  row-menu, settings and terminal suites assert each read and terminal call carries its project.
 - **Panels by location** (ARCHITECTURE.md "Panels by
   Location"; FR-21). Main: `projectMeta.test.ts` (adoption stores the default once, keeps a stored
   and a newer build's mode, writes only the meta table), `locations/panelLocations.test.ts` (listing
   adopts and adds the home; a project this build adds follows; a store failure lists defaults; a pin
-  equal to the home is `pinned-home`, a pin the project does not own is refused, a pin on another
-  host than the home's is refused `host-mismatch` even when owned and a stored one shows the home;
-  malformed settings),
-  `locations/service.test.ts` (a pin is owned; a removed project's pin is not),
+  equal to the home is `pinned-home`; a pin on another host where the project owns a record is
+  accepted and stored with its host; a pin the project does not own is refused `project-mismatch`
+  on the home's host and on another, also where another project owns a record, and stores nothing;
+  a pin on any host is the shown location; `pinnedElsewhereOf` answers only a pin on another host
+  than the home's; malformed settings),
+  `locations/service.test.ts` (a pin is owned; a removed project's pin is not; the stored folder of
+  a terminal on its project's home host is owned, one inside the home is the home, one whose host
+  is not the home's or whose project is gone is not),
+  `store/folders.test.ts` (the distinct places of the stored terminal folders, read only),
+  `windows/terminalRecords.test.ts` (a listed terminal window carries its location),
+  `ipc/panelPresenceWiring.test.ts` (the real `registerIpc`, a real `SessionManager` of fake
+  providers and an in-memory store: a pin on another host accepted and stored, one not owned
+  refused; held through the presence there, kept when the home goes down, ended by that
+  presence's disconnect and close, held again after it reconnects, not held while there is no
+  connected presence; a hold of a location the project does not own refused; `nav:set` connects
+  the host of a pin on another host, once and with a recorded window's folder when one names that
+  host, and never for a pin on the home's host or for following; "a panel location too broad to
+  watch is held read-only", with a provider that records every directory it is asked to watch:
+  `/`, the home directory of the app's own host, an ancestor of the project's folder and of
+  another project's folder on that host are held with no watch asked and the hold answers
+  `unwatched`; a project folder on one host says nothing about that path on another; an ordinary
+  directory is watched as before; on a host whose home is not known a directory of fewer than
+  three segments is not watched and three are; a pin on such a directory is stored and held with
+  no watch; a session's own folder is watched whatever it is; a too-broad location that is a
+  connected project's own folder hears that project's watch; the floor is asked again on every
+  hold and a changed verdict keeps the one reference; a read-only hold ends on the same edges and
+  a selected worktree outside it is still watched; the app's session manager is given the project
+  store's folders),
+  `src/shared/paths/directoryFloor.test.ts` "isTooBroadWatchRoot" (each rule of the floor, and
+  that the segment rule applies only where the home is unknown), `locations/service.test.ts`
+  "projectRootsOnHost" (the folders of the projects on one host; a project whose host does not
+  resolve names none),
   `providers/sessionManager.test.ts` "panel location hold" (a rooted watch held only on the home's
   host while connected; replace and null; one watch for two projects; released with the home on a
-  plain disconnect, `close`, `reconnect` and `closeAll`) and "a panel hold on another project's
+  plain disconnect, `close`, `reconnect` and `closeAll`), "a panel location too broad to watch"
+  (with no project store: the root, the home directory, an ancestor of a held home; a store that
+  cannot list leaves the other rules in force) and "a panel hold on another project's
   home" (A holds B's home before B connects, and across B's reconnect: B's primary is its FULL
   source with git state and beads), `locations/locationManager.test.ts` "a full source takes over a
   rooted primary" (both orders, an in-flight rooted subscribe, the home leaving and returning,
   hand-off preferring a full source, a failed takeover retried), `locations/sftpBorrow.test.ts` (a
   project lends its SFTP only for its own host key and only while connected; the first lender in
-  `listOpen()` order, never a preference for the caller; none connected refuses
+  `lenderOrder` (home sessions in `listOpen()` order, then presences on other hosts, none twice),
+  never a preference for the caller; none connected refuses
   `location-read-unsupported`; the lender resolved again per read; a stream destroyed mid-read
   leaves no partial file), `ipc/locationAddressing.test.ts` (`watch:hold-panel-location` resolves
   the project's own location; a note naming another project's location writes nothing;
@@ -965,12 +1546,36 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   nothing for a location with none of the project's notes; the Markdown export names an away
   note's directory), and T14 in `step4Migration.test.ts` extended to adoption on
   every vintage and variant (old tables row for row, the variant's default, idempotent, files
-  unchanged). Renderer: `workspace/navigationStore.test.ts` (the shown location per setting; A to B
-  to A commits only pairs of a project with its own location; no set when nothing changed; home
-  reads through a connected project first; UI memory per project), `workspace/panelDataSync.test.ts`
+  unchanged). Renderer: `workspace/navigationStore.test.ts` (the shown location per setting, on the
+  home's host and on another: an agent window, a recorded terminal window on another host with
+  main's location or the same rule, a tab that waits for its host, a terminal on the home's host
+  by the folder it was started in, a pin on another host; a change of the terminal records, the
+  kept folders or the topology recomputes the value; the presence that reaches a location and when
+  it counts as reachable; the locations a project's windows are at; A to B to A commits only pairs
+  of a project with its own location; no set when nothing changed; home reads through a connected
+  project first, a location on another host by location only through the presence there; UI
+  memory per project; the file imports the terminal windows store before the navigation value, so
+  the import cycle the state module avoids fails it), `workspace/panelDataSync.test.ts`
   "panel data by location" (a shared home stays loaded; following holds, keeps resident and re-reads;
-  no follow to another host; a pin is held again on every edge into `connected`; eviction; watch
-  routing and the cross-project copy; a connect edge re-reads a location another project kept live),
+  the home is never held and nothing on this computer is reached through another host's presence;
+  a pin is held again on every edge into `connected`; eviction; watch routing and the cross-project
+  copy; a connect edge re-reads a location another project kept live) and "a location on another
+  host is live only through the presence there" (nothing loaded or held until that presence is
+  connected; its drop clears only its location, tears nothing of the project down and sends no
+  release; `connecting` and `reconnecting` send no release; the home's host going down leaves it
+  loaded and held and its return reads only the home; moving off releases, moving to an unreachable
+  location releases the old hold and holds nothing; a pin there with no tab and with the home's
+  host down; a terminal tab on another host and on the home's host; a window closed while its
+  location is not shown evicts the kept data; a presence connected before the sync starts loads
+  its location and nothing of a project) and "a panel location main holds with no watch" (main's
+  answer recorded for the location held, dropped when its presence goes down and when the panels
+  move to the project folder; a watched location and a main that answers nothing record nothing;
+  an earlier hold's late answer is not recorded), `workspace/panelStates.test.tsx` "the offline
+  state of the location the panels show" (which states are down; the home's host follows the
+  project's own presence whatever another host does; another host follows the presence there, with
+  that host's name, main's reason and a Reconnect of that presence) and "the connecting state of a
+  shown location on another host" (connecting and reconnecting, only for a presence on another
+  host; the host and directory named; nothing once it is up or down),
   `worktree/worktreeStore.test.ts` (away from a home the root is the default and survives a failed
   list; `selectionBase` is null for the default selection, so a linked worktree location whose git
   list starts with the main worktree sends no base and neither does a home that is a linked worktree;
@@ -979,16 +1584,32 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   beads and changes stores over a faked bridge: a home whose root git spells differently and a home
   that is a linked worktree read and write beads at the project root and reload on an untagged
   `.beads` event; a home no connected project is at, shown by a connected project, is read and told
-  its selection by location while its own project's reads would fail `session gone`),
+  its selection by location while its own project's reads would fail `session gone`; the same for a
+  home on another host, only while the showing project's presence THERE is connected and whatever
+  its own host does; show, hide,
+  show with a chosen external worktree tells main the selection again, so the extra watch main
+  ended with the panel hold resumes),
   `locations/refusal.test.ts` (each of main's typed location refusals, as thrown and as Electron
   passes them, is a refusal; a failed read at a served location is not),
   `locations/LocationChip.test.tsx` (name, mode and fill, the pinned tooltip, the menu's settings,
   one announcer that ignores a project switch, the announcer outside every panel and still in the
-  document when the owning chip's panel is detached, "Pin to" without another host's window),
+  document when the owning chip's panel is detached, "Pin to" with the project's locations on every
+  host, the host named for one elsewhere and the pin sent with its host, a location on another host
+  named by that host and never by the project's own; a shown location main holds with no watch
+  says "not live" on the chip, in its name and tooltip and in its menu, and only for the location
+  shown),
   `workspace/panelsByLocation.render.test.tsx` (A to B to A through the real Changes, Workgraph and
   Explorer panels: no committed frame shows one project's data beside the other's id; reading the
   project from `projectsStore.activeId` instead is not caught, as both stores update in one batch in
-  jsdom), `content/locationUnavailable.test.tsx` (a tab at a location main refuses, by
+  jsdom), `workspace/panelsByTab.crossHost.render.test.tsx` (one project, tab A on the home's host
+  and tab B on another, through the real navigation value, `panelDataSync` and panel stores over a
+  fake bridge that answers tab A's location only through the project and tab B's only by its
+  location: every committed frame and every later DOM change of Changes, Explorer and Workgraph
+  shows only the active tab's location's data; the hold names only tab B's location; with the other
+  host down its tab shows that host's block and no data, tab A is untouched, Reconnect asks for
+  that presence, and its return reads and holds again; the home's host down leaves tab B's data;
+  with the other host on its way its tab says it is connecting, with no data, empty list or
+  error, and the project's own presence on its way shows no such block), `content/locationUnavailable.test.tsx` (a tab at a location main refuses, by
   `location refused` or `host not connected`, names the directory with no spinner, "Close tab"
   closes the host-named tab, "Open in the project directory" replaces it with the home's; a failed
   diff at a location that is not a git repository leaves the tab and Raw reads the file there; a
@@ -1038,12 +1659,12 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   `src/renderer/workspace/callbackOpenWorkspace.test.tsx` ("Layout menu bridge"): the open panels
   published on a layout change, `closePanel`/`openPanel`, and the reset on unmount.
 - **First run** (UX revamp "First run"): the PATH walk (order, a directory or non-executable file
-  skipped, absent or empty PATH, the fixed tool list and the Windows `;` split) in
+  skipped, absent or empty PATH, the fixed tool list) in
   `electron/main/setupCheck.test.ts`; in `src/renderer/shell/welcome.test.tsx` the welcome shown
   only once the project list has loaded with no projects and no dismissal, dismissal persisted
   under its key (restoring it is in `topBar.test.tsx`), the check's loading, result and error
   states with Check again and Retry, the
-  tool tones (git needed, tmux needed or optional by terminal backend, the rest optional), Choose
+  tool tones (git needed, the rest optional; exactly the five tools, none for terminals), Choose
   folder and Add host, and focus on the first action. Both packages' key rules were
   mutation-checked (reverted, seen failing, restored).
 - **Agent panes in the Cockpit mux topology** (FR-17): the daemon's pane kind, host reference, schema
@@ -1090,12 +1711,13 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   refused permission default, opening at a category) in `settingsStore.test.ts`; the dialog in jsdom (arrow, Home
   and End through the categories with one Tab stop, focus in the search field on open and back
   to the opener on close, search counts, former names, no-match and Clear search, Escape
-  clearing the search before closing, tags (the renderer's only under tmux control mode), a row
+  clearing the search before closing, tags by when a change takes effect, no terminal backend
+  row whatever the profile stored, a row
   component for every catalog row, the confirm before Cockpit mux persistence is turned off,
   Reset, a refused number with the old value kept
   and Escape restoring it without closing the dialog, saving on blur, the font stepper from an
   out-of-range stored size, the footer's failure with Retry and its file path with Reveal, the
-  backend confirm listing what ends and switching only after confirming, the danger zone with
+  danger zone with
   Forget all off when nothing is approved and Reset all naming a scrollback change) in
   `settingsDialog.test.tsx` and `settingsConsent.test.tsx`; a populated settings file from the
   build before the redesign loading unchanged and what the new dialog writes keeping the old
@@ -1204,7 +1826,7 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   `src/renderer/changes/changes.test.tsx`; the walk (every folder below the base, skipped names not
   entered, the folder cap, a failed folder left out, cancellation, more than one and at most six
   listings in flight, finishing only once every listing has settled) in
-  `src/renderer/explorer/treeWalk.test.ts`; the Explorer in jsdom (a filter finding files in
+  `src/renderer/explorer/treeWalk.test.ts`; the Explorer in jsdom (no listing, error or log line while the project's own presence is `connecting`, one listing at `connected`, also with no worktree selection, a filter finding files in
   folders never opened with the match marked and every walk read addressed to the Explorer's
   base, a filtered open carrying no baseline, no match with Clear filter and Escape, both Clear
   actions leaving the caret in the field, change marks only from a changeset of the same worktree,
@@ -1252,18 +1874,15 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   `src/renderer/workspace/terminalWorkspace.test.tsx`; the tab menu (right-click and Shift+F10,
   Rename, Move, Close, a pending tab's disabled Rename with its reason), the All tabs order with
   needs first, and the pane actions collapsing into "More pane actions" before a tab is hidden in
-  `src/renderer/workspace/unifiedTabStrip.test.tsx`; control mode's pane actions in the strip
-  slot, Split right and Split down sending the chords' commands, Zoom in the strip sending
-  `resize-pane -Z` on the active pane with no client-size push, the refresh menu running the
-  normal and the hard refresh, and the active-pane line and label only in a split in
-  `src/renderer/tmux/controlTerminal.test.tsx`. Sixteen of these were checked by reverting the
-  code and seeing the test fail. jsdom has no layout, so the collapse tests stub element widths.
-  Checked once in the built app (isolated profile and tmux socket, control mode, not a repeatable
-  script): the actions in the headers, one header height, the strip and pane actions in the
-  terminal header, a split's line and label, the refresh menu, the tab menu from Shift+F10, and no
-  header clipped in a 760px window. Not verified: every group width, a drag and drop between
-  groups in the running app (the tests move panels through Dockview's API), the popover's position
-  near a window edge, the session-per-tab and mux strips with live terminals, and remote projects.
+  `src/renderer/workspace/unifiedTabStrip.test.tsx`. These were checked by reverting the code and
+  seeing the test fail. jsdom has no layout, so the collapse tests stub element widths. Checked
+  once in the built app (isolated profile, not a repeatable script): the actions in the headers,
+  one header height, the strip and pane actions in the terminal header, the tab menu from
+  Shift+F10, and no header clipped in a 760px window; that run used a terminal backend since
+  removed, so the mux strip's pane actions there were not part of it. Not verified: every group
+  width, a drag and drop between groups in the running app (the tests move panels through
+  Dockview's API), the popover's position near a window edge, the mux strip with live terminals,
+  and remote projects.
 - **Colour schemes**: the records equal the reviewed
   [schemes.json](../design/mockups/ux-revamp/schemes.json), the picker order, the scheme in force
   with and without "Match the system", and the initial-scheme argument in
@@ -1291,16 +1910,12 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   and a Mermaid render again on a scheme change (not on an unrelated setting) in
   `mermaid.test.tsx`; which Graphviz text keeps black (filled node and cluster) and which takes
   the text colour (title, edge label, plain cluster label, unfilled node), matched against real
-  Graphviz output, in `graphvizColours.test.ts`; a control-mode pane re-applying appearance on a
-  change between two dark schemes and on a system switch under "Match the system", and not on a
-  remount in an unchanged scheme, in `controlTerminal.test.tsx`;
-  terminal themes, selected text and High Contrast's minimum contrast ratio in
+  Graphviz output, in `graphvizColours.test.ts`; terminal themes, selected text and High Contrast's minimum contrast ratio in
   `xtermAdapter.test.ts` and `wtermAdapter.test.ts`; the terminal palette's stylesheet defaults
-  in `styles.contrast.test.ts`; the mux copy overlay's ANSI colours as
-  variables in `MuxCopyOverlay.test.tsx`. The built renderer was drawn in plain Chromium with a
+  in `styles.contrast.test.ts`. The built renderer was drawn in plain Chromium with a
   stubbed `window.api` (the picker in four schemes, with Match the system on, keyboard focus and
   an arrow-key pick, and the shell in two). Not verified: a run of the built app (startup without
-  a flash, a live system switch, the Logs window), the Windows title-bar overlay, Graphviz and
+  a flash, a live system switch, the Logs window), Graphviz and
   Mermaid output in each scheme beyond one Graphviz probe (computed text fills in Chromium), and the contrast of hover and selected
   row washes.
 - **Agent pane polish** (FR-24, like the agent-pane control entries that follow; [ui-ux-revamp.md](design/ui-ux-revamp.md) "Native agent pane"), in `src/renderer/agent/agentPanes.test.tsx`: the
@@ -1346,8 +1961,8 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   `src/renderer/workspace/terminalWorkspace.test.tsx` ("primary+W in an agent tab"): it closes the active idle
   agent tab through the strip close, asks first while a turn runs, and does nothing with Shift, Alt, both primary
   keys, a held key, another letter, during composition, in a hidden agent body or the terminal body, leaves a key
-  an inner handler already took, and stops the one it takes. In `electron/main/menu.test.ts` (macOS and
-  Windows/Linux templates): no `role: 'close'`, the one Cmd/Ctrl+W item never closes the main window and closes a
+  an inner handler already took, and stops the one it takes. In `electron/main/menu.test.ts` (the macOS and
+  the other template): no `role: 'close'`, the one Cmd/Ctrl+W item never closes the main window and closes a
   secondary one, Quit and the Reload removal unchanged; `isMainWindowPredicate` (what `index.ts` passes the menu)
   is true only for the current main window, read on every call (macOS `activate` makes a new one), and a Cmd/Ctrl+W
   click with it and the main window focused closes nothing. Mutation-checked: 46 of 47 queue-key rules fail a test
@@ -1356,7 +1971,7 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   body's id check already excludes a terminal tab) and 5 of 5 menu rules (a predicate that is always false fails).
   The one line in `index.ts` that wires the predicate is not under test. Not verified: any of it in the running app (the renderer-before-menu key order on macOS
   is Electron's, relied on by the mux's existing Cmd+W), a real steer of several joined messages (the host side
-  is `queue-send-all-now`, built separately), Linux and Windows.
+  is `queue-send-all-now`, built separately), Linux.
 - **Auto modes as Preferences defaults** ([agent-pane-controls.md](design/agent-pane-controls.md)
   "Permission modes"): the opt-in Codex reviewer default in `src/shared/agent/permissions.test.ts` (a config
   with no reviewer starts Codex with `user` and never carries the key; a stored `auto_review` round-trips
@@ -1387,6 +2002,148 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   running that commit's own `normalizeSettings`, `parseAgentPermissions` and `ConfigStore.save` on a
   scratch config. Not verified: a real Codex turn under `auto_review` (the launch runs against the fake
   app-server), and the Preferences dialog in the running app.
+- **Auto as the default of a new session** ([agent-pane-controls.md](design/agent-pane-controls.md)
+  "Permission modes", "Antigravity (agy) levels"; [DESIGN.md](DESIGN.md) "Agent permission defaults (persisted
+  data)"): the reading rule in `src/shared/agent/permissions.test.ts` and `electron/main/config.test.ts` (a valid
+  stored value is kept exactly, at load, after an unrelated save and at the next launch, its Codex
+  reviewer never filled in; an unrelated save on a file with no key, or with a harness missing, writes Ask for
+  what was missing; no key, no entry for a harness, a string, `null` or an unknown value, and a settings file that
+  cannot be read, are Ask on that harness; a new profile's first file records Auto and that Auto is then a stored
+  value; an established profile with no file or no key reads Ask and nothing is written at its load; a file an
+  older build's save erased the key or `agy` from reads Ask at the next launch and under a running app); the
+  one-time conversion in `permissions.test.ts` (`convertOldPermissionDefaults`: only the earlier default, per
+  harness, nothing unstored) and `electron/main/agent/permissionDefaultsMigration.test.ts` (a stored Ask becomes
+  Auto with the file as it was kept beside it at 0600 and the marker set; other choices, a new profile, no key and
+  a bad shape leave the file byte for byte, make no backup and set the marker; it runs once, an Ask chosen
+  afterwards stays, an erase by an older build afterwards leaves Ask; the save merges into a fresh read; an
+  existing backup is never written over; an unreadable file is never converted; a failed write, backup or marker
+  leaves the marker unset and the file as it was, and the next start converts; a commit that fails after the
+  write says in its WARN that the file was converted and names the backup; the marker as a row of the real
+  database, rolled back with its transaction; where main calls it, read from `electron/main/index.ts`); the
+  confirm rule in `permissions.test.ts`, `electron/main/agent/ipc.test.ts`, `consent.test.ts` and
+  `electron/main/ipc/settingsConsent.test.ts` (an Auto-review in force needs no confirm and another
+  default saves beside it; going back to it needs one; `settings:set` refuses every dangerous default, the
+  shipped one included; a dangerous pick in a pane still needs `confirmed: true`; agy Auto needs none); the
+  launch in `brokerManager.test.ts` and `agyManager.test.ts` over the real helper (a new Codex session under the
+  shipped default sends `auto_review` and records it, a manager with no Preferences reader starts at Ask, a
+  session with no record resumes with the strictest values, a session started under a stored Ask keeps its
+  record under the shipped default; a Claude view with no mode and no record
+  restarts at Ask; a new agy session is set to Auto and its record kept on a reattach; an agy session with no
+  or an unreadable record, a resume and a fork are Ask); the fallbacks in `host/claude/adapter.test.ts` (a
+  refused Auto at start is Ask with a notice and the start does not fail; a later report of Auto still ends the
+  session; a refused pick is thrown) and `host/agy/adapter.test.ts`, `adapterRules.test.ts`, `policy.test.ts`
+  over the fake agy (Auto offered only when listed, set by `session/set_mode` and never a config option, no
+  start notice for raising agy's own Ask; not listed, refused and the older helper's refusal are Ask with their
+  notices, and a refused level is not set again by a later re-assert; the unrequested-mode rule with Auto;
+  nothing watched at Auto; the request card naming
+  `BypassSandbox` and the Auto review decision); the helper in `agent_agy_contract_test.go` (`auto` forwarded
+  with rebuilt params, another mode id and a key beside it refused, `mode` by config option still refused);
+  Preferences in `agentPermissionDefaults.test.tsx`, `settingsConsent.test.tsx` and `settingsDialog.test.tsx`
+  (a profile holding the shipped default shows Auto on every agent as saved, no value shows Ask, the Pi line,
+  agy's Auto option with its description, the value in force not asked about again, Reset and Reset all from a
+  stored Ask asking before Auto-review), and `agyHeader.test.ts` (Auto's tone from the one constant, the picker's
+  Preferences note, the consent text).
+  Older builds: the fixtures of `npm run test:compat` store permission defaults (Ask on all three; Plan, a
+  read-only pair and Accept edits; a file with no `agy` entry), each older build's own settings save runs on
+  them, and `step4Migration.test.ts` (reopen phase) then reads the file with this build and runs the conversion
+  with its marker in that profile's database: every harness is the value the older build left or Ask, never an
+  auto mode, and only a stored earlier default is converted. The builds before the defaults existed drop the
+  whole key there, the one before agy's default drops `agy`, and the latest release keeps all three and writes
+  Ask for an absent `agy`.
+  Mutation-checked, one at a time, 73 of 73 failing a test (five survived a first run and got their test: a
+  Claude restart with no record at the shipped Auto, the confirm asked again for the value in force, the
+  consent text without Auto's description, a manager with no Preferences reader starting at Auto, and a save
+  normalizing as a new profile, which wrote Auto for a default the file lacked). The 39 of
+  the reading rule and the conversion: an erased Claude, Codex and agy default reading Auto (in the unit tests
+  and, for Claude and agy, in `npm run test:compat`), a reviewer filled in, a stored value replaced, a new profile
+  not recording Auto, the new profile's Auto winning over a stored value, an established profile reading Auto,
+  and each of `ConfigStore`'s three reads (first read, changed file, save) normalizing as a new profile;
+  the conversion taking an unstored Claude or agy value, any Codex reviewer, sandbox or policy, not an explicit
+  `user`, dropping the other harnesses' values, converting to Ask; the marker not checked, no backup, a backup
+  written over or readable by others or made after the write, no rollback, the marker written after the backup,
+  no marker when nothing converts or the file is unreadable, a write that bypasses `ConfigStore.save`, a failed
+  commit after the write told as "the file is as it was", a marker
+  outside the transaction or under another key, main not calling it or calling it after `registerIpc`; the
+  manager's and Preferences' missing-value fallbacks; and the refused agy level kept as the view's level. The
+  other 34: each shipped value, both confirm-gate comparisons, `settings:set` letting the shipped Auto-review
+  through, agy Auto as a stored default and its tone, the four `brokerManager` fallbacks, the agy offered check,
+  start fallback, picker list, older-helper notice, start notice, watched kinds, mode rank and both card facts,
+  the Claude start fallback, the Codex no-values start, the helper's `acpModes`, the three Preferences reset
+  rules, the tone baseline, the strict patch's absent agy and the Pi line. Not verified: anything in
+  the running app, the conversion at a real startup included (its call site is checked by reading the source,
+  the function against real files and a real database); an older build reading a file this build converted,
+  beyond the latest release's normalizer (Claude `auto` and the Codex reviewer kept, agy `auto` read as Ask);
+  a real Claude, Codex or agy under the default (agy's real behaviour at Auto is the 1.6.4
+  probe recorded in [agent-harness-inventory.md](design/agent-harness-inventory.md), not this adapter against
+  it); a Claude binary or account that refuses `auto` (the fake refuses it); a Codex whose requirements forbid
+  the reviewer or that refuses `auto_review` with another error text (the start then fails, closed); a remote
+  host and its helper.
+- **A resumed conversation's own level, and the one-time notice of the conversion**
+  ([agent-pane-controls.md](design/agent-pane-controls.md) "Permission modes", "Start options";
+  [DESIGN.md](DESIGN.md) "Agent permission defaults (persisted data)"). The resume rule: the pure rule in
+  `src/shared/agent/startOptions.test.ts` (only Claude and Codex keep a level; a recorded level that is not
+  dangerous is the start's, whatever the default; a dangerous one is kept only when it is the Preferences
+  default as a whole; otherwise each dangerous value becomes Ask's, the others stay, both levels are named and
+  no value is looser than the record; a record of another harness's shape is no record; a resume naming the
+  Preferences default gets explicit values with no confirmation, a new session naming it still gets none; an
+  agy resume takes only Ask); the record by harness session in `electron/main/agent/permissionRecord.test.ts`
+  (the stored key form; harness, session and host each tell entries apart; at most `limit` entries, the one
+  written longest ago leaving first across app runs; an entry written again is the newest wherever it stood and
+  drops no other; a longer file is cut at the next write; the record by agent id is never bounded or reordered;
+  an unreadable file makes every entry unreadable and is not written over); the manager in
+  `electron/main/agent/brokerManager.test.ts`, "a resume of an earlier conversation starts at the session's own
+  recorded level", over the real helper with the stand-in codex (what a session ran with is kept under its
+  thread id, outlives its closed tab and is what a resume under a new agent id sends in `thread/resume`; no
+  record is the Preferences default; a recorded Full Access under another default resumes at Ask, says so in
+  the pane, and Ask is its record from then on; the same level as the default is restored with no notice; values
+  the start names win; an entry or file that cannot be read is Ask with its notice; a new session reads nothing
+  and Pi and agy keep and read nothing) and over a stub helper (a Claude resume in its recorded mode; a recorded
+  bypass restored only under a bypass default, else started without the bypass flag at Ask with the notice; a
+  named level wins over a recorded bypass and nothing is said; a session is recorded when the live stream names
+  it with no settings event after; a failed start leaves no notice behind); `agent:start` in
+  `electron/main/agent/ipc.test.ts` (a resume naming no approval hands the manager none; one naming the
+  Preferences default hands its values; a dangerous other one still needs the confirm); the dialog in
+  `src/renderer/agent/AgentLauncher.test.tsx` in jsdom (an earlier Claude or Codex session shows "As this
+  session had it" with its note and names no approval; a new session has no such choice; choosing
+  the default there is named, with no confirmation, a dangerous default included; another dangerous level still
+  asks; going back to the session's own level sends none again, and a default chosen for a resume is not sent
+  for a new session) and the ended pane in `AgentPaneLeaf.test.tsx` (Resume sends exactly project, harness, folder, title,
+  place and the session: no approval). The notice: `electron/main/agent/permissionDefaultsNotice.test.ts` (what
+  the conversion's marker says: only `converted` naming a known harness, the backup only as a plain file name;
+  due with the folder; recorded as shown before it is handed out, held for that run until dismissed, never in a
+  later run; a marker that cannot be written gives no notice and a WARN with the content and no path; a read
+  that throws gives none; over the real conversion and the real table: one converted harness told once with the
+  backup that exists beside the file and no key in `config.json`, nothing for a new profile, other choices or an
+  unreadable file, a profile converted by an earlier build told at its first start with this one; the wiring
+  read from the source: the two rows, the settings folder, nothing at startup), the two channels in
+  `ipc.test.ts`, the banner in `src/renderer/settings/permissionDefaultsNotice.test.tsx` in jsdom (each
+  converted agent by its picker's names, the backup and folder, where to change it; no backup line without one;
+  Dismiss removes it and tells main; Preferences… opens the Agents page and ends it; nothing shown when main has
+  none, when the read fails or when main does not take the dismiss) and its place in the shell in
+  `src/renderer/shell/appShellChords.test.tsx`. Older builds: `npm run test:compat` writes the record by harness
+  session with this build's own writer before each older build runs, and the reopen phase asserts the file byte
+  for byte and reads both levels back; after the conversion on the file the older build's settings save left,
+  the notice over the same database is due exactly when something was converted, names exactly those harnesses
+  and a backup that exists, and is never due again.
+  Mutation-checked, one at a time: 58 of 59 failing a test, the other one having no effect by itself (the
+  order of "named level, else record" while the record is not read for a start that names a level; with that
+  guard removed as well it fails three). Five survived a first run and got their test: the record not kept when
+  the session is named with no settings event after, the record read for a start that names a level (its notice
+  told), a rewritten entry keeping its place, a notice for a marker with another outcome, and the stored key
+  changing form. The 31 of the resume rule: the record ignored, not kept, keyed without host or harness, read by
+  Pi and agy, read for a new level's start; an unreadable record as the default or with no notice; a dangerous
+  level always or never restored; the whole Ask preset in place of the per-value rule, and each dangerous value
+  kept (reviewer, policy, Claude's bypass); the withheld notice not told or left behind by a failed start; a
+  resume's named default left to the record, a new session's named default made explicit; another harness's
+  shape read; the four dialog rules; the bound never applied, applied to the record by agent id, and the
+  rewritten entry. The 26 of the notice: each `convertedOf` filter, the shown-marker not checked, not written,
+  a failed write still showing, no hold for the run, Dismiss not ending it, a read error thrown, the folder in
+  the WARN or missing from the notice, the marker under the conversion's key, another folder, both handlers,
+  the banner's seven rules and its mount. The 2 of the compatibility checks: the file changed after the
+  snapshot, and the key's form. Not verified: anything in the running app (the banner, the dialog choice and the
+  pane notice were run only in jsdom, with no screenshot); a real Claude or Codex resumed at a recorded level
+  (the launches ran against the stand-in codex and a stub helper); a remote host, where the key's host id is the
+  host record's; the notice at a real startup after a real conversion (its wiring is read from the source).
 - **Codex thread actions: compact and goal** ([agent-pane-controls.md](design/agent-pane-controls.md)
   "Thread actions: compact and goal"): the Codex adapter with the fake app-server
   (`electron/main/agent/host/codex/adapter.test.ts`, "CodexAdapter compact" and "CodexAdapter goal": `/compact`
@@ -1751,6 +2508,49 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   dialog carries the terminal-tab caveats that apply. Mutation-checked, each failing its test: the terminal tabs not
   read, read without the harness, a read failure let through (in `runRewind` and in the wiring), the check after the
   dialog removed, the caveats left out of the dialog, and the wiring passing no terminal tabs or no caveats.
+- **Change directory (`/cd`)** ([agent-pane-controls.md](design/agent-pane-controls.md) "Change directory"): the
+  path text and its parse (`src/shared/agent/changeDirectory.test.ts`, `src/renderer/agent/changeDirectory.test.tsx`);
+  main's resolution and consent (`electron/main/agent/changeDirectory.test.ts`; `ipc.test.ts`
+  "agent:change-directory": an unapproved directory answered with its real path and nothing moved, a link moved to its
+  real path, a real path the host's `cd` would refuse refused before an approval is asked for, the manager's own
+  consent check, the manager's real-path check in its lock refusing a directory that became a link to such a name
+  after main's first look, a remote session resolved on its host with its `~` never guessed); the host's
+  `parseCommand` (`src/shared/agent/hostProtocol.test.ts`: only an absolute path, taken as sent: one that trimming
+  would change is refused); the host (`host/sessionChangeDirectory.test.ts`: the op only while idle with nothing waiting or queued and not during a rewind
+  apply, a compaction or a goal change; the latch refusing every command but `stop` and `cd`, a `cd` to the same
+  directory getting the first answer, one elsewhere going to the harness only once the first moved, a refused one
+  leaving the earlier move owed; a stranded move stopping the session with a notice); Claude's `set_cwd`
+  (`host/claude/adapter.test.ts` "/cd": offered only over a helper with `setCwd`, the path alone, trust never
+  accepted, a move elsewhere or without the transcript moved back, a move back not confirmed `ChangeDirectoryStranded`,
+  the directory it is in answered as done); the manager over the real helper with a stand-in `claude` and `codex`
+  (`brokerManager.test.ts` "/cd": for both harnesses the restart at the RESOLVED root under the same agent id resuming
+  the session, and a resume naming the old directory reaching that broker; Codex's idle check after the awaits (a turn
+  started during the authorization is not cut); consent, busy, same-directory and trust refusals changing nothing;
+  something waiting or queued, an unturned fork, a restore in flight and a directory gone refused before the binary is
+  asked; a stop failing once tried again; a stop that keeps failing leaving the session listed, restored and remembered
+  in the new directory, latched, its resume reaching the one broker, and the same `/cd` finishing it; `/cd` back to the
+  old directory being a move, and Restart after the binary ended starting where it moved; a move not answered in time,
+  and one whose view's connection closed, reported unknown and finished by the same `/cd`; an unanswered move not
+  listed as the session's directory, and an unanswered second move leaving a confirmed first one owed; the move's own
+  longer answer time; a view whose link is not attached refused; a Claude session with no conversation not moved first
+  and started in the new directory without a resume; the session's own permissions carried over, never the
+  Preferences default: Claude set to `default` under a bypass default restarts in `default` with no bypass allowed,
+  Codex set read-only under a never-ask, full-access default resumes read-only, and a Codex view showing no
+  permissions with no record resumes with the strictest values and says so (reached only by a view without the
+  setting)); main refusing `/cd` for Pi and agy before consent is asked (`piManager.test.ts`, `agyManager.test.ts`
+  "no /cd"). Mutation-checked, each failing its test: the relaunch on the Preferences default instead of the
+  session's permissions, the strict fallback flag dropped, the host's `parseCommand` trimming the path, main's
+  real-path check in the lock removed, the capability gate removed, the idle check without `link === 'attached'`, an
+  unconfirmed move counted as the moved root, an unanswered second move overwriting a confirmed one, a Claude session
+  with no conversation moved first, the holder lookup keyed by root again, an unanswered move or a
+  closed connection reported as a refusal, the move on the default answer time, no stop retry, "already there" with a
+  move owed, the listing's moved root, Restart's moved root, the relocation not ended by a start, the tab memory
+  written only at the restart, the host's same-directory join, the host dropping the owed move on a refusal, the
+  stranded move not stopped, the adapter ignoring the move back's answer, the relaunch or the `cd` op on the text asked
+  instead of the resolved root, the idle check without waiting requests or without the queue, the fork and restore
+  guards, each of the host's rewind, compaction and goal guards, the directory check before the move, Codex's
+  re-check, and main's real-path check before the approval. The agy stop notice's `warn` level is pinned in
+  `agyManager.test.ts`. Not covered: an app restart while a move is owed (see the design's residuals).
 - **Antigravity ACP client and adapter** ([agent-pane-controls.md](design/agent-pane-controls.md)
   "Antigravity (agy) levels"): `acp/client.test.ts` (the allowlist table-driven over every refused method, nonce
   ids, `jsonrpc` on every line, an answer only to a request agy asked of this view and only once, timeouts, a view
@@ -1791,7 +2591,8 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   invalid-session refusal; the refusal of an approval after the session ended is implied by the cards being
   answered cancelled at the end): the mode set before start, the looser end, the stricter adoption, the initial set after another view's
   ready, the client allowlist, the asked-only answer, the asked-call exclusion, the lexical plan exclusion and its
-  existence, the fail-closed listing, the history cap, `resolved` on prompt end, Auto withheld, detection off in a
+  existence, the fail-closed listing, the history cap, `resolved` on prompt end, Auto withheld (since replaced: Auto
+  is offered when the session lists it, see "Auto as the default of a new session"), detection off in a
   replay, the seen-from-start rule, the stale set answer, Skip from the flag only, one load per attach, the gap
   load holding the turn, sign-in stopping agy, the version floor, bounded log names, the own-prompt echo, the
   interrupt answers and the typed-command refusal; and the review's twelve (offered modes, the other-session
@@ -1806,8 +2607,13 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   switch and fail a load with another error; no real agy, model or account): a new
   session at the Preferences level (`agy acp`, the record written), Skip permissions from Preferences (the flag, the
   mode set to `default`), a plain mode change without a restart, the Skip permissions restart (refused while a turn
-  runs and without consent, agy gone before the record is written, the same agent and session ids, back out to a
-  mode, Auto refused from a mode and from Skip), every start that is not new reading the record (no record, an
+  runs, while agy asks for an approval and while the view is still starting, each before consent with words naming
+  what blocks it, and right before the stop when a turn began during the consent check, nothing stopped or written,
+  each rule mutation-verified; the same rule in the pane by `restartGate.test.ts` and the Permissions picker block
+  of `agyControls.test.tsx`: a restarting choice disabled with those words while the modes stay offered, a blocked
+  entry sending nothing, a refusal shown without Electron's wrapper; refused without consent; agy gone before the record is written, the same agent and session ids, back out to a
+  mode, Auto from a mode a plain `session/set_mode` with the record following, leaving Skip for Auto a restart
+  without the flag at Auto, an unknown level refused from a mode and from Skip), every start that is not new reading the record (no record, an
   unknown value, another harness's entry and an unreadable record: Ask, never the Preferences Skip, with the notice
   where the record could not be read; a restart whose holder check cannot list is refused), a resume through
   `agent:start` under a new agent id (Ask and Ask recorded under a Preferences default of Skip permissions and of
@@ -1828,16 +2634,17 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   `agyBrokerArgv.test.ts` reads `fixtures/agy-broker-argv.json` (the file the Go side reads) and pins what
   `launchIdentity` sends for each case and each refused id. `harnessExhaustive.test.ts` (agy at every site),
   `permissionRecord.test.ts` (`{ agyLevel }` read only as an agy level), `ipc.test.ts` (consent for `agent:start`,
-  every agy level through `setAgyLevel` with the consent check, Skip, Auto and unknown values behind the confirm),
+  every agy level through `setAgyLevel` with the consent check, Skip and unknown values behind the confirm, Auto not),
   `harnessTerminal.test.ts`, `windows.test.ts` and `twoViews.test.ts` (no terminal view: refused before consent, on
   resume, in the window store, for a new or a resumed spec, and by the switch before anything ends),
   `AgentLauncher.test.tsx` (Antigravity listed, a new session only, no terminal path, the agy consent text),
   `agyHeader.test.ts` (the badge: none at Ask, unsafe at Skip permissions, un-asked, or an unknown label),
   `agentPermissionDefaults.test.tsx`, `permissions.test.ts`, `consent.test.ts`, `settingsConsent.test.ts` and
-  `config.test.ts` (the Preferences default: Ask when absent, Auto never stored, Skip only with the confirm). Of 63
+  `config.test.ts` (the Preferences default: Auto when nothing is stored, a stored level kept, Skip only with the
+  confirm; see "Auto as the default of a new session" above). Of 63
   mutations of these rules after its review, one at a time, 62 failed a test; one survived because a second check
-  catches the same case (the first offered-mode check when leaving Skip permissions; the view's own choices, which
-  never include Auto, also refuse it). A one-off check ran
+  catches the same case (the first offered-mode check when leaving Skip permissions; the view's own choices
+  also refuse a mode agy does not list). A one-off check ran
   the previous commit's own code on files this build wrote (an older build reading the newer files). Not verified: a real agy, a real remote host, a
   model turn.
 - **Antigravity controls: `/` list, model and thinking pickers, context meter, plan** ([agent-pane-controls.md](design/agent-pane-controls.md) "Antigravity (agy) levels"):
@@ -1973,47 +2780,96 @@ history-limit` to `TERMINAL_SCROLLBACK` before `new-session`.
   `config/read`/`model/list` against a temporary `CODEX_HOME`), `serviceTier: "default"` on a live
   `turn/start`, that a live resumed Codex thread runs its recorded level, Claude fast mode's applied
   value (the binary does not report one), a remote host's binary without `getSettings`.
-- **Settings file shared between processes, single instance, terminal backend switch**
-  (docs/ARCHITECTURE.md "Settings persistence", "Single instance per profile", "Terminal backend
-  switch"). [config.test.ts](../electron/main/config.test.ts): two `ConfigStore`s over one temp file
-  stand for two app processes on one profile; a stale one saving an unrelated key keeps the other's
-  `cockpit-mux`, interleaved saves of different keys keep every key, another writer's change is
-  adopted and reported as `external` except the backend in force, an unparseable file is left as it
-  is on load and copied to `config.json.unreadable-*.bak` before the next save writes, a file that
-  turns unparseable under a running app changes nothing, a deleted file is rewritten from the settings
-  in force; the backend rule through the real load path (explicit control mode, session per tab and
-  Cockpit mux kept; a fresh profile gets Cockpit mux; an established profile whose file names none
-  stays on control mode; the Windows override). [singleInstance.test.ts](../electron/main/singleInstance.test.ts):
-  the losing launch logs and quits and wires nothing; the second-instance handler restores and
-  focuses, and is safe with no, a destroyed or a throwing window; `abandonStartup` logs, releases the
-  lock and quits, even when the release throws (the `.catch` on `whenReady` in `index.ts` that calls it is
-  not unit-tested).
-  [terminalBackendChange.test.ts](../electron/main/providers/terminalBackendChange.test.ts),
-  [controlManagerWiring.test.ts](../electron/main/ipc/controlManagerWiring.test.ts) ("tmux control mode
-  under the Cockpit mux backend"): the switch closes every control manager and ends each remote control
-  session, refuses `tmux:control-open` under Cockpit mux and builds no manager, refuses an open whose
-  callback-bind wait a switch landed in, and a project whose wiring throws on close neither fails the
-  save nor stops the others nor stays cached.
-  [controlBackendSwitch.test.ts](../electron/main/providers/remote/controlBackendSwitch.test.ts) over a fake
-  transport: no channel opens under Cockpit mux, a reattach scheduled before the switch never runs the
-  opener and the project is `connected` again, a switch that lands while a reattach is opening its channel
-leaves the project `connected`, `closeTmuxControl` cancels a pending reattach and sends only
-  `kill-session -t '=<session>'` (never `kill-server`). [envLauncher.test.ts](../electron/main/providers/remote/envLauncher.test.ts):
-  a connect under Cockpit mux that cannot end a running tmux server warns and kills nothing.
-  [backendSwitch.test.ts](../src/renderer/terminal/backendSwitch.test.ts): a renderer change re-acquires a
-  control session only under control mode.
-  [backendSwitchRoundTrip.test.ts](../src/renderer/terminal/backendSwitchRoundTrip.test.ts), the real
-  control session and backend switch over a fake bridge: control mode, then Cockpit mux or session per
-  tab, then control mode again, and the fresh manager's first attach (epoch 1 again) re-runs the window
-  sync, and the fresh client gets a size equal to the last one sent before the switch. Mutation-checked: merging into the cached copy instead of
-  the fresh read, dropping the backup, the mtime re-read or the backend pin, the manager's `canAttach`,
-  the provider's close or status restore (also when the reattach is mid-open), the IPC open guard and its
-  re-check after the wait, the switch hook and its per-project isolation, evicting before closing, the
-  leftover WARN, the renderer guard, the renderer's epoch and size reset on a backend switch, and the lock
-  release on a failed startup each fail their tests. Not verified: anything against a real remote host or a real
-  profile; the lock was checked once against the built app with two throwaway profiles (a second launch on
-  one profile quit with its log line while a launch on the other ran), but focusing an existing window was
-  not, since that worktree's native modules were built for Node and the first instance opened no window.
+- **Settings file shared between processes, single instance, the terminal backend constant**
+  (docs/ARCHITECTURE.md "Settings persistence", "Single instance per profile", "Terminal
+  backend"; docs/DESIGN.md "Terminal backend default"). [config.test.ts](../electron/main/config.test.ts):
+  two `ConfigStore`s over one temp file stand for two app processes on one profile; a stale one saving
+  an unrelated key keeps the other's change, interleaved saves of different keys keep every key,
+  another writer's change is adopted and reported as `external`, an unparseable file is left as it is
+  on load and copied to `config.json.unreadable-*.bak` before the next save writes, a file that turns
+  unparseable under a running app changes nothing, a deleted file is rewritten from the settings in
+  force. For a stored `terminalBackend` of either retired backend value, `cockpit-mux`, `"x"`,
+  `42` and none: both stores have `cockpit-mux` in force, nothing is written at startup, a save
+  writes `cockpit-mux`, and no warning names an outside writer's backend. The three retired terminal
+  keys read as off and are gone after the next save with every other key and the consent records
+  unchanged; `devEnv.mode` resolves `systemd-scope` and absent to the cap and an older build's
+  uncapped value, `none` and an unknown string to `none`. [settingsConsent.test.ts](../electron/main/ipc/settingsConsent.test.ts): a
+  `settings:set` naming a backend only saves (no control session closed anywhere).
+  [atomicWrite.test.ts](../electron/main/atomicWrite.test.ts) (the one profile JSON writer): the
+  exact bytes with no temp left, a whole replacement, the temp removed when the rename fails, a
+  distinct temp beside the target per write and for two writers at once, the temp created
+  exclusively.
+  [settingsCatalog.test.ts](../src/renderer/settings/settingsCatalog.test.ts) and
+  [settingsDialog.test.tsx](../src/renderer/settings/settingsDialog.test.tsx): no backend or retired
+  terminal row or switch, a renderer pick is a plain save, Reset all writes no unlisted key.
+  [singleInstance.test.ts](../electron/main/singleInstance.test.ts): the losing launch logs and quits
+  and wires nothing; the second-instance handler restores and focuses, and is safe with no, a
+  destroyed or a throwing window; `abandonStartup` logs, releases the lock and quits, even when the
+  release throws (the `.catch` on `whenReady` in `index.ts` that calls it is not unit-tested).
+  Mutation-checked: the backend no longer forced to `cockpit-mux`, the retired keys not forced off or
+  not dropped on save, the older uncapped value read as the cap, a `settings:set` that closes remote
+  control sessions, Reset all writing an unlisted key, the removed multiplexer back in the setup
+  check. Not verified: anything against a
+  real remote host or a real profile; the lock was checked once against the built app with two
+  throwaway profiles (a second launch on one profile quit with its log line while a launch on the
+  other ran), but focusing an existing window was not.
+- **Isolated runs and the dev artifact check** (docs/BUILD.md "Run from source").
+  [isolatedRun.test.ts](../electron/main/isolatedRun.test.ts): `AC_ISOLATED_RUN=1` is an isolated run
+  only with a non-empty `COCKPIT_MUX_HOME`; a mux home or `COCKPIT_MUX_EPHEMERAL` alone is not; no
+  other variable is read; `readIsolatedRun` removes the marker (and only it) from the environment it
+  read, also a stray one of a run that is not isolated; `applyRunLogsDir` over a fake `app` moves Electron's logs
+  path under the profile for an isolated or a `--user-data-dir` run and never for a normal one (also
+  when Electron has no logs path); `createIsolatedQuitGate` holds the quit once and stops the run's own
+  hosts only for an isolated run that has some, lets its own second quit through, bounds a stop that
+  never ends and quits after a failed one. That `index.ts` calls these three with the one isolation
+  value, and stops no terminal server at quit, is checked on its source text only. `npm run
+  test:dev:supervisor`: a normal and a persisted launch carry no marker even when the caller's
+  environment has one; an isolated launch carries it, a private mux home and a temporary profile; no
+  launch inherits the caller's `REMOTE_DEBUGGING_PORT` (a pane of the dev app carries 9222), so an isolated
+  run opens no debug port unless asked. Mux shutdown outcomes (`muxConnection.test.ts`, mutation-verified):
+  a daemon's live-session refusal is `refusedProjectIds`, any other failure `failedProjectIds`, both WARN
+  with the daemon's error, a refusal still releases its daemon's latch, and Settings words a refusal apart
+  from a failure (`settingsDialog.test.tsx`). The helper's stderr lines "starting", "callback listening" and
+  "clean shutdown" log at info, every other line at WARN (`helper.test.ts`).
+  `npm run test:scripts` runs [test-check-mux-artifact.mjs](../scripts/test-check-mux-artifact.mjs)
+  (the `predev` check fails naming `npm run mux:build` and the platform when `cockpit-mux/dist`, its
+  manifest, this platform's entry or its binary is missing, and names the platforms the manifest does
+  list; the newest manifest decides; an x64 Node on macOS looks for darwin-amd64, as the x64 Electron it
+  installs does, and is told that building cannot help) and
+  [test-process-table.mjs](../scripts/test-process-table.mjs). Mutation-checked (each seen failing,
+  then restored): the marker without a mux home; the marker not removed; the quit gate without its
+  isolation test, its own-host count test, its already-stopped flag, its `preventDefault`, its bound,
+  or its catch of a failed stop; the logs path without its `if (own)` branch, without the
+  `setAppLogsPath` call, or without the `--user-data-dir` rule; `index.ts` handing the gate a constant,
+  the logs path `false`, or not calling the gate (these three only by the source-text test); the stray
+  marker reaching `npm run dev`; an isolated launch left unmarked; the binary existence check; the
+  oldest manifest deciding; darwin-amd64 told to run the build; the arch read as arm64 always. Not
+  verified: the check under a real x64 Node (none on the test machine; the darwin-amd64 case runs
+  with the mapping's inputs given).
+- **Dev-environment cap** (docs/ARCHITECTURE.md "Dev-environment launcher seam").
+  [envLauncher.test.ts](../electron/main/providers/remote/envLauncher.test.ts) over a fake transport:
+  the scope wrap carries `MemoryMax`, `TasksMax` and `OOMPolicy=continue` and no bus denial; the scope
+  probe runs in `sh`, `bash` and `zsh` against a fake `systemctl`, a fake `pgrep` and real
+  `<pid>/cgroup` files and tells a daemon inside the unit (or below it), outside it, none and unknown
+  apart (a cgroup that only starts with the unit's name is outside; the older bare `daemon=1` is
+  never inside); the start-time wrap, run in all three shells with a fake `systemd-run`, starts the
+  daemon in the scope when the unit is free and plainly when it is active; a host that cannot run the
+  scope starts the daemon uncapped with a WARN; a free scope caps; only a daemon inside the unit gets
+  `set-property` (a failed one only warns) and a "capped" line; a daemon outside it (unit held or
+  free) WARNs on every `ensure()` with no `set-property` and no "capped" line; a scope held with no mux
+  daemon, or with one that cannot be placed, WARNs and runs no stop, kill or `set-property`; an
+  unreadable probe keeps the start-time cap and pushes nothing. [hostConnection.test.ts](../electron/main/providers/remote/hostConnection.test.ts):
+  an `ensure()` that throws only warns and the host connects (also on a running host), the launcher
+  gets only the host label, scope unit and transport, and a `terminalBackend` change runs no new
+  `ensure()`. Mutation-checked (envLauncher, 14 mutations, each seen failing): the unquoted
+  `daemon=?`, `daemon=1` read as inside (held and free), the cgroup prefix without its `/`, a child
+  cgroup not counted, the unit's cgroup line dropped from the probe, `set-property` on an outside or
+  unknown daemon, `set-property` skipped inside, the outside line logged as INFO, the held/no-daemon
+  WARN dropped, the start-time plain branch dropped, the wrap back to a bare `systemd-run`,
+  `OOMPolicy=continue` dropped; hostConnection: a backend in the ensure key, a throwing `ensure()` failing the
+  connect. Not verified: a real host (the operator checks against a lingering systemd host and a
+  scope held by a foreign process are not run here; the cgroup comparison ran only against fake
+  `/proc` files, not a real systemd `ControlGroup`).
 - **Diagrams in the agent transcript** (docs/design/agent-pane-controls.md "Diagrams in the transcript"):
   [transcriptDiagrams.test.tsx](../src/renderer/agent/transcriptDiagrams.test.tsx) (mermaid and Graphviz
   mocked): `fenceClosed` per fence form (closed, longer, tildes, indented; unclosed, partial, shorter,
@@ -2029,15 +2885,67 @@ leaves the project `connected`, `closeTmuxControl` cancels a pending reattach an
   diagram gate ignoring it, `RenderedMarkdown` not passing it or not re-rendering when it changes,
   `fenceClosed`'s character and length checks, a re-render resetting to "Rendering…" (and resetting
   only an error), the error's source, hiding the toggle on error, `aria-expanded`, `select-none`.
+- **Typing over a long agent transcript** (ARCHITECTURE "Unified Terminal and Agent Tabs", "Agent pane
+  rendering"): [transcriptRenders.test.tsx](../src/renderer/agent/transcriptRenders.test.tsx) mounts a real
+  `AgentPane` over the faked bridge with a 50-turn Codex session (per turn a user message, a folded run of
+  four steps with one nested step, a subagent marker and a Markdown answer) and counts renders through what
+  each row draws (`RenderedMarkdown`, `SentImages`, the activity kind icons, `SubagentMarker`) and parses at
+  `remark-parse`. Typing 11 keys (keydown, keypress, input, caret, keyup), moving only the caret (click,
+  arrow key, select), and opening the `/` and `@` lists render no transcript row, no transcript and parse
+  nothing (before the fix: 1100 message and 5500 activity-row renders for the 11 keys, two whole
+  transcripts a key); a streaming delta renders only the growing message; an activity update renders only
+  that row and its new sibling; a row's own update shows at once with its card's item count unchanged (1
+  row); a nested step's update renders itself and the row it is under (2 rows), a step two levels down
+  itself and both rows above it (3 rows). [rewind.test.tsx](../src/renderer/agent/rewind.test.tsx) takes a
+  held rewind from running to idle and checks it is offered again with its own tip. 13 rules
+  mutation-checked, each failing a test: `Transcript` unmemoized, `links`, `rewind` or `onEarlier` fresh
+  per render, `useStableCallback` not stable, `Message` or `UserTurn` unmemoized, `ActivityRow` comparing
+  only its item or its props by default, `ActivityGroup` never re-rendering or not comparing each item's
+  identity, `sameSubtree` not recursing, the `rewind` memo not following what holds a rewind. Timing in the built
+  app (isolated profile and mux home, faked agent IPC, a 156-row transcript of 17,300 nodes and 1,196 `pre`
+  blocks, 60 keys typed, CDP trace of the key events; `input` is dispatched inside `keypress`): per key
+  27.7 ms before and 8.0 ms after with production React, 44.1 ms and 9.3 ms with development React
+  (recorded 2026-12-27, one run each). Not run against a real harness or the user's own session.
+- **Claude Agent SDK download** (`electron/main/agent/claudeSdk/*.test.ts`,
+  `electron/main/agent/brokerManager.claudeSdk.test.ts`, `src/shared/agent/claudeSdk.test.ts`,
+  `src/renderer/agent/claudeSdkPane.test.tsx`, `electron/main/ipc/claudeSdkWiring.test.ts`, the SDK blocks of `ipc.test.ts`, `restore.test.ts`,
+  `host/claude/adapter.test.ts`, `AgentLauncher.test.tsx` and `electron/main/callback/packaging.test.ts`).
+  The installer runs against a fake registry: an HTTP server on `127.0.0.1` built in the test, serving a
+  version document and a stand-in tarball (written by the test's own ustar writer, with a `postinstall`
+  script that must never run and a platform package in `optionalDependencies` that must never be
+  fetched). Covered: an agreed download installs into `userData/sdk/<version>` and fetches only the
+  version document and the tarball; an install already there asks and fetches nothing; concurrent first
+  uses share one question and one download; leftovers and an unmarked directory are replaced, also by an
+  attempt whose download fails; a marker for another pin is not an install; a cancel is remembered, a
+  later start is refused without asking, a restore or view never asks, Install asks again; an earlier yes
+  downloads on Retry without asking; an unreadable consent file is no answer; a registry publishing
+  another integrity, bytes that are not the pinned ones, a download cut short, an unreachable registry, a
+  redirect to another host or port (one within the origin is followed), an error status, a declared or
+  streamed size over the cap, a gzip-encoded version document whose `Content-Length` is the encoded length (installs); every archive fault (a path that climbs out, also through pax, outside
+  `package/`, absolute, every link and special type, a duplicate also by case, the per-file, entry and
+  total caps, a damaged checksum, an archive that ends early, a package that is not the pinned one);
+  the loader never loads a global, `NODE_PATH` or other-path copy, nor an unmarked directory; the pin
+  equals the `devDependency` and the lock file; main's dialog has Cancel as default and dismiss; a Claude
+  launch ensures the SDK first, a revive only in the background, a view waits with the SDK detail and
+  opens once it is installed; a restore refused for the SDK writes nothing; the probe and a remote host's
+  availability say "SDK not installed"; the pane, the pending tab and the launcher offer Install and
+  retry; no SDK file is packaged (electron-builder's own matcher) and the SDK stays external to the main
+  bundle; the production wiring (the real `registerIpc` and agent module, a stand-in `app`): the loader's
+  source follows `app.isPackaged` and `COCKPIT_CLAUDE_SDK_FROM_PROFILE=1`, the manager has its `claudeSdk`
+  dependency, and `agent:claude-sdk-install` reaches the real installer (main's dialog, a Cancel fetches
+  nothing). 50 rules mutation-checked, 49 failing a test (among them skipping the length check under a
+  `Content-Encoding`, and each of the seven wiring rules); the one that survives is the check that an
+  unencoded body equals its declared length (Node's fetch already fails a body cut short, so the check is
+  defence in depth).
 
 ## Integration Scope
 
 - **Previous-build round trip** (`npm run test:compat`, `scripts/compat/previous-build.mjs`;
   T15 without launching Electron). It builds the three fixture vintages from the migration lists
   of older commits (`scripts/fixtures/make-profile.mjs`), migrates each with this build, then for
-  each older build (by default the build before the host and project model, the build before hosts, a build whose
-  resume file predates tab memory and Pi, and one from before the resume file; any commit can be
-  named) exports that commit's `electron/main` and `src/shared` with
+  each older build (by default the latest release, the release before it, the build before the host and
+  project model, the build before hosts, a build whose resume file predates tab memory and Pi, and one
+  from before the resume file; any commit can be named) exports that commit's `electron/main` and `src/shared` with
   `git archive` under `tmp/compat/work` (no worktree, no change to the repository; removed after
   a passing build unless `COMPAT_KEEP_TREES=1`) and runs its own
   store, notes, settings and resume-file code under vitest against each migrated profile: it lists
@@ -2066,13 +2974,14 @@ leaves the project `connected`, `closeTmuxControl` cancels a pending reattach an
   `beadsExec` RPC (`remote-helper/commands_test.go::TestBeadsExec`).
 - `LocalProvider` against a temp git repo: `listWorktrees`, `getChangeset`,
   `getFileDiff`, `readFile`/`stat`, beads read against a fixture `.beads`, and
-  debounced chokidar watch events. node-pty terminal is exercised where the
-  native binding loads (skipped under an incompatible ABI runtime).
+  debounced chokidar watch events. Local terminals are mux panes: the real
+  daemon cases of `mux.test.ts` and `mux.injection.test.ts` run on a private mux
+  home and skip when no artifact is built for this platform.
 - App-local SQLite stores (`projects`, `notes`) against a real database,
   including project reorder (`sort_order`) and the Run-panel command
   (`run_command`) round-trip (set / read / clear).
 - Remote live integration (ssh2 against loopback/container: helper
-  upload+launch, RPC round-trips, tmux attach → write → reattach with
+  upload+launch, RPC round-trips, mux attach → write → reattach with
   scrollback, simulated disconnect/reconnect) is specified here but deferred;
   it is the resilience gate when enabled.
 - **Go helper watch integration** (`remote-helper/watch_test.go`): helper
@@ -2083,25 +2992,19 @@ leaves the project `connected`, `closeTmuxControl` cancels a pending reattach an
 - **Watch transport parity**: local and remote yield the same canonical
   `categories` for the same logical change (write `.beads/issues.jsonl` →
   both transports produce `WatchCategory: 'beads'` in the ingest output).
-- Host tmux control-mode (`-CC`) integration
-  ([electron/main/providers/local/tmuxControl.test.ts](../electron/main/providers/local/tmuxControl.test.ts)):
-  spawns `tmux -CC` on the cockpit socket and asserts that window/pane
-  create/split/kill/resize commands produce the expected notifications and
-  pane ids, that `send-keys -H` round-trips input, that `capture-pane` seeds
-  scrollback, and that the control client can detach/reattach and rebuild
-  state. Gated when `tmux` is absent. The remote control-mode transport is
-  covered by [providers/remote/tmuxControl.test.ts](../electron/main/providers/remote/tmuxControl.test.ts)
-  using a fake channel (no live SSH): reconnect/backoff and notification
-  resync.
-
-- **Terminal callback socket, real processes:** a real isolated tmux (`-L` private socket,
-  private `-f` config) proves the variables reach the first pane, later windows, splits and
-  `respawn-pane`, that the server's global environment stays clean, and that a variable-less
-  attach strips only callback variables; a live local mux daemon on a private home proves the
-  operands; the Go helper's tests run in-process over pipes with the test acting as main; and
-  the real Go helper, the real `cockpit` CLI and the real broker run together (one from a real
-  tmux pane). Remote control-mode injection and the SFTP upload are covered with fakes (a fake
-  control channel, a fake SFTP server); a live remote host is a verification gap (below).
+- **Terminal callback socket, real processes:** a live local mux daemon on a private home
+  ([muxInjectionEndToEnd.test.ts](../electron/main/callback/muxInjectionEndToEnd.test.ts),
+  [mux.injection.test.ts](../electron/main/providers/local/mux.injection.test.ts)) proves the
+  operands reach each project's panes (two projects on one daemon each get their own socket),
+  that an attach made while the bind is pending waits for it, and that a project whose listener
+  is not bound injects nothing; the Go helper's tests run
+  in-process over pipes with the test acting as main; and the real Go helper, the real `cockpit`
+  CLI and the real `CallbackBroker` run together
+  ([remoteHelper.integration.test.ts](../electron/main/callback/remoteHelper.integration.test.ts),
+  [localCli.integration.test.ts](../electron/main/callback/localCli.integration.test.ts)). Remote
+  mux injection and the SFTP upload are covered with fakes
+  ([muxTerminal.callback.test.ts](../electron/main/providers/remote/muxTerminal.callback.test.ts),
+  a fake SFTP server); a live remote host is a verification gap (below).
 - **Antigravity helper and ACP proxy**
   ([remote-helper/agent_agy_test.go](../remote-helper/agent_agy_test.go), `go test -run Agy`):
   the test binary runs as a fake `agy acp` (env knobs select signed-out, ignoring SIGTERM or
@@ -2144,7 +3047,7 @@ leaves the project `connected`, `closeTmuxControl` cancels a pending reattach an
   immediately (no spinner) and never another project's data. The automated E2E
   harness is not yet wired; this flow is currently a manual smoke.
 - **Agent transcript scroll** (`npm run build && node scripts/screenshots/verify-agent-scroll.mjs`):
-  the built app on an isolated profile, tmux socket and mux home, with main's agent IPC replaced by
+  the built app on an isolated profile and mux home, with main's agent IPC replaced by
   fakes answering a long transcript that keeps rendering after the rows mount (no harness runs). A
   transcript following its end stays there across project switches and tab switches; a reader who
   scrolled up keeps their place across a tab switch and across Ctrl+`; Ctrl+` from another panel
@@ -2222,16 +3125,16 @@ leaves the project `connected`, `closeTmuxControl` cancels a pending reattach an
     topology, active window/pane, zoom, split ratio, daemon scrollback, and
     visible live tail without duplicate panes or historical output replay.
 - **Process-leak acceptance** (`npm run test:e2e:mux`): the Node supervisor
-  gives each Playwright run its own process group, profile root, and tmux socket;
+  gives each Playwright run its own process group and profile root;
   after normal completion or runner failure it terminates remaining children,
-  removes only that run's temporary root, kills only its tmux server, and asserts
+  removes only that run's temporary root, and asserts
   no app/mux process still references the run root. The deliberate
   `npm run test:e2e:mux:verify-cleanup` mode waits until the packaged app is
   live, sends SIGKILL to Playwright's whole process group, and passes only if
-  the supervisor reaps the process group, scoped app/mux, and unique tmux
-  server. `npm run test:e2e:mux:guardian` separately SIGKILLs the public
-  supervisor while a packaged app, mux daemon, Playwright run, and isolated
-  tmux server are live, then verifies all are gone. The isolated launcher has
+  the supervisor reaps the process group and the scoped app and mux daemon.
+  `npm run test:e2e:mux:guardian` separately SIGKILLs the public
+  supervisor while a packaged app, mux daemon and Playwright run are live, then
+  verifies all are gone. The isolated launcher has
   an equivalent cleanup regression at
   `node scripts/test-isolated-run-guardian.mjs`. The supervisor self-test
   separately exercises runner cleanup with a helper child without requiring a
@@ -2268,20 +3171,21 @@ leaves the project `connected`, `closeTmuxControl` cancels a pending reattach an
   [tests/e2e/callback-open.spec.ts](../tests/e2e/callback-open.spec.ts) and
   [tests/e2e/callback-acceptance.spec.ts](../tests/e2e/callback-acceptance.spec.ts) with
   [tests/e2e/support/callbackRun.ts](../tests/e2e/support/callbackRun.ts)): serialized Playwright
-  specs against the BUILT app. Each run owns an Electron profile, tmux socket and `TMUX_TMPDIR`, mux
+  specs against the BUILT app. Each run owns an Electron profile, mux
   home and git projects under one short directory (the profile of the runs that exercise the `/tmp`
   socket fallback is a separate directory under the OS temp dir), is launched with the OUTER app's
   callback variables in its environment, and its teardown FAILS on any leftover process, socket, pane
   shell or directory.
-  They type a real `"$COCKPIT_CLI" open …` into control-mode, session-per-tab and Cockpit mux panes
-  (including a split and a new window) and assert that the tab opens in the pane's own project only
-  and that the terminal keeps the keyboard; that panes made by the in-pane `cockpit-mux` commands lack
-  the variables; the worktree, symlink, external-file, stale-socket and missing-socket cases; a
-  relaunch with the tmux server and the mux daemon alive; and `deterministicSessionNames` (no
-  injection, exit 3, two installs sharing one tmux session). Detail and the mutation checks:
+  They type a real `"$COCKPIT_CLI" open …` into Cockpit mux panes (including a split and a new
+  window) and assert that the tab opens in the pane's own project only and that the terminal keeps
+  the keyboard; that panes made by the in-pane `cockpit-mux` commands lack the variables; the
+  worktree, symlink, external-file, stale-socket and missing-socket cases; a relaunch with the mux
+  daemon alive; and that a profile that stored the retired `deterministicSessionNames` on still
+  injects. Detail and the mutation checks:
   [docs/test/terminal-callback-socket.md](test/terminal-callback-socket.md).
-- **Unified tabs live runs** (not a committed suite): the built app with a throwaway profile, a
-  private tmux socket and mux home per run, on control-mode, session-per-tab and the mux, driven
+- **Unified tabs live runs** (not a committed suite, recorded before the retired backends were
+  removed): the built app with a throwaway profile, a private multiplexer socket and mux home per
+  run, on each terminal backend of that time, driven
   against a stub shell, a fake agent session host for both harnesses and a stub harness binary. The
   observed results per scenario, and the clauses not run, are in
   [docs/test/unified-tabs.md](test/unified-tabs.md).
@@ -2416,7 +3320,7 @@ recording of clicks.
 - A fake `WorkspaceProvider` backs renderer/panel/primitive tests.
 - The helper RPC codec is tested over an in-memory duplex stream rather than a
   mocked SSH server; when the live remote suite is enabled it uses real ssh2
-  against loopback (no mocked SSH) and real node-pty in local integration.
+  against loopback (no mocked SSH) and a real mux daemon in local integration.
 
 ## Coverage Goals
 
@@ -2434,9 +3338,9 @@ recording of clicks.
 DB-touching suites (`store/projects.test.ts`, `store/notes.test.ts`) guard with
 a `dbUsable()` check and `describe.skip` when the binding fails to load. They
 run only where the ABI matches — a CI Node build of the binding or an
-Electron-context test runner. node-pty has the same constraint in
-`LocalProvider` integration and is skipped when its native binding is
-unavailable. Go helper tests (`protocol_test.go`, `commands_test.go`,
+Electron-context test runner. Local terminal integration needs no native
+module: it needs a `cockpit-mux` artifact for this platform and skips without
+one. Go helper tests (`protocol_test.go`, `commands_test.go`,
 `watch_test.go`) run under `go test` independently of the Node/Electron runner.
 
 ### Known Verification Gaps: Terminal Callback Socket
@@ -2445,32 +3349,67 @@ These parts of the terminal callback socket are NOT verified; the full list is i
 [docs/test/terminal-callback-socket.md](test/terminal-callback-socket.md).
 
 - **No live remote host has been run (scenario 18: not executed).** The ssh hop, provisioning of the helper build, a reconnect
-  or half-open ssh drop during a request, remote tmux and mux panes receiving the variables, and
-  remote `set-environment` over a real control channel are covered only with fakes and in-process
-  tests. The live-remote acceptance scenario remains open.
-- **The first pane of a brand-new remote control-mode session** lacks the variables (the accepted
-  default); its behavior on a real host is unrecorded.
+  or half-open ssh drop during a request and remote mux panes receiving the variables are covered
+  only with fakes and in-process tests. The live-remote acceptance scenario remains open.
 - **Linux:** the helper's `SO_PEERCRED` check is compiled for linux/amd64 and linux/arm64 and has
   Linux-only tests, but they have not run on a Linux kernel; everything was exercised on macOS.
 - **A packaged, notarized app:** a real `electron-builder` package, its notarization and the packaged
   app launching the CLI from `Contents/Resources` have not been run (the signer was run on a
   synthetic bundle only). An Intel Mac has no local CLI.
-- **The old-tmux floor:** the oldest supported tmux is not recorded and a genuinely old tmux has not
-  been run; the indexed-`update-environment` failure diagnostic is exercised with a fake runner and
-  an emulating wrapper.
 - **Leftover fallback sockets are not swept after a crash** (requirement 5 of the callback
   requirements): the app does not remove a crashed profile's socket file (a restarted app replaces its
   own project's file; others stay), and only the live harness cleans up its own run's files.
 - **Old remote helper builds are not pruned** (about 4 MB per os/arch per source change), by design.
 
+### Known Verification Gaps: SSH Host Keys
+
+- **The suite's real `sshd` is a loopback one, and it skips where it cannot run.**
+  [transport.sshd.test.ts](../electron/main/providers/remote/transport.sshd.test.ts)
+  starts a throwaway OpenSSH `sshd` on `127.0.0.1` (an ephemeral port, a temporary
+  host key, client key and `known_hosts`; a supervisor child stops exactly that
+  `sshd` and removes its directory when the test worker is gone, also after
+  SIGKILL) and drives the real `Ssh2Transport` and ssh2 client against it: a
+  hashed entry with a different key is refused; a hashed entry with the presented
+  key connects (a real handshake and authentication); a plaintext mismatch is
+  refused; a wildcard pattern's key connects and another key is refused; a negated
+  pattern makes the host unknown, so the user is asked; a `@revoked` key is refused
+  with no question even when a plain entry records it; an unknown host is refused
+  in the verifier, asked about once, recorded on yes, and a second handshake
+  connects; under the no-first-use policy an unknown host is refused with no
+  question. It skips, naming the reason, when `sshd` or `ssh-keygen` is missing or
+  the `sshd` cannot start unprivileged. A `@cert-authority` line, a declined
+  question, a plain-name entry on a non-default port and a host recorded with only
+  its ECDSA or only its RSA key were checked once by hand against such an `sshd`,
+  not by the suite.
+- **Real remote hosts were checked by key, not by a connect with the user's own
+  file.** For two real hosts, every key each one presents (fetched with
+  `ssh-keyscan`) was given to the app's verifier over the user's real
+  `known_hosts` (read only): each key of a type the app asks for verified as
+  recorded, and a type the file does not record for that host read as recorded
+  with other types only. The live connects to those hosts went through a loopback
+  SSH tunnel with a `known_hosts` written for the run, because on macOS the app
+  cannot reach a LAN address without the Local Network permission (docs/BUILD.md
+  "macOS: SSH to a LAN host fails with `EHOSTUNREACH`"); a direct connect from the
+  app with the user's own `known_hosts` was not run.
+- **The native dialog and the OS notification were not seen.** Their options are
+  asserted against a mocked Electron; how the dialog reads, how several
+  questions for different hosts queue on one window, and whether the
+  notification shows in an unsigned development build are not verified.
+- **A dialog left open** holds its connect (and every project waiting on that
+  host) at `connecting`; no test covers the app being quit meanwhile.
+
 ### Known Verification Gaps: Shared SSH Connection per Host
 
-- **No real host has been used.** The channel budget (8), the assumed server limit
-  (OpenSSH `MaxSessions` 10), the refusal mapping (ssh2's "Channel open failure"
-  with a reason code), the keepalive values (15 s x 3) and the 10 s linger are
-  constants verified only against fakes and the stubbed ssh2 client. The live check
-  with several projects on one host (connection count, a forced link drop, a large
-  paste and a large download while typing) is not executed.
+- **Live runs on real hosts, the constants unmeasured.** The live runs ("Cross-Host Scenarios":
+  T-CH11, live runs 6 and 7) killed the isolated instance's sshd session on host-b, in the
+  launched app, twice in T-CH11 and several times in live run 7: the loss reached the host and its
+  projects (in live run 7 two projects with tabs on host-b), and Reconnect, or the reconnect a
+  create or a project selection asks for, worked. The channel budget (8),
+  the assumed server limit (OpenSSH `MaxSessions` 10), the refusal mapping (ssh2's "Channel open
+  failure" with a reason code), the keepalive values (15 s x 3) and the 10 s linger are still
+  constants verified only against fakes and the stubbed ssh2 client. The live check with several
+  projects on one host (connection count, a large paste and a large download while typing) is not
+  executed.
 - **Which reason code OpenSSH sends when `MaxSessions` is reached** is not
   measured; the pool treats reasons 1 (administratively prohibited), 2 (connect
   failed, what OpenSSH's `session.c` sends for a session channel it cannot
@@ -2485,7 +3424,24 @@ These parts of the terminal callback socket are NOT verified; the full list is i
   project connecting, never a disconnect.
 - **A graceful server close that closes channels before the connection** is
   expected to leave a project's machine `failed` after the reattach backoff
-  rather than `disconnected`; not tested.
+  rather than `disconnected`; not tested. The wire tests end the connection as a
+  whole (a disconnect message, a socket end, a reset), where ssh2 reports the
+  connection's close first.
+- **Connection loss has met a real sshd only as a server-side session kill.** The wire tests run
+  ssh2's client against ssh2's server in one process over loopback; the live runs ("Cross-Host
+  Scenarios": T-CH11, live runs 6 and 7) killed a real sshd session under the launched app,
+  in live run 7 once 45 ms after a message was sent to a real Claude, while the pane showed the
+  turn running (where in the turn the cut fell is not shown; T-CH4). Not exercised: a real network
+  drop (no FIN and no reset: the keepalive timeout path; an accepted exception at closeout), and a
+  link that dies while the helper is being uploaded in the app's own connect.
+- **A reconnect started while the lost connection's channels are still being
+  closed** (a project's own transport reports its late `disconnected` up to 1 s
+  after the loss, and only while the project owns a stream channel nobody reads, which
+  production code does not open on a project's own transport) resolves `connected` and
+  is then taken down again, with the host too when it was the last user, so the first
+  attempt fails silently from the caller's point of view and the second succeeds; seen
+  in a unit test over fakes on the unmodified source as well, not covered by a test and
+  not changed.
 - **The host mux bridge has not met a real daemon or host.** The shared bridge,
   per-project demultiplexing, the steal-then-reattach path and the one reattach
   cycle per host are verified against a fake daemon with real framing only; the
@@ -2502,25 +3458,25 @@ These parts of the unified terminal and agent tabs are NOT verified; each gap, i
 was verified instead are in [docs/test/unified-tabs.md](test/unified-tabs.md) ("Verification
 gaps").
 
-- **No real harness has been run.** Every agent scenario used a fake session host or a stub harness;
-  pressing Start with a real Claude or Codex, a harness's own configuration on first run, and a real
-  turn's close confirmation are unexecuted (UT5, UT6). Risk: a real harness may write its own config
+- **A real harness only in the cross-host live runs.** Every agent scenario used a fake session
+  host or a stub harness, except the live runs ("Cross-Host Scenarios"): in T-CH11 a real Claude
+  was started once on a remote host and stayed idle (no message sent); in live run 7 real Claude
+  sessions were started on host-b (at the defaults and with a model and an effort), ran three
+  turns of one short prompt, and were reattached and revived after link drops and an app restart.
+  A real Codex start, a harness's own configuration on first run, and a real turn's close
+  confirmation are unexecuted (UT5, UT6). Risk: a real harness may write its own config
   or resume differently from the stub.
 - **The OS notification** was exercised only through a mock seam, and the jump chord only on macOS
   (UT7). Risk: a platform notification or chord may behave differently.
-- **Mouse selection on session-per-tab on macOS** cannot reach "Ask an agent": with tmux mouse
-  reporting on, xterm makes no selection (UT9). Risk: a mouse-only user there has no path; the chord
-  works on an existing selection.
 - **Two views with a real harness, a real daemon restart and a remote project** are unexecuted (UT10).
-- **Hidden-body edge cases:** a control-channel reattach while an agent tab shows (remote-only path),
-  a group where the terminal is not the first tab, and a real size-changing resize on session-per-tab
-  and the mux (UT13). Risk: a hidden body could push a size or refresh in a path not observed.
+- **Hidden-body edge cases:** a remote mux reattach while an agent tab shows, a group where the
+  terminal is not the first tab, and a real size-changing resize on the mux (UT13). Risk: a hidden body could push a size or refresh in a path not observed.
 - **Remote disconnect** clearing and restoring agent tabs, and re-acquiring remote terminals, are
   unexecuted (UT17).
 - **A hand-off into an unmounted composer** is unit-tested only (UT18).
 - **Sessions in a symlinked directory:** a session now runs in the resolved real path, and resuming a
   session created under a symlinked path was not verified live.
-- **No Linux or Windows run.**
+- **No Linux run.**
 
 ### Known Verification Gaps: Attention Inbox
 
@@ -2538,7 +3494,7 @@ gaps").
 
 - **No run in the built app and no real host.** The dialog and chips were verified by component
   tests in jsdom; Connect and Disconnect ran over real providers with a fake SSH wire only. Risk: a
-  real connect's timing (a slow helper upload, a host-key prompt) shows states the tests did not.
+  real connect's timing (a slow helper upload, the first-use host-key question) shows states the tests did not.
 - **An older build on the new profile** was verified by running the older migration list against
   a database the new one migrated, not by launching an older app build.
 - **Editing a host's address and Add host** ran over real providers with a fake wire and in jsdom
@@ -2559,8 +3515,13 @@ gaps").
 
 ### Known Verification Gaps: Panels by Location
 
-- **No launched app for location tabs and no remote host.** Following, pinning, the chip and the
-  announcer ran in jsdom and main unit tests only; the borrowed SFTP for remote binary preview and
+- **Live runs for following and pinning, none for location tabs.** Following across real hosts
+  ran in T-CH11 (12 switches; Changes and Explorer checked for mixed data, each in 6 of them;
+  Workgraph by its location chip only) and in live run 6 (11 switches run once with Changes and
+  once with Explorer showing, Workgraph in both, every frame sampled for 3 s, each location with
+  its own changes and bead; see T-CH6); a pin to a location on host-b, from the chip and from its
+  list, and unpinning ran in live run 6 (T-CH7); the announcer and Content tabs at a location ran
+  in jsdom and main unit tests only; the borrowed SFTP for remote binary preview and
   Download by location is tested against fakes of the provider and the SFTP stream, never a host.
   `npm run verify:content-modes` (84/84 local on 2026-12-22, remote skipped) covers home tabs only.
 - **The announcer's audibility.** jsdom shows the live region stays in the document when its
@@ -2599,38 +3560,124 @@ gaps").
   renderer's (agent records, the home mux topology when loaded, recorded windows on other hosts);
   main counts what it acts on.
 
+### Known Verification Gaps: Agents on Any Host
+
+- **Real Claude in the live runs; stand-ins otherwise.** Two helper processes on this computer
+  stand for two hosts and a stand-in codex for the harness in every automated test. The live run
+  T-CH11 ("Cross-Host Scenarios") started a real Claude, idle (no message sent), on a real remote
+  host from the New agent dialog, with its consent stored under that host's `remote:` prefix
+  (recorded in the run's first part), and saw its tab reattach under the same agent id and
+  session id after that host's link was dropped and reconnected. Live run 7 started real Claude
+  sessions on host-b at the defaults and with a model and an effort, ran three short turns, cut
+  host-b's link while a turn showed running, and saw the sessions reattach, revive after their
+  broker ended while host-b was down, and come back after an app restart, each under its own
+  agent id and session with nothing sent; a revived session lost the effort chosen at start
+  (T-CH3, T-CH4, T-CH14; set again since by `reapplyEffort`, verified with the stand-ins only, not re-run live). Codex, Pi and agy were never started on a real remote host (neither
+  test host has them; an accepted exception at closeout); with start options Pi and agy ran on
+  another host only through the handler over a fake manager (the consent scope and the host of
+  each call), never through the real helper there.
+- **The waiting tab and the per-presence list were not run with main.** The renderer's waiting
+  agent tab, the per-presence tab list and the status feed ran in jsdom over a fake of main's
+  bridge; main's side ran over the real helper or fakes. The live runs drove main and the
+  renderer together for the start, the drop and the reconnect, and in live run 7 for a waiting
+  agent tab on host-b that started when the host connected (T-CH19); its approval in the tab and
+  its end for a missing folder were not run live.
+- **Project-folder-only parts.** The harness status line, the ended-agent
+  body's Resume and the two-views notice read the project folder's presence. Closing the tab of an
+  agent on a host that is down asks main to close it; what main then does with no presence was not
+  run.
+- **A terminal window showing an agent, moved to a project whose folder is on another host.** The
+  agent is taken out of the window and arrives as its own tab (tested over fakes); the daemon side
+  of taking a view out was not run from main against a real daemon.
+- **A harness terminal on another host** is limited only by what the terminal backend there
+  supports and by the approval; it was tested over fakes.
+- **Same account, two host records.** That one broker state listed through two records is one
+  session with one view is tested over the real helper (a third client over the same state). Not
+  run: two real host records over SSH to one machine. A memory entry of a session STARTED through
+  a record that has the same user, host name, port and identity as the project folder's host is
+  still moved to the project folder's record when the store settles (the latest release does the
+  same); the tests cover the settle rules (an entry follows, an entry already there is kept), not
+  a whole app run over such a pair.
+- **Entries left on an earlier host by a project address edit** are restored on that host when it
+  is still listed (records ensured, the host attached on opening the project, the session started
+  again under that host's approval). The parts are tested (the record repair, `nav:set` attaching
+  recorded agent hosts, the restore on a presence); the sequence from an address edit to the
+  restore was not run as one test.
+- **A connection edit.** That a presence's teardown no longer reads the stored home is tested in
+  the wiring module; `projects:update` itself was not run with agents on the old home. The
+  restorer's pass of a presence whose host BECAME the project's home in the same app run keeps its
+  old key (a later return of the home to the old address, with an attachment there, could reuse a
+  finished pass until the app restarts); not covered.
+- **Older builds ran as store code only.** `npm run test:compat` runs each older build's own store
+  and tab-memory modules over the profile (the latest release's tab memory over a copy of it); no
+  older app was launched, so its renderer listing an unknown tab is not verified.
+
+### Known Verification Gaps: Projects as Names in the UI
+
+- **No real host; the built app only for a new project on this computer.** Every other test is
+  jsdom over a fake of main's bridge. The New project dialog's two requests really yield a placed
+  project with a terminal in the built app on this computer; for a host over SSH that rests on
+  main's own suite for a name-only project's first window. The folder list on several hosts, the
+  two Change… dialogs and the whole hand-off host rule were not run in a launched app.
+- **The cancel's removal can be missed.** A dialog closed with a refused first tab removes the
+  project it created. An app quit, a reload or a parent unmounted while the dialog is open leaves
+  that project listed under "No windows yet" with its name; nothing is lost and nothing runs for it.
+- **The folder check without a project is a listing.** It answers "can be listed", shows no git
+  branch, and on a host that is not connected it defers to the create. A folder removed between
+  the check and the create is refused by main, whose sentence the dialog shows.
+- **The folder list is as good as main's records.** A terminal on the project folder's host started
+  before folders were kept has no folder on record and is not listed; a tab that waits for its host
+  is memory only and is not listed. Counts are of remembered tabs, not of what runs now.
+- **Typing into a pane on another host was not run against a daemon.** The scope, the pane key, the
+  row taken for broadcast and the renderer used were each asserted over fakes. Input broadcast
+  turned on between the read and the paste is the same residual as on the project folder's host.
+- **A hand-off's new agent is unchanged.** A terminal selection quoted into a new session still
+  starts that session in the project folder, whichever host the terminal is on.
+- **The wording test is static.** It reads literals, templates and JSX text; a sentence assembled
+  from variables, a message main sends, and a host's own output are outside it. The architecture
+  and test-plan prose still say "home" where they mean the code's term.
+- **The edit of a project folder on a host over SSH has no folder completion or check**, and no
+  edit changes a project between this computer and a host over SSH (main refuses the kind change;
+  not exercised through the dialog, which offers no such choice).
+
 ### Known Verification Gaps: Windows on Other Hosts
 
-- **No real host and no real provider.** The attachments, records and routing ran over fake
+- **No automated run on a real host or real provider.** The attachments, records and routing ran over fake
   providers (`FakeProvider`) and fakes of the hosts store; a main integration test over
-  real providers with the fake wire for a three-host project is not written. T28 (a real host,
-  several projects, a forced link drop) is still not executed and stays the user's to run.
-- **Renderer verified in jsdom only.** The strip tabs, bodies, New window dialog, host chips and
-  offline card ran against fakes of main's bridge; no Playwright run was made, so the journeys "One
-  piece of work across two hosts" and "A host goes down while I work" are not verified end to end.
-  Not built: the dialog's directory tree and recent directories, the project tab's `! host` badge
-  and aggregate status, panels following a window on another host, and the host model's first-run
-  screen after the upgrade (the welcome for a profile with no projects is built; its gaps are under
-  "Top Bar and First Run"). The
-  attention jump and Logs "Go to" still switch with the blocking `projects:activate`.
+  real providers with the fake wire for a three-host project is not written. The live runs
+  ("Cross-Host Scenarios": T-CH11, live runs 6 and 7) covered terminals on two real hosts in one
+  project, forced link drops of host-b, Reconnect, waiting tabs and an app restart; T28 (several projects on one real host, connection count, a large paste, a
+  large download while typing) is still not executed and stays the user's to run.
+- **Renderer verified in jsdom, plus the live runs.** The strip tabs, bodies, create dialogs, host
+  chips and offline card ran against fakes of main's bridge; the journeys "One piece of work
+  across two hosts" and "A host goes down while I work" were run in the live runs (server-side
+  session kills only): T-CH11 ran both except the pin step and the folder pick from the Browse
+  tree, which live run 6 ran (a terminal's folder picked in the Browse tree on host-b, a pin to
+  that location); in the second journey the inbox coverage line was not checked in T-CH11 and was
+  absent in live run 7, where the project's own folder was on this computer (the
+  project-folder-only limit under "Agents on Any Host"). Not built: folder listing on a host that is not
+  connected (by design: a folder read never connects), and the host model's first-run screen
+  after the upgrade (the welcome for a profile with no projects is built; its gaps are under "Top
+  Bar and First Run"). The attention jump and Logs "Go to" still switch with the blocking
+  `projects:activate`.
 
 ### Known Verification Gaps: Top Bar and First Run
 
 - **No run in the built Electron app.** The bar, menu, problems indicator and welcome were
   verified in jsdom and by screenshots of the built renderer in plain Chromium with a stubbed
-  bridge. Not seen: the real traffic lights against the bar on macOS, the Window Controls Overlay
-  padding on Windows, the native frame on Linux, dragging the window by the bar, and macOS full
+  bridge. Not seen: the real traffic lights against the bar on macOS, the native frame on Linux, dragging the window by the bar, and macOS full
   screen (the 80 px reserve stays).
 - **The setup check in a packaged app** launched from the Dock (the bootstrapped PATH) was not run;
   the PATH walk is tested over temporary directories.
 
 ### Known Verification Gaps: All Projects Area
 
-- **Built app, isolated profile.** Run with Playwright on temporary profiles and tmux sockets.
+- **Built app, isolated profile.** Run with Playwright on temporary profiles, on the two terminal
+  backends of that time (both since removed; the run has not been repeated on Cockpit mux).
   First run, no terminal: hidden on first launch with no second dock, shown at 340px holding
   Attention, the project area narrowing and widening in one step on show and hide (no animation),
   the chord moving the keyboard in, the value restored after a restart. Second run, two local
-  projects each with a working terminal, on **control mode** and on **session-per-tab**: with the
+  projects each with a working terminal, on each of those backends: with the
   keyboard in the area, Cmd+2 and a click on a project tab switch project and the keyboard stays
   in the area (with the guard disabled the same run fails both checks); with the keyboard in the
   project a switch lands it in the new project's terminal; Ctrl+` from the area reaches the
@@ -2649,7 +3696,7 @@ gaps").
   verified only by `terminalAreaFocus.test.tsx`.
 - **Not run:** an agent tab on screen during a live switch (no harness was started), "one size
   report per terminal for a show or hide" counted against a live terminal, the Bottom and Left
-  sides (stored, not offered), Windows and Linux chrome, a real drag across the two
+  sides (stored, not offered), Linux chrome, a real drag across the two
   docks with a pointer, a real approval answered from the docked list, a remote project, and an
   older build on a profile holding the value.
 - **Hosts panel not run in the built app.** It is covered by component tests only: no live host
@@ -2705,6 +3752,26 @@ These parts of the Subagents area are NOT verified; detail in
   not checked. A user's own `fileCheckpointingEnabled: false` not applying was probed with the forced variable and no
   model call only.
 
+### Known Verification Gaps: Claude Agent SDK Download
+
+- **No real registry.** The installer was run only against the fake registry on `127.0.0.1`, never
+  against `registry.npmjs.org`, and the pinned integrity was checked against the lock file, not against
+  a download. Risk: a registry answer of another shape (a different version document, a CDN redirect
+  to another origin) refuses the install.
+- **No Electron `net.fetch`, no proxy.** The tests use Node's fetch; the app uses Electron's, which
+  follows the system proxy settings. Neither a proxy nor a PAC file was exercised. Risk: a proxy that
+  rewrites or redirects the request makes the install fail as `refused` or `offline`.
+- **No packaged app run.** The dialog, the download into a real profile and the load from it ran only
+  through unit tests and the dev toggle; no package was built and launched. Risk: the main bundle's
+  `import()` of a file URL could resolve differently inside `app.asar`.
+- **No real full disk.** `disk-full` is checked by error code only (`ENOSPC`, `EDQUOT`).
+- **Redirects under Electron's `net.fetch`.** The same-origin rule was tested only where the fetch returns the
+  3xx (Node's fetch). With `redirect: 'manual'` Electron's may reject a redirect instead; that fails closed
+  (offline or refused) and was not run. The content is held to the pinned hash either way.
+- **Verified at install only.** A load checks the marker and that `sdk.mjs` exists, not the files' hashes. Risk:
+  an install marked complete but damaged later is loaded as it is and is not repaired by itself (removing
+  `<userData>/sdk/<version>` makes the next start download it again).
+
 ### Known Verification Gaps: Antigravity Helper
 
 The helper's `agy` harness and its ACP proxy are tested only against a fake agy (the test binary
@@ -2744,6 +3811,11 @@ speaking the recorded wire shapes); see "Integration Scope".
 - `npm run build` produces a runnable Electron artifact.
 - `npm run test:e2e:callback` (builds, then drives the built app: the terminal
   callback acceptance suite).
+- `npm run test:e2e:projects` (builds, then drives the built app under Cockpit mux:
+  renaming projects, a name-only project's first window, the empty strip's entries,
+  a terminal window moved into a project homed on another host, names kept across a
+  restart). Its empty-strip case was edited for the one create path and has not been run
+  since.
 - `npm run test:compat` (an older build's store code on a profile this build
   migrated; needs `better-sqlite3` built for the running Node).
 
@@ -2753,7 +3825,7 @@ These map 1:1 to the Requirements acceptance criteria:
 
 - Add a local and a remote project, switch between them, each shows its own
   terminal/beads/changeset (FR-1, FR-2, FR-6, FR-7).
-- Kill the SSH link mid-agent-run and reconnect to the same tmux session with
+- Kill the SSH link mid-agent-run and reconnect to the same mux pane with
   the agent running and scrollback preserved (FR-4, FR-5, NFR-4).
 - Edit a file via the terminal; the active project's changes list + content
   viewer update and an inactive project's views do not (FR-3, FR-8, NFR-5).
@@ -2762,8 +3834,8 @@ These map 1:1 to the Requirements acceptance criteria:
   refresh (FR-8 remote transport parity — the remote auto-refresh regression).
 - The Changes list hides `.beads` entries by default; enabling "show all
   changes" reveals them and toggling updates live (FR-8 surface policy).
-- The remote helper uploads and launches automatically on first connect with no
-  host-side install beyond tmux (NFR-3).
+- The remote helper and the mux daemon upload and launch automatically on first connect with no
+  host-side install (NFR-3).
 - Set a project run command, press Run, and see it execute in the Run-panel tty
   (`agent-cockpit-run-<projectId>`); Stop interrupts it; the command persists
   across restart (FR-11). Currently a manual smoke pending the E2E harness.
@@ -2809,23 +3881,37 @@ These map 1:1 to the Requirements acceptance criteria:
   Cmd/Ctrl+Shift+G hides it and gives the keyboard back; a project layout holding the Attention
   panel still shows it; after a restart the area is as it was left and no project layout or
   settings key changed (FR-20 — component tests with real Dockview instances and the real
-  terminal and agent panels on every backend; built-app runs on isolated profiles: the switch
-  with working terminals on control mode and session-per-tab, not on Cockpit mux and not with an
-  agent tab).
+  terminal and agent panels; built-app runs on isolated profiles: the switch with working
+  terminals on the two backends since removed, not on Cockpit mux and not with an agent tab).
 
 - With "Follow the active window" chosen, showing an agent tab in another directory moves Changes,
   Explorer and Workgraph there together and a terminal tab brings them back; a pin keeps them across
   window and project switches; A to B to A never renders one location's data in the other's panels
   (FR-21; T10, T11 — renderer tests over the real stores; no built-app run).
-- Under Cockpit mux a terminal window on a second host opens as its own tab with the host chip, its
-  host going down shows the offline card for that tab only while the home's tabs keep working, and
-  under tmux the same request is refused with the reason before anything connects (FR-22; T8 in
-  part, T18 — main tests over fake providers and renderer tests; no real second host, no built-app
-  run).
+- A terminal window on a second host opens as its own tab with the host chip, its host going down
+  shows the offline card for that tab only while the project folder's tabs keep working; an agent
+  on that second host asks for that host's approval before anything starts, runs there, comes back
+  in its tab after that host reconnects, and an older build keeps its record and starts nothing for
+  it (FR-22; T8, T-CH3, T-CH4, T-CH5, T-CH8 — main tests over fake providers and two real helpers
+  on this computer, renderer tests, `npm run test:compat`, and the live runs T-CH11 and live run 7
+  on real hosts).
+- In a project with tabs on two hosts, Cmd/Ctrl+T on the second host's tab opens a terminal there
+  at once; the New agent dialog's defaults start a session with Enter; panels follow tabs across
+  the two hosts with no mixed frame (live: all three panels sampled in live run 6); one host's
+  link drop strikes through only its tabs and
+  Reconnect returns to the same shells and agent session; after an app restart the project shown
+  at startup reconnects the hosts its windows are on (FR-16, FR-21, FR-22; T-CH2, T-CH6, T-CH8,
+  T-CH13, T-CH26 and the live runs, see "Cross-Host Scenarios". Live: Cmd/Ctrl+T on a real host
+  (T-CH11 and live run 6, on builds before the merged result), the dialog opening with every field
+  defaulted and a start with its Start button after the approval was changed to Ask (T-CH11),
+  panels following (T-CH11, live run 6), and on the merged build in live run 7: Enter at the
+  defaults starting a session at the default approval, the drop and the reconnect (asked by a
+  create on that host or by selecting the project; Reconnect itself after a Disconnect), and the
+  cold start reconnecting both recorded hosts by itself about 2 s after launch).
 - An agent tab moved by its menu or by a drag onto another project's tab appears in that project with
   its session running and nothing written on the host; a mux terminal window moves within its
-  daemon; a tmux tab offers no move; deleting a project asks what to do with its windows and does it
-  (FR-23; T16 to T18 — main tests over fakes and the real store, the daemon's Go tests, renderer
+  daemon; the Run panel's terminal is never a tab and never moves; deleting a project asks what to
+  do with its windows and does it (FR-23; T16, T17 — main tests over fakes and the real store, the daemon's Go tests, renderer
   tests in jsdom; no built-app run, no real drag).
 - In an agent tab a model, effort or permission pick changes the running session and writes nothing
   to the harness's configuration; messages queued during a turn can be edited or cancelled and go as
@@ -2833,9 +3919,17 @@ These map 1:1 to the Requirements acceptance criteria:
   Unit Scope: `agentPanes.test.tsx` and the per-harness adapter tests, `sessionQueueBatch.test.ts`;
   harness behaviour probed without quota as recorded in agent-pane-controls.md; no built-app run
   against a real harness).
-- With project A active, every read, Download, terminal and tmux request that names no project is
-  refused by main and never reaches A; a tmux command marked on-screen runs against A (NFR-9; T20 —
-  main tests over the real IPC registration and a static check).
+- With project A active, every read, Download, terminal and mux request that names no project is
+  refused by main and never reaches A, with no on-screen exception (NFR-9; T20 — main tests over
+  the real IPC registration and a static check).
+- Whatever a profile stored for the terminal backend, Cockpit mux runs with no prompt and no
+  setting to change it; no app, test or script run starts, queries or stops a process of the
+  removed multiplexer; an isolated run stops only what it started and `npm run dev` keeps the
+  historical profile; on a remote host with a free dev-environment scope the daemon and its panes
+  run inside the capped scope, and a held scope is left alone with an uncapped WARN (FR-4;
+  "Terminal Backend Removal Scenarios" — T-P1 to T-P7, T-R1 to T-R3, T-I1 to T-I5, T-H2, T-H8,
+  T-H9 pass, among others; the scenarios left `not-executed` under the owner's closeout exception
+  are listed there with their gap and risk).
 
 ### Host and Project Model Scenarios
 
@@ -2849,30 +3943,440 @@ in a launched app unless the row says so.
 | T2 | More long-lived channels than the budget: a second connection opens, no open fails | pass (fakes) |
 | T3 | The server refuses a channel open: the connection is capped, the open is retried on a new connection | pass (fakes) |
 | T4 | One project disconnects: only its channels close; the other project's terminal, watch and helper keep working | pass (fakes) |
-| T5 | A channel-level drop: a control channel or mux bridge reopened on a new pooled connection raises a fresh epoch; a shared drop is reported per project | pass (fakes) |
+| T5 | A channel-level drop: a mux bridge reopened on a new pooled connection raises a fresh epoch; a shared drop is reported per project | pass (fakes) |
 | T6 | The transport conformance suite passes against the shared transport | pass |
 | T7 | Switching between projects on connected hosts issues no connect, disconnect, watch start or watch stop | not executed as a scenario (`nav:set` answering before any connect is unit-tested) |
-| T8 | Host down with a project spanning hosts: its windows show offline, the others accept input | partial (renderer offline card and main attachment tests; no three-host integration test) |
-| T9 | Host reconnects: mux windows reattach, remembered agent sessions restore, tabs keep their slots | not executed as a scenario (restore and reattach are unit-tested per project) |
+| T8 | Host down with a project spanning hosts: its windows show offline, the others accept input | pass (renderer offline card, strip, project tab and host list tests over the one presence store, main attachment tests, and live on real hosts in T-CH11; no automated three-host integration test; see "One Status Scenarios" T-CH8) |
+| T9 | Host reconnects: mux windows reattach, remembered agent sessions restore, tabs keep their slots | partial: restore and reattach are unit-tested per project; live in T-CH11 a Reconnect after one host's link drop returned into the same shells and reattached the agent tab under the same agent id and session id; live run 7 ("Cross-Host Scenarios"), on the merged build: after host-b's link drop it connected again (asked by a create there) into the same shells with the agent tabs reattached, restored a conversed session whose broker ended while its host was down under its own agent id and session, and kept every tab's slot on that host (a revived session lost the effort chosen at start, T-CH4) |
 | T10 | A to B to A across locations never renders the other location's Changes, Workgraph or Explorer data | pass (renderer, real stores) |
 | T11 | A pinned project: selecting windows elsewhere does not change panel data; unpin follows at once | pass (renderer unit) |
 | T12 | Two projects on one location: one watch; closing one keeps it; closing both stops it | pass (main unit) |
 | T13 | An external worktree selected: one extra watch per location; switching away removes it | pass (main unit) |
 | T14 | Migration of a fixture profile keeps every project, order, note, consent entry and agent tab; old tables and files byte-identical | pass (synthetic fixtures) |
-| T15 | Older builds open the migrated fixture and list their projects and agent tabs as before | pass (`npm run test:compat`, store code of four older builds) |
+| T15 | Older builds open the migrated fixture and list their projects and agent tabs as before | pass (`npm run test:compat`, store code of the six older builds in its default list) |
 | T16 | Move an agent window to another project: the tab moves, the session keeps running, nothing is written on the host | pass (main and renderer unit) |
 | T17 | Move a mux terminal window: re-homed in the daemon; refused on an older daemon | pass (daemon Go tests; main over a fake daemon) |
-| T18 | A tmux terminal window offers no move; a second tmux host in one project is refused | pass (main and renderer unit) |
+| T18 | Retired with the removed backends: it checked that their terminal windows offered no move and that a second host under them was refused. Cockpit mux is the only backend, so a terminal window can open on a second host and a mux tab can move (T16, T17, FR-22) | retired |
 | T19 | A call naming a window or location of another host, or an unknown one, is refused in main | pass (main unit) |
 | T20 | No read resolves through the ambient active project | pass (static check and main tests; see "Explicit addressing") |
 | T21 | The inbox lists needs across projects with correct counts; answering clears a row; a need cannot be dismissed | pass (unit and component) |
 | T22 | A turn finishing in a background window records one event; visiting clears it; the visible focused window records none | pass (main unit) |
 | T23 | A host that is not connected is named in the inbox as not covered | pass (renderer) |
 | T24 | A jump from the inbox selects the project and window and focuses the request without activating another dock panel | pass (renderer, real Dockview) |
-| T25 | A backend switch on a host asks once, names every affected project, and declining kills nothing | not executed as a scenario (the per-host confirm is tested for one project) |
+| T25 | Retired with the backend switch: it checked that a switch on a host asked once and that declining killed nothing. There is no switch; Cockpit mux is the only backend | retired |
 | T26 | An approval recorded under one host address is not an approval under another address, host or harness | pass (main integration over real providers, fake wire) |
 | T27 | Each new chord works from a terminal, an agent body and a panel, and not in a text input or with a dialog open | pass (renderer) |
-| T28 | Live check on a real remote host with several projects: connection count, a forced link drop, a large paste, a large download while typing | not executed (manual, isolated run; left to the user) |
+| T28 | Live check on a real remote host with several projects: connection count, a forced link drop, a large paste, a large download while typing | not executed as a whole (manual, isolated run; left to the user). A forced link drop of one host in a project on two real hosts passed in T-CH11 and live run 7 ("Cross-Host Scenarios"); in live run 7 two projects had tabs on host-b, both were disconnected by one loss and both connected again. The connection count, the paste and the download were not run |
+
+### One Create Path Scenarios
+
+One way to create a tab on every host: a terminal at once, the New agent dialog, the shared Host
+and Folder controls, a stored folder for every terminal, recent folders, and tab names with the
+folder hint. Folders are listed and checked on any listed host that is already connected; agents
+on another host are under "Agents on Any Host Scenarios". No scenario was run in a launched app or against a
+real remote host or a real harness, except where a row cites a live run ("Cross-Host
+Scenarios": T-CH11, live run 6, live run 7); "jsdom" means the real components over a fake of main's bridge,
+and "the real helper" means the helper binary built from this tree and run on this computer over
+pipes.
+
+| # | Scenario | State |
+| --- | --- | --- |
+| T-CH1 | `windows:create` for a terminal on another host answers with the recorded window; the strip shows it with no renderer wait | pass (main over fake providers and the real mux manager over a fake daemon; renderer in jsdom; no test runs main and the renderer together) |
+| T-CH2 | ⌘T on a tab on another host opens a terminal in that tab's folder on that host | pass (jsdom, the real workspace; live in T-CH11, on the build before the loss-report fix: a real Meta+T on a tab on host-b opened a second terminal there in about 0.1 s with no dialog; live run 6, on a later build before the merged result: a real Meta+T and the `+` button on a tab on host-b each opened a terminal in that tab's folder on host-b with no dialog, its folder recorded). Not run on the merged build: live run 7 ran the chords on this computer only |
+| T-CH9 | The existing addressing, consent, host-key, connection-state, focus and hidden-body suites pass | pass (the suites run with this change; the create tests among them were rewritten for main creating the terminal) |
+| T-CH12 | ⌘T opens a terminal at once with no dialog; with no active tab it opens in the project folder; the `+` button does the same and its chevron menu holds the two other entries; ⌘T and ⇧⌘T act wherever the window has the keyboard and no text field, dialog, menu or the All projects area owns it (nothing focused, the panel host's root after a click on the empty strip's text or the offline card, after a cancelled dialog) | pass (jsdom, the real workspace). Live run 7, on the merged build, on this computer: ⌘T opened a terminal in the project folder at once and ⇧⌘T opened the New agent dialog with no tab and nothing focused, after a click on the empty strip's text and after a cancelled New terminal dialog; neither chord acted with the keyboard in a text field (the Explorer's filter); ⌘T showed a Terminal panel hidden behind a maximized panel and opened the terminal there; on host-b, down, a click on the offline card then ⌘T gave a waiting tab in 14 ms (T-CH19). Live run 6: `+` on a tab on host-b opened a terminal there and its chevron menu held the two other entries. A launched app once showed both chords doing nothing with the keyboard outside the workspace's own element (nothing focused after the last tab closed, the panel host's root, after a cancelled dialog); that rule is replaced and covered by tests |
+| T-CH13 | ⇧⌘T opens the New agent dialog with every field defaulted; ⌥1 to ⌥4 choose the harness; ↵ starts exactly that; Esc starts nothing; the harness used last is remembered | pass: in jsdom, with the remembered harness read back from the stored key. Live in T-CH11: on a real host the dialog opened with every field defaulted (host, folder, harness, the approval shown as Auto) and a real Claude was started with the Start button after the approval was changed to Ask, with no message sent. Live run 6: from a tab on host-b the dialog opened at that host and folder, a new session, the harness's own model and effort and the stored approval default (Auto, no confirm needed); ⌥1 to ⌥4 chose the harness and typed nothing; Esc started nothing on either host; after an app restart the stored harness was read back and preselected. Live run 7, on the merged build: Enter at the defaults on host-b started one Claude in the tab's folder at the default approval (Auto, the session's record and the pane both Auto), idle with no message sent, its approval recorded for that folder under host-b's prefix. Limit: only Claude was ever started, and Claude is also what the dialog selects with nothing stored, so the restart showed the stored value surviving, not a choice of another harness |
+| T-CH14 | The start carries host id, folder, harness, approval, an optional model, effort and resume; a start naming no model or effort uses the harness's own; main refuses a model, approval or effort the harness does not offer; Pi's level reaches the start only through the permission record | partial: pass for the project folder's host (the handler over a fake manager; the manager over the real helper with a stand-in codex); another host is under "Agents on Any Host Scenarios" (live run 7 started a real Claude with a model and an effort on host-b). Not run: a real harness with options on this computer; Pi, agy and Codex with options on a real host (an accepted exception, see "Cross-Host Scenarios"); the report of options a session did not take (`unapplied`), which live run 7 never triggered (its inconclusive first attempt is under "Agents on Any Host Scenarios"); that nothing reaches a harness's own configuration is by construction (the pane's own commands), not asserted |
+| T-CH15 | Folder check: a missing folder and an unreadable one each say so and keep Start disabled; a folder removed after the check is refused by main at the start | pass, with a limit: the check and the disabled Start pass (main and jsdom). The removed-after-check SEQUENCE is tested on this computer with real temporary directories: terminal path, `folderRemovedAfterCheck.test.ts` (production `createTerminalWindows` wiring over an in-memory store: `folders:check` ok, folder removed or left as a dangling link, `windows:create` refused `directory-missing` naming the folder, no mux window created, no recent folder and no terminal-folder row written; a folder swapped for a link to another folder is created in its real path; each rule mutation-verified: guard removed, real-path resolution skipped, recent folder written before the check); agent path, the `T-CH15` block of `electron/main/agent/ipc.test.ts` (check ok and approved, then the folder removed: refused `not a directory`, not as consent; swapped for a link to an unapproved folder: refused `agent-consent-required` naming the real path; in both nothing spawns, no pane is bound, the approval record is unchanged and no recent folder is noted; mutation-verified: real-path resolve skipped, recent folder noted before consent). The dialog and tab sentence stays covered by the existing renderer tests (`projectFolderDialog.test.tsx`, `terminalWorkspace.test.tsx`, `offHomeWorkspace.test.tsx` "the folder went between the check and the create", `AgentLauncher.test.tsx` start refusals), which feed main's refusal text. Live run 7, terminal path on host-b: in the New project dialog a folder on host-b was checked there ("Folder found"), removed before Create, and main refused the first tab with "… is not a directory on host-b", which the dialog kept (T-CH22); a waiting terminal tab whose folder was removed while host-b was down ended with the same sentence, nothing created for it (T-CH19). Not run: the agent path's sequence on a real remote host, and a folder swapped for a link there |
+| T-CH16 | Completion: the list narrows as typed, ↑↓ choose, ⌥↑ goes to the parent, Tab completes while the list is open and moves focus once Esc closed it; Browse picks a folder; a quick pick only fills the field; the same on another host that is connected, with links marked and a cut-short list saying so | partial: pass in jsdom, on the project folder's host and on another host (the list, Browse and the check asked of main with that host's id). Live run 7: the Browse tree on host-b, walked from `/` down to a scratch folder, filled the field, and the check there said "Folder found" with its git branch; with host-b down, Browse was off and said so, the quick picks were still offered, and opening the dialogs connected nothing. Not run on a real host: the list narrowing as typed, ↑↓, ⌥↑ and Tab, links marked, a cut-short list |
+| T-CH17 | Folder listing by host: an unlisted host, a host that is not connected (no connect is made), a relative path and a path with a control character are refused; the answer holds folder names only; a listing over the cap or the time limit says it was cut short; an older helper is told apart and the dialog falls back to a typed path | partial: pass in main (the refusal order over fakes; the wiring over a fake host table, which never calls the connecting lookup), in one suite run against this computer's reader and the real helper (names only, dot rule, links, cap, pipe, check), in `go test` (the helper's own cap, time limit and path refusals) and against a helper built from the tree before these calls (one manual run: both calls answer `unknown method`, read as "older helper"). Live run 7: listings and the check on host-b over ssh through Browse (T-CH16), and with host-b down no connect was made. Not run: the cap, the time limit, the refusals and an older helper on a real host; a slow or dead network mount (an accepted exception, see "Cross-Host Scenarios"; the time limit is tested with a past deadline and a fake clock, and the helper's stuck-call answer is not covered by a test) |
+| T-CH18 | Approval for a new folder: the dialog shows the approval text, Start records it through main for the real path, and a path that resolves elsewhere at the start is refused before anything spawns | pass (jsdom for the dialog; main's existing consent suites for the real path) |
+| T-CH20 | A folder hint shows only where two tabs on one host would otherwise read alike and goes when one closes; a tab is named by its session title, harness label or "shell", never by its directory | pass (jsdom and the pure rule) |
+| T-CH21 | A terminal opened on the project folder's host in another folder keeps that folder | pass: stored by main in the profile's database and read back for the hint, the tooltip, "here" and the location following panels show (unit; see "Panels by Tab Location Scenarios"). Live run 7, in a project whose project folder is on host-b: a terminal opened on host-b in another folder kept that folder (tab hint, tooltip, status bar, the panels following it) across that project's Disconnect and Reconnect, in the same shell, and again after the app's quit and relaunch, in the same shell |
+
+Mutation checks and the test files are listed under "One create path" in the Unit Scope.
+
+### Agents on Any Host Scenarios
+
+An agent on a host other than the project folder's: started, checked for approval, attached,
+restored, restarted, forked, moved and archived through the project's presence on that host, with
+the host taken from main's own window record. No scenario was run in a launched app, against a
+real remote host or with a real harness, except where a row cites a live run ("Cross-Host
+Scenarios": T-CH11, live run 6, live run 7). "The real helper" means the helper binary built from
+this tree and run on this computer over pipes, one process per stand-in host, with a stand-in
+codex; "jsdom" means the real components and stores over a fake of main's bridge; the older
+builds are their own store code run by `npm run test:compat`, not their apps.
+
+| # | Scenario | State |
+| --- | --- | --- |
+| T-CH3 | An agent starts, restarts, resumes and forks through another host's presence; consent is asked under that host's prefix and refused when absent; nothing spawns before consent | pass, with a limit (the manager over two real helpers with a stand-in codex; the consent scope of every call in the handler over a fake manager and in the real wiring module). Live in T-CH11: a real Claude started on a real remote host, with consent under that host's prefix, and reattached after a link drop. Live run 7, on the merged build, on host-b: real Claude sessions started from the dialog at the defaults (Enter) and with a model and an effort; three real turns of one short prompt, each answered; after link drops each session reattached under the same agent id and harness session, one drop made while the pane showed a turn running (detail under T-CH4); revived sessions are under T-CH4. Limit: a revived session keeps its model but shows the effort as high, not the effort chosen at start (a defect: docs/DESIGN.md "Cross-host model: presences and the project folder", "Known residuals"). Not run: the pane's Restart, a resume from the earlier sessions list and a fork of a real harness there; Codex, Pi and agy on a real host (an accepted exception, see "Cross-Host Scenarios") |
+| T-CH4 | A remembered agent on another host is restored on that presence's own `connected` edge, once, under its own agent id | pass, with a limit (the restorer and the manager over two real helpers; the next start reading the record and the memory; the attachment's status edge in the IPC wiring over fakes). Live: in T-CH11 the app restarted (across builds) with a remembered agent on host-b; that agent had never had a turn and its tab was removed on reconnect, the known residual in "Cross-Host Scenarios". Live run 7, on the merged build, on host-b: a link drop sent 45 ms after a message, while the pane showed the turn running, then host-b connected again: the same agent id and session with one holder, the reply to that message arrived, both turns in the transcript, nothing sent twice (the run's own check that the turn was still shown running after the kill did not hold, as the pane already showed host-b offline, so where in the turn the cut fell is not shown); a conversed Claude whose broker was stopped while host-b was down came back on reconnect under its own agent id, resumed in its own session with its conversation shown and nothing sent; after the app's quit and relaunch both conversed sessions came back in their saved order, under their agent ids and sessions, on brokers started again on host-b, nothing sent. Limit: each revival kept the model and showed the effort as high instead of the effort chosen at start (the defect named under T-CH3) |
+| T-CH5 | Each older-build vintage opens a profile holding an agent record and memory entry on another host: both are kept, no harness is started for it, and the old resume file gains no entry for it | pass (`npm run test:compat`: six older builds over three profile vintages; the latest release's own tab memory also run over a copy of the profile, where it lists the agent under no project, keeps the entry and record through its own write and leaves the old file without it). Not run: an older build's app (only its store and tab-memory code; an accepted exception, see "Cross-Host Scenarios") |
+| T-CH9 | The existing addressing, consent, host-key, connection-state, focus and hidden-body suites pass | pass (the suites run with this change). Not unchanged: the tests that asserted the removed refusals of another host (an agent start, an agent window create, a move across homes) now assert the new behaviour |
+| T-CH10 | A start naming a host that differs from main's record for that agent, or an unlisted host, is refused with nothing changed | pass (the handler over a fake manager for every channel; the manager over the real helpers: nothing started on either host, no record, no entry) |
+| T-CH14 | On another host: the start carries the host id; model and effort are checked against what the harness reported on that host; Pi's level reaches the start only through the permission record | partial: pass for codex (the manager over two real helpers: a model the harness reported only on the other host is refused on the project folder's host before the approval is read and accepted on the other host, where model, effort and approval reach that session only; a start naming none sends none; no codex configuration appears under either stand-in home) and for the Pi level's consent scope (the handler over a fake manager). Live in T-CH11: a real Claude there with the approval changed to Ask and model and effort at their defaults. Live run 7, Claude on host-b: the dialog listed the models and efforts Claude reported on host-b. A first attempt was inconclusive: it picked a model and effort low; the pane then showed the effort as low but the model as "Default (recommended)", with no report of an option not taken, and the step failed its own check that the picked model was shown (that session was closed). The pane's model list describes host-b's Default as the same model that was picked, so the pane probably shows the Default entry for it, but whether the start applied that model explicitly is not shown; the attempt is not counted as a pass for "the picked model is shown". The retry, with a model that is not host-b's Default and effort medium, showed both in the pane, at the default approval, with no message sent. Limit: after a revival the effort is lost (T-CH3). Not run: Pi, agy and Codex with options on a real host (an accepted exception, see "Cross-Host Scenarios"); the report of options a session did not take (`unapplied`) never appeared live |
+| T-CH19 | An agent tab for a host that is down waits; on connect the folder is checked and the approval asked in the tab; a missing folder ends the tab with its reason | pass: in jsdom (the tab waits and asks main nothing, opens on its own presence's connect only, checks the folder, asks for the approval in the tab, starts naming the host, and ends with main's sentence for a missing folder or a host main will not connect). Live run 7, on the merged build, host-b down after a link drop: the New agent dialog said the tab would wait, and opening it connected nothing; Start gave a tab that waited ("Claude starts in … when its host is connected"), and when host-b connected it checked the folder and started Claude there, with no message sent (no approval was asked: that folder was already approved). Not run live: the approval asked in a waiting tab and an agent tab's end for a missing folder (jsdom only); a waiting tab is memory only and is lost on a reload |
+
+Mutation checks and the test files are listed under "Agents on any host" in the Unit Scope.
+
+### Projects as Names in the UI Scenarios
+
+A project as a name with a project folder: created with a name and a folder in one dialog, its
+folders listed by host in Manage projects, its project folder changed there, hand-offs kept to the
+host a command comes from, and no "home" or "other host" in what the UI says. No scenario was
+run against a real remote host, except where a row cites a live run ("Cross-Host Scenarios":
+T-CH11, live run 6, live run 7). "jsdom" means the real components and stores over a fake of
+main's bridge; "the built app" means `npm run test:e2e:projects`, the app built from this tree and
+launched on this computer with its own profile, HOME and mux home (main, the renderer and a real
+mux daemon together, projects on this computer only); a live run is a separate launch of the
+built app against real hosts.
+
+| # | Scenario | State |
+| --- | --- | --- |
+| T-CH22 | New project: a name and a folder chosen with the Host and Folder controls; the project is created by name and its first terminal asked of main for that host and folder; an empty name is the folder's; a folder that is not there keeps Create off; a refused first tab stays in the dialog, a retry uses the same project, cancelling removes it; "New project from folder…" stays one step | pass (jsdom: `projectFolderDialog.test.tsx`, `manageProjectAgents.test.tsx`; the built app: a project created with a name and a folder on this computer opens with its terminal tab, a missing folder keeps Create off, and a project whose first tab main refused is gone after Cancel). Live run 7, on the merged build, on host-b: a New project with a name and a folder on host-b, checked there; its first tab was refused because the folder was removed before Create (T-CH15), the refusal stayed in the dialog, and a retry in an existing folder reused the same project (one project, not two) and opened its first tab on host-b in that folder; the project was renamed afterwards. Live run 6: Cancel after such a refusal on host-b left no project and no project tab. Not run: the rename between attempts, "New project from folder…" (it opens the system's folder dialog) |
+| T-CH23 | Manage projects lists the folders a project uses on every host, the project folder first, from the agent windows, the terminal windows on other hosts and the terminal folders main keeps; Change… edits the project folder through the existing project edit and states its consequence | pass (jsdom: `projectFolders.test.tsx`, `manageProjectAgents.test.tsx`, `remoteAddDialog.test.tsx`; the built app: a new project's folder is listed as its project folder; main's existing `projectEditAttachments.test.ts` covers main's side of Change…). Live run 7, on the merged build: Manage projects listed a project's folders on this computer, host-b and host-a, its project folder first; Change… on the project whose project folder is on host-b edited that folder through the project edit, only that project was touched, its status said the connection was edited, and it was usable after |
+| T-CH24 | Hand-offs by host: only the connected terminal tabs on the agent's host are listed and the chooser says so; a tab on any other host is refused when sending; a tab on another host is typed through its own presence, broadcast read from that presence's rows only; a new terminal for an agent on another host is created by main there; an agent nothing places on a host reaches no terminal | pass (jsdom: `offHomeWorkspace.test.tsx`, `terminalInput.test.ts`, `handoffChoosers.test.tsx`; the workspace test fakes the typing seam and the seam test fakes the stores, so no one automated test runs both). Live run 7, on the merged build: the workspace's hand-off for an agent on host-b, driven with a fixed line (not an agent's output), listed only host-b's terminal tabs with the chooser saying why, refused a terminal on this computer at sending, and typed the line through host-b's presence into a real pane of host-b's daemon, where it sat at the prompt unexecuted; nothing was typed on this computer |
+| T-CH25 | No user-visible renderer string says "home host", a project's "home", "off-home", "other host" or "default place" | pass (`wording.static.test.ts`). Strings built at run time from parts, and text main or a host sends, are not seen by a static scan |
+| T-CH9 | The existing addressing, consent, host-key, connection-state, focus and hidden-body suites pass | pass (the suites run with this change). Not unchanged: `terminalInput.test.ts` no longer asserts that a window on another host is always refused (it asserts the host rule's typing through that presence and its refusals), and the tests of the removed New window dialog and of the name-only New project dialog were replaced |
+
+Mutation checks and the test files are listed under "Projects as names in the UI" in the Unit Scope.
+
+### One Status Scenarios
+
+One connection status per presence (a project's session on one host), and every surface derived
+from it: the status bar with its host list, the project tab, the strip's strike-through, one
+offline card with one Reconnect on every host, a terminal tab that waits for a host that is down,
+and the Sessions dialog listing every presence. No scenario was run in a launched app or against
+a real remote host, except where a row cites a live run ("Cross-Host
+Scenarios": T-CH11, live run 6, live run 7); "jsdom" means the real components and stores over a fake of main's bridge,
+with main's status events fed to the stores by the test.
+
+| # | Scenario | State |
+| --- | --- | --- |
+| T-CH8 | One host of a three-host project goes down: only its tabs strike through; the project tab shows the badge; Reconnect in the status bar and in the host list reaches that host only | pass: in jsdom per surface (strip, project tab, host list, status bar line, card), each over the real presence store; main's part is the existing attachment suites (a status of one attachment goes on its own channel and its eviction leaves the others live); live in T-CH11 ("Cross-Host Scenarios"): a link drop of one real host struck through only its tabs within milliseconds, the other host and this computer stayed live with their connection untouched, and Reconnect from the status bar and from the host list reached that host only and returned into the same shells. The project tab's `! host` badge was seen live too, naming the dropped host ("not connected (1 of 2 hosts)" in the first pass, "(1 of 3 hosts)" in the second). Live run 7, on the merged build, the same kind of drop of host-b in a project with tabs on this computer, host-a and host-b: only host-b had status events and only its tabs struck through, every tab kept; the badge read "(1 of 3 hosts)"; the host list marked only host-b; the offline card named it; Changes, Explorer and Workgraph showed host-b's block with none of the data read before; Reconnect was offered in the status bar and the host list; this computer and host-a stayed live; no uncaught exception. A second project whose project folder is on host-b, disconnected by the same loss, connected again when it was selected (in about 0.1 s, no Reconnect click), into the same shell with its tab's folder kept. Limits: the loss was a server-side session kill only (a network drop and a keepalive timeout are an accepted exception, see "Cross-Host Scenarios"), of host-b only; while host-b was down the inbox labeled the agents on it "local" (a defect: docs/DESIGN.md "Cross-host model: presences and the project folder", "Known residuals"); no automated test runs main and the renderer together |
+| T-CH9 | The existing addressing, consent, host-key, connection-state, focus and hidden-body suites pass | pass (the suites run with this change; the tests that read an attachment's status through the removed renderer store now read the presence store, and "here" on a host that is down expects a waiting tab) |
+| T-CH19 | A host that is down: the tab waits; on connect the folder is checked; a missing folder ends the tab with its reason | pass: the terminal part passes in jsdom (accepted and waiting with the card, opened on its own presence's connect only, ended with main's sentence for a missing folder). The dialog offering defaults and a typed path on a host that is down was built with the folder controls ("One Create Path Scenarios"). Live run 7, on the merged build, host-b down after a link drop: the New terminal dialog offered its defaults and a typed path, Browse off, and opening it connected nothing; a real ⌘T on two struck host-b tabs each gave a waiting tab at once with the offline card saying what it waits for; the create asked for host-b itself (no Reconnect click) and, when host-b connected, the tab in an existing folder opened in its place there and the tab whose folder had been removed ended with main's sentence and its own Close button, nothing created for it on the host; meanwhile the panels stayed on the project folder's location (the open design question in docs/DESIGN.md). The agent tab that waits is under "Agents on Any Host Scenarios" |
+| T-CH20 | A folder hint shows only where two tabs on one host would otherwise read alike; a tab is named by its session title, harness label or "shell", never by its directory | pass (unchanged rules; a waiting tab is named "shell" and carries its folder for the hint) |
+
+Mutation checks and the test files are listed under "One status per presence" in the Unit Scope.
+
+### Panels by Tab Location Scenarios
+
+Changes, Explorer and Workgraph follow the active tab's location on any host, a pin is accepted on
+any host where the project owns a record, and a location on another host is read, watched and held
+only through the project's presence there. No scenario was run in a launched app or against a real
+remote host, except where a row cites a live run ("Cross-Host
+Scenarios": T-CH11, live run 6, live run 7); "jsdom" means the real panels, navigation value, `panelDataSync` and panel stores over
+a fake of main's bridge, with main's status events fed to the presence store by the test; "main"
+means the real `registerIpc`, `SessionManager` and store over fake providers.
+
+| # | Scenario | State |
+| --- | --- | --- |
+| T-CH6 | Following: selecting tabs A (project folder's host), B (another host), A shows each location's own data and never the other's, for Changes, Explorer and Workgraph | pass (jsdom: `panelsByTab.crossHost.render.test.tsx`, each panel; tab B a recorded terminal window whose location main resolved, tab A a terminal started in the project folder); live in T-CH11 ("Cross-Host Scenarios"): the panels followed the tab's location across 12 switches between real hosts, with the limits stated there (Changes and Explorer share a dock group, so each was sampled in 6 of the 12; Workgraph was checked by its chip only, both locations having no beads; host-b had no changes, so its data under this computer's chip could be detected in Explorer only). Live run 6, on a build before the merged result: a sequence of 11 switches between tabs on this computer, host-b (a scratch repository, another folder, the agent tab) and host-a, run once with Changes showing and once with Explorer, Workgraph showing in both, every animation frame sampled for 3 s after each switch; this computer and host-b's repository each had their own changes and their own bead, so each of the three panels could show a mix: no frame paired one location's chip with another location's data, and every switch settled on its own location's data. Live run 7: after the reconnect and after the relaunch the panels read host-b's repository again (its own change and bead). Limit: read errors of a panel at a location on host-b were logged with the scope "This computer" (seen in the run 6 log; a defect in the same residuals). Not run: an automated test with main and the renderer together |
+| T-CH7 | A pin on another host is stored, held through that presence, released on its edges, and shown as the project folder by an older build | pass in parts: stored and held, kept across the project folder's host going down, released on that presence's disconnect and close, held again after its reconnect (main: `panelPresenceWiring.test.ts`); the renderer asks for the hold only through that presence and sends no release while it is only on its way (`panelDataSync.test.ts`); the latest release's own store code and `shownLocationOf` read the stored pin and show the project folder, with and without a window there, and leave the row as it is (`npm run test:compat`; the five older builds before panel locations report that they have none). Live run 6: a pin to a tab's location on host-b, made from the location chip and again from the chip's list, held while a tab on this computer was selected, the panels showing host-b's data, and unpinning returned to following. Not run: a launched older build (an accepted exception, see "Cross-Host Scenarios"); a pin across its host's drop and reconnect on a real host |
+| T-CH9 | The existing addressing, consent, host-key, connection-state, focus and hidden-body suites pass | pass (the suites run with this change; the tests that asserted the old rule, no follow and no pin on another host, were rewritten for the new one) |
+| T-CH21 | A terminal opened on the project folder's host in another folder keeps that folder for following panels | pass: the stored folder is the location the panels follow to, is a location main serves and accepts a pin on, and is held through the project's own presence (unit). Live run 7: the panels followed such a folder on host-b, the project folder's host there, across a Disconnect and Reconnect and after the app's relaunch ("One Create Path Scenarios") |
+| (floor) | A followed or pinned location that is `/`, a home directory or a directory containing a project folder is shown and read, never watched, and says "not live" | pass in parts: main asks no provider for a watch of it and answers `unwatched` (main: `panelPresenceWiring.test.ts`, a provider that records every watch it is asked for); the renderer records the answer and the chip says "not live" (jsdom). Not run: a real recursive watch or a real helper walk (that the tree is not walked is shown only by the provider never being asked), a launched app, a real remote host |
+| (connecting) | A tab on another host whose presence is on its way shows "Connecting to <host>…" in the three panels | pass (jsdom: `panelsByTab.crossHost.render.test.tsx`, each panel, `connecting` and `reconnecting`; no data, no empty list, no error). The project's own presence on its way is unchanged and not covered |
+
+Mutation checks: 79 rule mutations in all. The first 46 (the old same-host rules restored, each ownership and refusal
+rule, the lender order, the navigation inputs and their subscriptions, the reaching presence in
+the sync, the hold and release rules, the offline state and the chip), each failing a test. On the
+first run 41 failed one; one rule (a window closed while its location is not shown evicts its kept
+data) had no test, which was added, and three mutations that changed nothing a user sees were
+replaced by ones that do. A further 33 cover the floor under a panel location's watch (each rule of
+`isTooBroadWatchRoot`, the hold asking it, the read-only source, the home directory and the
+unknown-home mark, held homes and the project store's folders per host, the verdict asked again
+and the one reference kept, the hold's answer, the production wiring, the renderer's record of the
+answer and the chip) and the connecting block (each panel, another host only, both states, read
+from the reaching presence), each failing a test. On their first run 33 of 34 failed one: the
+survivor removed a rule that another already implied (the asking project's folder is always among
+the held homes), so that rule and its two mutations were removed, and one was added. The test files are listed under "Panels by location" in the Unit
+Scope.
+
+### Cross-Host Scenarios
+
+The cross-host model (docs/DESIGN.md "Cross-host model: presences and the project folder") is
+verified by the T-CH scenarios. Most rows are detailed in the five sections above ("One Create
+Path", "Agents on Any Host", "Projects as Names in the UI", "One Status", "Panels by Tab
+Location"); this section holds the live runs, the startup reconnect, the index of every row and
+the gaps left at closeout. "The live run" is T-CH11; live runs 6 and 7 came later (below).
+T-CH11 was specified as the owner's run; it was
+made instead by an agent driving Playwright against the built app as an isolated test instance
+(its own temporary profile and mux home), on a project whose project folder is on this computer,
+with tabs on real hosts (host-a, host-b). It is TWO runs on two builds over ONE profile:
+
+1. **Before the loss-report fix** of docs/ARCHITECTURE.md "Shared SSH Connection per Host" ("A loss
+   report never depends on a channel operation"): two terminals were created on host-b, the first
+   from "New terminal in another folder…" and the second by a real Meta+T on the first's tab (in
+   about 0.1 s, with no dialog); a Claude was started on host-b, which recorded the approval for
+   that folder under host-b's prefix, and was never sent a message. A link drop then raised an
+   uncaught `Invalid Zlib instance` in main and nothing was shown offline: the defect that fix
+   closes.
+2. **On the fixed build:** the SAME profile, the app restarted on the rebuilt build, so this app
+   restart crosses builds. After the restart host-b stayed offline until Reconnect (the startup
+   reconnect, T-CH26, was not built yet); after Reconnect both of run 1's host-b terminals came back
+   in the same shells, and run 1's never-conversed agent tab was gone (see the residuals below).
+   Then: the New agent dialog on host-b (it showed no approval text: the approval was recorded in
+   run 1) and a real Claude start; panels following (12 switches between host-b's terminal and
+   agent tabs and this computer's tab, then A, B, this computer, A in the second pass); the link
+   drop and Reconnect in two passes (the first with the project on this computer and host-b, the
+   second on this computer, host-a and host-b). Only host-a's terminal was opened in this run (from
+   "New terminal in another folder…").
+
+The startup-reconnect change (T-CH26) was committed after run 2 ended. Two later live runs were
+made the same way (an agent driving Playwright against an isolated test instance with its own
+temporary profile and mux home, against host-a and host-b), with a project whose project folder is
+on this computer and a second project, created in the run, whose project folder is on host-b.
+Every link loss in them was a server-side kill of the instance's sshd session on host-b; host-a
+and this computer were never dropped.
+
+- **Live run 6**, on a build before the merged result (before its last three changes: copy path
+  and Cmd+W in Content, the reconnect on selecting a project a host loss disconnected, and the
+  chords wherever the window has the keyboard). Rows cite it for ⌘T and `+` on a tab on host-b,
+  the New agent dialog's keys and the harness remembered across an app restart, the panels
+  following with all three sampled, a pin on host-b, and Cancel of a New project.
+- **Live run 7**, the final acceptance on the merged result: ONE isolated session across host-a
+  and host-b, with a quit and relaunch of the app in the middle on the same profile and build, and
+  three real Claude turns of one short prompt each ("Reply with exactly the word ok"). It ran the
+  chords (T-CH12), copy path and Cmd+W, Enter at the defaults (T-CH13), Claude's start options on
+  host-b (T-CH14), the removed-folder refusal on host-b (T-CH15), Browse and the folder check on
+  host-b (T-CH16, T-CH17), waiting terminal and agent tabs (T-CH19), a terminal's folder across a
+  reconnect and a restart (T-CH21), New project and Manage projects on host-b (T-CH22, T-CH23), a
+  hand-off into host-b's daemon (T-CH24), the drops and reconnects (T-CH3, T-CH4, T-CH8), the
+  reconnect on selecting a project the loss disconnected, and the cold start (T-CH26); copy path
+  and Cmd+W are under "Content tab copy items and Cmd/Ctrl+W" above. Cleanup closed every tab,
+  removed the scratch folders and shut the Cockpit mux down on both hosts; a process listing kept
+  after it shows no Cockpit process left on either host. Several step-script checks failed for
+  reasons of the script, not the app (a project-tab text match that missed the tab's number
+  prefix; tab indices shifted because this computer's tab ended with the run's own local mux
+  daemon at quit; a check expecting no messages on an agent that had conversed); the recorded
+  data behind each row's claim was read directly, and the rows say only what it shows.
+
+| # | Scenario | State |
+| --- | --- | --- |
+| T-CH11 | Live: on a real second host, open a terminal with ⌘T and an agent from the dialog, drop that host's link, reconnect, and confirm the panels follow | pass, with limits (an agent-driven run, not the owner's). First run, before the loss-report fix: Meta+T on host-b's tab opened a second terminal there at once. Fixed build: the New agent dialog opened on host-b with every field defaulted (the approval shown as Auto), and a real Claude was started with the Start button after the approval was changed to Ask, with no message sent; the panels followed the tab's location across 12 switches, and again A, B, this computer, A in the second pass, with no violation found (the check: every animation frame for 2 s after each click, Changes and Explorer each in 6 of the 12 switches since they share a dock group, the mixed-data check on those two only; Workgraph by its location chip only, both locations having no beads; host-b had no changes, so its data under this computer's chip was detectable in Explorer only); a link drop of host-b (the test instance's sshd session killed on the server), twice: host-b's tabs struck through within milliseconds and the project tab showed `! host` naming it, with no uncaught exception (the guarded channel operations log at DEBUG), while the other hosts stayed live with their connection untouched; Reconnect from the status bar (about 0.7 s, first pass) and from the host list (about 0.7 s, second pass) returned into the SAME shells with their markers intact and the agent tab reattached under the same agent id and session id; cleanup closed every tab, after which main listed no terminal or agent record, no agent on either host and 0 remote panes, and the Cockpit mux shutdown answered stopped (a check over ssh for leftover processes was reported by the agent that ran it but is not part of the kept evidence). Limits: the only loss tested was a server-side sshd session kill (no network drop without FIN or reset, no keepalive timeout: an accepted exception, below); only host-b was dropped, host-a and the project folder's host never; a drop during a running agent turn, the restore of an agent whose broker ended while its host was down, and Enter with a start at the default approval were not part of T-CH11 and ran later in live run 7 (T-CH4, T-CH13); a Reconnect started within about 1 s of a drop can resolve and then be taken down again when the project owns a stream channel nobody reads (production opens none; see "Known Verification Gaps: Shared SSH Connection per Host") |
+| T-CH26 | Startup reconnect of recorded hosts: the project restored as active when the app starts, and one made active by `projects:activate`, attaches the hosts its windows are recorded on (open terminal records, agent windows, a pin on another host; never the project folder's host), in the background; a host that fails is a WARN and leaves Reconnect available; overlapping restores start one attach | pass: in main, `electron/main/ipc/coldStartAttach.test.ts` (the real `registerIpc` over fakes), `electron/main/providers/activeRestore.test.ts` (once per restore, nothing for a project already active), `electron/main/providers/recordedHosts.test.ts` (the derivation). Live: the T-CH11 rerun on the build before this fix showed the defect (after an app restart the other host stayed offline until Reconnect). Live run 7, on the merged build: after the app was quit and launched again on the same profile, the project shown at quit was shown again with no badge, and both host-a and host-b were attached by themselves about 2 s after launch, with no click and no Reconnect offered; every terminal tab on those hosts came back unstruck in the same shell, and both conversed agents came back (T-CH4). This computer's terminal was not part of the check: the isolated run's own local mux daemon ends with the app. Not run: a recorded host that cannot be reached at startup (an accepted exception, below) |
+
+Every T-CH row and where its detail is:
+
+| # | Short scenario | State | Detail |
+| --- | --- | --- | --- |
+| T-CH1 | Main creates a terminal on another host and answers with the record | pass | One Create Path |
+| T-CH2 | ⌘T on another host's tab opens a terminal there | pass (live in T-CH11 and live run 6, both on builds before the merged result) | One Create Path |
+| T-CH3 | An agent starts, restarts, resumes and forks through another host's presence under that host's consent | pass, with a limit (a stand-in codex; live Claude on host-b in T-CH11 and live run 7; a revived session loses the effort chosen at start) | Agents on Any Host |
+| T-CH4 | A remembered agent on another host is restored on that presence's own edge | pass, with a limit (live run 7: conversed agents restored after their broker ended while the host was down and across an app restart; the effort chosen at start is lost) | Agents on Any Host |
+| T-CH5 | Older builds keep an agent record and entry on another host and start nothing | pass (store code only) | Agents on Any Host |
+| T-CH6 | Panels follow A, B, A across hosts with no mixed data | pass (live in T-CH11, and in live run 6 with every frame sampled for all three panels) | Panels by Tab Location |
+| T-CH7 | A pin on another host is stored, held, released; an older build shows the project folder | pass in parts (a pin on host-b live in run 6) | Panels by Tab Location |
+| T-CH8 | One host down: only its tabs strike through; Reconnect reaches that host only | pass, with limits (live in T-CH11 and live run 7) | One Status |
+| T-CH9 | The constraint suites pass | pass (the rewritten tests are named per section) | each section |
+| T-CH10 | A start naming a host other than the record's, or an unlisted host, is refused | pass | Agents on Any Host |
+| T-CH11 | Live run on real hosts (agent-driven, two builds) | pass, with limits | this section |
+| T-CH12 | ⌘T at once, `+` and its chevron menu | pass (live in run 7; `+` in run 6) | One Create Path |
+| T-CH13 | The New agent dialog's defaults, keys and remembered harness | pass (live: the defaults in T-CH11 and run 6, the keys and a restart in run 6, Enter at the defaults in run 7) | One Create Path |
+| T-CH14 | Start options checked by main | partial (Claude with options live on host-b in run 7; Pi, agy and Codex not run on a real host) | One Create Path, Agents on Any Host |
+| T-CH15 | Folder check keeps Start disabled; a folder removed after the check | pass, with a limit (the terminal path live on host-b in run 7; the agent path on a real host not run) | One Create Path |
+| T-CH16 | Completion, Browse, quick picks | partial (Browse and the check live on host-b in run 7) | One Create Path |
+| T-CH17 | Folder listing by host: refusals, names only, bounds | partial | One Create Path |
+| T-CH18 | Approval for a new folder, real path at start | pass | One Create Path |
+| T-CH19 | A tab for a host that is down waits, then checks and asks | pass (terminal and agent tabs live in run 7) | One Status, Agents on Any Host |
+| T-CH20 | Tab names and the folder hint | pass | One Create Path, One Status |
+| T-CH21 | A terminal's folder on the project folder's host is kept | pass (live in run 7 across a reconnect and a restart) | One Create Path, Panels by Tab Location |
+| T-CH22 | New project with a name and a folder | pass (live on host-b in run 7; Cancel in run 6) | Projects as Names in the UI |
+| T-CH23 | Manage projects lists folders by host; Change… | pass (live in run 7) | Projects as Names in the UI |
+| T-CH24 | Hand-offs by host | pass (live in run 7) | Projects as Names in the UI |
+| T-CH25 | No "home" or "other host" wording in the renderer | pass (static) | Projects as Names in the UI |
+| T-CH26 | Startup reconnect of recorded hosts | pass (live in run 7) | this section |
+
+**Known gaps and residual risk.** These rows are pass or partial. Every part not run is listed
+here: first what the owner accepted at closeout as not needed, then the open verification work.
+
+Not run, accepted exceptions (the owner's decision at closeout):
+
+- A real network drop (no FIN or reset) or a keepalive timeout (T-CH8, T-CH11): every live loss was
+  a server-side kill of the sshd session, so a loss that only the keepalive notices, and how long
+  the UI then shows a dead host as live, are shown by the unit suites alone.
+- A slow or dead network mount under a listed folder (T-CH16, T-CH17): the 5 s bound and the
+  helper's stuck-call answer are shown only with fakes and a fake clock, so a real hung read could
+  hold the helper's one worker in a way no test reproduces.
+- A third host that cannot be reached (T-CH8, T-CH26): never run beside two working hosts, so a
+  connect that hangs instead of failing, at startup or on a switch, is shown only over fakes.
+- Older builds launched as apps (T-CH5, T-CH7): only their store and tab-memory code ran
+  (`npm run test:compat`), so an older build's main or renderer acting on a row its store keeps
+  is not excluded by a run.
+- Codex, Pi and agy on a real host (T-CH3, T-CH14): neither test host has them installed; they
+  ran over the real helper on this computer with a stand-in codex, or through a fake manager, so
+  their start options and approvals on a remote host are unproven there.
+
+Open verification work:
+
+- T-CH1, T-CH6, T-CH8: no automated test runs main and the renderer together (their live parts
+  are the live runs').
+- T-CH2: Meta+T on another host's tab ran live on builds before the merged result (T-CH11, live
+  run 6); on the merged build live run 7 ran the chords on this computer only.
+- T-CH3, T-CH4: the pane's Restart, a resume from the earlier sessions list and a fork of a real
+  harness on another host were not run; in the drop during a running turn the run's own check
+  that the turn was still shown running after the kill did not hold, so where in the turn the cut
+  fell is not shown.
+- T-CH7: a pin across its host's drop and reconnect on a real host.
+- T-CH11 and live runs 6 and 7: agent-driven Playwright runs on an isolated instance, not the
+  owner's run; T-CH11's app restart crosses builds; only host-b was ever dropped, host-a and this
+  computer never (a project whose project folder is on host-b was dropped with it in live run 7);
+  a Reconnect started within about 1 s of a drop while the project owns a stream channel nobody
+  reads was not run live (production opens none; "Known Verification Gaps: Shared SSH Connection
+  per Host").
+- T-CH13: the harness remembered across an app restart was shown for Claude only, which the dialog
+  also selects with nothing stored.
+- T-CH14: the report of options a session did not take (`unapplied`) never appeared live; the
+  first live attempt, whose picked model is host-b's Default, showed that model as the Default
+  entry, and whether it was applied explicitly is not shown (docs/DESIGN.md "Known residuals");
+  no real harness with options ran on this computer; that nothing reaches a harness's own
+  configuration is by construction, not asserted.
+- T-CH15: the removed-after-check sequence on the agent path on a real remote host, and a folder
+  swapped for a link on a real host.
+- T-CH16, T-CH17: completion as typed and its keys, links marked, a cut-short list, the cap, the
+  time limit, the refusals and an older helper against a real host (Browse and the check ran on
+  host-b).
+- T-CH19: the approval asked in a waiting agent tab and an agent tab's end for a missing folder
+  (jsdom only; live, the folder was present and already approved).
+- T-CH22: the rename between attempts, and "New project from folder…" (the system's folder
+  dialog).
+- T-CH24: no one automated test runs both the workspace's chooser and the typing seam (each fakes
+  the other; live run 7 ran them together once).
+- T-CH25: strings built at run time from parts, and text main or a host sends, are not seen by the
+  static wording scan.
+- Panel floor and connecting rows ("Panels by Tab Location Scenarios"): a real recursive watch or
+  a real helper walk, a launched app and a real remote host were not run for the floor; the
+  project's own presence on its way is not covered by the connecting row.
+- The Run panel runs only at the project folder, and the UI does not yet say where it runs (no
+  test; see docs/DESIGN.md "Cross-host model: presences and the project folder").
+- The integrated acceptance (T-CH1 to T-CH10 and T-CH12 to T-CH25 passing in ONE run on the merged
+  result) was met for the live scenarios only: live run 7 ran them on the merged build in one
+  isolated session across two real hosts, with a quit and relaunch in the middle, as each row
+  says. The automated suites ran per package; one full vitest run on the content of the merged
+  result had 8311 passed and 2 failed under load (the Markdown corpus test and one remote-RPC
+  frame test), both passing when run alone; that run is not kept as a separate artifact. No single
+  run combined the automated suites with the live steps.
+
+Known residual behaviours, not gaps in a test: the agent tab of a session that never had a turn
+and whose broker ended leaves the strip on reconnect with no message (observed live in T-CH11's
+second run, after the restart and Reconnect); a terminal tab that waits for a host that is down
+leaves the panels on the project folder's location (an open design question; seen again in live
+run 7); a revived agent session keeps its model but loses the effort chosen at start (it shows
+high; seen in live run 7 after a revival on reconnect and after an app restart, so T-CH3, T-CH4
+and T-CH14 pass with this limit); the inbox labels agents on another host "local" (seen in live
+run 7), and read-error log lines for a location on another host carry the scope "This computer"
+(seen in the live run 6 log only); picking the model a host's Default stands for shows the
+Default entry, and whether it is applied explicitly is not verified (live run 7). All are in docs/DESIGN.md "Cross-host model: presences and the project folder" ("Known
+residuals").
+
+### Terminal Backend Removal Scenarios
+
+Cockpit mux became the only terminal backend: the two alternative backends, the terminal
+multiplexer they drove, their settings, the backend switch, the remote PTY channel surface and
+the `node-pty` dependency were removed, with no migration (docs/ARCHITECTURE.md "Terminal
+backend"; docs/DESIGN.md "Terminal backend default"). These scenarios verify that end state. A
+"tripwire" is an executable with the removed multiplexer's name placed first on `PATH` that
+records each call and exits 127. "Full suite" means the unit suite, typecheck and the Go suites
+on the final tree (435 test files and 7397 tests passed, none failed; `go vet` and `go test` in
+`remote-helper`, `go vet` and `go test -tags libghostty` in `cockpit-mux`). Live runs used the
+packaged app on isolated profiles (temporary profile, `HOME` and mux home, `AC_ISOLATED_RUN`,
+`COCKPIT_MUX_EPHEMERAL`), recorded 2026-12-25; the two remote hosts are Linux x86_64 hosts with
+lingering on, reached through a loopback SSH tunnel (docs/BUILD.md "macOS: SSH to a LAN host
+fails with `EHOSTUNREACH`").
+
+| # | Scenario | State | Evidence and residuals |
+| --- | --- | --- | --- |
+| T-P1 | Two `ConfigStore`s over one file whose `terminalBackend` is each retired backend value, `cockpit-mux`, `"x"`, `42` or absent: mux is in force, a save writes the constant, no warning names an outside writer's backend | executed-pass | `config.test.ts` (full suite) |
+| T-P2 | Unparseable `config.json` on an established profile: mux in force; the file is copied to `config.json.unreadable-*.bak` before the first save | executed-pass | `config.test.ts` |
+| T-P3 | A file holding the three retired terminal keys: ignored, gone after the next save, every other key and the consent records unchanged | executed-pass | `config.test.ts`, `src/shared/settings.test.ts` |
+| T-P4 | `devEnv.mode` of `systemd-scope`, absent, the older builds' uncapped value, `none` or an unknown string resolves as docs/DESIGN.md "Terminal backend default" says | executed-pass | `config.test.ts`, `src/shared/settings.test.ts` |
+| T-P5 | A saved strip order holding `term:control:*`, `term:session:*`, `term:mux:*`, `term:host:*` and `agent:*` ids: once the mux source is authoritative only the first two kinds are gone; nothing is dropped while the source is loading or disconnected | executed-pass | `useUnifiedStrip.test.tsx` |
+| T-P6 | `npm run test:compat` with the latest release and the release before it in its list: their store, settings and resume-file code runs on a profile this build migrated and used. The profile's `config.json` is the fixture's, so an older build reading this build's `cockpit-mux` mirror, or a file without the retired keys, is not exercised (only `config.test.ts` pins what this build writes) | executed-pass | `npm run test:compat` on the final tree |
+| T-P7 | Store migrations: the static create-only test and the backup suite pass unchanged; no migration was added | executed-pass | `electron/main/store` suites (full suite); `electron/main/store/migrations.ts` unchanged by the removal |
+| T-R1 | The leftover gate equals the approved list | executed-pass | `src/shared/leftoverGate.static.test.ts` (full suite) |
+| T-R2 | Tripwire: zero calls across the unit suite | executed-pass | The whole unit suite on the final tree under a tripwire, with the caller's cockpit and multiplexer variables unset: the tripwire log is empty. 438 test files (434 passed, 2 skipped) and 7423 tests (7408 passed, 13 skipped); two tests failed by timeout only under the full run's load and passed when run again alone under the tripwire, also with no call: the Markdown corpus parity test in `src/renderer/content/markdown.test.tsx` (30 s limit; about 25 s when run alone) and "reassembles a large frame fed one byte at a time" in `electron/main/providers/remote/remote-rpc.test.ts` (5 s limit). Residual: a tripwire sees only a lookup through `PATH`, not a call by absolute path; the leftover gate (T-R1) keeps the name out of the code, so no code can name such a path. Risk: the corpus test runs close to its limit and can fail a loaded full run |
+| T-R3 | Tripwire: zero calls across `test:e2e:mux`, `test:e2e:callback`, `test:dev:supervisor`, each `verify:*` script and one isolated session that opens a terminal, splits, opens Run, opens a harness terminal window and quits | executed-pass | Tripwire log empty after `test:e2e:mux` (29 passed), `test:e2e:callback` (20 passed), `test:dev:supervisor`, `test:e2e:mux:guardian`, `verify:content-modes` (84 of 84 local checks), `verify:content-tabs` and one isolated packaged session (terminal, split, Run, a harness terminal window started on a stub harness, quit with exit code 0). Both verify scripts exited 1 on their first attempt and passed when run again; the first failure's cause was not recorded |
+| T-R4 | The unit suites named in the agent-rules regression commands pass when started from inside a pane of the removed multiplexer and from inside a cockpit terminal, with no `env -u` prefix | executed-pass | The 68 test paths of those commands in three environments (cockpit-terminal variables with fake values; those plus the removed multiplexer's two variables with fake values; inside a real throwaway pane of it): 175 files and 3483 tests passed each time. Residual: the callback values were fake, not a live socket |
+| T-R5 | The setup check and the first-run screen list no row for the removed multiplexer; a machine without it shows no warning | executed-pass | `SETUP_TOOLS` in `src/shared/setupCheck.ts`; `electron/main/setupCheck.test.ts`, `welcome.test.tsx` and the setup-check mutation of `settingsDialog.test.tsx` (full suite) |
+| T-R6 | Preferences shows no backend row, no switch and no session-sharing row; the dev-environment mode row offers the cap and "no cap" | executed-pass | `settingsCatalog.test.ts`, `settingsDialog.test.tsx` |
+| T-M1 | Main mux suites: `providers/local/{mux,mux.injection,muxHarnessWindows,muxResident}`, `providers/remote/{mux,muxClient,muxConnection,muxResident,muxTerminal,muxTerminal.callback,muxTerminal.harness,muxTerminal.move,hostMux}` | executed-pass | Full suite |
+| T-M2 | Connection and transport: `hostConnection`, `hostLink`, `sharedTransport.reattach`, `transport.conformance` without PTY cases | executed-pass | Full suite. Residual: each rule's mutation check was recorded when the rule was written and was not repeated at closeout |
+| T-M3 | `electron/main/agent/**`, `windows/**`, `callback/**`, the addressing, agent-hold, scope and settings-consent IPC tests, `config.test.ts`, `singleInstance.test.ts`, `store/**` | executed-pass | Full suite |
+| T-M4 | Renderer: the terminal, pane-renderer, workspace (strip, hand-off, terminal input, panel data sync, callback open, panel reveal, `activatePanel`), Run panel, All projects area and agent suites | executed-pass | Full suite |
+| T-M5 | Go: `go test -tags libghostty ./...` in `cockpit-mux`; `go test ./...` and `go test -race ./...` in `remote-helper` | executed-pass | `go vet` and `go test` in both modules on the final tree. Residual: the `-race` run of `remote-helper` is not in the closeout evidence |
+| T-M6 | Live, local: the Run panel runs a command in its own terminal; Ctrl+backtick focuses the terminal; a split takes the keyboard; zoom; mouse; a harness terminal window opens and resumes; a hand-off types one line and is refused under broadcast | not-executed (owner exception) | Covered in part only: `test:e2e:mux` drives splits, the keyboard contract on both renderers, zoom across reload and relaunch and the Run panel's private tty opening; the isolated session opened a harness terminal window on a stub. Not run live: a Run command executing, Ctrl+backtick, mouse input, a harness window's Resume, a hand-off and its refusal under broadcast |
+| T-M7 | Live, local: quit and relaunch with the daemon alive: surviving shells reattach; `cockpit open` from a surviving pane works once its project is activated | executed-pass | `test:e2e:mux` "keeps the same live mux shell across an Electron quit and relaunch"; `test:e2e:callback` scenario 19 (docs/test/terminal-callback-socket.md) |
+| T-I1 | `npm run test:dev:supervisor`: a normal launch carries neither the marker nor a mux home override nor a temporary profile; an isolated launch carries the marker, a private mux home and a temporary profile | executed-pass | `npm run test:dev:supervisor`, twice |
+| T-I2 | An isolated run that started an agent host stops it on quit; a normal run does not; a run with the marker but no mux home is not isolated | executed-pass | Unit tests only: `isolatedRun.test.ts` (`readIsolatedRun`, `createIsolatedQuitGate`). Residual: no live quit of an isolated run with a real agent host was observed |
+| T-I3 | The isolated-run guardian sees its owner alive under the C locale and under non-C locales, and removes the profile and build directories only after the owner is gone | executed-pass | `scripts/test-isolated-run-guardian.mjs` under `C`, `de`, `fr_FR.UTF-8` and `ja_JP.UTF-8`; `npm run test:scripts` (`test-process-table.mjs`) |
+| T-I4 | After every isolated, e2e and `verify:*` run, no mux daemon of that run's home remains, and no process outside the run was signalled | executed-pass | A process snapshot after each run of T-R3 and after the remote runs: no daemon of a run's home left; the guardian regressions leave a process outside the run alone |
+| T-I5 | `bin/run-isolated` and `npm run dev:isolated` never touch the historical dev profile, the packaged profile or the default mux home | executed-pass | For a live run of each, `lsof` over the run's processes: no open file under either real profile, their log directories or the default mux home; the run's main process carried `AC_ISOLATED_RUN=1`, `COCKPIT_MUX_EPHEMERAL=1` and a private `COCKPIT_MUX_HOME` |
+| T-C1 | `npm run test:e2e:callback` on mux: the variables with a key of its own in the first pane, a split and a new window; project B's pane created after A started the daemon opens into B only | executed-pass | `test:e2e:callback` scenario 17 |
+| T-C2 | The callback coverage ported from the removed backends: the listener bind awaited before a terminal attach and an unbound listener injecting nothing (over the mux launcher); the `cockpit open` renderer leg; linked worktree, symlinked directory and external file paths; a stale or missing socket fails `not-connected` and changes nothing | executed-pass | `electron/main/callback/muxInjectionEndToEnd.test.ts` (full suite); `tests/e2e/callback-open.spec.ts` (6 passed); scenario 17's paths and stale-socket cases |
+| T-C3 | TS and Go read the same callback fixtures; a request naming a pane kind other than `mux` is treated as carrying no pane on both sides | executed-pass | `src/shared/callback/protocol.test.ts`; `remote-helper` `TestEnvelopeAcceptsAMuxPaneNoPaneAndTreatsAnotherKindAsNoPane` |
+| T-C4 | A pane made by the in-pane `cockpit-mux pane split` lacks the variables (documented limitation) | executed-pass | `test:e2e:callback` scenario 17 (pane split and window new) |
+| T-H1 | Read-only inventory of each remote host before rollout: OS and architecture, lingering, the dev-environment scope's state and processes, a running mux daemon | executed-pass | Both hosts: Linux x86_64, lingering on, `cockpit-devenv.scope` inactive, no mux daemon, nothing of the app installed; one host also ran the user's own sessions of the removed multiplexer, started outside the app. Nothing was changed |
+| T-H2 | Connect a remote project and open a terminal: the daemon starts; on a host that passes preflight the pane's `/proc/<pid>/cgroup` contains `cockpit-devenv.scope`; on one that does not, the uncapped WARN is logged and shown | executed-pass | The daemon and the pane ran in `cockpit-devenv.scope` with `MemoryMax` 32 GiB, `TasksMax` 4096 and `OOMPolicy=continue`; a disconnect and reconnect kept the pane; `cockpit open` from the pane exited 0; two shutdowns (refused while a terminal was live, then stopped once its session was destroyed) left the scope inactive. Residual: both hosts pass preflight, so the uncapped branch for a host that cannot run the scope is covered only by `envLauncher.test.ts` |
+| T-H3 | On a capped host, a memory bomb in one pane: only that process is OOM-killed (`oom_kill` above 0, `oom_group_kill` 0), the scope stays active, other panes live; a changed limit reaches the running scope | not-executed (owner exception) | Needs a live run on a capped host |
+| T-H4 | Drop the link (sleep and wake, or a killed transport): the project reports the drop, reconnects, and terminals show their content with no user action | not-executed (owner exception) | Only an app-driven disconnect and reconnect ran (T-H2, T-H8), which kept the pane listed. A dropped link was later run in T-CH11 ("Cross-Host Scenarios": a server-side sshd session kill, then Reconnect by the user), which does not run this scenario: terminals coming back with no user action is still unrun. Live run 7 later dropped host-b the same way several times; its terminals came back in the same shells when the host connected again, asked for by a new tab on that host or by selecting the project whose project folder is there (each a user action), never with no user action at all |
+| T-H5 | `cockpit open README.md` from a remote mux pane opens a Content tab in that project and the terminal keeps the keyboard | not-executed (owner exception) | The CLI exited 0 from a remote pane (T-H2, T-H8); the Content tab and the keyboard were not checked |
+| T-H6 | A project whose home is one host opens a terminal window on the other; backgrounding the project and returning finds the window attached | executed-pass | Live run 7 ("Cross-Host Scenarios"), after this removal closed: a project whose project folder is on this computer (not on a remote host) opened terminal windows on host-b and host-a; another project was shown for several steps, and on returning every one of those windows answered in the same shell it was created in (the same shell process ids as at creation). Not run: the same with the project folder on a remote host and the window on another |
+| T-H7 | After a helper source change, a reconnect uploads the helper under its new source hash and the `cockpit` link points at it | not-executed (owner exception) | Each fresh host received the helper under its source-hash name on first connect; a reconnect after a source change was not run |
+| T-H8 | A held scope: with `cockpit-devenv.scope` held by an unrelated long-running process (`systemd-run --user --scope --unit=cockpit-devenv sleep 600`), connect: the daemon starts uncapped with a WARN, and the unrelated process is not stopped | executed-pass | The connect succeeded; the daemon and its pane ran outside the unit; "dev-env uncapped … `cockpit-devenv.scope` is already active and no Cockpit mux daemon …" was WARNed on the connect and on the reconnect and counted in the status bar's problems; the holder still ran after the final disconnect and was stopped by the operator |
+| T-H9 | During the remote runs no process of the removed multiplexer is started by the app's account session on either host (process lists before and after) | executed-pass | Before and after T-H2 and T-H8 (the only remote runs) the process lists match: none on one host, the user's own two pre-existing sessions unchanged on the other; every pane reported no such variable in its environment |
+| T-K1 | After `npm install`, `node_modules/node-pty` and `node_modules/cpu-features` are absent; `npm run native:rebuild` rebuilds only `better-sqlite3` | executed-pass | `package.json` and `package-lock.json` hold no `node-pty`, and `node_modules/node-pty` is absent after `npm ci`; `npm ci` with its scripts ran the postinstall that strips `cpu-features`; `npm run native:rebuild` built only `better-sqlite3`; after that `npm ci` neither `node_modules/node-pty` nor `node_modules/cpu-features` exists |
+| T-K2 | `npm run package:dir` builds; the packaged app launches from the Dock and opens a terminal; `git checkout -- package.json` restores the source file afterwards | not-executed (owner exception) | `npm run package:dir` built (exit 0) and `git checkout -- package.json` restored the file; the packaged app opened terminals when launched by the test drivers. A launch from the Dock (launchd's minimal `PATH`) was not run |
+| T-K3 | A checkout with no mux artifact: `npm run dev` stops before starting, naming the command to run | executed-pass | `scripts/test-check-mux-artifact.mjs` runs the `predev` check as a process (it exits non-zero exactly when `cockpit-mux/dist` has no artifact for this machine and names `npm run mux:build`). Residual: `npm run dev` itself was not run on a checkout with no artifact |
+| T-S1 | SSH host keys: a hashed entry with another key is refused; wildcard and negated patterns evaluate; `@revoked` is refused; an unknown host is asked about and pinned; the plaintext mismatch is refused; hosts already in the user's `known_hosts` still verify | executed-pass | `transport.sshd.test.ts` against a loopback `sshd`; `knownHosts.test.ts`, `transport.hostkey.test.ts`, `transport.conformance.test.ts`; the two real hosts' presented keys verified against the user's real `known_hosts` by the app's verifier. Residual: no direct connect from the app with the user's own `known_hosts` ("Known Verification Gaps: SSH Host Keys") |
+| T-S2 | The package carries the third-party notice file, no Claude CLI executable and no file of the Claude Agent SDK; the SDK is downloaded into the app's profile only after the user agrees in main's dialog and is loaded only from there; every Claude start runs the `claude` on the login PATH of its host, refused in plain words naming the host when it is missing, unreadable or older than `CLAUDE_MIN_VERSION` (the pinned SDK's `claudeCodeVersion`); a helper older than the check says to reconnect | not-executed (owner exception) | `electron/main/callback/packaging.test.ts` pins the notice as an `extraResources` entry with no pending banner, and electron-builder's own node_modules matcher (over `electron-builder.yml`) leaves out every file of the SDK and of its `claude-agent-sdk-<platform>` packages, nested copies included (docs/BUILD.md "Claude Agent SDK: not packaged; downloaded by the user into the app's profile"); the SDK is a `devDependency` kept external to the main bundle; "Claude Agent SDK download" in Unit Scope (the download, the consent and the loader); `src/shared/agent/claude.test.ts` (the floor equals the SDK's `claudeCodeVersion`); `remote-helper` `agent_claude_version_test.go` (the spec needs the floor, the version check under the broker's environment, the refusals before any other lookup of the binary, an attach to a live broker asks no version); `electron/main/agent/claudeVersion.test.ts` (a real helper and a stand-in `claude`: the floor in every start, each refusal's words with the host's name, an older helper's refusal, a resume attaching to a live broker whatever the host's CLI); `electron/main/agent/host/claude/adapter.test.ts` (the SDK is given the bare `claude`, this computer's availability from `claude --version`, "SDK not installed" before it). Residual: no real `claude` was run, no real registry was contacted, and no complete package (app build, notice resource, signing) was built or inspected ("Known Verification Gaps: Claude Agent SDK Download") |
+| T-S3 | Keeping windows of a deleted project: a failed record insert refuses and deletes nothing; a project with no home location refuses; a non-absolute remote path is refused at add | executed-pass | `windows/keepDelete.wiring.test.ts`, `windows/moveWiringCore.test.ts`, `ipc/projectsRemotePath.test.ts`, `shell/remoteAddDialog.test.tsx` |
+| T-S4 | An attachment of a project active a minute ago survives a reaper sweep; a rename edit closes nothing; a connection change sends a final `disconnected` that tears the renderer attachment down | executed-pass | The reaper cases over a real `SessionManager`; `ipc/projectEditAttachments.test.ts` |
+| T-S5 | Show, hide, show with an external worktree selected: the selection is sent again and the extra watch resumes | executed-pass | `workspace/panelDataSync.selectionBase.test.ts` |
+| T-S6 | Two agy options with equal titles get distinct labels or a refused question; the answer carries the chosen value | executed-pass | The agy question tests (a duplicate value refused, a duplicate label told apart) |
+| T-S7 | A strip rename and `/rename` agree; one title cleaner gives the same result locally and on a remote host | executed-pass | `renameAgentTab.test.ts`; `sessionTitle.test.ts` over the fixture the Go helper's `agent_rename_test.go` replays. Residual: no live remote host |
+| T-D1 | The docs validator passes; the Markdown corpus test passes over the rewritten docs | executed-pass | The validator; the corpus parity test in `src/renderer/content/markdown.test.tsx` (full suite, and again over these docs as finally edited) |
+| T-D2 | No durable doc outside the persisted-data rows of docs/DESIGN.md "Terminal backend default" names the removed multiplexer or its backend values; every `file:line` reference resolves | executed-pass | A case-sensitive search of the durable docs, the README, `AGENTS.md` and `CLAUDE.md` matches only those rows; each `path:line` reference to a source, script, config or doc file in the durable docs, the README, `AGENTS.md` and `CLAUDE.md` (194 at the final check) names an existing file and a line inside it (existence only, and only the first line of a list, not what the line says) |
+
+**Closeout exception.** The project owner approved closing the removal with eight scenarios
+marked `not-executed (owner exception)` still unrun. One of them, T-H6, was run later in the
+cross-host live run 7 and is now `executed-pass` (with the project folder on this computer only);
+the seven still marked remain open verification work, not passes. The gap and risk of each:
+
+- **T-M6:** a Run command executing, Ctrl+backtick, mouse input, a harness window's Resume, and
+  a hand-off with its refusal under broadcast were not run live. Risk: a regression in local
+  terminal input or focus that only a real window shows; the unit and e2e suites cover each
+  piece separately.
+- **T-H3:** no memory bomb ran on a capped host, and no limit change was pushed to a running
+  scope. Risk: a cgroup OOM could take down more than the offending process (every pane on the
+  host) if `OOMPolicy=continue` did not apply as designed; `envLauncher.test.ts` pins only the
+  command line.
+- **T-H4:** no sleep and wake was run, and no drop was followed by a return with no user action.
+  A killed transport did run live (a server-side sshd session kill, in T-CH11 and live run 7,
+  "Cross-Host Scenarios"), and the terminals came back in the same shells after Reconnect, a new
+  tab on that host or a selection of the project. Risk: after a sleep and wake, or with nobody
+  acting, a project could stay `reconnecting` or show blank terminals; those paths are covered
+  only over fakes (`hostLink.test.ts`, `sharedTransport.reattach.test.ts`).
+- **T-H5:** the Content tab and the keyboard after a remote `cockpit open` were not checked.
+  Risk: the tab could fail to open, or open without the terminal keeping the keyboard; the CLI's
+  exit code and the renderer leg are covered separately.
+- **T-H7:** no reconnect after a helper source change was run. Risk: a host could keep running a
+  stale helper; the hash-keyed atomic upload is unit-tested.
+- **T-K2:** the packaged app was not launched from the Dock. Risk: with launchd's minimal `PATH`,
+  `br` or a harness could go unresolved if the PATH bootstrap regressed (docs/ARCHITECTURE.md
+  "Configuration and Environment Contracts").
+- **T-S2:** a built package was not inspected for the notice file or for the absence of the SDK,
+  and the download was never run against the real registry or in a packaged app. Risk: a package
+  could ship without the notice, or a first Claude start in the packaged app could fail to install
+  or load the SDK; the matcher test and the fake-registry tests cover each rule separately.
+
+**Lint at closeout.** `npx eslint .` on the final tree reports 17 errors and 1 warning; the tree
+before the removal began reports 23 errors and 1 warning. No file has more problems than before,
+and four scripts the removal touched have fewer. What remains is older: `no-empty` in the
+isolated-run and mux-e2e guardian and runner scripts, one `no-useless-escape` in
+`scripts/test-mux-e2e-guardian.mjs`, one `no-empty-pattern` in `tests/e2e/mux-topology.spec.ts`
+and one `react-hooks/exhaustive-deps` warning in `src/renderer/terminal/XtermView.tsx`.
 
 ## Linked Documents
 

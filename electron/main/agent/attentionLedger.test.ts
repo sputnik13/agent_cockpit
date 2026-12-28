@@ -128,6 +128,30 @@ describe('needs (T21, main)', () => {
     expect(r.items().map((i) => i.kind)).toEqual(['finished']);
   });
 
+  it('one presence going: only the needs of the agents on that host leave; the project’s other sessions keep theirs and their history', () => {
+    const r = rig();
+    r.focused.value = false;
+    r.push('p1', 'far', at('needs-you'));
+    r.push('p1', 'near', at('needs-you'));
+    r.push('p2', 'far', at('needs-you'));
+    r.push('p1', 'busy', at('running'));
+    // `far` runs on the host whose presence went.
+    r.ledger.dropNeeds('p1', (agentId) => agentId === 'far');
+    expect(r.items().map((i) => `${i.projectId} ${i.agentId} ${i.kind}`).sort()).toEqual(['p1 near need', 'p2 far need']);
+    // `busy` runs on a host that is still connected: what main knew of it is kept, so the end of its turn right
+    // after is a transition.
+    r.push('p1', 'busy', at('idle'));
+    expect(r.items().filter((i) => i.agentId === 'busy').map((i) => i.kind)).toEqual(['finished']);
+    // `near` is still known: its next transition is a transition (a finished turn is recorded).
+    r.push('p1', 'near', at('running'));
+    r.push('p1', 'near', at('idle'));
+    expect(r.items().filter((i) => i.agentId === 'near').map((i) => i.kind)).toEqual(['finished']);
+    // `far` was forgotten: its first status after the reconnect is not a transition.
+    r.push('p1', 'far', at('ended'));
+    r.ledger.sessionEnded({ projectId: 'p1', agentId: 'far' }, 'The session ended');
+    expect(r.items().filter((i) => i.projectId === 'p1' && i.agentId === 'far')).toEqual([]);
+  });
+
   it('a closed session (null) leaves no row of any kind', () => {
     const r = rig();
     r.focused.value = false;
@@ -314,6 +338,20 @@ describe('events (T22, main)', () => {
     r.push('p2', 'b', at('idle'));
     r.ledger.removeProject('p2');
     expect(r.items().map((i) => i.projectId)).toEqual(['p1']);
+  });
+});
+
+describe('an item names the host main places its agent on', () => {
+  it('a need and a recorded event carry the describe host', () => {
+    const ledger = new AttentionLedger({
+      now: () => 1,
+      isWindowFocused: () => false,
+      describe: () => ({ harness: 'claude', name: 'x', host: 'host-b' }),
+      publish: () => undefined,
+      holdMs: 1000,
+    });
+    ledger.apply({ projectId: 'p1', agentId: 'a1', attention: at('needs-you', { waiting: 'approval' }) });
+    expect(ledger.snapshot().items.map((i) => i.host)).toEqual(['host-b']);
   });
 });
 

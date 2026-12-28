@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { MuxTopologySnapshot } from '@shared/providers/types';
 import { EMPTY_MUX_TOPOLOGY, reconcileMuxTopology } from './muxTopologyModel';
+import { withoutKey } from '../lib/recordOps';
 
 // Run owns its private `run` key through the same transport, but it is not a
 // window in the user's interactive terminal workspace.
@@ -108,12 +109,6 @@ export function muxBookkeeping(projectId: string): MuxBookkeeping {
   return b;
 }
 
-function withoutKey(record: Record<string, string>, key: string): Record<string, string> {
-  const next = { ...record };
-  delete next[key];
-  return next;
-}
-
 export const useMuxTopologyStore = create<MuxTopologyState>((set, get) => ({
   byProject: {},
   loadError: {},
@@ -164,8 +159,7 @@ export const useMuxTopologyStore = create<MuxTopologyState>((set, get) => ({
     get().clearLoadError(projectId);
     set((s) => {
       if (!(projectId in s.byProject)) return s;
-      const byProject = { ...s.byProject };
-      delete byProject[projectId];
+      const byProject = withoutKey(s.byProject, projectId);
       return { byProject };
     });
   },

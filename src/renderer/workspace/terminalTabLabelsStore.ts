@@ -1,8 +1,6 @@
 /**
- * App-side names for terminal tabs whose backend has no window name of its own
- * (cockpit-mux windows and session-per-tab terminals), per project
- * (docs/design/unified-tabs.md "Tab model and strip composition").
- * Control-mode tabs never use this store: their label is the tmux window name.
+ * App-side names for terminal tabs (cockpit-mux windows have no window name of their own) and agent tabs, per
+ * project (docs/design/unified-tabs.md "Tab model and strip composition").
  *
  * Only the user's renames are stored, keyed by {@link tabKeyId} (which carries
  * the backend's session epoch, so a reused id after an epoch change does not
@@ -11,6 +9,7 @@
  * `workspaceTabsStore`.
  */
 import { create } from 'zustand';
+import { withoutKey } from '../lib/recordOps';
 
 export type TabLabels = Readonly<Record<string, string>>;
 
@@ -110,8 +109,7 @@ export const useTerminalTabLabelsStore = create<TerminalTabLabelsState>((set, ge
     }
     set((s) => {
       if (!(projectId in s.byProject)) return s;
-      const next = { ...s.byProject };
-      delete next[projectId];
+      const next = withoutKey(s.byProject, projectId);
       return { byProject: next };
     });
   },

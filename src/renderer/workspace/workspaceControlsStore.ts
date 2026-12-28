@@ -45,6 +45,12 @@ interface WorkspaceControlsState {
    * to give the keyboard back when it hides and the element that had it before is gone.
    */
   focusActivePanel: () => void;
+  /**
+   * Bring a panel of the loaded layout on screen when it is not (a background tab, or behind another maximized group),
+   * as the Panels menu does; one on screen is left as it is. The create chords use it so a tab they open from another
+   * panel is seen (`revealPanel`).
+   */
+  showPanel: (id: PanelId) => void;
 }
 
 const noop = (): void => {};
@@ -59,4 +65,5 @@ export const useWorkspaceControlsStore = create<WorkspaceControlsState>(() => ({
   resetTo: noop,
   revealContent: () => 'unavailable',
   focusActivePanel: noop,
+  showPanel: noop,
 }));

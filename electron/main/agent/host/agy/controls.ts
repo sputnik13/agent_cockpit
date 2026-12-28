@@ -1,5 +1,5 @@
 /**
- * What agy's controls updates say, read for the pane (docs/proposals/_active_agy-harness.md wave A1, ranks 28, 29, 30
+ * What agy's controls updates say, read for the pane (docs/design/agent-pane-controls.md wave A1, ranks 28, 29, 30
  * and 32): the `/` list from `available_commands_update`, the model and thinking options from `configOptions`, the
  * usage meter from `usage_update` and a prompt answer's `usage`, and the plan from an `update_steps` tool call. Pure:
  * no state, no I/O. Each reader returns null for a shape it cannot read, so the caller keeps what it had (or shows the

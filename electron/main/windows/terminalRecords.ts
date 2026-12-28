@@ -24,19 +24,27 @@
  *   longer shows it); a closed-marked record is never recorded again or rewritten by a later listing that still shows
  *   the window, and is not offered as a tab.
  * - Home windows are NOT recorded from a listing: a project's home mux windows stay listed from the backend, exactly
- *   as before step 4 (their strip rule is unchanged). One exception (P4.6): a window MOVED into a project at its home
+ *   as before step 4 (their strip rule is unchanged). One exception: a window MOVED into a project at its home
  *   is recorded there by {@link TerminalRecorder.movedIn}, so `cockpit open` from its shells (whose callback socket is
- *   still the project they were started in) is attributed by pane key ({@link TerminalRecorder.ownerOfKey}). Such a
- *   record is never offered as a tab (the strip lists home windows from the backend) and leaves when the window is
- *   closed or moved again.
- * - A failed write is logged and never fails the listing or the close that caused it; one window that cannot be
- *   written is skipped and the rest of the listing is still recorded.
+ *   still the project they were started in) is attributed by pane key ({@link TerminalRecorder.ownerOfKey}); and a
+ *   project deleted with "Keep windows" records its home windows the same way ({@link TerminalRecorder.keptAtHome}),
+ *   so they are listed as orphans once it is gone. Such a record is never offered as a tab (the strip lists home
+ *   windows from the backend) and leaves when the window is closed or moved again.
+ * - A terminal's FOLDER is kept for every terminal. A window on another host keeps it in its record
+ *   (`directory`). A window on the project folder's host has no record, so the folder each of its panes was
+ *   created in is kept by pane key in `agent_cockpit_terminal_folders` ({@link TerminalRecorder.created}; a split
+ *   takes its source pane's, {@link TerminalRecorder.split}); it leaves when the window is closed and follows a
+ *   window moved to another project. No window record is written for it: an older build would list one as an orphan.
+ * - A failed write is logged and never fails the listing, the close or the move that caused it; one window that cannot
+ *   be written is skipped and the rest of the listing is still recorded. The one exception is a delete with "Keep
+ *   windows" ({@link TerminalRecorder.keptAtHome}): it records all or nothing and throws, so the delete refuses.
  */
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { LOCAL_HOST_ID } from '@shared/hostProject/keys';
 import { parseTerminalScopeId } from '@shared/hostProject/scope';
 import type { ConnectionSpec, MuxTopologySnapshot } from '../providers/types';
+import { deleteTerminalFoldersOn, setTerminalFolderOn, terminalFoldersOn } from '../store/folders';
 import {
   deleteWindowOn,
   insertWindowOn,
@@ -55,6 +63,8 @@ export interface TerminalRecorderDeps {
   changed: (projectId: string) => void;
   /** Whether the attachment `scopeId` is connected now (its host could destroy a window it lists). */
   scopeConnected: (scopeId: string) => boolean;
+  /** The host of a project's own folder, or null (no such project). Absent: no terminal folder is kept there. */
+  homeHostOf?: (projectId: string) => string | null;
   /** The time a forgotten record is marked closed at (tests). */
   now?: () => Date;
   warn?: (message: string) => void;
@@ -78,7 +88,7 @@ function addressOf(spec: ConnectionSpec): RemoteWindowAddress | null {
 }
 
 function isAbsolutePath(p: string): boolean {
-  return typeof p === 'string' && (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p));
+  return typeof p === 'string' && p.startsWith('/');
 }
 
 /** How many created-directory hints are kept (a hint is used by the first listing after the create). */
@@ -99,23 +109,65 @@ export class TerminalRecorder {
   private readonly aliases = new Map<string, string>();
   /** The records the latest listing of each scope showed (what its host can destroy now). */
   private readonly present = new Map<string, Set<string>>();
+  /** The folder of each pane a move just took out of its project, by `hostId NUL paneKey`, until it is moved in. */
+  private readonly movedFolders = new Map<string, string>();
 
   constructor(private readonly deps: TerminalRecorderDeps) {}
 
   /**
-   * A terminal of scope `scopeId` was created with key `paneKey` in `directory`: the record the next listing
-   * writes names that directory (else the attachment's own). A home scope keeps no hint.
+   * A terminal of scope `scopeId` was created with key `paneKey` in `directory`. An attachment to another host:
+   * the record the next listing writes names that directory (else the attachment's own). The project folder's
+   * host: the folder is stored by pane key (no window record is written there).
    */
   created(scopeId: string, paneKey: string, directory: string): void {
     const scope = parseTerminalScopeId(scopeId);
-    if (!scope || scope.hostId === null) return;
+    if (!scope) return;
     // A relative or empty cwd names no directory a record can keep: the attachment's own is used instead.
     if (!isAbsolutePath(directory)) return;
+    if (scope.hostId === null) {
+      this.keepHomeFolder(scope.projectId, paneKey, directory);
+      return;
+    }
     if (this.directories.size >= DIRECTORY_HINTS_MAX) {
       const oldest = this.directories.keys().next().value;
       if (oldest !== undefined) this.directories.delete(oldest);
     }
     this.directories.set(`${scopeId}\0${paneKey}`, directory);
+  }
+
+  /**
+   * Pane `newKey` was split off pane `sourceKey` in scope `scopeId`: on the project folder's host it takes its
+   * source's stored folder (its window's record covers it on another host).
+   */
+  split(scopeId: string, sourceKey: string, newKey: string): void {
+    const scope = parseTerminalScopeId(scopeId);
+    if (!scope || scope.hostId !== null) return;
+    const directory = this.folders(scope.projectId)[sourceKey];
+    if (directory) this.keepHomeFolder(scope.projectId, newKey, directory);
+  }
+
+  /** The stored folder of each terminal pane of `projectId` on its project folder's host, by pane key. */
+  folders(projectId: string): Record<string, string> {
+    const hostId = this.deps.homeHostOf?.(projectId) ?? null;
+    if (hostId === null) return {};
+    try {
+      return terminalFoldersOn(this.deps.db(), projectId, hostId);
+    } catch (err) {
+      this.deps.warn?.(`terminal folders not read: ${errorText(err)}`);
+      return {};
+    }
+  }
+
+  private keepHomeFolder(projectId: string, paneKey: string, directory: string): void {
+    const hostId = this.deps.homeHostOf?.(projectId) ?? null;
+    if (hostId === null) return;
+    try {
+      setTerminalFolderOn(this.deps.db(), { projectId, hostId, paneKey }, directory, this.deps.now?.());
+    } catch (err) {
+      this.deps.warn?.(`terminal folder not saved: ${errorText(err)}`);
+      return;
+    }
+    this.deps.changed(projectId);
   }
 
   /** The terminal records of `projectId` on `hostId` (closed-marked included: they still name the window). */
@@ -268,7 +320,7 @@ export class TerminalRecorder {
 
   /**
    * The user closed a window of scope `scopeId` and the daemon destroyed it, or it moved to another project
-   * (P4.6): its record leaves. At a home scope only a record a move wrote ({@link movedIn}) can match.
+   *: its record leaves. At a home scope only a record a move wrote ({@link movedIn}) can match.
    */
   closed(scopeId: string, paneKeys: readonly string[]): void {
     const scope = parseTerminalScopeId(scopeId);
@@ -285,6 +337,9 @@ export class TerminalRecorder {
         }
       }
       for (const k of paneKeys) this.aliases.delete(`${scopeId}\0${k}`);
+      // The stored folders of a window on the project folder's host leave with it.
+      const homeHost = scope.hostId === null ? (this.deps.homeHostOf?.(scope.projectId) ?? null) : null;
+      if (homeHost !== null) removed += deleteTerminalFoldersOn(db, scope.projectId, homeHost, paneKeys);
     } catch (err) {
       this.deps.warn?.(`terminal window record not removed: ${errorText(err)}`);
     }
@@ -292,27 +347,81 @@ export class TerminalRecorder {
   }
 
   /**
-   * A mux window moved into `projectId` on `hostId` (P4.6): record it under the project by `paneKey`, its first
+   * A window of scope `scopeId` moved to another project: its record and stored folders leave ({@link closed}), and
+   * the folder of each of its panes is held until {@link movedIn} writes it under the project it moved to.
+   */
+  movedOut(scopeId: string, paneKeys: readonly string[]): void {
+    const scope = parseTerminalScopeId(scopeId);
+    const homeHost = scope && scope.hostId === null ? (this.deps.homeHostOf?.(scope.projectId) ?? null) : null;
+    if (scope && homeHost !== null) {
+      const folders = this.folders(scope.projectId);
+      for (const key of paneKeys) {
+        const directory = folders[key];
+        if (!directory) continue;
+        if (this.movedFolders.size >= DIRECTORY_HINTS_MAX) {
+          const oldest = this.movedFolders.keys().next().value;
+          if (oldest !== undefined) this.movedFolders.delete(oldest);
+        }
+        this.movedFolders.set(`${homeHost}\0${key}`, directory);
+      }
+    }
+    this.closed(scopeId, paneKeys);
+  }
+
+  /**
+   * A mux window moved into `projectId` on `hostId`: record it under the project by `paneKey`, its first
    * terminal pane's key (the window id is only a hint), with the typed address of `spec`. A record of that key in the
-   * project already is kept. A failure is logged, never thrown (the move itself is done).
+   * project already is kept. A failure is logged, never thrown: the move itself is done, and only the attribution of
+   * `cockpit open` from its shells is lost. A keep-delete records through {@link keptAtHome}, which throws.
    */
   movedIn(projectId: string, hostId: string, spec: ConnectionSpec | null, directory: string, paneKey: string): void {
+    // The folder the window was created in follows it, when it arrives on its new project's own folder's host.
+    const held = this.movedFolders.get(`${hostId}\0${paneKey}`);
+    this.movedFolders.delete(`${hostId}\0${paneKey}`);
+    if (held !== undefined && this.deps.homeHostOf?.(projectId) === hostId) this.keepHomeFolder(projectId, paneKey, held);
+    let written: boolean;
     try {
-      if (this.records(projectId, hostId).some((r) => r.backendRef === paneKey)) return;
-      insertWindowOn(this.deps.db(), {
-        id: randomUUID(),
-        projectId,
-        kind: 'terminal',
-        hostId,
-        conn: hostId === LOCAL_HOST_ID || !spec ? null : addressOf(spec),
-        directory,
-        backendRef: paneKey,
-      });
+      written = this.recordAtHome(projectId, hostId, spec, directory, paneKey);
     } catch (err) {
       this.deps.warn?.(`moved terminal window not recorded: ${errorText(err)}`);
       return;
     }
-    this.deps.changed(projectId);
+    if (written) this.deps.changed(projectId);
+  }
+
+  /**
+   * A delete with "Keep windows": record each home mux window of `projectId` on `hostId` by its first terminal
+   * pane's key, exactly as {@link movedIn} does, so it is listed as an orphan once the project is gone. All or nothing,
+   * in ONE transaction: any failure (a store error, a directory that is not absolute) writes nothing and THROWS, so the
+   * delete refuses instead of removing a project whose windows nothing records. Returns how many records were written.
+   */
+  keptAtHome(projectId: string, hostId: string, spec: ConnectionSpec | null, directory: string, paneKeys: readonly string[]): number {
+    let written = 0;
+    try {
+      this.deps.db().transaction(() => {
+        for (const key of paneKeys) if (this.recordAtHome(projectId, hostId, spec, directory, key)) written += 1;
+      })();
+    } catch (err) {
+      this.deps.warn?.(`kept terminal windows not recorded: ${errorText(err)}`);
+      throw err;
+    }
+    if (written > 0) this.deps.changed(projectId);
+    return written;
+  }
+
+  /** Insert the home record of `paneKey` unless the project has one; true when it wrote one. Throws on failure. */
+  private recordAtHome(projectId: string, hostId: string, spec: ConnectionSpec | null, directory: string, paneKey: string): boolean {
+    if (this.records(projectId, hostId).some((r) => r.backendRef === paneKey)) return false;
+    insertWindowOn(this.deps.db(), {
+      id: randomUUID(),
+      projectId,
+      kind: 'terminal',
+      hostId,
+      conn: hostId === LOCAL_HOST_ID || !spec ? null : addressOf(spec),
+      directory,
+      backendRef: paneKey,
+    });
+    return true;
   }
 
   /**

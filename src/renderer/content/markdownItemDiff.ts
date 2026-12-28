@@ -1,6 +1,7 @@
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
+import { lcsIndexPairs } from './lcs';
 import type { Blockquote, Code, Heading, List, ListItem, Root, Table } from 'mdast';
 
 /**
@@ -12,7 +13,7 @@ import type { Blockquote, Code, Heading, List, ListItem, Root, Table } from 'mda
  *
  * Two layers:
  * - A generic pairing/classification core (`pairUnits`, `classifyUnits`,
- *   `alignBucket`, `longestCommonSubsequence`) that operates over any unit
+ *   `alignBucket`, `lcsIndexPairs`) that operates over any unit
  *   shape with at least `{ text: string }` (classification additionally
  *   needs `{ startLine, endLine }`), parametrized by a caller-supplied
  *   `keyOf` bucketing accessor. LCS anchors exact-equal `text` within each
@@ -734,7 +735,7 @@ function alignBucket<T extends { text: string }>(
   newBucket: T[],
   onMatch: (oldItem: T, newItem: T) => void,
 ): void {
-  const anchors = longestCommonSubsequence(oldBucket, newBucket);
+  const anchors = lcsIndexPairs(oldBucket, newBucket, (x, y) => x.text === y.text);
   let oldCursor = 0;
   let newCursor = 0;
   const substituteGap = (oldEnd: number, newEnd: number): void => {
@@ -750,43 +751,6 @@ function alignBucket<T extends { text: string }>(
     newCursor = ni + 1;
   }
   substituteGap(oldBucket.length, newBucket.length);
-}
-
-/** Standard O(n*m) LCS via DP table + backtrack, matching on exact `text`
- *  equality. Returns matched index pairs `[oldIndex, newIndex]`, strictly
- *  increasing on both sides. List/prose unit counts in a markdown document
- *  are small (tens to low hundreds), so the quadratic table is not a
- *  practical concern; this repo has no diff library and must not gain one
- *  for this. Generic over any unit shape with `.text` — same body as before
- *  the generalization, it never reads any other field. */
-function longestCommonSubsequence<T extends { text: string }>(
-  a: T[],
-  b: T[],
-): Array<[number, number]> {
-  const n = a.length;
-  const m = b.length;
-  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      dp[i][j] =
-        a[i].text === b[j].text ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-    }
-  }
-  const pairs: Array<[number, number]> = [];
-  let i = 0;
-  let j = 0;
-  while (i < n && j < m) {
-    if (a[i].text === b[j].text) {
-      pairs.push([i, j]);
-      i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      i++;
-    } else {
-      j++;
-    }
-  }
-  return pairs;
 }
 
 /**

@@ -23,6 +23,7 @@ import { useContentSelection, type ContentSelection } from '../content/selection
 import { cueFileName, useOpenCueStore } from './openCueStore';
 import { isDeclinedReveal, revealDeclinedReason, type RevealOutcome } from './panelReveal';
 import { useWorkspaceControlsStore } from './workspaceControlsStore';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 const LOG_CONTEXT = 'callback';
 
@@ -104,7 +105,7 @@ export function showOpenedContent(projectId: string, path: string): void {
     logDiagnostic(
       'warn',
       LOG_CONTEXT,
-      `could not show the Content panel: ${err instanceof Error ? err.message : String(err)}`,
+      `could not show the Content panel: ${ipcErrorText(err)}`,
     );
     return;
   }

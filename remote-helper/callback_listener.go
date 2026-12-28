@@ -165,9 +165,6 @@ func startCallbackListener(opts callbackListenerOptions) (*callbackListener, err
 	return l, nil
 }
 
-// SocketPath is the path the listener serves.
-func (l *callbackListener) SocketPath() string { return l.path }
-
 // Close unlinks the socket if it is still ours, stops accepting, lets in-flight
 // connections finish (they answer `not-connected` once the owner signals its own
 // shutdown) for a short grace period, then drops whatever is left. The unlink

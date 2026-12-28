@@ -7,14 +7,12 @@ import {
   setTerminalDirectory,
   setTerminalHarness,
 } from './terminalRegistry';
-import { useTerminalTabLabelsStore } from '../workspace/terminalTabLabelsStore';
-import { loadTabsSlice, tabKeyId, useWorkspaceTabsStore } from '../workspace/workspaceTabsStore';
 import { isOffHomeScope, projectOfScope } from '../windows/scopes';
+import { withoutKey } from '../lib/recordOps';
 
 /**
- * Per-project terminal tabs for the session-per-tab and cockpit-mux renderers.
- * Each key maps to a tmux session (agentCockpit-<projectId>-<key>) or a mux
- * pane; a project's list is restored from the provider on activation so
+ * Per-project terminal keys for the cockpit-mux renderer. Each key maps to a
+ * mux pane; a project's list is restored from the provider on activation so
  * terminals survive IDE restarts. Switching tabs is purely client-side.
  *
  * Every project owns its own slice (`byProject[projectId]`), so a panel, or a
@@ -37,10 +35,11 @@ interface TerminalsState {
   projectId: string | null;
   byProject: Record<string, TerminalsSlice>;
   /**
-   * List the active project's terminals, or (`scopeId`, step 4 P4.5) those of one of its attachments to a host other
+   * List the active project's terminals, or (`scopeId`) those of one of its attachments to a host other
    * than its home: the list is committed under that scope id, and only while its project is still the active one.
+   * An empty inventory stays empty: the mux needs no terminal to stay alive, so none is invented.
    */
-  init: (ensureInitialTerminal?: boolean, scopeId?: string) => Promise<void>;
+  init: (scopeId?: string) => Promise<void>;
   /**
    * Add a terminal tab to the active project, optionally with a caller-reserved stable key
    * and the directory its first open starts in. `scopeId` adds it to one of the project's attachments instead.
@@ -55,7 +54,7 @@ interface TerminalsState {
   clearForDisconnect: (projectId: string) => void;
   /** The project was removed. */
   evict: (projectId: string) => void;
-  /** Backend switch: every project's tabs are gone. */
+  /** Every project's tabs are gone. */
   resetAll: () => void;
 }
 
@@ -73,12 +72,6 @@ export function terminalsSliceOf(
   return (projectId && s.byProject[projectId]) || EMPTY_SLICE;
 }
 
-/** The active project's tabs, for components. */
-export function useActiveTerminals(): TerminalsSlice {
-  const activeId = useProjectsStore((s) => s.activeId);
-  return useTerminalsStore((s) => terminalsSliceOf(s, activeId));
-}
-
 function nextKey(keys: string[]): string {
   const set = new Set(keys);
   let n = 1;
@@ -86,7 +79,6 @@ function nextKey(keys: string[]): string {
   return `t${n}`;
 }
 
-const SESSION_EPOCH = ''; // session-per-tab keys carry no backend epoch
 const activeProject = (): string | null => useProjectsStore.getState().activeId;
 
 export const useTerminalsStore = create<TerminalsState>((set, get) => {
@@ -100,7 +92,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
     projectId: null,
     byProject: {},
 
-    init: async (ensureInitialTerminal = true, scopeId) => {
+    init: async (scopeId) => {
       // Capture the selected project before awaiting provider I/O. A late list
       // from a previously selected project must never replace its tabs with
       // another activation's result.
@@ -127,32 +119,18 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
       // inventory is not authoritative; applying it would unmount the only view
       // capable of completing the create. Only within the same activation: a
       // list cached from an earlier visit is replaced.
-      // An attachment's body (P4.5) lists only while its project is the active one, so its list is always of this
+      // An attachment's body lists only while its project is the active one, so its list is always of this
       // activation; it never moves the top-level `projectId`, which tracks the HOME panel's activation only.
       if (keys.length === 0 && cur.keys.length > 0 && (isOffHomeScope(projectId) || get().projectId === projectId)) return;
-      if (keys.length === 0 && ensureInitialTerminal) keys = ['t1'];
-      // Keep the current tab when the inventory still has it. With no current tab (a cold
-      // start: this activation has had no selection), restore the saved terminal tab so the
-      // strip's own active tab survives a restart instead of resetting to the first key.
-      const savedActive = (): string | null => {
-        // An attachment has no saved terminal tab of its own (its windows are recorded by main; P4.5).
-        if (isOffHomeScope(projectId)) return null;
-        const held = useWorkspaceTabsStore.getState().byProject[projectId];
-        const id = (held ?? loadTabsSlice(projectId)).active;
-        const prefix = tabKeyId({ kind: 'terminal', backend: 'session', epoch: SESSION_EPOCH, id: '' });
-        const key = id?.startsWith(prefix) ? id.slice(prefix.length) : null;
-        return key && keys.includes(key) ? key : null;
-      };
+      // Keep the current tab when the inventory still has it, else the first key. The strip's own active tab is
+      // restored by the strip (a mux window), never from a key here.
       set((s) => ({
         ...(isOffHomeScope(projectId) ? {} : { projectId }),
         byProject: {
           ...s.byProject,
           [projectId]: {
             keys,
-            activeKey:
-              cur.activeKey && keys.includes(cur.activeKey)
-                ? cur.activeKey
-                : (cur.activeKey ? null : savedActive()) ?? keys[0] ?? null,
+            activeKey: cur.activeKey && keys.includes(cur.activeKey) ? cur.activeKey : (keys[0] ?? null),
             // A failed list is a synthesized fallback, never authoritative.
             loaded: listed,
           },
@@ -192,18 +170,9 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
 
     remove: (key, projectId = activeProject() ?? undefined) => {
       if (!projectId || !get().byProject[projectId]) return;
-      // `nextKey` reuses the lowest free key: a closed tab's name and saved
-      // position must not be inherited by the next tab created under it.
+      // `nextKey` reuses the lowest free key: a closed tab's directory must not be inherited by the next tab created
+      // under it. (The strip's saved order and names are keyed by mux window, never by this key.)
       clearTerminalDirectory(projectId, key);
-      // The saved order and the names are a project's (keyed by project id, persisted): an attachment's key is never
-      // one of their ids, and a scope id is never written there.
-      if (!isOffHomeScope(projectId)) {
-        const id = tabKeyId({ kind: 'terminal', backend: 'session', epoch: '', id: key });
-        useTerminalTabLabelsStore.getState().rename(projectId, id, '');
-        const tabs = useWorkspaceTabsStore.getState();
-        const order = tabs.byProject[projectId]?.order;
-        if (order?.includes(id)) tabs.setOrder(projectId, order.filter((x) => x !== id));
-      }
       patch(projectId, (cur) => {
         const keys = cur.keys.filter((item) => item !== key);
         return {
@@ -237,8 +206,7 @@ export const useTerminalsStore = create<TerminalsState>((set, get) => {
     evict: (projectId) =>
       set((s) => {
         if (!(projectId in s.byProject) && s.projectId !== projectId) return s;
-        const byProject = { ...s.byProject };
-        delete byProject[projectId];
+        const byProject = withoutKey(s.byProject, projectId);
         return { byProject, projectId: s.projectId === projectId ? null : s.projectId };
       }),
 

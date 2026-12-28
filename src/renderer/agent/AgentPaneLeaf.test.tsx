@@ -113,6 +113,9 @@ describe('AgentPaneLeaf', () => {
     expect(h.start).toHaveBeenCalledWith(
       expect.objectContaining({ cwd: '/repo', harness: 'codex', resume: 'thread-12345678', place: { paneId: 'pa1', direction: 'horizontal' } }),
     );
+    // The level it resumes at is main's record of the session: the pane names no approval and no level of its own.
+    const sent = h.start.mock.calls.at(-1)![0] as Record<string, unknown>;
+    expect(Object.keys(sent).sort()).toEqual(['cwd', 'harness', 'place', 'projectId', 'resume', 'title']);
   });
 
   it('facts without a session id (the harness never reported one) offer a new session here, never a resume', async () => {

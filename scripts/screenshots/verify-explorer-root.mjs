@@ -6,59 +6,21 @@
 //
 // Run: node scripts/screenshots/verify-explorer-root.mjs
 
-import { _electron as electron } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
 import { basename } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { generateFixture, FIXTURE_DIR } from './fixture.mjs';
+import { createRecorder, createRun, launchApp, addProject, closeApp, cleanup, sleep } from './driver.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = join(HERE, '..', '..');
-const MAIN = join(ROOT, 'out', 'main', 'index.js');
-const TMUX_SOCKET = 'agent-cockpit-verify-explorer';
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function killSessions() {
-  try {
-    execFileSync('tmux', ['-L', TMUX_SOCKET, 'kill-server']);
-  } catch {
-    /* none */
-  }
-}
+const RUN = createRun('vexp');
 
 async function main() {
   generateFixture();
   const workspaceLabel = `${basename(FIXTURE_DIR)} - main`;
-  const userDataDir = mkdtempSync(join(tmpdir(), 'agent-cockpit-verify-explorer-'));
 
-  const app = await electron.launch({
-    args: [
-      MAIN,
-      '--headless',
-      `--user-data-dir=${userDataDir}`,
-      `--tmux-socket=${TMUX_SOCKET}`,
-    ],
-  });
-  const win = await app.firstWindow();
-  win.setDefaultTimeout(15000);
-  await win.waitForLoadState('domcontentloaded');
+  const { app, win } = await launchApp(RUN, { timeout: 15000 });
 
-  await win.evaluate(async ({ rootPath }) => {
-    const p = await window.api.projects.add({ label: 'Demo', connection: { kind: 'local', rootPath } });
-    await window.api.projects.activate(p.id);
-  }, { rootPath: FIXTURE_DIR });
-  await win.reload();
-  await win.waitForLoadState('domcontentloaded');
-  await sleep(5000);
+  await addProject(win, { label: 'Demo', connection: { kind: 'local', rootPath: FIXTURE_DIR } });
 
-  const results = [];
-  const record = (name, pass, detail = '') => {
-    results.push({ name, pass });
-    console.log(`${pass ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);
-  };
+  const { results, record } = createRecorder();
 
   // Activate the Explorer tab.
   await win.locator('.dv-tab', { hasText: 'Explorer' }).first().click();
@@ -91,16 +53,16 @@ async function main() {
   const rootInChanges = await win.getByText('Users', { exact: true }).count();
   record('Changes panel unaffected by Explorer root selection', projectFile > 0 && rootInChanges === 0, `projectFile=${projectFile}, rootLeak=${rootInChanges}`);
 
-  await Promise.race([app.close().catch(() => {}), sleep(3000)]);
-  killSessions();
+  await closeApp(app);
+  await cleanup(RUN);
 
   const allPass = results.every((r) => r.pass);
   console.log(`\n${allPass ? '✅ ALL PASS' : '❌ FAILURES'}`);
   process.exit(allPass ? 0 : 1);
 }
 
-main().catch((e) => {
+main().catch(async (e) => {
   console.error(e);
-  killSessions();
+  await cleanup(RUN);
   process.exit(1);
 });

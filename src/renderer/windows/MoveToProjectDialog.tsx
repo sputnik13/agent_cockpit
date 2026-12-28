@@ -1,11 +1,12 @@
 /**
- * "Move to project…" (a strip tab's menu; step 4, P4.6; docs/design/ui-host-project-model.md "Window strip", journey
+ * "Move to project…" (a strip tab's menu; docs/design/ui-host-project-model.md "Window strip", journey
  * "Reorganise"): pick the project the window goes to, or name a new one. The window keeps running on its host; only
  * the tab changes project, and it lands at the end of the target's tabs.
  *
- * Every project is listed. One whose home is on another host is listed disabled with the reason and the "open a new
- * one there" action (a window never changes host). Main decides (`windows:move`); its refusal is shown in the dialog
- * with its reason and, where there is one, the follow-up (Reconnect to update, Open Hosts). Nothing is preselected.
+ * Every project is listed and can take the window, wherever its folder is (a window never changes host: in a project
+ * whose folder is on another host it is that project's window on its own host). Main decides (`windows:move`); its
+ * refusal is shown in the dialog with its reason and, where there is one, the follow-up (Reconnect to update, Open
+ * Hosts). Nothing is preselected.
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ProjectCreateResult, WindowMoveResult } from '@shared/windows';
@@ -24,11 +25,10 @@ import {
   type MoveTargetOption,
   type RefusalAction,
 } from './windowMove';
+import { ipcErrorText } from '../providerClient/ipcError';
+import { addressFieldClass } from '../hosts/AddressFields';
 
 const NEW_PROJECT = '\u0000new';
-const field =
-  'h-[28px] w-full rounded border border-control-edge bg-bg px-[8px] text-[13px] text-fg outline-none focus-ring aria-[invalid=true]:border-removed';
-const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 export interface MoveToProjectDialogProps {
   open: boolean;
@@ -67,16 +67,15 @@ export function MoveToProjectDialog({ open, onOpenChange, projectId, tab, onMove
   }, [open]);
 
   const avail = useMemo(() => (open && tab ? moveAvailability(projectId, tab) : null), [open, tab, projectId]);
-  const hostId = avail?.offered ? avail.hostId : null;
+  const offered = avail?.offered === true;
   const targets: MoveTargetOption[] = useMemo(
     () =>
-      (hostId ? moveTargets(projectId, hostId, projects, nameOnly) : []).map((t) =>
+      (offered ? moveTargets(projectId, projects, nameOnly) : []).map((t) =>
         t.refusal === null && endedTargets.has(t.projectId) ? { ...t, refusal: ENDED_TARGET_REASON } : t,
       ),
-    [hostId, projectId, projects, nameOnly, endedTargets],
+    [offered, projectId, projects, nameOnly, endedTargets],
   );
   const homeScope = avail?.offered ? avail.scopeId === null || avail.scopeId === projectId : true;
-  const newThere = tab ? refusalAction('other-host', tab, homeScope) : null;
   const label = tab?.label ?? 'window';
 
   const submit = async (): Promise<void> => {
@@ -98,7 +97,7 @@ export function MoveToProjectDialog({ open, onOpenChange, projectId, tab, onMove
           made = await useNameOnlyProjectsStore.getState().create(name);
         } catch (e) {
           // The typed name stays in the field for another try.
-          setNameError(`The project could not be created: ${msg(e)}`);
+          setNameError(`The project could not be created: ${ipcErrorText(e)}`);
           nameRef.current?.focus();
           return;
         }
@@ -119,9 +118,9 @@ export function MoveToProjectDialog({ open, onOpenChange, projectId, tab, onMove
         return;
       }
       if (result.reason === 'target-exited') setEndedTargets((cur) => new Set(cur).add(targetProjectId));
-      setRefusal({ message: refusalSentence(result.reason, result.message), action: refusalAction(result.reason, tab, homeScope), targetProjectId });
+      setRefusal({ message: refusalSentence(result.reason, result.message), action: refusalAction(result.reason, homeScope), targetProjectId });
     } catch (e) {
-      setRefusal({ message: `The window could not be moved: ${msg(e)}`, action: null, targetProjectId });
+      setRefusal({ message: `The window could not be moved: ${ipcErrorText(e)}`, action: null, targetProjectId });
     } finally {
       setBusy(false);
     }
@@ -166,18 +165,7 @@ export function MoveToProjectDialog({ open, onOpenChange, projectId, tab, onMove
             </p>
           ) : null}
           {targets.map((t) => (
-            <TargetRow
-              key={t.projectId}
-              target={t}
-              checked={choice === t.projectId}
-              onChoose={() => setChoice(t.projectId)}
-              {...(t.refusal && newThere
-                ? { onNewThere: () => {
-                      onOpenChange(false);
-                      runRefusalAction(newThere, { projectId, targetProjectId: t.projectId });
-                    }, newThereLabel: newThere.label }
-                : {})}
-            />
+            <TargetRow key={t.projectId} target={t} checked={choice === t.projectId} onChoose={() => setChoice(t.projectId)} />
           ))}
           <label className="flex items-center gap-[8px] rounded px-[4px] py-[2px] text-[13px]">
             <input
@@ -197,7 +185,7 @@ export function MoveToProjectDialog({ open, onOpenChange, projectId, tab, onMove
                 ref={nameRef}
                 aria-label="Name of the new project"
                 aria-invalid={nameError ? true : undefined}
-                className={field}
+                className={addressFieldClass}
                 value={newName}
                 placeholder="e.g. release work"
                 autoComplete="off"
@@ -252,19 +240,7 @@ export function MoveToProjectDialog({ open, onOpenChange, projectId, tab, onMove
   );
 }
 
-function TargetRow({
-  target,
-  checked,
-  onChoose,
-  onNewThere,
-  newThereLabel,
-}: {
-  target: MoveTargetOption;
-  checked: boolean;
-  onChoose: () => void;
-  onNewThere?: () => void;
-  newThereLabel?: string;
-}): JSX.Element {
+function TargetRow({ target, checked, onChoose }: { target: MoveTargetOption; checked: boolean; onChoose: () => void }): JSX.Element {
   const noteId = useId();
   const note = target.refusal ?? (target.nameOnly ? 'No windows yet: this window places it on its host.' : null);
   return (
@@ -283,13 +259,6 @@ function TargetRow({
       {note ? (
         <span id={noteId} className="ml-[24px] text-[12px] text-dim">
           {note}
-        </span>
-      ) : null}
-      {onNewThere && newThereLabel ? (
-        <span className="ml-[24px]">
-          <Button size="sm" variant="ghost" aria-label={`${newThereLabel}: ${target.label}`} onClick={onNewThere}>
-            {newThereLabel}
-          </Button>
         </span>
       ) : null}
     </div>

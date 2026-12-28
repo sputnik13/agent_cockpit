@@ -2,14 +2,13 @@
 /** Unified strip model and component: composition, close rules, rename, reorder, per-project scope. */
 import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { TerminalBackend } from '@shared/settings';
 import type { TerminalTabsSource, TerminalTab } from './terminalTabsSource';
-import type { TerminalBackendId } from './workspaceTabsStore';
 
 const h = vi.hoisted(() => ({
   lists: {} as Record<string, { backend: string; ids: string[]; authoritative: boolean; names: Record<string, string>; activeId?: string; boom?: string; rebase?: Record<string, string> }>,
   listeners: new Set<() => void>(),
   agentClose: vi.fn().mockResolvedValue(undefined),
+  agentRename: vi.fn().mockResolvedValue(undefined),
   sources: [] as Array<Record<string, ReturnType<typeof vi.fn>>>,
   health: null as null | ((keyId: string) => { state: 'starting' | 'running' | 'failed' | 'gone'; detail?: string }),
   selectPane: vi.fn(),
@@ -20,13 +19,13 @@ vi.mock('../providerClient', async () => {
   const useSessionStore = create(() => ({
     statuses: { p1: { state: 'connected' }, p2: { state: 'connected' } } as Record<string, { state: string }>,
   }));
-  return { agentCockpit: { agent: { close: h.agentClose, list: vi.fn() }, muxSessions: { selectPane: h.selectPane } }, useSessionStore };
+  return { agentCockpit: { agent: { close: h.agentClose, rename: h.agentRename, list: vi.fn() }, muxSessions: { selectPane: h.selectPane } }, useSessionStore, usePresenceStore: useSessionStore };
 });
 
 vi.mock('./terminalTabsSource', () => ({
-  terminalTabsSource: (backend: TerminalBackend, projectId: string): TerminalTabsSource => {
-    const be: TerminalBackendId = backend === 'cockpit-mux' ? 'mux' : backend === 'control-mode' ? 'control' : 'session';
-    const fns = { select: vi.fn().mockResolvedValue(undefined), create: vi.fn().mockResolvedValue(null), rename: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), currentDirectory: vi.fn().mockResolvedValue(null) };
+  terminalTabsSource: (projectId: string): TerminalTabsSource => {
+    const be = 'mux' as const;
+    const fns = { select: vi.fn().mockResolvedValue(undefined), create: vi.fn().mockResolvedValue(null), rename: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined) };
     h.sources.push(fns);
     return {
       backend: be,
@@ -60,65 +59,66 @@ vi.mock('./terminalTabsSource', () => ({
   },
 }));
 
-import { useSettingsStore } from '../settings';
 import { useHarnessStore } from '../agent/harnessStore';
+import { agentSlotKey, useAgentStore } from '../agent/agentStore';
 import { useAgentWindowsStore } from '../agent/agentWindowsStore';
 import { useAttentionStore } from '../agent/attentionStore';
 import { applyAgentPanesReport, useAgentPanesStore } from '../agent/agentPanesStore';
 import { useMuxTopologyStore } from '../terminal/muxTopologyStore';
+import { useTerminalFoldersStore } from '../windows/terminalFoldersStore';
 import { useTerminalTabLabelsStore } from './terminalTabLabelsStore';
 import { useWorktreeStore } from '../worktree/worktreeStore';
 import { keyAt, localProject, seedProjects } from '../testing/locationFixtures';
 import { useWorkspaceTabsStore, tabsStorageKey } from './workspaceTabsStore';
 import { useUnifiedStrip } from './useUnifiedStrip';
 import { UnifiedTabStrip } from './UnifiedTabStrip';
+import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
+import { muxPane, muxSession, muxSnapshot, muxWindow } from '../testing/muxFixtures';
 
-const setBackend = (b: TerminalBackend): void =>
-  useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: b } }));
 const agent = (agentId: string, title: string) =>
   useHarnessStore.getState().addTab('p1', { agentId, title, harness: 'claude', sessionId: null }, false);
+/** The agent's pane was shown in this window (its slot is open, so main holds the session). */
+const opened = (projectId: string, agentId: string) =>
+  useAgentStore.setState((s) => ({ bySlot: { ...s.bySlot, [agentSlotKey(projectId, agentId)]: { agentId } as never } }));
 
 beforeEach(() => {
   cleanup();
-  const store = new Map<string, string>();
-  (globalThis as unknown as { localStorage: Storage }).localStorage = {
-    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-    setItem: (k: string, v: string) => void store.set(k, String(v)),
-    removeItem: (k: string) => void store.delete(k),
-    clear: () => store.clear(),
-  } as unknown as Storage;
+  installFakeLocalStorage();
   useWorkspaceTabsStore.setState({ byProject: {} });
   useHarnessStore.setState({ byProject: {} });
   useAgentWindowsStore.setState({ byProject: {} });
   h.lists = { p1: { backend: 'x', ids: ['@1', '@2'], authoritative: true, names: { '@1': 'web' } } };
   h.sources.length = 0;
   h.agentClose.mockClear();
+  h.agentRename.mockReset().mockResolvedValue(undefined);
+  useAgentStore.setState({ bySlot: {} });
+  useTerminalTabLabelsStore.setState({ byProject: {} });
+  useTerminalFoldersStore.setState({ byProject: {} });
   h.health = null;
-  setBackend('control-mode');
 });
 
 describe('useUnifiedStrip', () => {
   it('composes both types by saved order, appends unknown live tabs, labels agents by session name', () => {
     agent('a1', 'Fix login');
-    useWorkspaceTabsStore.getState().setOrder('p1', ['agent:a1', 'term:control:e:@2']);
+    useWorkspaceTabsStore.getState().setOrder('p1', ['agent:a1', 'term:mux:e:@2']);
     const { result } = renderHook(() => useUnifiedStrip('p1'));
     expect(result.current.tabs.map((t) => [t.id, t.label, t.type])).toEqual([
       ['agent:a1', 'Fix login', 'agent'],
-      ['term:control:e:@2', 'T1', 'terminal'],
-      ['term:control:e:@1', 'web', 'terminal'],
+      ['term:mux:e:@2', 'T1', 'terminal'],
+      ['term:mux:e:@1', 'web', 'terminal'],
     ]);
     expect(JSON.parse(localStorage.getItem(tabsStorageKey('p1'))!).order).toEqual([
-      'agent:a1', 'term:control:e:@2', 'term:control:e:@1',
+      'agent:a1', 'term:mux:e:@2', 'term:mux:e:@1',
     ]);
   });
 
-  it('never refuses a terminal close (control-mode respawns); closes agents too', async () => {
+  it('never refuses a terminal close; closes agents too', async () => {
     agent('a1', 'A');
     const { result } = renderHook(() => useUnifiedStrip('p1'));
-    await act(async () => expect(await result.current.close('term:control:e:@1')).toBe(true));
+    await act(async () => expect(await result.current.close('term:mux:e:@1')).toBe(true));
     h.lists.p1!.ids = ['@2'];
     act(() => h.listeners.forEach((l) => l()));
-    await act(async () => expect(await result.current.close('term:control:e:@2')).toBe(true));
+    await act(async () => expect(await result.current.close('term:mux:e:@2')).toBe(true));
     expect(h.sources.at(-1)!.close).toHaveBeenCalledWith('@2');
     await act(async () => expect(await result.current.close('agent:a1')).toBe(true));
     expect(h.agentClose).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'a1' });
@@ -126,36 +126,29 @@ describe('useUnifiedStrip', () => {
   });
 
   it('a terminal the backend made but the list has not shown is ended by its backend key; a foreign id ends nothing (resolves false)', async () => {
-    setBackend('cockpit-mux');
     h.lists.p1!.ids = ['w1'];
     const { result } = renderHook(() => useUnifiedStrip('p1'));
     await act(async () => expect(await result.current.close('term:mux:e:w9')).toBe(true));
     expect(h.sources.at(-1)!.close).toHaveBeenCalledWith('w9');
     h.sources.at(-1)!.close!.mockClear();
+    // A saved id of an older build's backend (`term:control:`) is not this source's: it ends nothing.
     await act(async () => expect(await result.current.close('term:control:e:@1')).toBe(false));
     await act(async () => expect(await result.current.close('agent:nope')).toBe(false));
     expect(h.sources.at(-1)!.close).not.toHaveBeenCalled();
     expect(h.agentClose).not.toHaveBeenCalledWith({ projectId: 'p1', agentId: 'nope' });
   });
 
-  it('allows an empty strip on session-per-tab', async () => {
-    setBackend('session-per-tab');
-    h.lists.p1!.ids = ['k1'];
-    const { result } = renderHook(() => useUnifiedStrip('p1'));
-    await act(async () => expect(await result.current.close('term:session:e:k1')).toBe(true));
-  });
-
   it('allows an empty strip on mux', async () => {
-    setBackend('cockpit-mux');
     h.lists.p1!.ids = ['w1'];
     const { result } = renderHook(() => useUnifiedStrip('p1'));
     await act(async () => expect(await result.current.close('term:mux:e:w1')).toBe(true));
   });
 
-  it('renames an agent tab: the label is the user\'s name, kept per project, and survives a remount (U6, UT17)', () => {
+  it('renames an agent tab: the label is the user\'s name, kept per project, and survives a remount (U6, UT17)', async () => {
     agent('a1', 'Agent');
+    opened('p1', 'a1');
     const { result, unmount } = renderHook(() => useUnifiedStrip('p1'));
-    act(() => void result.current.rename('agent:a1', '  Fix login  '));
+    await act(async () => result.current.rename('agent:a1', '  Fix login  '));
     expect(result.current.tabs.find((t) => t.id === 'agent:a1')!.label).toBe('Fix login');
     // No terminal source call: an agent tab is not a terminal tab.
     expect(h.sources.at(-1)!.rename).not.toHaveBeenCalled();
@@ -168,34 +161,22 @@ describe('useUnifiedStrip', () => {
     expect(other.result.current.tabs.find((t) => t.id === 'agent:a1')?.label).toBe('Agent');
   });
 
-  it('keeps an agent tab\'s name across the terminal-name pruning, drops it when the agent list says it is gone', () => {
-    setBackend('cockpit-mux');
+  it('keeps an agent tab\'s name across the terminal-name pruning, drops it when the agent list says it is gone', async () => {
     h.lists.p1 = { backend: 'x', ids: ['w1'], authoritative: true, names: {} };
     agent('a1', 'Agent');
+    opened('p1', 'a1');
     useHarnessStore.setState((s) => ({ byProject: { ...s.byProject, p1: { ...s.byProject.p1!, loaded: true } } }));
     const { result } = renderHook(() => useUnifiedStrip('p1'));
-    act(() => void result.current.rename('agent:a1', 'Named'));
+    await act(async () => result.current.rename('agent:a1', 'Named'));
     act(() => h.listeners.forEach((l) => l()));
     expect(result.current.tabs.find((t) => t.id === 'agent:a1')!.label).toBe('Named');
     act(() => useHarnessStore.getState().removeTab('p1', 'a1'));
     expect(JSON.parse(localStorage.getItem('agent-cockpit:tab-labels:p1') ?? '{}')['agent:a1']).toBeUndefined();
   });
 
-  it('prunes the name of a gone agent on control-mode too (terminal names are tmux\'s there, agent names are ours)', () => {
-    setBackend('control-mode');
-    h.lists.p1 = { backend: 'x', ids: ['@1'], authoritative: true, names: {} };
-    agent('a1', 'Agent');
-    useHarnessStore.setState((s) => ({ byProject: { ...s.byProject, p1: { ...s.byProject.p1!, loaded: true } } }));
-    const { result } = renderHook(() => useUnifiedStrip('p1'));
-    act(() => void result.current.rename('agent:a1', 'Named'));
-    expect(JSON.parse(localStorage.getItem('agent-cockpit:tab-labels:p1') ?? '{}')['agent:a1']).toBe('Named');
-    act(() => useHarnessStore.getState().removeTab('p1', 'a1'));
-    expect(JSON.parse(localStorage.getItem('agent-cockpit:tab-labels:p1') ?? '{}')['agent:a1']).toBeUndefined();
-  });
-
   describe('tab context: directory and branch (UT16, U9)', () => {
     const wt = (path: string, branch: string | null) => ({ path, branch, head: 'h', locked: false, prunable: false, detached: false });
-    // p1's home is /repo (step 4, P4.3): its terminal tabs read the home's worktrees.
+    // p1's home is /repo: its terminal tabs read the home's worktrees.
     const seedWorktrees = (activeWorktree: string) => {
       seedProjects([localProject('p1', '/repo')], 'p1');
       useWorktreeStore.setState({
@@ -210,32 +191,87 @@ describe('useUnifiedStrip', () => {
       expect(result.current.tabs.find((t) => t.id === 'agent:a1')).toMatchObject({ directory: '/repo/.wt/feat/sub', branch: 'feat/x' });
     });
 
-    it('a mux or session-per-tab terminal tab shows the project directory and the active worktree branch', () => {
-      setBackend('cockpit-mux');
+    it('a terminal tab shows the project directory and the active worktree branch', () => {
       h.lists.p1 = { backend: 'x', ids: ['w1'], authoritative: true, names: {} };
       seedWorktrees('/repo/.wt/feat');
       const { result } = renderHook(() => useUnifiedStrip('p1', { projectDirectory: '/repo' }));
       const t = result.current.tabs.find((x) => x.type === 'terminal')!;
       expect(t).toMatchObject({ directory: '/repo', branch: 'feat/x' });
-      expect(t.contextOnDemand).toBeUndefined();
+      expect(t.startedIn).toBeUndefined();
     });
 
-    it('a control-mode tab reads its directory with ONE project-addressed query on demand and falls back to the project on failure', async () => {
-      setBackend('control-mode');
-      h.lists.p1 = { backend: 'x', ids: ['@1'], authoritative: true, names: {} };
+    /** Two home terminal windows; `kt1` and `kt2` are their terminal panes' keys. */
+    const twoTerminals = (names: Record<string, string>) => {
+      h.lists.p1 = { backend: 'x', ids: ['w1', 'w2'], authoritative: true, names };
+      const pane = (paneId: string, key: string, kind: 'terminal' | 'agent' = 'terminal') =>
+        muxPane({ sessionId: `ps-${paneId}`, paneId, key, kind, hostRef: kind === 'agent' ? 'h/x' : null });
+      useMuxTopologyStore.getState().resetAll();
+      useMuxTopologyStore.getState().commit(
+        'p1',
+        muxSnapshot({
+          epoch: 'e1',
+          sessions: [
+            muxSession({
+              windows: [
+                muxWindow({ windowId: 'w1', panes: [pane('pa', 'agent:a9', 'agent'), pane('p1', 'kt1')] }),
+                muxWindow({ windowId: 'w2', panes: [pane('p2', 'kt2')] }),
+              ],
+            }),
+          ],
+        }),
+      );
+    };
+    const terminals = (result: { current: ReturnType<typeof useUnifiedStrip> }) =>
+      result.current.tabs.filter((t) => t.type === 'terminal').map((t) => [t.label, t.directory, t.branch, t.folderHint]);
+
+    it("a terminal shows the folder main kept for it and that folder's branch, never the folder as its name", () => {
       seedWorktrees('/repo');
+      twoTerminals({ w1: 'shell', w2: 'shell' });
+      useTerminalFoldersStore.setState({ byProject: { p1: { kt1: '/repo/.wt/feat/sub', 'agent:a9': '/ignored' } } });
+      const { result } = renderHook(() => useUnifiedStrip('p1', { projectDirectory: '/repo' }));
+      const [first, second] = result.current.tabs.filter((t) => t.type === 'terminal');
+      // The window's first TERMINAL pane with a kept folder says where it runs.
+      expect(first).toMatchObject({ label: 'shell', directory: '/repo/.wt/feat/sub', branch: 'feat/x', startedIn: '/repo/.wt/feat/sub' });
+      // A terminal whose folder was not kept: the project's own folder stands for it.
+      expect(second).toMatchObject({ label: 'shell', directory: '/repo', branch: 'main' });
+      expect(second!.startedIn).toBeUndefined();
+    });
+
+    it('the folder hint shows only where two tabs that read alike are in different folders, and follows the store', () => {
+      seedWorktrees('/repo');
+      twoTerminals({ w1: 'shell', w2: 'shell' });
+      useTerminalFoldersStore.setState({ byProject: { p1: { kt1: '/repo/api', kt2: '/repo/web' } } });
+      const { result } = renderHook(() => useUnifiedStrip('p1', { projectDirectory: '/repo' }));
+      expect(terminals(result)).toEqual([
+        ['shell', '/repo/api', 'main', 'api'],
+        ['shell', '/repo/web', 'main', 'web'],
+      ]);
+      // Both in one folder: the folder tells nothing apart.
+      act(() => useTerminalFoldersStore.setState({ byProject: { p1: { kt1: '/repo/api', kt2: '/repo/api' } } }));
+      expect(terminals(result).map((t) => t[3])).toEqual([undefined, undefined]);
+      // Another project's folders are not this project's.
+      act(() => useTerminalFoldersStore.setState({ byProject: { p2: { kt1: '/repo/api', kt2: '/repo/web' } } }));
+      expect(terminals(result).map((t) => t[1])).toEqual(['/repo', '/repo']);
+    });
+
+    it('tabs with different names need no hint', () => {
+      seedWorktrees('/repo');
+      twoTerminals({ w1: 'shell', w2: 'logs' });
+      useTerminalFoldersStore.setState({ byProject: { p1: { kt1: '/repo/api', kt2: '/repo/web' } } });
+      const { result } = renderHook(() => useUnifiedStrip('p1', { projectDirectory: '/repo' }));
+      expect(terminals(result).map((t) => t[3])).toEqual([undefined, undefined]);
+    });
+
+    it("a new tab opens in the active terminal's own folder, else in the default", async () => {
+      seedWorktrees('/repo');
+      twoTerminals({ w1: 'shell', w2: 'shell' });
+      h.lists.p1!.activeId = 'w1';
+      useTerminalFoldersStore.setState({ byProject: { p1: { kt1: '/repo/api' } } });
       const { result } = renderHook(() => useUnifiedStrip('p1', { projectDirectory: '/repo', defaultDirectory: '/repo' }));
-      const tab = result.current.tabs.find((x) => x.type === 'terminal')!;
-      expect(tab.contextOnDemand).toBe(true);
-      const src = h.sources.at(-1)!;
-      src.currentDirectory!.mockResolvedValueOnce('/repo/.wt/feat/deep');
-      await expect(result.current.describe(tab.id)).resolves.toEqual({ directory: '/repo/.wt/feat/deep', branch: 'feat/x' });
-      expect(src.currentDirectory).toHaveBeenCalledTimes(1);
-      expect(src.currentDirectory).toHaveBeenCalledWith('@1');
-      src.currentDirectory!.mockRejectedValueOnce(new Error('tmux gone'));
-      await expect(result.current.describe(tab.id)).resolves.toEqual({ directory: '/repo', branch: 'main' });
-      // Not a terminal tab: nothing to ask.
-      await expect(result.current.describe('agent:none')).resolves.toBeNull();
+      await expect(result.current.launchDirectory()).resolves.toBe('/repo/api');
+      h.lists.p1!.activeId = 'w2';
+      act(() => h.listeners.forEach((l) => l()));
+      await expect(result.current.launchDirectory()).resolves.toBe('/repo');
     });
   });
 
@@ -247,16 +283,69 @@ describe('useUnifiedStrip', () => {
     act(() => void result.current.rename('agent:a1', '   '));
     expect(result.current.tabs.find((t) => t.id === 'agent:pending:x')!.label).toBe('Claude');
     expect(result.current.tabs.find((t) => t.id === 'agent:a1')!.label).toBe('Agent');
+    expect(h.agentRename).not.toHaveBeenCalled();
+  });
+
+  describe('an agent tab rename is the pane\'s /rename: one call names the tab and the harness session (T-S7)', () => {
+    it('renames the session through agent.rename with the cleaned title the tab shows', async () => {
+      agent('a1', 'Agent');
+      opened('p1', 'a1');
+      const { result } = renderHook(() => useUnifiedStrip('p1'));
+      const dirty = `fix${String.fromCharCode(0x09)}login${String.fromCharCode(0x202e)}now`;
+      await act(async () => result.current.rename('agent:a1', dirty));
+      expect(h.agentRename).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'a1' }, 'fix login now');
+      expect(result.current.tabs.find((t) => t.id === 'agent:a1')!.label).toBe('fix login now');
+      // A terminal tab's rename never reaches the agent session.
+      await act(async () => result.current.rename('term:mux:e:@1', 'web2'));
+      expect(h.agentRename).toHaveBeenCalledTimes(1);
+      expect(h.sources.at(-1)!.rename).toHaveBeenCalledWith('@1', 'web2');
+    });
+
+    it('a session that keeps its name rejects (the strip shows why) and the tab is renamed', async () => {
+      agent('a1', 'Agent');
+      opened('p1', 'a1');
+      h.agentRename.mockRejectedValue(new Error('Could not rename the session: boom'));
+      const { result } = renderHook(() => useUnifiedStrip('p1'));
+      let failure: unknown;
+      await act(async () => {
+        failure = await result.current.rename('agent:a1', 'later').catch((e: unknown) => e);
+      });
+      expect((failure as Error).message).toBe('The tab is renamed, but the session could not be: Could not rename the session: boom');
+      expect(result.current.tabs.find((t) => t.id === 'agent:a1')!.label).toBe('later');
+    });
+
+    it('a tab with no open slice here (a restored tab never shown) is still renamed through main', async () => {
+      agent('a1', 'Agent');
+      const { result } = renderHook(() => useUnifiedStrip('p1'));
+      await act(async () => {
+        await result.current.rename('agent:a1', 'later');
+      });
+      expect(h.agentRename).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'a1' }, 'later');
+      expect(result.current.tabs.find((t) => t.id === 'agent:a1')!.label).toBe('later');
+    });
+
+    it('an over-long name renames neither', async () => {
+      agent('a1', 'Agent');
+      opened('p1', 'a1');
+      const { result } = renderHook(() => useUnifiedStrip('p1'));
+      let failure: unknown;
+      await act(async () => {
+        failure = await result.current.rename('agent:a1', 'x'.repeat(201)).catch((e: unknown) => e);
+      });
+      expect((failure as Error).message).toBe('A session name is at most 200 characters');
+      expect(h.agentRename).not.toHaveBeenCalled();
+      expect(result.current.tabs.find((t) => t.id === 'agent:a1')!.label).toBe('Agent');
+    });
   });
 
   it('an adapter whose list() throws gives no terminal tabs and a visible error, not a crash; the saved order is untouched (UT17)', () => {
     agent('a1', 'Agent');
     useHarnessStore.setState((s) => ({ byProject: { ...s.byProject, p1: { ...s.byProject.p1!, loaded: true } } }));
-    useWorkspaceTabsStore.getState().setOrder('p1', ['term:control:e:@2', 'agent:a1', 'term:control:e:@1']);
+    useWorkspaceTabsStore.getState().setOrder('p1', ['term:mux:e:@2', 'agent:a1', 'term:mux:e:@1']);
     const before = localStorage.getItem(tabsStorageKey('p1'));
-    h.lists.p1!.boom = 'tmux list failed';
+    h.lists.p1!.boom = 'mux list failed';
     const { result } = renderHook(() => useUnifiedStrip('p1'));
-    expect(result.current.listError).toBe('tmux list failed');
+    expect(result.current.listError).toBe('mux list failed');
     expect(result.current.termReady).toBe(false);
     expect(result.current.tabs.find((t) => t.id === 'agent:a1')).toBeDefined();
     expect(JSON.parse(localStorage.getItem(tabsStorageKey('p1'))!).order).toEqual(JSON.parse(before!).order);
@@ -264,16 +353,16 @@ describe('useUnifiedStrip', () => {
     h.lists.p1!.boom = undefined;
     act(() => h.listeners.forEach((l) => l()));
     expect(result.current.listError).toBeNull();
-    expect(result.current.tabs.map((t) => t.id)).toEqual(['term:control:e:@2', 'agent:a1', 'term:control:e:@1']);
+    expect(result.current.tabs.map((t) => t.id)).toEqual(['term:mux:e:@2', 'agent:a1', 'term:mux:e:@1']);
   });
 
   it('renames a terminal tab through its source and persists reorder under the project key', () => {
     const { result } = renderHook(() => useUnifiedStrip('p1'));
-    act(() => void result.current.rename('term:control:e:@2', 'api'));
+    act(() => void result.current.rename('term:mux:e:@2', 'api'));
     expect(h.sources.at(-1)!.rename).toHaveBeenCalledWith('@2', 'api');
-    act(() => result.current.move('term:control:e:@2', 0));
-    expect(result.current.tabs.map((t) => t.id)).toEqual(['term:control:e:@2', 'term:control:e:@1']);
-    expect(JSON.parse(localStorage.getItem(tabsStorageKey('p1'))!).order[0]).toBe('term:control:e:@2');
+    act(() => result.current.move('term:mux:e:@2', 0));
+    expect(result.current.tabs.map((t) => t.id)).toEqual(['term:mux:e:@2', 'term:mux:e:@1']);
+    expect(JSON.parse(localStorage.getItem(tabsStorageKey('p1'))!).order[0]).toBe('term:mux:e:@2');
     expect(localStorage.getItem(tabsStorageKey('p2'))).toBeNull();
   });
 
@@ -283,13 +372,13 @@ describe('useUnifiedStrip', () => {
     const { result, rerender } = renderHook(({ p }) => useUnifiedStrip(p), { initialProps: { p: 'p1' } });
     expect(result.current.tabs).toHaveLength(3);
     rerender({ p: 'p2' });
-    expect(result.current.tabs.map((t) => t.id)).toEqual(['term:control:e:@9']);
+    expect(result.current.tabs.map((t) => t.id)).toEqual(['term:mux:e:@9']);
   });
 });
 
 describe('useUnifiedStrip persistence and truth', () => {
-  const T1 = 'term:control:e:@1';
-  const T2 = 'term:control:e:@2';
+  const T1 = 'term:mux:e:@1';
+  const T2 = 'term:mux:e:@2';
   const stored = () => JSON.parse(localStorage.getItem(tabsStorageKey('p1'))!) as { order: string[]; active: string | null };
 
   it('does not overwrite a stored interleaved order on a cold start; sources arriving later settle it', () => {
@@ -328,10 +417,25 @@ describe('useUnifiedStrip persistence and truth', () => {
   });
 
   it('a failed agent registry read does not keep stale terminal epochs in the saved order forever', () => {
-    const stale = 'term:control:old:@1';
+    const stale = 'term:mux:old:@1';
     localStorage.setItem(tabsStorageKey('p1'), JSON.stringify({ order: [stale, 'agent:a1', T1], active: null }));
     renderHook(() => useUnifiedStrip('p1')); // the agent slice never loads
     expect(stored().order).toEqual(['agent:a1', T1, T2]); // stale epoch dropped, unknown agent kept
+  });
+
+  it("keeps a saved tab of an older build's backend (term:control, term:session) until the mux list is authoritative, then drops it (T-P5)", () => {
+    agent('a1', 'A');
+    useHarnessStore.getState().restore('p1', []);
+    const order = ['term:control:7:@3', 'agent:a1', 'term:session::t1'];
+    localStorage.setItem(tabsStorageKey('p1'), JSON.stringify({ order, active: 'term:control:7:@3' }));
+    h.lists.p1 = { backend: 'x', ids: [], authoritative: false, names: {} };
+    const { result } = renderHook(() => useUnifiedStrip('p1'));
+    expect(stored().order).toEqual(order);
+    h.lists.p1 = { backend: 'x', ids: ['w1'], authoritative: true, names: {} };
+    act(() => h.listeners.forEach((l) => l()));
+    expect(stored().order).toEqual(['agent:a1', 'term:mux:e:w1']);
+    expect(result.current.tabs.map((t) => t.id)).toEqual(['agent:a1', 'term:mux:e:w1']);
+    expect(stored().active).not.toBe('term:control:7:@3');
   });
 
   it('keeps saved agent ids until the registry has been read, then prunes the gone ones', () => {
@@ -342,7 +446,7 @@ describe('useUnifiedStrip persistence and truth', () => {
     expect(stored().order).toEqual([T1, T2]);
   });
 
-  it('a recorded agent tab keeps its slot and name through a listing that lacks it; it goes only when its record does (P4.4)', () => {
+  it('a recorded agent tab keeps its slot and name through a listing that lacks it; it goes only when its record does', () => {
     localStorage.setItem(tabsStorageKey('p1'), JSON.stringify({ order: [T1, 'agent:a1', T2], active: null }));
     act(() => useTerminalTabLabelsStore.getState().rename('p1', 'agent:a1', 'Named'));
     act(() => useAgentWindowsStore.getState().set('p1', new Set(['a1'])));
@@ -420,7 +524,7 @@ describe('useUnifiedStrip persistence and truth', () => {
   });
 
   describe('close and project-switch of the optimistic tab', () => {
-    const T = (n: number) => `term:control:e:@${n}`;
+    const T = (n: number) => `term:mux:e:@${n}`;
     beforeEach(() => {
       h.lists.p1 = { backend: 'x', ids: ['@1', '@2', '@3'], authoritative: true, names: {}, activeId: '@1' };
     });
@@ -481,7 +585,7 @@ describe('useUnifiedStrip persistence and truth', () => {
     src.close!.mockReturnValueOnce(new Promise<void>((r) => (resolve = r)));
     let done!: Promise<boolean>;
     act(() => {
-      done = result.current.close('term:control:e:@1');
+      done = result.current.close('term:mux:e:@1');
     });
     rerender({ p: 'p2' });
     src.select!.mockClear();
@@ -490,7 +594,7 @@ describe('useUnifiedStrip persistence and truth', () => {
       await done;
     });
     expect(src.select).not.toHaveBeenCalled();
-    expect(result.current.activeId).toBe('term:control:e:@1'); // p2's own backend-active tab
+    expect(result.current.activeId).toBe('term:mux:e:@1'); // p2's own backend-active tab
   });
 
   it('a create that resolves after a project switch does not activate a tab in the other project', async () => {
@@ -509,7 +613,7 @@ describe('useUnifiedStrip persistence and truth', () => {
       await done;
     });
     // The stale create must not pick p2's first not-yet-known tab; only p2's own backend-active tab is saved.
-    expect(setActive.mock.calls.filter((c) => c[0] === 'p2').map((c) => c[1])).not.toContain('term:control:e:@9');
+    expect(setActive.mock.calls.filter((c) => c[0] === 'p2').map((c) => c[1])).not.toContain('term:mux:e:@9');
     setActive.mockRestore();
   });
 
@@ -522,7 +626,7 @@ describe('useUnifiedStrip persistence and truth', () => {
     await act(async () => {
       id = await result.current.create('terminal', { harness: { harness: 'claude', cwd: '/r', resume: 'x' } });
     });
-    expect(id).toBe('term:control:e:@7');
+    expect(id).toBe('term:mux:e:@7');
     // The project switches while the window is being created: the tab is not activated here, but its id is returned.
     let resolve!: (v: string | null) => void;
     h.sources.at(-1)!.create!.mockReturnValueOnce(new Promise<string | null>((r) => (resolve = r)));
@@ -535,22 +639,21 @@ describe('useUnifiedStrip persistence and truth', () => {
       resolve('@8');
       id = await pending;
     });
-    expect(id).toBe('term:control:e:@8');
+    expect(id).toBe('term:mux:e:@8');
   });
 
   it('health reads the source by the key a tab id ends with, listed or not', () => {
     const seen: string[] = [];
     h.health = (k) => (seen.push(k), { state: 'failed', detail: 'boom' });
     const { result } = renderHook(() => useUnifiedStrip('p1'));
-    expect(result.current.health('term:control:e:@1')).toEqual({ state: 'failed', detail: 'boom' });
-    expect(result.current.health('term:control:e:@77')).toEqual({ state: 'failed', detail: 'boom' });
+    expect(result.current.health('term:mux:e:@1')).toEqual({ state: 'failed', detail: 'boom' });
+    expect(result.current.health('term:mux:e:@77')).toEqual({ state: 'failed', detail: 'boom' });
     expect(seen).toEqual(['@1', '@77']);
     expect(result.current.health('agent:a1')).toBeNull();
   });
 
   it('drops names of terminal tabs that are gone, only from an authoritative list', async () => {
     const { useTerminalTabLabelsStore } = await import('./terminalTabLabelsStore');
-    setBackend('cockpit-mux');
     h.lists.p1 = { backend: 'x', ids: ['w1'], authoritative: false, names: {} };
     useTerminalTabLabelsStore.getState().rename('p1', 'term:mux:e:gone', 'old');
     renderHook(() => useUnifiedStrip('p1'));
@@ -561,7 +664,6 @@ describe('useUnifiedStrip persistence and truth', () => {
   });
 
   it('a daemon restart (same windows, new epoch) keeps each terminal tab\'s slot, name and the active tab (MAP15)', () => {
-    setBackend('cockpit-mux');
     localStorage.setItem(
       tabsStorageKey('p1'),
       JSON.stringify({ order: ['term:mux:old:w2', 'agent:a1', 'term:mux:old:w1'], active: 'term:mux:old:w2' }),
@@ -597,7 +699,7 @@ describe('useUnifiedStrip persistence and truth', () => {
       vi.advanceTimersByTime(6000);
       h.lists.p1!.ids = ['@1', '@2', '@3'];
       act(() => h.listeners.forEach((l) => l()));
-      expect(stored().active).not.toBe('term:control:e:@3');
+      expect(stored().active).not.toBe('term:mux:e:@3');
     } finally {
       vi.useRealTimers();
     }
@@ -606,7 +708,7 @@ describe('useUnifiedStrip persistence and truth', () => {
 
 describe('UnifiedTabStrip', () => {
   const tabs = [
-    { key: { kind: 'terminal', backend: 'control', epoch: 'e', id: '@1' }, id: 't1', label: 'web', type: 'terminal' },
+    { key: { kind: 'terminal', backend: 'mux', epoch: 'e', id: 'w1' }, id: 't1', label: 'web', type: 'terminal' },
     { key: { kind: 'agent', id: 'a1' }, id: 'agent:a1', label: 'Fix', type: 'agent' },
   ] as never[];
   const setup = () => {
@@ -649,26 +751,20 @@ describe('UnifiedTabStrip', () => {
 });
 
 describe('useUnifiedStrip with agent panes on the cockpit mux', () => {
-  const muxPane = (paneId: string, key: string, kind: 'terminal' | 'agent') => ({
-    sessionId: `ps-${paneId}`, paneId, key, exited: false, cols: 80, rows: 24, actualCols: 80, actualRows: 24, kind, hostRef: kind === 'agent' ? 'h/x' : null,
-  });
+  const pane = (paneId: string, key: string, kind: 'terminal' | 'agent') =>
+    muxPane({ sessionId: `ps-${paneId}`, paneId, key, kind, hostRef: kind === 'agent' ? 'h/x' : null });
   const topology = (epoch: string) =>
-    ({
+    muxSnapshot({
       epoch,
-      revision: 1,
-      activeSessionId: 's1',
       sessions: [
-        {
-          sessionId: 's1',
-          windowOrder: ['w1', 'w2'],
-          activeWindowId: 'w1',
+        muxSession({
           windows: [
-            { windowId: 'w1', activePaneId: 'pt', zoomedPaneId: null, layout: null, panes: [muxPane('pt', 'kt', 'terminal'), muxPane('pa1', 'agent:a1', 'agent')] },
-            { windowId: 'w2', activePaneId: 'pa2', zoomedPaneId: null, layout: null, panes: [muxPane('pa2', 'agent:a2', 'agent')] },
+            muxWindow({ windowId: 'w1', activePaneId: 'pt', panes: [pane('pt', 'kt', 'terminal'), pane('pa1', 'agent:a1', 'agent')] }),
+            muxWindow({ windowId: 'w2', panes: [pane('pa2', 'agent:a2', 'agent')] }),
           ],
-        },
+        }),
       ],
-    }) as never;
+    });
   const report = (supported: boolean, ended: string[] = []) => ({
     projectId: 'p1',
     supported,
@@ -680,7 +776,6 @@ describe('useUnifiedStrip with agent panes on the cockpit mux', () => {
   });
 
   beforeEach(() => {
-    setBackend('cockpit-mux');
     h.lists = { p1: { backend: 'x', ids: ['w1'], authoritative: true, names: {} } };
     h.selectPane.mockReset().mockResolvedValue(topology('e1'));
     useAgentPanesStore.setState({ byProject: {}, pending: {} });

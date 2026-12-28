@@ -12,6 +12,6 @@ export {
 export type { AgyUsageGroup, AgyUsageWindow, AttachHandlers, BrokerAttach, BrokerErrorCode, BrokerListing, BrokerSpec, BrokerStopRecord } from './client';
 export { FrameError, FrameParser } from './frames';
 export type { BrokerEvent, BrokerReply } from './frames';
-export { LocalBrokerSpawn, RemoteBrokerSpawn, remoteCommand, shellQuote } from './spawn';
+export { LocalBrokerSpawn, RemoteBrokerSpawn, remoteCommand } from './spawn';
 export type { BrokerChannel, BrokerSpawn } from './spawn';
 export { profileHash } from './profile';

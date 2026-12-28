@@ -1,5 +1,5 @@
 /**
- * agy's `session/update` notifications as the pane's events (docs/proposals/_active_agy-harness.md "Adapter: methods
+ * agy's `session/update` notifications as the pane's events (docs/design/agent-pane-controls.md "Adapter: methods
  * and events", event mapping). Shapes recorded in P0 (agy 1.6.1) [P, P0]:
  *
  * - `agent_message_chunk` / `agent_thought_chunk`: `content: {type: 'text', text}` and a `messageId` (live: one chunk

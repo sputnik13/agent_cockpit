@@ -1,5 +1,5 @@
 /**
- * The cockpit-mux daemon is resident like a tmux server: a project disconnect or an app quit only closes the channel,
+ * The cockpit-mux daemon is resident: a project disconnect or an app quit only closes the channel,
  * and an EXPLICIT shutdown (Settings, "Shut down Cockpit mux") is the one path that takes it down. After a shutdown
  * that stopped the daemon nothing that opens the channel on demand (a topology read, an agent-pane reconcile or its
  * retry timer, a terminal) may start it again until the project's next explicit connect, and a channel the stopping
@@ -13,7 +13,6 @@ import type { MuxShutdownOutcome } from '../types';
 
 const hoisted = vi.hoisted(() => ({
   settings: {
-    deterministicSessionNames: false,
     terminalBackend: 'cockpit-mux',
     muxPersistScrollback: true,
     muxScrollbackLines: 10_000,
@@ -98,7 +97,7 @@ describe('cockpit-mux daemon residency (local provider)', () => {
     const daemon = hoisted.daemon!;
     expect(daemon.launches).toBe(1);
 
-    await expect(shutdownAll(provider)).resolves.toEqual({ failedProjectIds: [], stopped: true, unreached: false });
+    await expect(shutdownAll(provider)).resolves.toEqual({ failedProjectIds: [], refusedProjectIds: [], stopped: true, unreached: false });
     expect(daemon.methods).toContain('mux.shutdown');
     expect(daemon.running).toBe(false);
 
@@ -120,7 +119,7 @@ describe('cockpit-mux daemon residency (local provider)', () => {
 
   it('with no channel and no daemon running, nothing is started, it reports nothing running, and nothing is latched', async () => {
     const provider = newProvider('p1', '/repo');
-    await expect(shutdownAll(provider)).resolves.toEqual({ failedProjectIds: [], stopped: false, unreached: false });
+    await expect(shutdownAll(provider)).resolves.toEqual({ failedProjectIds: [], refusedProjectIds: [], stopped: false, unreached: false });
     const daemon = hoisted.daemon!;
     expect(daemon.launches).toBe(0);
     expect(daemon.methods).toEqual([]);
@@ -172,7 +171,7 @@ describe('cockpit-mux daemon residency (local provider)', () => {
     b.onStatusChange((s) => states.push(s.state));
 
     // The Settings action shuts every open project down at the same time (one shared daemon).
-    await expect(shutdownAll(a, b)).resolves.toEqual({ failedProjectIds: [], stopped: true, unreached: false });
+    await expect(shutdownAll(a, b)).resolves.toEqual({ failedProjectIds: [], refusedProjectIds: [], stopped: true, unreached: false });
     await vi.advanceTimersByTimeAsync(30_000);
 
     expect(daemon.running).toBe(false);
@@ -209,7 +208,8 @@ describe('cockpit-mux daemon residency (local provider)', () => {
 
     const result = await shutdownAll(a, b);
     expect(result.stopped).toBe(false);
-    expect(result.failedProjectIds).toContain('a');
+    expect(result.refusedProjectIds).toContain('a');
+    expect(result.failedProjectIds).toEqual([]);
     await expect(a.listMuxTopology()).resolves.toMatchObject({ sessions: [] });
     await expect(b.listMuxTopology()).resolves.toMatchObject({ sessions: [] });
     expect(daemon.launches).toBe(1);
@@ -240,7 +240,7 @@ describe('cockpit-mux daemon residency (local provider)', () => {
         latchMuxShutdown: () => b.latchMuxShutdown(),
       },
     ]);
-    expect(result).toEqual({ failedProjectIds: ['b'], stopped: true, unreached: false });
+    expect(result).toEqual({ failedProjectIds: [], refusedProjectIds: ['b'], stopped: true, unreached: false });
     await new Promise((resolve) => setTimeout(resolve, 600));
     await expect(b.listMuxTopology()).rejects.toThrow(/shut down/);
     expect(daemon.running).toBe(false);

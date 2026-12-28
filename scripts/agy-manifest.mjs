@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Before and after manifests for the sandboxed agy runs (layer L9 of
-// docs/proposals/_active_agy-harness.md, "Live testing under an operating-system sandbox").
+// docs/design/agent-pane-controls.md, "Live testing under an operating-system sandbox").
 // Read-only: it stats and hashes, it never writes outside the --out file.
 //
 //   node scripts/agy-manifest.mjs snapshot --agy <abs path> --repo <worktree> [--repo <worktree>] --out before.json

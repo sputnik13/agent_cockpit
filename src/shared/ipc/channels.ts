@@ -2,9 +2,9 @@
  * Single source of truth for IPC channel names and request/response types,
  * shared by main, preload, and renderer.
  *
- * Provider reads are addressable by `projectId` (default = active project), so
- * any live session's data can be loaded regardless of which project is focused.
- * Terminal/control-mode IPC stay active-only. Watch is not renderer-driven:
+ * Every provider read, terminal and mux call names its project, scope or location,
+ * so any live session's data can be loaded regardless of which project is focused.
+ * Watch is not renderer-driven:
  * main owns one watch per live session over its lifecycle (SessionManager) and
  * pushes terminal/watch/status events tagged with the originating projectId.
  */
@@ -33,13 +33,14 @@ import type {
   MuxSessionInfo,
   MuxTopologySnapshot,
   WatchEvent,
-  TerminalPaneState,
 } from '@shared/providers/types';
 import type { HarnessTerminalSpec } from '@shared/agent/terminalCommand';
 import type { AppSettings } from '@shared/settings';
 import type { LogEntry, LogsFilter, LogsGoTo, LogsReadEarlierRequest, LogsReadEarlierResult, RendererLogInput } from '@shared/logs';
 import type { UserSchemesState } from '@shared/userSchemes';
-import type { AgentPermissions } from '@shared/agent/permissions';
+import type { AgentPermissions, PermissionDefaultsNotice } from '@shared/agent/permissions';
+import type { AgentStartChoices, AgentStartRequest, AgentStartResult } from '@shared/agent/startOptions';
+import type { FolderCheckRequest, FolderCheckResult, FolderListRequest, FolderListResult, TerminalFolders } from '@shared/folders';
 import type { AgentSnapshot } from '@shared/agent/fold';
 import type { AgentImage } from '@shared/agent/images';
 import type { AgentStatusEntry, AgentStatusPush } from '@shared/agent/attention';
@@ -60,25 +61,27 @@ import type {
   OrphanAcknowledgeResult,
   OrphanForgetResult,
   ProjectCreateResult,
+  ProjectRenameResult,
   NameOnlyProjectInfo,
   ProjectDeleteDisposition,
   ProjectDeleteResult,
 } from '@shared/windows';
 import type { SetupCheckResult } from '@shared/setupCheck';
-import type { AgentPanePlace, AgentPanesReport } from '@shared/agent/panes';
+import type { AgentPanesReport } from '@shared/agent/panes';
 import type { AgentSessionAction } from '@shared/agent/sessionActions';
+import type { ClaudeSdkState } from '@shared/agent/claudeSdk';
 import type {
   AgentAvailability,
   AgentGoalAction,
   AgentHostInfo,
   AgentPushEvent,
   AgentRewindResult,
+  AgentChangeDirectoryResult,
   AgentSessionInfo,
   HarnessId,
   McpAction,
   MentionSearch,
 } from '@shared/agent/types';
-import type { TmuxWireNotification } from '@shared/tmux';
 
 export const Channels = {
   appPing: 'app:ping',
@@ -99,7 +102,7 @@ export const Channels = {
   projectsReconnect: 'projects:reconnect',
   /** Connect a project's session WITHOUT making it the active project (the attention inbox's Connect). */
   projectsConnect: 'projects:connect',
-  /** Set where a project's panels show (step 4, P4.3): follow the active window, or pin (home, or a location). */
+  /** Set where a project's panels show: follow the active window, or pin (home, or a location). */
   projectsSetPanelLocation: 'projects:set-panel-location',
 
   // First-class hosts (docs/ARCHITECTURE.md "Hosts (first-class, derived from projects)"): derived from the projects, addressed by
@@ -154,7 +157,7 @@ export const Channels = {
    */
   watchSetActiveWorktree: 'watch:set-active-worktree',
   /**
-   * The location a project's panels show (step 4, P4.3), so main keeps it watched while the project is connected:
+   * The location a project's panels show, so main keeps it watched while the project is connected:
    * a location other than the project's home is held for the project and released on the project's teardown edges
    * (or when the panels show the home again). Refused unless the location is one of the project's.
    */
@@ -173,7 +176,6 @@ export const Channels = {
   terminalWrite: 'terminal:write',
   terminalResize: 'terminal:resize',
   terminalBroadcast: 'terminal:broadcast',
-  terminalPaneState: 'terminal:pane-state',
   terminalHarnessSupport: 'terminal:harness-support',
   terminalHarnessInfo: 'terminal:harness-info',
   terminalHarnessResume: 'terminal:harness-resume',
@@ -182,18 +184,12 @@ export const Channels = {
   terminalClose: 'terminal:close',
   terminalList: 'terminal:list',
 
-  // tmux control-mode (-CC) subsystem (additive; not yet the active terminal path)
-  tmuxControlOpen: 'tmuxControl:open',
-  tmuxControlClose: 'tmuxControl:close',
-  tmuxControlCommand: 'tmuxControl:command',
-  tmuxControlInput: 'tmuxControl:input',
-  tmuxControlResize: 'tmuxControl:resize',
-  tmuxControlCapturePane: 'tmuxControl:capture-pane',
-
   // Agent panes (experimental; local only). Every request names its
   // project and pane explicitly.
   agentChooseDir: 'agent:choose-dir',
   agentStart: 'agent:start',
+  /** The models and efforts a harness reported on the project's host in this run: what a start may name. */
+  agentStartChoices: 'agent:start-choices',
   // Per-directory consent for starting a harness session (app-owned; see electron/main/agent/consent.ts).
   agentConsentCheck: 'agent:consent-check',
   agentConsentRecord: 'agent:consent-record',
@@ -215,11 +211,19 @@ export const Channels = {
   agentEarlierHistory: 'agent:earlier-history',
   agentSetSetting: 'agent:set-setting',
   agentSetPermissionDefaults: 'agent:set-permission-defaults',
+  agentPermissionDefaultsNotice: 'agent:permission-defaults-notice',
+  agentPermissionDefaultsNoticeDismiss: 'agent:permission-defaults-notice-dismiss',
   agentMcp: 'agent:mcp',
   agentApprove: 'agent:approve',
   agentAnswer: 'agent:answer',
   agentDecline: 'agent:decline',
   agentAvailability: 'agent:availability',
+  /**
+   * Install Anthropic's Claude Agent SDK into the app's profile (the Install / Retry action): main asks in its own dialog
+   * (Cancel the default) unless the user already agreed for this version, downloads and verifies it. App-wide: names no
+   * project. Answers the SDK's state afterwards.
+   */
+  agentClaudeSdkInstall: 'agent:claude-sdk-install',
   agentListSessions: 'agent:list-sessions',
   /** Archive, unarchive or delete an earlier session of the resume list (main refuses a held one, an unconfirmed delete). */
   agentSessionAction: 'agent:session-action',
@@ -242,6 +246,12 @@ export const Channels = {
    * a command `checkShellCommand` accepts and a directory consented for the harness (checked in main).
    */
   agentShell: 'agent:shell',
+  /**
+   * `/cd <directory>`: move a session to another directory (main resolves it on the session's host and checks its
+   * consent; the harness is restarted there resuming the conversation). Answers `consent` when the directory is not
+   * approved for the harness, changing nothing.
+   */
+  agentChangeDirectory: 'agent:change-directory',
   /** `@` mention: the files of a session's directory matching a search (paths only, searched on the session's host). */
   agentFiles: 'agent:files',
   /** Rewind a session to one of its messages: main dry-runs, confirms with its own dialog, then rewinds. */
@@ -270,9 +280,6 @@ export const Channels = {
   settingsFile: 'settings:file',
   settingsReveal: 'settings:reveal',
 
-  sessionsList: 'sessions:list',
-  sessionsKill: 'sessions:kill',
-  sessionsKillDetached: 'sessions:kill-detached',
   muxSessionsList: 'mux-sessions:list',
   muxSessionsDestroy: 'mux-sessions:destroy',
   muxSessionsPin: 'mux-sessions:pin',
@@ -316,7 +323,6 @@ export const Channels = {
   evtSettingsChanged: 'evt:settings-changed',
   evtTerminalData: 'evt:terminal-data',
   evtTerminalExit: 'evt:terminal-exit',
-  evtTmux: 'evt:tmux',
   evtWatch: 'evt:watch',
   /**
    * @deprecated A project's connection status (its home session), kept as a projection of its host's status for the
@@ -346,13 +352,22 @@ export const Channels = {
   windowsList: 'windows:list',
   /** A project's window records changed: re-read `windows:list`. */
   evtWindowsChanged: 'evt:windows-changed',
-  /** A new window on any host (P4.5): checked, attached and consent-checked in main; see `WindowCreateResult`. */
+  /** A new window on any host: checked and attached in main, which creates a terminal itself; see `WindowCreateResult`. */
   windowsCreate: 'windows:create',
-  /** The project's recorded terminal windows on hosts other than its home (P4.5). */
+  /** The project's recorded terminal windows on hosts other than its home. */
   windowsListTerminals: 'windows:list-terminals',
-  /** Close a recorded terminal window whose host cannot destroy it now: the record leaves (P4.5). */
+  /** Close a recorded terminal window whose host cannot destroy it now: the record leaves. */
   windowsForgetTerminal: 'windows:forget-terminal',
-  // Moving windows and projects as names (P4.6): main decides and does everything; see `WindowMoveResult`.
+  /** The stored folder of each terminal pane on the project folder's host, by pane key. */
+  windowsTerminalFolders: 'windows:terminal-folders',
+  // Folders on a host (docs/ARCHITECTURE.md "Choosing a folder"): each call names its project and host, or its host.
+  /** Is a typed path a folder the project can use on a host something is connected to (and its git branch)? Read-only. */
+  foldersCheck: 'folders:check',
+  /** The folders directly inside an absolute path on a host: names only, bounded in names and time. Read-only; never connects. */
+  foldersList: 'folders:list',
+  /** The folders last used to start something on a host, newest first. */
+  foldersRecent: 'folders:recent',
+  // Moving windows and projects as names: main decides and does everything; see `WindowMoveResult`.
   /** Move one window into another project on the same host. */
   windowsMove: 'windows:move',
   /** Windows whose project was deleted with `keep` (or removed in any build), and whether the notice shows. */
@@ -363,6 +378,8 @@ export const Channels = {
   windowsForgetOrphan: 'windows:forget-orphan',
   /** A project with a name only (no home until its first window). */
   projectsCreate: 'projects:create',
+  /** Rename a project (listed or name-only); its sessions stay connected. */
+  projectsRename: 'projects:rename',
   /** The name-only projects (not in `projects:list`, which lists located projects). */
   projectsListNameOnly: 'projects:list-name-only',
   /** Delete a project with an explicit disposition for its windows (`ProjectDeleteDisposition`). */
@@ -370,9 +387,9 @@ export const Channels = {
   /** Merge one project into another (delete with `move`). */
   projectsMerge: 'projects:merge',
 
-  // Navigation (step 4, P4.5): which project the user is on. Persists and connects in the background; never blocks.
+  // Navigation: which project the user is on. Persists and connects in the background; never blocks.
   navSet: 'nav:set',
-  /** The status of every live attachment of a project to a host other than its home (P4.5). */
+  /** The status of every live attachment of a project to a host other than its home. */
   scopesStatuses: 'scopes:statuses',
   /** An attachment's status changed (never a project's own: that stays `evt:status`). */
   evtScopeStatus: 'evt:scope-status',
@@ -405,11 +422,11 @@ export interface ProjectInfo {
   /** Command executed by the Run panel; null when none is configured. */
   runCommand: string | null;
   /**
-   * The project's home location (step 4, P4.3): its host id as the Hosts dialog names it and its root. Absent from
+   * The project's home location: its host id as the Hosts dialog names it and its root. Absent from
    * an older main or a test double; null when the connection names no host main can key.
    */
   home?: LocationAddress | null;
-  /** Where the project's panels show (step 4, P4.3); absent from an older main (then: pinned to the home). */
+  /** Where the project's panels show; absent from an older main (then: pinned to the home). */
   panel?: PanelLocation;
 }
 
@@ -534,19 +551,10 @@ export interface NoteRecord {
   /** When the note was resolved; null/absent while it is open. */
   resolvedAt?: string | null;
   /**
-   * Where the note was taken when that is not its project's home (step 4, P4.3: a Content tab at another location);
+   * Where the note was taken when that is not its project's home (a Content tab at another location);
    * absent for a note at the home (every note an older build wrote).
    */
   location?: LocationAddress;
-}
-
-export interface TmuxSessionInfo {
-  name: string;
-  windows: number;
-  attached: boolean;
-  createdAt: string;
-  /** Command to attach manually from any terminal. */
-  attachCommand: string;
 }
 
 // ---- Event payloads --------------------------------------------------------
@@ -572,7 +580,7 @@ export interface WatchPushEvent {
    */
   worktreePath?: string;
   /**
-   * The location the batch was watched at (step 4, P4.2): the project's home
+   * The location the batch was watched at: the project's home
    * host and root. One location held by several projects sends one event per
    * project, each carrying the same location. Absent only from a sender that
    * predates it.
@@ -583,34 +591,6 @@ export interface WatchPushEvent {
 }
 /** A location: a directory root on one host (`{hostId, root}`, see `@shared/hostProject/keys`). */
 export type { LocationAddress };
-/** One typed tmux control-mode notification, tagged with its project. */
-export interface TmuxEvent {
-  projectId: string;
-  notification: TmuxWireNotification;
-}
-/** Result of a reply-correlated tmux control command.
- *
- * `projectId` (optional, additive) echoes back which project's control
- * session main actually ran this command against — i.e. the request's own
- * `projectId`, or, for an `onScreen` command (the one unaddressed form),
- * whichever project was active on main at execution time. This field is a
- * diagnostic/defense-in-depth convenience, NOT the fix for
- * local_repo_explorer-0255: detecting a wrong-project reply after the command
- * already ran cannot undo a destructive command (`kill-window`) that already
- * executed against the wrong tmux session. The actual fix is that a caller
- * running a multi-step sequence for a specific project
- * (`ensureWindows`/`syncFromTmux`/`restoreActiveWindow` in controlSession.ts)
- * passes that project's id explicitly on every command in the request, so
- * main resolves and executes it against THAT session regardless of what's
- * ambiently active by the time it runs — the command can never reach the
- * wrong session in the first place. Optional so existing test mocks/consumers
- * that construct a bare `{num, error, lines}` stay valid. */
-export interface TmuxCommandReply {
-  num: number;
-  error: boolean;
-  lines: string[];
-  projectId?: string;
-}
 /**
  * The address of a provider read (and of a beads write or a Download): the HOME of a project (`projectId`), or a
  * location (`location`, with the project whose panels show it, checked by main, when the caller has one). One of the
@@ -779,7 +759,8 @@ export interface IpcContract {
   };
   [Channels.watchHoldPanelLocation]: {
     request: { projectId: string; location: LocationAddress | null };
-    response: { ok: true };
+    /** `unwatched`: the location is held read-only (too broad to watch); its panels do not update by themselves. */
+    response: { ok: true; unwatched?: boolean };
   };
 
   [Channels.filesSaveAs]: {
@@ -810,10 +791,6 @@ export interface IpcContract {
   [Channels.terminalHarnessResume]: {
     request: { terminalId: string; projectId: string };
     response: { ok: true };
-  };
-  [Channels.terminalPaneState]: {
-    request: { terminalId: string; projectId: string };
-    response: { state: TerminalPaneState | null };
   };
   [Channels.terminalBroadcast]: {
     request: { terminalId: string; enabled: boolean; projectId: string };
@@ -852,8 +829,14 @@ export interface IpcContract {
     response: { terminalId: string };
   };
   [Channels.muxSessionsList]: {
-    request: void;
-    response: { sessions: Array<MuxSessionInfo & { projectId: string }> };
+    /**
+     * `presences: true` (the Sessions dialog): also the sessions of each project's presences on hosts other than its
+     * own folder's; such a row carries `hostId` and the `scopeId` its destroy and pin are addressed by. Absent: project
+     * folder presences only (the hand-off's inventory, keyed by project).
+     */
+    request: { presences?: boolean } | void;
+    /** `unreadProjectIds`: open projects whose inventory could not be read (their rows are absent, not empty). */
+    response: { sessions: Array<MuxSessionInfo & { projectId: string; hostId?: string; scopeId?: string }>; unreadProjectIds: string[] };
   };
   [Channels.muxSessionsDestroy]: {
     request: { projectId: string; sessionId: string };
@@ -865,7 +848,7 @@ export interface IpcContract {
   };
   [Channels.muxSessionsShutdown]: {
     request: void;
-    response: { failedProjectIds: string[]; stopped: boolean; unreached: boolean };
+    response: { failedProjectIds: string[]; refusedProjectIds: string[]; stopped: boolean; unreached: boolean };
   };
   [Channels.muxTopologyList]: {
     request: { projectId: string };
@@ -898,49 +881,12 @@ export interface IpcContract {
     response: MuxTopologySnapshot;
   };
 
-  // tmux control-mode (-CC), one control session per project. `projectId` is
-  // REQUIRED on every tmuxControl* channel: main resolves that exact live session
-  // (active or backgrounded) and throws SessionGoneError when it is gone, never
-  // falling through to the active provider (local_repo_explorer-0255). Open
-  // fires on EVERY acquireControlSession (every project switch), and
-  // CapturePane/Input/Resize paint pane BYTES, keystrokes and geometry into a
-  // specific pane or client: an unaddressed call could misroute a mutation
-  // (kill-window/rename-window) into the wrong session, or paint ANOTHER
-  // project's pane content into this one, most visibly across DIFFERENT tmux
-  // servers whose `%N`/`@N` ids collide. The ONE ambient form is a Command sent
-  // with `onScreen: true` and no project (`tmuxControl.commandOnScreen`): a
-  // single-shot user action on the terminal on screen.
-  [Channels.tmuxControlOpen]: {
-    request: { cols?: number; rows?: number; projectId: string };
-    response: { sessionName: string };
-  };
-  [Channels.tmuxControlClose]: {
-    request: { kill?: boolean; projectId: string };
-    response: { ok: true };
-  };
-  [Channels.tmuxControlCommand]: {
-    request: { args: string; projectId: string } | { args: string; onScreen: true };
-    response: { reply: TmuxCommandReply };
-  };
-  [Channels.tmuxControlInput]: {
-    request: { paneId: string; hex: string; projectId: string };
-    response: { ok: true };
-  };
-  [Channels.tmuxControlResize]: {
-    request: { cols: number; rows: number; projectId: string };
-    response: { ok: true };
-  };
-  [Channels.tmuxControlCapturePane]: {
-    request: { paneId: string; startLine?: number; projectId: string };
-    response: { lines: string[] };
-  };
-  [Channels.evtTmux]: { request: void; response: TmuxEvent };
-
   [Channels.agentChooseDir]: { request: { defaultPath?: string }; response: { path: string | null } };
   [Channels.agentStart]: {
-    request: { projectId: string; cwd: string; harness: HarnessId; resume?: string; title?: string; place?: AgentPanePlace };
-    response: { agentId: string };
+    request: AgentStartRequest;
+    response: AgentStartResult;
   };
+  [Channels.agentStartChoices]: { request: { projectId: string; harness: HarnessId }; response: { choices: AgentStartChoices } };
   [Channels.agentConsentCheck]: {
     request: { harness: HarnessId; dir: string };
     response: { consented: boolean; path: string | null };
@@ -970,6 +916,9 @@ export interface IpcContract {
     request: { permissions: AgentPermissions; confirmed?: boolean };
     response: { settings: AppSettings };
   };
+  /** The one-time notice of the converted permission defaults, while it is due in this run (app-wide: names no project). */
+  [Channels.agentPermissionDefaultsNotice]: { request: Record<string, never>; response: { notice: PermissionDefaultsNotice | null } };
+  [Channels.agentPermissionDefaultsNoticeDismiss]: { request: Record<string, never>; response: { ok: true } };
   [Channels.agentMcp]: { request: AgentPaneRef & { server: string; action: McpAction }; response: { note?: string } };
   [Channels.agentRename]: { request: AgentPaneRef & { name: string }; response: { note?: string } };
   [Channels.agentCompact]: { request: AgentPaneRef; response: { note?: string } };
@@ -993,6 +942,7 @@ export interface IpcContract {
   };
   [Channels.agentDecline]: { request: AgentPaneRef & { requestId: string }; response: { note?: string } };
   [Channels.agentAvailability]: { request: { projectId: string }; response: { availability: AgentAvailability } };
+  [Channels.agentClaudeSdkInstall]: { request: Record<string, never>; response: { state: ClaudeSdkState } };
   [Channels.agentListSessions]: {
     /** `archived`: only the archived sessions (an older main ignores it). */
     request: { projectId: string; harness: HarnessId; cwd: string; archived?: boolean };
@@ -1020,6 +970,7 @@ export interface IpcContract {
   [Channels.agentFork]: { request: AgentPaneRef & { title?: string }; response: { agentId: string; harness: HarnessId; cwd: string; title: string } };
   [Channels.agentSubagentStop]: { request: AgentPaneRef & { itemId: string }; response: { note?: string } };
   [Channels.agentShell]: { request: AgentPaneRef & { command: string; excludeFromContext?: boolean; confirmed: true }; response: { note?: string } };
+  [Channels.agentChangeDirectory]: { request: AgentPaneRef & { path: string }; response: AgentChangeDirectoryResult };
   [Channels.agentFiles]: { request: AgentPaneRef & { query: string }; response: MentionSearch };
   [Channels.agentRewind]: { request: AgentPaneRef & { point: string }; response: AgentRewindResult };
   [Channels.evtAgentStatus]: { request: void; response: AgentStatusPush };
@@ -1048,7 +999,7 @@ export interface IpcContract {
       body: string;
       line?: number | null;
       anchorText?: string | null;
-      /** The location the note is about (step 4, P4.3); absent or the project's home: no location is recorded. */
+      /** The location the note is about; absent or the project's home: no location is recorded. */
       location?: LocationAddress;
     };
     response: { note: NoteRecord };
@@ -1063,7 +1014,7 @@ export interface IpcContract {
   };
   [Channels.notesDelete]: { request: { id: number }; response: { ok: true } };
   [Channels.notesList]: {
-    /** With `location` (step 4, P4.3): only the project's notes about that location. */
+    /** With `location`: only the project's notes about that location. */
     request: { projectId: string; targetKind?: ReviewTargetKind; targetId?: string; location?: LocationAddress };
     response: { notes: NoteRecord[] };
   };
@@ -1080,9 +1031,6 @@ export interface IpcContract {
   /** Show the settings file in the system file manager (its folder when the file is not written yet). */
   [Channels.settingsReveal]: { request: void; response: { ok: true } };
 
-  [Channels.sessionsList]: { request: void; response: { sessions: TmuxSessionInfo[] } };
-  [Channels.sessionsKill]: { request: { name: string }; response: { ok: true } };
-  [Channels.sessionsKillDetached]: { request: void; response: { killed: string[] } };
   [Channels.evtSettingsChanged]: { request: void; response: AppSettings };
 
   [Channels.logsGet]: { request: void; response: { entries: LogEntry[] } };
@@ -1107,11 +1055,16 @@ export interface IpcContract {
   [Channels.windowsCreate]: { request: WindowCreateRequest; response: { result: WindowCreateResult } };
   [Channels.windowsListTerminals]: { request: { projectId: string }; response: { windows: TerminalWindowInfo[] } };
   [Channels.windowsForgetTerminal]: { request: { projectId: string; windowId: string }; response: WindowForgetResult };
+  [Channels.windowsTerminalFolders]: { request: { projectId: string }; response: { folders: TerminalFolders } };
+  [Channels.foldersCheck]: { request: FolderCheckRequest; response: { result: FolderCheckResult } };
+  [Channels.foldersList]: { request: FolderListRequest; response: { result: FolderListResult } };
+  [Channels.foldersRecent]: { request: { hostId: string }; response: { folders: string[] } };
   [Channels.windowsMove]: { request: WindowMoveRequest; response: { result: WindowMoveResult } };
   [Channels.windowsListOrphans]: { request: void; response: OrphanWindowsList };
   [Channels.windowsAcknowledgeOrphans]: { request: { ids: string[] }; response: OrphanAcknowledgeResult };
   [Channels.windowsForgetOrphan]: { request: { windowId: string }; response: OrphanForgetResult };
   [Channels.projectsCreate]: { request: { label: string }; response: { result: ProjectCreateResult } };
+  [Channels.projectsRename]: { request: { projectId: string; label: string }; response: { result: ProjectRenameResult } };
   [Channels.projectsListNameOnly]: { request: void; response: { projects: NameOnlyProjectInfo[] } };
   [Channels.projectsDelete]: {
     request: { projectId: string; disposition: ProjectDeleteDisposition };

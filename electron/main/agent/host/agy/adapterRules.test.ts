@@ -7,14 +7,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AgentEvent, AgentSetting } from '@shared/agent/types';
 import type { AgyLevel } from '@shared/agent/agy';
-import type { BrokerClient } from '../broker';
-import type { StartOptions } from '../adapter';
 import { AgyAdapter, HISTORY_GAP_MESSAGE, HISTORY_GAP_NO_RELOAD_MESSAGE } from './adapter';
+import { flush, of, startAgy } from './agyRig';
 import { FAKE_SESSION, FakeAcpProxy, MODELS, MODES, OTHER_SESSION, type FakeOptions } from './fakeAcpProxy';
-
-const flush = async (): Promise<void> => {
-  for (let i = 0; i < 10; i++) await new Promise<void>((r) => setImmediate(r));
-};
 
 interface Setup {
   adapter: AgyAdapter;
@@ -28,32 +23,10 @@ function setup(
   opts: FakeOptions = {},
   start: { sessionId?: string; level?: AgyLevel; stop?: () => Promise<void>; onEvent?: (e: AgentEvent, a: AgyAdapter) => void; requestTimeoutMs?: number } = {},
 ): Setup {
-  const t = new FakeAcpProxy(opts);
-  const events: AgentEvent[] = [];
-  const stop = vi.fn(start.stop ?? (async () => {}));
-  const client = { stop } as unknown as BrokerClient;
-  const adapter = new AgyAdapter({
-    transport: () => t,
-    version: async () => '1.6.1',
-    settleWaitMs: 50,
-    stateTimeoutMs: 200,
-    ...(start.requestTimeoutMs ? { requestTimeoutMs: start.requestTimeoutMs } : {}),
-  });
-  const so = {
-    cwd: '/w',
-    ...(start.level ? { permissions: { agyLevel: start.level } } : {}),
-    broker: { client, id: 'broker-1', from: 0, sessionId: start.sessionId ?? '' },
-  } as StartOptions;
-  const started = adapter.start(so, (e) => {
-    events.push(e);
-    start.onEvent?.(e, adapter);
-  });
-  started.catch(() => undefined);
+  const { adapter, t, events, stop, started } = startAgy(opts, start);
   return { adapter, t, events, stop, started };
 }
 
-const of = <T extends AgentEvent['type']>(events: AgentEvent[], type: T): Extract<AgentEvent, { type: T }>[] =>
-  events.filter((e): e is Extract<AgentEvent, { type: T }> => e.type === type);
 const lastSettings = (events: AgentEvent[]): AgentSetting => of(events, 'settings').at(-1)!.settings[0]!;
 const notices = (events: AgentEvent[], code?: string): string[] => of(events, 'notice').filter((n) => !code || n.code === code).map((n) => n.text);
 const phases = (events: AgentEvent[]): string[] => of(events, 'turn').map((e) => e.phase);
@@ -84,6 +57,23 @@ describe('a failed re-assert or load ends the session (AT6)', () => {
     expect(of(s.events, 'error').at(-1)!.message).toMatch(/could not be set again.*stopped/);
     expect(() => s.adapter.send('x')).toThrow(/stopped/);
     expect(s.t.sent('session/prompt')).toEqual([]);
+  });
+
+  it('a level agy refused at start stays Ask for the rest of the view: a later re-assert sets Ask, never the refused level again', async () => {
+    // Auto (the shipped default) on an agy that lists it and then refuses it: the start falls back to Ask.
+    const s = setup({ refuseModes: ['auto'] }, { level: 'auto' });
+    await s.started;
+    expect(s.t.sent('session/set_mode').map((m) => m.params?.['modeId'])).toEqual(['auto', 'default']);
+    // Another view's load: the mode is set again. It is the level the session RUNS at (Ask). Setting the refused
+    // Auto again would be refused after the start, which ends the session.
+    s.t.frame(otherReady('default'));
+    await flush();
+    expect(s.t.sent('session/set_mode').map((m) => m.params?.['modeId'])).toEqual(['auto', 'default', 'default']);
+    expect(s.stop).not.toHaveBeenCalled();
+    expect(of(s.events, 'status').at(-1)?.state).not.toBe('ended');
+    expect(lastSettings(s.events).current).toBe('default');
+    s.adapter.send('go');
+    expect(s.t.sent('session/prompt')).toHaveLength(1);
   });
 
   it('a gap load agy fails ends the session; the mode rule does not stay off', async () => {
@@ -296,10 +286,10 @@ describe('a load whose end the view never sees does not hold the session (contra
 });
 
 describe('the picker offers only what the session reports (AT6, A11)', () => {
-  it('a session that reports no Plan or Accept edits: the picker has Ask and Skip; a recorded Plan runs at Ask', async () => {
+  it('a session that reports no Plan or Accept edits: the picker has Ask, the Auto it reports and Skip; a recorded Plan runs at Ask', async () => {
     const s = setup({ availableModes: ['default', 'auto'] }, { level: 'plan' });
     await s.started;
-    expect(lastSettings(s.events).choices.map((c) => c.id)).toEqual(['default', 'skip-permissions']);
+    expect(lastSettings(s.events).choices.map((c) => c.id)).toEqual(['default', 'auto', 'skip-permissions']);
     expect(s.t.sent('session/set_mode')[0]!.params).toMatchObject({ modeId: 'default' });
     expect(notices(s.events, 'permission-mode').join(' ')).toMatch(/Plan is not on offer/);
     await expect(s.adapter.setSetting('agyLevel', 'accept-edits')).rejects.toThrow(/not on offer/);

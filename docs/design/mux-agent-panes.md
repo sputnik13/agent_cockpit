@@ -20,8 +20,8 @@ on the mux: a remote project's agent sessions stay agent tabs.
 ## Diagram
 
 Placement of a started session and the reconcile that follows a connect (as built:
-[electron/main/agent/ipc.ts:381](../../electron/main/agent/ipc.ts#L381),
-[electron/main/agent/ipc.ts:595](../../electron/main/agent/ipc.ts#L595),
+[electron/main/agent/ipc.ts:459](../../electron/main/agent/ipc.ts#L459),
+[electron/main/agent/ipc.ts:673](../../electron/main/agent/ipc.ts#L673),
 [electron/main/agent/muxPanes.ts:114](../../electron/main/agent/muxPanes.ts#L114),
 [electron/main/agent/muxPanes.ts:194](../../electron/main/agent/muxPanes.ts#L194),
 [cockpit-mux/daemon/operations.go:801](../../cockpit-mux/daemon/operations.go#L801)):
@@ -142,7 +142,7 @@ It reaches the daemon through the provider's `MuxAgentPaneApi` (null for any bac
   so its Resume (a second process on the same harness session) is never offered meanwhile; the restorer
   reconciles again once its pass settled. A failure that is not "this daemon has no agent panes" is not a
   report: reconcile rejects and publishes nothing, so the renderer keeps its last report. `supported: false`
-  (another backend, or a daemon that answers `pane.createAgent` as unknown, `AgentPanesUnsupportedError`) keeps
+  (a project not on this computer's mux daemon, or a daemon that answers `pane.createAgent` as unknown, `AgentPanesUnsupportedError`) keeps
   today's agent tabs. The last published report per project is kept only so that a close whose fresh report
   cannot be read can re-publish it without the closed agent; it is dropped when the project's connection ends,
   when a reconcile fails and on `unsupported`, so a report of an earlier connection is never re-published.

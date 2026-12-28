@@ -1,6 +1,6 @@
 import { statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { app } from 'electron';
+import { app, net } from 'electron';
 import { localHelperPath } from '../callback/cliLink';
 import { resolveCallbackEnvironment } from '../callback/resolveEnvironment';
 import { localCallbackEnvironment, sessionManager } from '../providers';
@@ -17,20 +17,31 @@ import { scrubHostEnv } from './hostEnv';
 import { BrokerAgentManager } from './brokerManager';
 import { MuxAgentPanes } from './muxPanes';
 import { agentWindowFacts } from './agentWindowFacts';
-import { projectHomes } from './agentHome';
+import { projectHomes, typedAddress } from './agentHome';
 import { WindowRegistry } from './windowRegistry';
 import { getProject, listProjects } from '../store/projects';
 import { ensureHostRecords } from '../store/hosts';
 import { getDb } from '../store/sqlite';
 import { MODEL_META_KEYS, getModelMetaOn, setModelMetaOn } from '../store/modelMeta';
 import { hostLinkKey } from '../providers/remote/hostLink';
-import { filePermissionRecord } from './permissionRecord';
+import { SESSION_RECORD_LIMIT, filePermissionRecord } from './permissionRecord';
+import { fileEffortRecord } from './effortRecord';
 import { configureAgyChoices } from './host/agy/choices';
 import { loadSettings, saveSettings } from '../config';
 import { SessionRestorer } from './restore';
 import { sharedRestoreSessions } from './sharedListing';
 import { AttentionLedger } from './attentionLedger';
 import type { InboxUncovered } from '@shared/agent/inbox';
+import { LOCAL_HOST_ID } from '@shared/hostProject/keys';
+import { inboxCoverageOf } from './inboxCoverage';
+import { isHomeScopeId, parseTerminalScopeId } from '@shared/hostProject/scope';
+import type { RemoteWindowAddress } from '../store/windows';
+import type { PaneRef } from './brokerManager';
+import { ClaudeSdkInstaller } from './claudeSdk/installer';
+import { fileSdkConsent } from './claudeSdk/consent';
+import { confirmSdkDownloadDialog } from './claudeSdk/dialog';
+import { loadsSdkFromProfile, sdkFromProfileOnly } from './claudeSdk/loader';
+import type { ClaudeSdkState } from '@shared/agent/claudeSdk';
 
 export { listHarnessSessions, localSessionAction, probeHarnesses } from './harnessInfo';
 
@@ -38,6 +49,35 @@ export { listHarnessSessions, localSessionAction, probeHarnesses } from './harne
 const profile = (): string => profileHash(resolve(app.getPath('userData')));
 // agy's model and thinking picks, set again after a load (agy forgets them in a new process); the app's memory only.
 configureAgyChoices(() => join(app.getPath('userData'), 'agy-session-choices.json'));
+
+/**
+ * Anthropic's Claude Agent SDK is not shipped: the packaged app downloads it, after the user agreed in main's dialog,
+ * into its own profile (`userData/sdk/<version>`) and loads only that copy. `npm run dev` and the tests use the
+ * devDependency in `node_modules`; `COCKPIT_CLAUDE_SDK_FROM_PROFILE=1` makes a development run use the profile's
+ * install as the packaged app does (docs/BUILD.md "Claude Agent SDK").
+ */
+// Read at each use, never at module load (Electron's `app` is not there in the tests that import this module).
+const sdkFromProfile = (): boolean => loadsSdkFromProfile(app.isPackaged, process.env);
+export const claudeSdkInstaller = new ClaudeSdkInstaller({
+  root: () => join(app.getPath('userData'), 'sdk'),
+  consent: fileSdkConsent(() => join(app.getPath('userData'), 'claude-sdk-consent.json')),
+  // Electron's network stack: the system's proxy settings apply as for the app's windows.
+  fetch: (url, init) => net.fetch(url, init),
+  ask: confirmSdkDownloadDialog,
+  info: (message) => logger.info(message, 'agent'),
+  warn: (message) => logger.warn(message, 'agent'),
+});
+sdkFromProfileOnly(claudeSdkInstaller, sdkFromProfile);
+
+/** What the agent IPC knows of the SDK; always installed in development. */
+export const claudeSdkIpc: { state(): ClaudeSdkState; install(): Promise<ClaudeSdkState> } = {
+  state: () => (sdkFromProfile() ? claudeSdkInstaller.state() : { status: 'installed' }),
+  install: async () => {
+    if (!sdkFromProfile()) return { status: 'installed' };
+    await claudeSdkInstaller.ensure('install').catch(() => undefined);
+    return claudeSdkInstaller.state();
+  },
+};
 
 const helper = (): string => {
   const found = localHelperPath(helperDistDir());
@@ -56,33 +96,76 @@ const environment = (callbackVars?: Record<string, string>): NodeJS.ProcessEnv =
 const localClient = (env?: NodeJS.ProcessEnv): BrokerClient =>
   new BrokerClient(new LocalBrokerSpawn(helper(), env ?? environment()), profile());
 
-/** A connected remote project's provider, or null for a local one. */
-const remoteProvider = (projectId: string): RemoteProvider | null => {
-  const provider = sessionManager.get(projectId);
+/** A project's presence on a host other than its folder's is not connected: nothing is asked or started there. */
+export const NOT_CONNECTED_THERE = 'the project is not connected to that host';
+
+/**
+ * The session a project reaches a host through (docs/ARCHITECTURE.md "Agents on any host"): the project's own on
+ * its folder's host (`hostId` absent, or that host), else its presence on `hostId`. Null when the project has no
+ * folder to tell the two apart by. The id is main's session key only: never stored, never sent to a helper.
+ */
+const presenceIdOf = (projectId: string, hostId?: string): string | null =>
+  hostId === undefined ? projectId : sessionManager.scopeIdOf(projectId, hostId);
+
+/** Whether `hostId` (absent: yes) is the project folder's own host. */
+const onProjectHost = (projectId: string, hostId?: string): boolean => {
+  const id = presenceIdOf(projectId, hostId);
+  return id !== null && isHomeScopeId(id);
+};
+
+/** The live provider of the project's presence on a host; undefined when it has none now. */
+const presenceProvider = (projectId: string, hostId?: string) => {
+  const id = presenceIdOf(projectId, hostId);
+  return id === null ? undefined : sessionManager.get(id);
+};
+
+/** Whether the project's presence on a host (absent: its folder's) is connected now. */
+export const agentPresenceConnected = (projectId: string, hostId?: string): boolean => {
+  const id = presenceIdOf(projectId, hostId);
+  return id !== null && sessionManager.statusOf(id)?.state === 'connected';
+};
+
+/** The connected remote provider of a project's presence on a host, or null for one on this computer. */
+const remoteProvider = (projectId: string, hostId?: string): RemoteProvider | null => {
+  const provider = presenceProvider(projectId, hostId);
   return provider instanceof RemoteProvider ? provider : null;
 };
 
 /**
- * The helper that owns a project's sessions: this machine's for a local project, the host's own
- * (over the project's SSH connection) for a remote one. The same commands either way (H13).
+ * A presence on another host than the project folder's must be live: with none, nothing may fall back to this
+ * computer's helper, consent record or files (a call meant for host-b would act here).
  */
-const client = (projectId: string, env?: NodeJS.ProcessEnv): BrokerClient => {
-  const remote = remoteProvider(projectId);
+const requirePresence = (projectId: string, hostId?: string): void => {
+  if (onProjectHost(projectId, hostId)) return;
+  if (!presenceProvider(projectId, hostId)) throw new Error(NOT_CONNECTED_THERE);
+};
+
+/**
+ * The helper that owns a presence's sessions: this machine's for a presence on this computer, the host's own (over
+ * that presence's SSH connection) for a remote one. The same commands either way (H13).
+ */
+const client = (projectId: string, hostId?: string, env?: NodeJS.ProcessEnv): BrokerClient => {
+  requirePresence(projectId, hostId);
+  const remote = remoteProvider(projectId, hostId);
   if (!remote) return localClient(env);
   const spawn = remote.agentBrokerSpawn();
-  if (!spawn) throw new Error('the project is not connected');
+  if (!spawn) throw new Error(onProjectHost(projectId, hostId) ? 'the project is not connected' : NOT_CONNECTED_THERE);
   return new BrokerClient(spawn, profile());
 };
 
-/** Where a project's directories live, for the consent record: this machine, or its host. */
-export const consentScopeOf = (projectId: string): ConsentScope => {
-  const remote = remoteProvider(projectId);
+/**
+ * Where a presence's directories live, for the consent record: this machine, or its host (`remote:` and the typed
+ * address of THAT host, so an approval never counts on another host or on this computer).
+ */
+export const consentScopeOf = (projectId: string, hostId?: string): ConsentScope => {
+  requirePresence(projectId, hostId);
+  const remote = remoteProvider(projectId, hostId);
   if (!remote) return LOCAL_SCOPE;
   return { prefix: `${REMOTE_PREFIX}${remote.agentHostKey()}:`, resolve: (dir) => remote.resolveAgentDirectory(dir) };
 };
 
 /**
- * Where each project's agent sessions run: its home host (P4.4: a project attaches only its home). The host id is
+ * Where each project's agent sessions run: its home host (a project attaches only its home). The host id is
  * the Hosts dialog's (the shared SSH pool key's record).
  */
 const homeOf = projectHomes({
@@ -114,6 +197,7 @@ const sessionFacts = agentWindowFacts({
   legacyPath: () => join(app.getPath('userData'), 'agent-pane-resume.json'),
   profileHash: profile,
   homeOf,
+  presenceOf: (projectId, hostId) => presencePlace(projectId, hostId),
   windows: agentWindows,
   mirrorMark: {
     get: () => getModelMetaOn(getDb(), MODEL_META_KEYS.agentResumeMirror),
@@ -122,7 +206,33 @@ const sessionFacts = agentWindowFacts({
   warn: (message) => logger.warn(message, 'agent'),
 });
 
-/** Move an agent's tab memory to another project on the same host (step 4, P4.6: `windows:move`). */
+let listedHostName: (hostId: string) => string | null = () => null;
+/** Install the Hosts list's name of a host (the IPC layer owns the hosts service), for a refusal that names it. */
+export const setAgentHostNames = (nameOf: (hostId: string) => string | null): void => {
+  listedHostName = nameOf;
+};
+
+let listedHostAddress: (hostId: string) => RemoteWindowAddress | null = () => null;
+/** Install the Hosts list's address of a host (the IPC layer owns the hosts service); null for one it does not list. */
+export const setAgentHostAddresses = (addressOf: (hostId: string) => RemoteWindowAddress | null): void => {
+  listedHostAddress = addressOf;
+};
+
+/**
+ * A project's presence on a host other than its folder's, for the tab memory: the host and the typed address its
+ * entries and records are written under. The address the live presence was built with, else the Hosts list's; null
+ * for a host neither knows (nothing is read or written for it).
+ */
+function presencePlace(projectId: string, hostId: string): { hostId: string; conn: RemoteWindowAddress | null } | null {
+  if (hostId === LOCAL_HOST_ID) return { hostId, conn: null };
+  const id = presenceIdOf(projectId, hostId);
+  const spec = id === null ? undefined : sessionManager.attachmentSpec(id);
+  if (spec?.kind === 'remote') return { hostId, conn: typedAddress(spec) };
+  const listed = listedHostAddress(hostId);
+  return listed ? { hostId, conn: listed } : null;
+}
+
+/** Move an agent's tab memory to another project on the same host (`windows:move`). */
 export const moveAgentTab = (fromProjectId: string, toProjectId: string, agentId: string, hostId: string): boolean =>
   sessionFacts.moveTab(fromProjectId, toProjectId, agentId, hostId);
 export const forgetOrphanAgentTab = (projectId: string, agentId: string, hostId: string): boolean =>
@@ -132,36 +242,75 @@ export const forgetOrphanAgentTab = (projectId: string, agentId: string, hostId:
 export const agentHeldSessions = (): Array<{ harness: string; sessionId: string; agentId: string }> => sessionFacts.heldSessions();
 export { terminalCaveats as agentTerminalCaveats, terminalHeldSessions as agentTerminalSessions } from './terminalHolds';
 
-/** The host a project's agent sessions run on: the key of every session the manager holds. */
-const agentHostOf = (projectId: string): string => homeOf(projectId)?.hostId ?? `no-home ${projectId}`;
+/** The host main's own window record of an agent names; undefined when it has none (or it cannot be read now). */
+const recordedHostOf = (agentId: string): string | undefined => {
+  try {
+    return agentWindows.get(agentId)?.hostId;
+  } catch (err) {
+    logger.warn(`agent window record not read: ${err instanceof Error ? err.message : String(err)}`, 'agent');
+    return undefined;
+  }
+};
+
+/**
+ * The host an agent runs on: the host main's window record of that agent id names (written by main when the session
+ * started; never a renderer value), else the project folder's host. The key of every session the manager holds.
+ */
+export const agentHostOf = (projectId: string, agentId?: string): string =>
+  (agentId !== undefined ? recordedHostOf(agentId) : undefined) ?? homeOf(projectId)?.hostId ?? `no-home ${projectId}`;
+
+/**
+ * The host of an agent address as the restorer and the pane placement key it: undefined on the project folder's own
+ * host; else the host named, or (none named) the host main's record of the agent names.
+ */
+const presenceHostOf = (projectId: string, hostId: string | undefined, agentId?: string): string | undefined => {
+  const host = hostId ?? (agentId !== undefined ? recordedHostOf(agentId) : undefined);
+  if (host === undefined) return undefined;
+  let home: string | undefined;
+  try {
+    home = homeOf(projectId)?.hostId;
+  } catch (err) {
+    // Not readable now: the host stays the one named (never taken for the project folder's by default).
+    logger.warn(`project folder host not read: ${err instanceof Error ? err.message : String(err)}`, 'agent');
+  }
+  return host === home ? undefined : host;
+};
+
+/** The host of a pane address when it is not the project folder's; undefined there. */
+export const agentAwayHost = (ref: PaneRef): string | undefined => presenceHostOf(ref.projectId, ref.hostId, ref.agentId);
 
 /**
  * The helper listings of restore passes (step 3b): one remote host's projects are all served by the host's one
- * helper, and every local project by this machine's, so passes of one scope that ask together share one `agent-list`.
+ * helper, and every presence on this computer by this machine's, so passes of one scope that ask together share one
+ * `agent-list`.
  */
 const restoreSessions = sharedRestoreSessions({
-  scope: (projectId: string) => remoteProvider(projectId)?.agentListScope() ?? 'local',
-  list: (projectId: string) => client(projectId).list(),
-  listed: (projectId, listing) => agentManager.listed(projectId, listing),
+  scope: (projectId: string, hostId?: string) => remoteProvider(projectId, hostId)?.agentListScope() ?? 'local',
+  list: (projectId: string, hostId?: string) => client(projectId, hostId).list(),
+  listed: (projectId, listing, hostId) => agentManager.listed(projectId, listing, hostId),
 });
 
 /** Starts a project's remembered agent sessions again on its connect; the manager's memory of the tabs. */
 export const agentRestorer: SessionRestorer = new SessionRestorer({
   store: sessionFacts,
+  storeOn: (hostId) => sessionFacts.on(hostId),
+  presenceHost: presenceHostOf,
   sessions: restoreSessions,
-  // Consent is enforced here as for a restart from the tab: an unapproved directory starts nothing.
+  // Consent is enforced here as for a restart from the tab: an unapproved directory starts nothing. The approval
+  // asked is the one of the host the session runs on.
   revive: (ref, kept) =>
     agentManager.revive(ref, kept, (harness, root) =>
-      consentedRoot({ load: loadSettings, save: saveSettings }, harness, root, consentScopeOf(ref.projectId)),
+      consentedRoot({ load: loadSettings, save: saveSettings }, harness, root, consentScopeOf(ref.projectId, agentAwayHost(ref))),
     ),
   attach: (ref) => agentManager.attach(ref),
   recheck: (ref) => agentManager.recheck(ref),
   // A pane reported live while its session was being started again is reported as it is now (and a session started
-  // again that has no pane gets one), as a connect's reconcile does.
-  passSettled: (projectId) => {
+  // again that has no pane gets one), as a connect's reconcile does. Panes are of the project folder's host only.
+  passSettled: (projectId, hostId) => {
+    if (hostId !== undefined) return;
     if (sessionManager.statusOf(projectId)?.state === 'connected') void agentPanes.reconcile(projectId).catch(() => undefined);
   },
-  isConnected: (projectId) => sessionManager.statusOf(projectId)?.state === 'connected',
+  isConnected: (projectId, hostId) => agentPresenceConnected(projectId, hostId),
   // A remembered session that could not be started again is a problem in the attention inbox.
   onStartFailed: (ref, reason) => attentionLedger.startFailed(ref, reason),
   warn: (message) => logger.warn(message, 'agent'),
@@ -172,24 +321,38 @@ export const agentManager: BrokerAgentManager = new BrokerAgentManager({
   profileHash: profile,
   hostOf: agentHostOf,
   windows: agentWindows,
-  client: (projectId) => client(projectId),
-  isDirectory: async (projectId, root) => {
-    const remote = remoteProvider(projectId);
+  client: (projectId, hostId) => client(projectId, hostId),
+  isDirectory: async (projectId, root, hostId) => {
+    requirePresence(projectId, hostId);
+    const remote = remoteProvider(projectId, hostId);
     return remote ? (await remote.resolveAgentDirectory(root)) !== null : statSync(root, { throwIfNoEntry: false })?.isDirectory() === true;
   },
-  startClient: async (projectId) => {
+  startClient: async (projectId, hostId) => {
     // A remote helper hands the harness the user's login environment on its own host.
-    if (remoteProvider(projectId)) return client(projectId);
+    if (remoteProvider(projectId, hostId)) return client(projectId, hostId);
+    // A presence on this computer of a project whose folder is elsewhere: the terminal callback is the project
+    // folder's host's only, so the harness gets the app's scrubbed environment and no callback variables.
+    if (!onProjectHost(projectId, hostId)) return client(projectId, hostId);
     // The project's listener must be bound before its variables are read, or the harness
     // (for life) would start without them.
     await sessionManager.callbackReady(projectId);
     const callback = resolveCallbackEnvironment(localCallbackEnvironment(projectId), `agent session project=${projectId}`);
-    return client(projectId, environment(callback?.vars));
+    return client(projectId, hostId, environment(callback?.vars));
   },
   adapter: adapterFor,
+  claudeSdk: {
+    ready: () => !sdkFromProfile() || claudeSdkInstaller.isInstalled(),
+    ensure: async (how: 'start' | 'background') => (sdkFromProfile() ? claudeSdkInstaller.ensure(how) : undefined),
+  },
   // Read at each start: a changed default applies to the next session, never to a running one.
   permissions: () => loadSettings().agentPermissions,
   permissionRecord: filePermissionRecord(() => join(app.getPath('userData'), 'agent-permissions.json')),
+  // By harness session (it outlives the tab): what a resume of an earlier Claude or Codex conversation starts with.
+  sessionPermissionRecord: filePermissionRecord(() => join(app.getPath('userData'), 'agent-session-permissions.json'), {
+    limit: SESSION_RECORD_LIMIT,
+  }),
+  // By agent id: the effort a Claude or Codex session took, set again when that agent id starts again.
+  effortRecord: fileEffortRecord(() => join(app.getPath('userData'), 'agent-efforts.json')),
   memory: agentRestorer,
   // Read at each start: a changed idle period applies to the next broker, never to a running one.
   idleMinutes: () => loadSettings().agentIdleMinutes,
@@ -199,6 +362,7 @@ export const agentManager: BrokerAgentManager = new BrokerAgentManager({
     cancelExpectEnd: (ref) => attentionLedger.cancelExpectEnd(ref),
     ended: (ref, why) => attentionLedger.sessionEnded(ref, why),
   },
+  hostName: (hostId) => listedHostName(hostId),
   warn: (message) => logger.warn(message, 'agent'),
 });
 
@@ -207,13 +371,16 @@ export const agentManager: BrokerAgentManager = new BrokerAgentManager({
  * session, read-only when it cannot be read, the default (full) when no tab of the project holds the session.
  */
 export const piLevelFor =
-  (projectId: string) =>
+  (projectId: string, hostId?: string) =>
   (sessionId: string | undefined): PiToolAccess => {
     if (!sessionId) return DEFAULT_PI_TOOL_ACCESS;
     // More than one remembered tab can name a session (a stale entry): the strictest of their records wins.
     let level: PiToolAccess = DEFAULT_PI_TOOL_ACCESS;
-    for (const agentId of sessionFacts.agents(projectId)) {
-      const f = sessionFacts.get(projectId, agentId);
+    // The tabs of the host the terminal window runs on: the project's own, or its presence's on another host.
+    const away = presenceHostOf(projectId, hostId);
+    const facts = away === undefined ? sessionFacts : sessionFacts.on(away);
+    for (const agentId of facts.agents(projectId)) {
+      const f = facts.get(projectId, agentId);
       if (f?.harness !== 'pi' || f.sessionId !== sessionId) continue;
       const recorded = agentManager.piPermissions(agentId).permissions.toolAccess ?? PI_FALLBACK_TOOL_ACCESS;
       if (recorded === PI_FALLBACK_TOOL_ACCESS) return recorded;
@@ -222,42 +389,99 @@ export const piLevelFor =
     return level;
   };
 
+/**
+ * The live provider of the project's presence on a host (absent: its folder's host); throws when it has none now.
+ * What every agent call of that presence is checked against first.
+ */
+export const agentPresenceProvider = (projectId: string, hostId?: string) => {
+  const provider = presenceProvider(projectId, hostId);
+  if (!provider) throw new Error(onProjectHost(projectId, hostId) ? `the project has no live session: ${projectId}` : NOT_CONNECTED_THERE);
+  return provider;
+};
+
+/**
+ * One presence's connection ended (disconnected, failed, evicted): the project's agent sessions on THAT host are
+ * detached (their brokers keep running), their restore pass is forgotten so its next connect restores afresh, and
+ * what they need is no longer known. The project's agents on its other hosts are not touched. Answers which of the
+ * project's agents were on that presence (for what the caller keeps per agent).
+ */
+export function agentPresenceEnded(projectId: string, hostId?: string): (agentId: string) => boolean {
+  // Which presence ended is what the caller says, and an agent's host is what main's record of it says. Neither is
+  // compared with the project's home as stored NOW: a connection edit stores the new address before it closes the
+  // sessions, and the agents of the home that was in force are still the ones recorded on the old host.
+  let onIt: (agentId: string) => boolean;
+  if (hostId !== undefined) {
+    agentManager.detachProject(projectId, (host) => host === hostId);
+    onIt = (agentId) => recordedHostOf(agentId) === hostId;
+  } else {
+    // The project folder's host: every session of the project but those on a host it is still present on.
+    const elsewhere = new Set(sessionManager.attachmentsOf(projectId).map((id) => parseTerminalScopeId(id)?.hostId ?? ''));
+    agentManager.detachProject(projectId, (host) => !elsewhere.has(host));
+    onIt = (agentId) => {
+      const host = recordedHostOf(agentId);
+      return host === undefined || !elsewhere.has(host);
+    };
+  }
+  agentRestorer.forgetProject(projectId, hostId);
+  attentionLedger.dropNeeds(projectId, onIt);
+  return onIt;
+}
+
 /** Whether the app window has keyboard focus; installed by the IPC layer, which owns the window. */
 let windowFocused = (): boolean => false;
 export const setAttentionWindowFocus = (focused: () => boolean): void => {
   windowFocused = focused;
 };
 
-/** The project's agent windows (records); none when they cannot be read now. */
-const recordedAgents = (projectId: string): number => {
+/** The host ids of the project's agent windows (records), one per tab; none when they cannot be read now. */
+const recordedAgentHosts = (projectId: string): string[] => {
   try {
-    return agentWindows.list(projectId).length;
+    return agentWindows.list(projectId).map((r) => r.hostId);
   } catch (err) {
     logger.warn(`agent window records not read: ${err instanceof Error ? err.message : String(err)}`, 'agent');
-    return 0;
+    return [];
   }
 };
 
+/** A host other than the project folder's, by name: its live presence's address, else the Hosts list's; `local` here. */
+const presenceHostName = (projectId: string, hostId: string): string => {
+  if (hostId === LOCAL_HOST_ID) return 'local';
+  const id = presenceIdOf(projectId, hostId);
+  const spec = id === null ? undefined : sessionManager.attachmentSpec(id);
+  if (spec?.kind === 'remote') return spec.host;
+  return listedHostAddress(hostId)?.host ?? hostId;
+};
+
 /**
- * The projects whose agents the inbox cannot list: not connected, with agent windows (the app's records of its
- * tabs). Where it runs is the remote host name, or `local`.
+ * The presences whose agents the inbox cannot list: not connected, with agent windows (the app's records of its tabs)
+ * recorded on that host. Each presence is read by its own status, not the project's (`inboxCoverageOf`). Where it
+ * runs is the host name, or `local`.
  */
 const inboxCoverage = (): InboxUncovered[] =>
-  listProjects().flatMap((p) => {
-    const state = sessionManager.statusOf(p.id)?.state ?? 'disconnected';
-    if (state === 'connected') return [];
-    const agents = recordedAgents(p.id);
-    if (agents === 0) return [];
-    const host = p.connection.kind === 'remote' ? p.connection.host : 'local';
-    return [{ projectId: p.id, label: p.label, host, agents, state }];
+  inboxCoverageOf({
+    projects: () =>
+      listProjects().map((p) => ({ id: p.id, label: p.label, folderHost: p.connection.kind === 'remote' ? p.connection.host : 'local' })),
+    folderHostId: (projectId) => sessionManager.homeLocationOf(projectId)?.hostId ?? null,
+    recordedHosts: recordedAgentHosts,
+    stateOf: (projectId, hostId) => {
+      const id = presenceIdOf(projectId, hostId);
+      return id === null ? undefined : sessionManager.statusOf(id)?.state;
+    },
+    hostName: presenceHostName,
   });
 
 /** The attention inbox's ledger over the per-session attention feed (main-only; nothing is persisted). */
 export const attentionLedger = new AttentionLedger({
   isWindowFocused: () => windowFocused(),
   describe: (ref) => {
-    const kept = sessionFacts.entry(ref.projectId, ref.agentId);
-    return { harness: agentManager.snapshot(ref)?.harness ?? kept?.harness ?? null, name: kept?.title ?? null };
+    const away = agentAwayHost(ref);
+    const kept = (away === undefined ? sessionFacts : sessionFacts.on(away)).entry(ref.projectId, ref.agentId);
+    return {
+      harness: agentManager.snapshot(ref)?.harness ?? kept?.harness ?? null,
+      name: kept?.title ?? null,
+      // The host the agent's own record names, never the project's stored folder host.
+      host: away === undefined ? null : presenceHostName(ref.projectId, away),
+    };
   },
   coverage: inboxCoverage,
 });
@@ -280,6 +504,11 @@ export const agentPanes = new MuxAgentPanes({
   publish: (report) => publishPanes(report),
   // Kept across an app restart: an ended pane's resume path after the helper forgot the session.
   resume: sessionFacts,
+  // An agent on another host than the project folder's is a tab only, remembered under its own host.
+  awayFacts: (ref) => {
+    const away = agentAwayHost(ref);
+    return away === undefined ? null : sessionFacts.on(away);
+  },
   restoring: (ref) => agentRestorer.restoring(ref),
   movedAway: (projectId, agentId) => {
     const r = agentWindows.get(agentId);

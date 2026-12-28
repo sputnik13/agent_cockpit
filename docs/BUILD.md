@@ -9,7 +9,7 @@ macOS and Linux.
 
 ## Prerequisites
 
-- **Node.js ≥ 20** (see [`.nvmrc`](../.nvmrc), the tested version). The app runs on
+- **Node.js ≥ 20** (see [`.nvmrc`](../.nvmrc): Node 26, the current LTS, is the tested version). The app runs on
   Electron 42 (`electron` in `package.json`).
 - **Go ≥ 1.21** — required to build the remote-helper binaries. They are
   cross-compiled from source (CGO disabled) for `linux/amd64`, `linux/arm64`, and
@@ -22,22 +22,30 @@ macOS and Linux.
 
 ## Run from source (dev mode)
 
+Cockpit mux is the only terminal backend, so `npm run dev` needs a mux binary for
+this machine in `cockpit-mux/dist`: its `predev` hook
+([scripts/check-mux-artifact.mjs](../scripts/check-mux-artifact.mjs)) stops with the
+command to run (`npm run mux:build`, which needs Go and Zig 0.16) when there is none.
+
 ```sh
-bin/setup        # first-time: deps + Electron binary + native-module rebuild
+bin/setup        # first-time and after every pull/branch switch: `npm ci`, Electron binary, native-module rebuild, mux artifacts, remote helper
 bin/run          # runs bin/setup if needed, then `npm run dev`
 # or:
 npm run dev
 ```
 
-On a fresh clone run `bin/setup` first (or let `bin/run` call it). Beyond
-`npm install` it does two repairs a plain install leaves broken: it ensures the
+On a fresh clone run `bin/setup` first (or let `bin/run` call it); re-run it after
+any dependency change (`npm ci` wipes `node_modules`, and with it the Electron
+binary and native rebuild). It runs `npm ci` (`--install` for `npm install`,
+`--no-mux` to skip the mux build), builds the mux artifacts and the remote helper,
+and beyond the install it does two repairs a plain install leaves broken: it ensures the
 **Electron binary** is fully extracted (Electron's postinstall can leave a
 partial `dist/` with no `path.txt` under newer Node — the "Electron failed to
-install" error), and it rebuilds the native modules (`better-sqlite3`,
-`node-pty`) against **Electron's ABI** (node-gyp builds them
+install" error), and it rebuilds the native module (`better-sqlite3`)
+against **Electron's ABI** (node-gyp builds them
 against the system Node, a different `NODE_MODULE_VERSION`). Use the Node version
-in [`.nvmrc`](../.nvmrc) (Node 20); `bin/setup` repairs the Electron install under
-newer Node too, so another Node still works.
+in [`.nvmrc`](../.nvmrc) (Node 26); `bin/setup` repairs the Electron install under
+another Node too, so an older (>= 20) or newer Node still works, with a note when it is newer than the tested one.
 
 `npm install`'s `postinstall` runs two scripts:
 [`scripts/strip-cpu-features.mjs`](../scripts/strip-cpu-features.mjs) deletes
@@ -59,21 +67,25 @@ the targets; Playwright's `chromium.connectOverCDP` attaches). Anything that can
 full control of the app and its real sessions, so it is bound to loopback only and never forwarded.
 `AC_DEV_DEBUG_PORT=<port>` picks another port and `AC_DEV_DEBUG_PORT=off` opens none. A second
 normal dev instance on the same port runs without it. `npm run dev:isolated` opens no port unless
-`AC_DEV_DEBUG_PORT` is set.
+`AC_DEV_DEBUG_PORT` is set. The supervisor also removes `REMOTE_DEBUGGING_PORT` from the environment it
+launches with (electron-vite reads it as well as its flag, and a shell started inside the dev app carries
+9222), so an isolated run never opens the real dev app's port.
 
 `npm run dev` uses the historical Electron profile derived from the root
 package name, `agent-cockpit`, and the default persistent terminal resources.
 The packaged app uses the separate `Agent Cockpit` product-name profile. This
 split is intentional: existing development projects are in the former profile,
 and no automatic profile migration is performed. Normal dev does not create or
-remove a temporary profile, change the saved terminal backend, or stop
-persistent sessions when the dev app exits. To launch a disposable second
-instance, use `npm run dev:isolated`; that command gives the run its own
-temporary profile, tmux socket, and mux home and cleans only those resources.
+remove a temporary profile or stop persistent sessions when the dev app exits.
+To launch a disposable second instance, use `npm run dev:isolated`; that command
+gives the run its own temporary profile and mux home, marks it
+`AC_ISOLATED_RUN=1` with an ephemeral daemon (`COCKPIT_MUX_EPHEMERAL=1`), and
+cleans only those resources. `npm run dev` and a
+persisted isolated run never carry the marker.
 
 To keep an isolated instance across quit and relaunch (agent sessions that
-outlive the app), use `npm run dev:isolated -- --persist <dir>`. Its profile,
-tmux socket and mux home live under `<dir>` and are not stopped on quit. Use a
+outlive the app), use `npm run dev:isolated -- --persist <dir>`. Its profile
+and mux home live under `<dir>` and are not stopped on quit. Use a
 short path in your home directory, such as `~/.ac-dev`: agent sockets are limited
 to 103 bytes, and under `/tmp` or `$TMPDIR` an agent's sandbox could write them
 (the pane warns). End its sessions and remove
@@ -95,7 +107,7 @@ Equivalent npm scripts: `npm run package`, `package:mac`, `package:linux`,
 `package:dir`. The macOS target is arm64 only. Linux packages must be built on
 their matching native hosts because the app's native modules are rebuilt for the
 host architecture; run the Linux package command on both arm64 and amd64 Linux
-hosts. Other architectures are optional. Each first runs
+hosts. Other architectures are optional. Each runs
 `npm run mux:build`, which reuses a manifest only
 when its source hash matches the current mux source and otherwise builds the next
 additive artifact revision. The mux artifact set is macOS/arm64 plus
@@ -129,8 +141,8 @@ Output:
 - **Linux:** an AppImage for the host architecture in `release/` (arm64 and x64
   are the supported release architectures).
 
-The two required native modules (`better-sqlite3`, `node-pty`) are rebuilt
-against Electron's ABI before packaging; their `.node` binaries are unpacked from
+The required native module (`better-sqlite3`) is rebuilt
+against Electron's ABI before packaging; its `.node` binary is unpacked from
 the asar so they load at runtime. `ssh2`'s optional `cpu-features` accelerator is
 deliberately not rebuilt because it is incompatible with Electron 42's V8 and ssh2
 safely falls back when it is absent.
@@ -166,6 +178,50 @@ The mux binary also embeds the `xterm-ghostty` terminfo record generated from th
 pinned Ghostty source. At daemon startup it creates the private per-mux cache used
 by its PTY children; packaging does not need a system Ghostty install.
 
+### Claude Agent SDK: not packaged; downloaded by the user into the app's profile
+
+The package ships no file of Anthropic's Claude Agent SDK and no harness CLI. The SDK
+(`@anthropic-ai/claude-agent-sdk`) is a `devDependency`: its types build the Claude adapter,
+the tests and `npm run dev` load it from `node_modules`, and `electron.vite.config.ts` keeps it
+external so the main bundle holds no SDK code. [`electron-builder.yml`](../electron-builder.yml)
+also excludes it and its per-platform packages (`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`,
+which carry a native `claude` executable) by `files` patterns; do not use `omit=optional`, which
+also drops `fsevents`.
+
+The packaged app downloads the SDK the first time a Claude session needs it, only after the user
+agreed in main's own dialog, from the npm registry into its own profile
+(`<userData>/sdk/<version>`); see docs/design/agent-pane-controls.md "Claude Agent SDK download".
+No system npm, Node or global `node_modules` is used or needed, nothing is installed system-wide,
+and the app loads only that copy (never one installed elsewhere on the computer). The version, the
+tarball's sha512 integrity and its unpacked size are pinned in
+[`electron/main/agent/claudeSdk/pin.json`](../electron/main/agent/claudeSdk/pin.json);
+`pin.test.ts` fails until that file, the `devDependencies` version and the `package-lock.json`
+integrity agree. An SDK update therefore changes `package.json`, `package-lock.json` and
+`pin.json` together (and `CLAUDE_MIN_VERSION`, below). To try the download flow from a
+development run, start it with `COCKPIT_CLAUDE_SDK_FROM_PROFILE=1` (it then uses that run's profile
+as the packaged app does, and contacts the real registry once the user agrees).
+
+Every Claude session runs the Claude Code the user installed on the host the session runs on: the
+helper finds `claude` on that host's login PATH (this computer included, through the PATH the app
+imports at startup) and, before it starts anything, checks that `claude --version` is at least
+`CLAUDE_MIN_VERSION` ([src/shared/agent/claude.ts](../src/shared/agent/claude.ts)), the
+`claudeCodeVersion` of the pinned SDK. A remote host therefore needs Claude Code on its login PATH,
+as it needs `codex`, `pi` or `agy` for those harnesses; the SDK itself runs only in the app, on
+the user's computer. When the SDK is updated, `src/shared/agent/claude.test.ts` fails until that
+floor moves with it.
+
+`THIRD_PARTY_NOTICES.md` at the repository root records the MIT licence of the vendor marks in the
+agent tab and that the Claude Agent SDK is not shipped (the user downloads it under Anthropic's
+terms), and ships as a plain file in the app's resources directory
+(`Contents/Resources/THIRD_PARTY_NOTICES.md` on macOS, `resources/` on Linux). To check a macOS
+build (no output expected from either):
+
+```sh
+npx asar list "release/mac-arm64/Agent Cockpit.app/Contents/Resources/app.asar" \
+  | grep -E 'claude-agent-sdk|^/node_modules/(zod|@modelcontextprotocol/sdk|@anthropic-ai/sdk)/'
+ls "release/mac-arm64/Agent Cockpit.app/Contents/Resources/app.asar.unpacked/node_modules/@anthropic-ai" 2>/dev/null
+```
+
 ## Dev-mode launcher as a clickable .app (macOS)
 
 To launch **dev mode** (Vite + hot reload, runs the live source) like a desktop
@@ -200,6 +256,24 @@ xattr -dr com.apple.quarantine "/Applications/Agent Cockpit.app"
 # or right-click the app -> Open the first time.
 ```
 
+## macOS: SSH to a LAN host fails with `EHOSTUNREACH`
+
+On recent macOS versions the Local Network privacy permission is checked per
+application. A connection from Agent Cockpit to a host on the local network (a
+private-range address, a link-local address or a `.local` name) can fail with
+`EHOSTUNREACH` ("No route to host") while `ssh` in a terminal reaches the same
+host, because the terminal application holds the permission and the app does
+not. The app declares no `NSLocalNetworkUsageDescription` and is ad-hoc signed,
+so macOS has no stable identity or prompt text to attach a grant to, and a
+packaged app, a `npm run dev` Electron and an isolated run are separate
+applications to it. If it fails this way, open System Settings > Privacy &
+Security > Local Network and turn the permission on for the app that is running
+(`Agent Cockpit`, or `Electron` in development; relaunch it afterwards). A
+connection to a host with a public address is not affected. This is operating
+system behavior that this project has not reproduced or changed; there is no
+code workaround, and a host that stays unreachable after the permission is on is
+a network problem, not this one.
+
 ## Enabling real signing + notarization (later)
 
 The packaging config is structured so this is purely additive — targets, native
@@ -229,19 +303,31 @@ resources that overlap between instances:
 | Resource                                                      | Override                                          | Effect                                                                                                 |
 | ------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | App user-data (`config.json`, SQLite store, projects, layout) | `--user-data-dir=<path>`                          | Redirects `app.getPath('userData')`; the instance starts empty and never sees the main app's projects. |
-| tmux server/socket                                            | `--tmux-socket=<name>` or `AC_TMUX_SOCKET=<name>` | Runs `tmux -L <name>` on a separate server, so sessions never collide with the main app's.             |
 | Cockpit mux home (daemon, socket, `state.db`)                 | `COCKPIT_MUX_HOME=<dir>`                          | Defaults to `<userData>/mux`, so a separate `--user-data-dir` already gives a separate local daemon.  |
+| Isolated-run marker                                           | `AC_ISOLATED_RUN=1` (with `COCKPIT_MUX_HOME`)     | On quit the run stops the agent session hosts it started. Ignored without a non-empty `COCKPIT_MUX_HOME`. Main removes it from its own environment once read, so its panes do not inherit it. |
+| Mux daemon lifetime                                           | `COCKPIT_MUX_EPHEMERAL=1`                         | Gives the run's daemon an owner pipe, so it stops when the app exits instead of outliving it.          |
 
-With no override set, both default to the normal app (`userData` and the
-`agent-cockpit` socket). Example:
+With no override set, the instance uses the normal app's `userData` and its
+default mux home (`<userData>/mux`). Example:
 
 ```sh
-electron out/main/index.js --user-data-dir=/tmp/ac-test --tmux-socket=ac-test
+AC_ISOLATED_RUN=1 COCKPIT_MUX_HOME=/tmp/ac-test-mux COCKPIT_MUX_EPHEMERAL=1 \
+  electron out/main/index.js --user-data-dir=/tmp/ac-test
 ```
 
-The screenshot harness (`scripts/screenshots/`) sets both so it leaves a running
-app untouched. The socket override is read in
-[electron/main/instanceConfig.ts](../electron/main/instanceConfig.ts).
+The screenshot and verify scripts (`scripts/screenshots/`) launch through the shared
+[scripts/screenshots/driver.mjs](../scripts/screenshots/driver.mjs) (`createRun`, `launchApp`,
+`closeApp`, `cleanup`) and take their environment from
+[scripts/screenshots/isolatedRun.mjs](../scripts/screenshots/isolatedRun.mjs): a private
+mux home, an ephemeral daemon, the marker, inherited `ELECTRON_*`/`AC_*`/`COCKPIT_*`
+variables removed, and a stop that signals only processes naming that mux home, so a
+running app is left untouched. A run with its own `--user-data-dir` (or the marker)
+writes its log files under `<userData>/logs`, never into the normal app's logs. The
+marker is read in [electron/main/isolatedRun.ts](../electron/main/isolatedRun.ts).
+Upgrading from a build that offered other terminal backends needs no step: the stored
+choice is read as Cockpit mux, and terminal sessions an older build left running under
+a backend this build no longer has are not touched; end them with that backend's own
+tools if they are no longer wanted.
 
 ## Verifying renderer changes end-to-end (Playwright)
 

@@ -1,5 +1,5 @@
 /**
- * The verified backup before the first step-4 migration (P4.1, plan section 2.5 amended by section 7):
+ * The verified backup before the first step-4 migration (plan section 2.5 amended by section 7):
  * unique directory per attempt, VACUUM INTO a partial name, verification before anything is migrated,
  * manifest last, leftovers kept and never reused, nothing ever overwritten or deleted.
  */

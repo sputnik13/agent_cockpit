@@ -13,11 +13,9 @@ import type { ConnectionStatus, RemoteConnectionSpec } from '../types';
 
 const hoisted = vi.hoisted(() => ({
   settings: {
-    deterministicSessionNames: false,
     muxPersistScrollback: true,
     muxScrollbackLines: 10_000,
-    terminalBackend: 'tmux',
-    devEnv: { mode: 'tmux', memoryMaxMb: 16384 },
+    devEnv: { mode: 'none', memoryMaxMb: 16384 },
   },
   pool: null as unknown,
 }));
@@ -53,8 +51,7 @@ import { fakeHelperLauncher, noopEnvLauncher, type FakeHostHelperOptions } from 
 import { fakeWireFactory, type FakeHostWire } from './fakeHostWire';
 import { HOST_CONNECTION_LOST, HostConnectionManager } from './hostConnection';
 import { HostLinkPool } from './hostLink';
-import { EnvLauncherError, type EnvLauncherContext } from './envLauncher';
-import type { BackendSwitchInfo } from './hostBackend';
+import type { EnvLauncherContext } from './envLauncher';
 import type { SharedHostTransport } from './sharedTransport';
 import type { ConnectionMachine } from '../connectionMachine';
 
@@ -118,12 +115,11 @@ const handleFor =
 
 function provider(
   id: string,
-  extra: { noCallback?: boolean; confirmBackendSwitch?: () => Promise<boolean> } = {},
+  extra: { noCallback?: boolean } = {},
 ): RemoteProvider {
   const p = new RemoteProvider(id, SPECS[id]!, {
     hosts,
     ...(extra.noCallback ? {} : { handleCallback: handleFor(id) }),
-    ...(extra.confirmBackendSwitch ? { confirmBackendSwitch: extra.confirmBackendSwitch } : {}),
   });
   providers.push(p);
   return p;
@@ -174,7 +170,6 @@ beforeEach(() => {
 });
 afterEach(async () => {
   for (const p of providers.splice(0)) {
-    p.tmuxControl().close();
     await p.disconnect().catch(() => undefined);
   }
   vi.restoreAllMocks();
@@ -223,14 +218,14 @@ describe('one host connection per host', () => {
     setup();
     const a = provider('a');
     await a.connect();
-    hoisted.settings.devEnv = { mode: 'tmux', memoryMaxMb: 8192 };
+    hoisted.settings.devEnv = { mode: 'none', memoryMaxMb: 8192 };
     try {
       const b = provider('b');
       await b.connect();
       expect(ensures).toBe(2);
       expect(launcher.helpers).toHaveLength(1);
     } finally {
-      hoisted.settings.devEnv = { mode: 'tmux', memoryMaxMb: 16384 };
+      hoisted.settings.devEnv = { mode: 'none', memoryMaxMb: 16384 };
     }
   });
 
@@ -370,6 +365,40 @@ describe('the host connection is lost (T8, reduced)', () => {
     expect(await answeredFor(1, 'x')).toBe(true);
   });
 
+  it('closing the bridge and the helper channel both throwing on the dead connection keeps no one from the disconnected edge', async () => {
+    setup();
+    const a = provider('a');
+    const b = provider('b');
+    await a.connect();
+    await b.connect();
+    const host = hosts.hostFor(SPECS['a']!);
+    // What a channel of a dead SSH connection does when it is ended or closed.
+    const dead = (): never => {
+      throw new Error('Invalid Zlib instance');
+    };
+    host.muxBridge().close = dead;
+    (launcher.helpers[0]!.launched.channel as { close: () => void }).close = dead;
+    const edges: string[] = [];
+    host.onStatusChange((status) => edges.push(status.state));
+
+    expect(() => wiresTo('one.invalid')[0]!.drop()).not.toThrow();
+
+    expect(edges).toEqual(['disconnected']);
+    expect(host.status().detail).toBe(HOST_CONNECTION_LOST);
+    expect(host.isUp()).toBe(false);
+    expect(() => host.rpc()).toThrow(/not connected/);
+    expect(a.status()).toMatchObject({ state: 'disconnected', detail: HOST_CONNECTION_LOST });
+    expect(b.status()).toMatchObject({ state: 'disconnected', detail: HOST_CONNECTION_LOST });
+    // Nothing is left behind that keeps the host from connecting again, with a new helper.
+    delete (host.muxBridge() as { close?: unknown }).close;
+    await new Promise((resolve) => setImmediate(resolve));
+    await a.connect();
+    expect(a.status().state).toBe('connected');
+    expect(host.status().state).toBe('connected');
+    expect(launcher.helpers).toHaveLength(2);
+    expect(b.status().state).toBe('disconnected');
+  });
+
   it('the helper ending alone (the connection still up) is a host loss too', async () => {
     setup();
     const a = provider('a');
@@ -387,11 +416,11 @@ describe('the host connection is lost (T8, reduced)', () => {
     expect(b.status().state).toBe('disconnected');
   });
 
-  it('a project that was reconnecting (its control channel) ends failed, never stranded', async () => {
+  it('a project that was reconnecting (its mux bridge) ends failed, never stranded', async () => {
     setup();
     const a = provider('a');
     await a.connect();
-    // What the control manager's onReconnecting hook does on a channel flap.
+    // What the mux bridge's onReconnecting hook does on a channel flap.
     machineOf(a).toReconnecting();
     expect(a.status().state).toBe('reconnecting');
     launcher.helpers[0]!.exit();
@@ -425,18 +454,143 @@ describe('the host connection is lost (T8, reduced)', () => {
   });
 });
 
-describe('the dev environment refuses the connect', () => {
-  it('a declined backend switch fails the host and the project, and kills nothing', async () => {
+describe('selecting a project the host loss disconnected', () => {
+  /** Open a and b on one host and x on another, then drop the first host's connection. */
+  async function droppedHost(): Promise<{ manager: SessionManager; statuses: Map<string, ConnectionStatus[]> }> {
+    const { manager, statuses } = sessions();
+    for (const id of ['a', 'b', 'x']) await manager.open(id);
+    wiresTo('one.invalid')[0]!.drop();
+    await vi.waitFor(() => {
+      expect(manager.statusOf('a')?.state).toBe('disconnected');
+      expect(manager.statusOf('b')?.state).toBe('disconnected');
+    });
+    statuses.clear();
+    return { manager, statuses };
+  }
+
+  it('projects:activate reconnects the selected project, and only it', async () => {
+    setup();
+    const { manager, statuses } = await droppedHost();
+    const before = handshakes();
+
+    await manager.activate('a');
+
+    expect(manager.statusOf('a')?.state).toBe('connected');
+    expect(statuses.get('a')?.at(-1)?.state).toBe('connected');
+    expect(manager.activeProjectId()).toBe('a');
+    expect(launcher.helpers).toHaveLength(3); // one per host, then a new one for the reconnected host
+    expect(handshakes()).toBe(before + 1);
+    // The other project on that host was not selected: it stays down until it is.
+    expect(manager.statusOf('b')?.state).toBe('disconnected');
+    expect(statuses.get('b')).toBeUndefined();
+    expect(manager.statusOf('x')?.state).toBe('connected');
+  });
+
+  it('nav:set reconnects the selected project in the background', async () => {
+    setup();
+    const { manager } = await droppedHost();
+
+    await manager.navigate('b');
+
+    expect(manager.activeProjectId()).toBe('b');
+    expect(manager.statusOf('b')?.state).toBe('connected');
+    expect(manager.statusOf('a')?.state).toBe('disconnected');
+  });
+
+  it('a reconnect that fails is one attempt per selection, never retried by itself', async () => {
+    let refuse = false;
+    setup({
+      configureWire: (w) => {
+        if (refuse) w.failWith = new Error('connection refused');
+      },
+    });
+    const { manager } = await droppedHost();
+    refuse = true;
+    const before = handshakes();
+
+    await expect(manager.activate('a')).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(handshakes()).toBe(before + 1);
+    expect(manager.statusOf('a')?.state ?? 'disconnected').not.toBe('connected');
+
+    // The next selection is the next (single) attempt.
+    refuse = false;
+    await manager.navigate('a');
+    expect(handshakes()).toBe(before + 2);
+    expect(manager.statusOf('a')?.state).toBe('connected');
+  });
+
+  it('a failed rebuild through nav:set is one attempt, never retried by itself', async () => {
+    let refuse = false;
+    setup({
+      configureWire: (w) => {
+        if (refuse) w.failWith = new Error('connection refused');
+      },
+    });
+    const { manager } = await droppedHost();
+    refuse = true;
+    const before = handshakes();
+
+    // nav:set never fails for a connect: the outcome is the project's own status.
+    await manager.navigate('a').catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(handshakes()).toBe(before + 1);
+    expect(manager.activeProjectId()).toBe('a');
+    expect(manager.statusOf('a')?.state ?? 'disconnected').not.toBe('connected');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(handshakes()).toBe(before + 1);
+  });
+
+  it('a selected project whose mux bridge is reconnecting is left to that reconnect', async () => {
+    setup();
+    const { manager } = sessions();
+    await manager.open('a');
+    const live = manager.get('a') as RemoteProvider;
+    machineOf(live).toReconnecting();
+    const before = handshakes();
+
+    await manager.activate('a');
+
+    expect(manager.get('a')).toBe(live);
+    expect(manager.statusOf('a')?.state).toBe('reconnecting');
+    expect(handshakes()).toBe(before);
+  });
+});
+
+describe('the dev environment never refuses the connect', () => {
+  it('an ensure() that throws runs the host uncapped: the host and the project connect', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     setup({
       ensure: async () => {
-        throw new EnvLauncherError('declined', 'backend-switch-declined');
+        throw new Error('unexpected');
       },
     });
     const a = provider('a');
-    await expect(a.connect()).rejects.toThrow(/declined/);
-    expect(a.status().state).toBe('failed');
-    expect(hosts.hostFor(SPECS['a']!).status().state).toBe('failed');
-    expect(launcher.helpers[0]!.launched.client.isClosed).toBe(true);
+    await a.connect();
+    expect(a.status().state).toBe('connected');
+    expect(hosts.hostFor(SPECS['a']!).status().state).toBe('connected');
+    expect(launcher.helpers[0]!.launched.client.isClosed).toBe(false);
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('dev-env ensure failed, running uncapped'))).toBe(true);
+    warn.mockRestore();
+  });
+
+  it('the launcher is given only the transport, the scope unit and the host: no backend, no server to start, no confirm', async () => {
+    const seen: EnvLauncherContext[] = [];
+    setup({
+      ensure: async (ctx) => {
+        seen.push(ctx);
+      },
+    });
+    await provider('a').connect();
+    expect(seen).toHaveLength(1);
+    expect(Object.keys(seen[0]!).sort()).toEqual(['hostLabel', 'scopeUnit', 'transport']);
+  });
+
+  it('a second project on the host does not ensure the dev environment again', async () => {
+    setup();
+    await provider('a').connect();
+    await provider('b').connect();
+    expect(ensures).toBe(1);
   });
 });
 
@@ -536,43 +690,36 @@ describe('a connect during a pending release', () => {
 });
 
 describe('host connection guards', () => {
-  it('several projects connecting at once on a cold host: one ensure, one helper, one backend-switch question', async () => {
-    let asked = 0;
-    setup({
-      ensure: async (ctx) => {
-        await ctx.confirmBackendSwitch?.({} as BackendSwitchInfo);
-      },
-    });
-    const confirm = async (): Promise<boolean> => {
-      asked += 1;
-      return true;
-    };
-    const ps = ['a', 'b', 'c'].map((id) => provider(id, { confirmBackendSwitch: confirm }));
+  it('several projects connecting at once on a cold host: one ensure, one helper', async () => {
+    setup();
+    const ps = ['a', 'b', 'c'].map((id) => provider(id));
     await Promise.all(ps.map((p) => p.connect()));
     for (const p of ps) expect(p.status().state).toBe('connected');
     expect(ensures).toBe(1);
-    expect(asked).toBe(1);
     expect(launcher.helpers).toHaveLength(1);
     expect(handshakes()).toBe(1);
   });
 
-  it('a backend switch declined on a RUNNING host fails only that connect; the host and its projects stay up', async () => {
+  it('an ensure that throws again on a RUNNING host (a dev-env change) leaves the host and its projects up', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     let runs = 0;
     setup({
       ensure: async () => {
         runs += 1;
-        if (runs > 1) throw new EnvLauncherError('declined', 'backend-switch-declined');
+        if (runs > 1) throw new Error('unexpected');
       },
     });
     const a = provider('a');
     await a.connect();
-    hoisted.settings.devEnv = { mode: 'tmux', memoryMaxMb: 4096 };
+    hoisted.settings.devEnv = { mode: 'none', memoryMaxMb: 4096 };
     try {
       const b = provider('b');
-      await expect(b.connect()).rejects.toThrow(/declined/);
-      expect(b.status().state).toBe('failed');
+      await b.connect();
+      expect(b.status().state).toBe('connected');
+      expect(runs).toBe(2);
     } finally {
-      hoisted.settings.devEnv = { mode: 'tmux', memoryMaxMb: 16384 };
+      hoisted.settings.devEnv = { mode: 'none', memoryMaxMb: 16384 };
+      warn.mockRestore();
     }
     expect(a.status().state).toBe('connected');
     expect(hosts.hostFor(SPECS['a']!).status().state).toBe('connected');

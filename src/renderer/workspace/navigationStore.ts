@@ -8,23 +8,42 @@
  * synchronously from its inputs on every change of any of them:
  *
  * - `useProjectsStore`: the projects (each with its home location and panel setting, from main) and `activeId`;
- * - `useWorkspaceTabsStore`: each project's active strip tab (`agent:<id>` is an agent window);
- * - `useAgentWindowsStore`: each recorded agent window's location (main's `windowLocationOf`).
+ * - `useWorkspaceTabsStore`: each project's active strip tab;
+ * - `useAgentWindowsStore`: each recorded agent window's location (main's `windowLocationOf`);
+ * - `useTerminalWindowsStore`: each recorded terminal window on another host, with its location (the same rule);
+ * - `useTerminalFoldersStore` and `useMuxTopologyStore`: the folder a terminal window on the project folder's host
+ *   was started in (it has no record; its location is that folder under the same rule).
  *
- * The shown location is `shownLocationOf(setting, home, activeWindow)`: pinned (to the home, or a location) whatever
- * window is active; following, the active agent window's location on the home's host, else the home. A terminal tab
- * is always at the home (legacy tmux and mux terminal windows have no records yet).
+ * The shown location is `shownLocationOf(setting, home, activeWindow)`: pinned (to the home, or a location on any
+ * host) whatever window is active; following, the active tab's location on whichever host it runs, else the home (no
+ * tab, a tab that waits for its host, or a terminal whose folder was never kept). Whether that location can be READ
+ * is a separate question, answered by the presence that reaches it ({@link reachScopeOf}): the project's own on its
+ * folder's host, its presence on the location's host elsewhere.
  *
  * `projectsStore.activeId` stays the source of the active project (it is set after the connect, as before); this store
  * mirrors it in the same tick, so every reader of THIS store sees the project and its location change together.
  */
 import { create } from 'zustand';
 import { LOCAL_HOST_ID, LOCATION_KEY_SEPARATOR, locationKey, type Location } from '@shared/hostProject/keys';
-import { DEFAULT_PANEL_LOCATION, shownLocationOf, type PanelLocation } from '@shared/hostProject/panelLocation';
+import {
+  DEFAULT_PANEL_LOCATION,
+  shownLocationOf,
+  windowLocationOf,
+  type PanelLocation,
+} from '@shared/hostProject/panelLocation';
+import { terminalScopeId } from '@shared/hostProject/scope';
+import type { TerminalFolders } from '@shared/folders';
 import type { ProjectInfo } from '@shared/ipc/channels';
+import type { ConnectionStatus } from '@shared/providers/types';
+import type { TerminalWindowInfo } from '@shared/windows';
 import { useProjectsStore } from '@renderer/providerClient/projectsStore';
-import { useSessionStore } from '@renderer/providerClient/sessionStore';
-import { useAgentWindowsStore } from '@renderer/agent/agentWindowsStore';
+import { usePresenceStore } from '@renderer/providerClient/sessionStore';
+import { useAgentWindowsStore, type AgentWindowLocations } from '@renderer/agent/agentWindowsStore';
+import { muxSliceOf, useMuxTopologyStore } from '@renderer/terminal/muxTopologyStore';
+import { isOffHomeTabId, recordOfTab } from '@renderer/windows/offHomeTabs';
+import { startedInByWindow, useTerminalFoldersStore } from '@renderer/windows/terminalFoldersStore';
+// The state module, not `terminalWindowsStore` (which reaches the terminal registry, and through it this module).
+import { useTerminalWindowsStore } from '@renderer/windows/terminalWindowsState';
 import { loadTabsSlice, useWorkspaceTabsStore } from './workspaceTabsStore';
 
 /** What one project's panels show. */
@@ -41,7 +60,10 @@ export interface PanelScope {
   setting: PanelLocation;
   /** Whether the panels follow the active window (the chip's mode word). */
   following: boolean;
-  /** The location of the active window (null: a terminal tab, no active tab, or an agent window main has no location for). */
+  /**
+   * The location of the active window (null: no active tab, a tab that waits for its host, a terminal on the project
+   * folder's host whose folder was not kept, or a window main has no location for).
+   */
   activeWindow: Location | null;
 }
 
@@ -93,16 +115,112 @@ function activeTabOf(projectId: string): string | null {
   return storedActive.byProject.get(projectId) ?? null;
 }
 
-function activeWindowOf(projectId: string): Location | null {
+const NO_TERMINALS: readonly TerminalWindowInfo[] = Object.freeze([]);
+const NO_FOLDERS: TerminalFolders = Object.freeze({});
+const HOME_TERMINAL_PREFIX = 'term:mux:';
+
+/** The location of a recorded terminal window on another host: main's, else (an older main) the same rule here. */
+const terminalRecordLocation = (record: TerminalWindowInfo, home: Location | null): Location =>
+  record.location ?? windowLocationOf(record, home);
+
+/** The location of a folder a terminal on the project folder's host was started in. */
+const homeFolderLocation = (directory: string, home: Location): Location =>
+  windowLocationOf({ hostId: home.hostId, directory }, home);
+
+/**
+ * The location of a project's active tab, whichever host it runs on: an agent window's (main's record), a terminal
+ * window's on another host (main's record), or the folder a terminal window on the project folder's host was started
+ * in. Null when the tab names no location main owns (then the panels show the home).
+ */
+function activeWindowOf(projectId: string, home: Location | null): Location | null {
   const active = activeTabOf(projectId);
-  if (!active || !active.startsWith('agent:')) return null;
-  return useAgentWindowsStore.getState().locations[projectId]?.[active.slice('agent:'.length)] ?? null;
+  if (!active) return null;
+  if (active.startsWith('agent:')) {
+    return useAgentWindowsStore.getState().locations[projectId]?.[active.slice('agent:'.length)] ?? null;
+  }
+  if (isOffHomeTabId(active)) {
+    // A tab that waits for its host has no record (so no location main serves): the home.
+    const record = recordOfTab(useTerminalWindowsStore.getState().byProject[projectId] ?? NO_TERMINALS, active);
+    return record ? terminalRecordLocation(record, home) : null;
+  }
+  if (active.startsWith(HOME_TERMINAL_PREFIX) && home) {
+    // `term:mux:<epoch>:<windowId>`: the window id survives a daemon restart under a new epoch.
+    const rest = active.slice(HOME_TERMINAL_PREFIX.length);
+    const at = rest.indexOf(':');
+    if (at < 0) return null;
+    const folder = startedInByWindow(
+      muxSliceOf(useMuxTopologyStore.getState(), projectId).snapshot,
+      useTerminalFoldersStore.getState().byProject[projectId] ?? NO_FOLDERS,
+    ).get(rest.slice(at + 1));
+    return folder ? homeFolderLocation(folder, home) : null;
+  }
+  return null;
+}
+
+/**
+ * Every location a project's windows are at, distinct, from the three records main keeps: its agent windows, its
+ * terminal windows on other hosts, and the folders its terminals on the project folder's host were started in. These
+ * (with the home and the current pin) are the locations main accepts a pin on and serves reads for.
+ */
+export function windowLocationsFrom(input: {
+  home: Location | null;
+  agents: AgentWindowLocations | undefined;
+  terminals: readonly TerminalWindowInfo[];
+  folders: TerminalFolders;
+}): Location[] {
+  const { home } = input;
+  const out = new Map<string, Location>();
+  const add = (loc: Location): void => {
+    const key = keyOfLocation(loc);
+    if (!out.has(key)) out.set(key, loc);
+  };
+  for (const loc of Object.values(input.agents ?? {})) add(loc);
+  for (const record of input.terminals) add(terminalRecordLocation(record, home));
+  if (home) for (const directory of Object.values(input.folders)) add(homeFolderLocation(directory, home));
+  return [...out.values()];
+}
+
+/** {@link windowLocationsFrom} for a listed project, read from the stores now. */
+export function windowLocationsOf(projectId: string): Location[] {
+  return windowLocationsFrom({
+    home: scopeOfProject(projectId)?.home ?? null,
+    agents: useAgentWindowsStore.getState().locations[projectId],
+    terminals: useTerminalWindowsStore.getState().byProject[projectId] ?? NO_TERMINALS,
+    folders: useTerminalFoldersStore.getState().byProject[projectId] ?? NO_FOLDERS,
+  });
+}
+
+/**
+ * The presence store's key of the presence that REACHES a location for a project: the project id (its own presence)
+ * for a location on its project folder's host, `projectId NUL hostId` for one on another host. A project with no
+ * home main could key reaches everything through its own presence, as before.
+ */
+export function reachScopeFor(projectId: string, home: Location | null, location: Location | null): string {
+  if (!location || !home || location.hostId === home.hostId) return projectId;
+  try {
+    return terminalScopeId(projectId, location.hostId, home.hostId);
+  } catch {
+    return projectId;
+  }
+}
+
+/** {@link reachScopeFor} of the location a project's panels show. */
+export function reachScopeOf(scope: Pick<PanelScope, 'projectId' | 'home' | 'location'>): string {
+  return reachScopeFor(scope.projectId, scope.home, scope.location);
+}
+
+/** Whether the presence that reaches a project's shown location is connected (so it can be read, watched and held). */
+export function shownReachable(
+  scope: Pick<PanelScope, 'projectId' | 'home' | 'location'>,
+  statuses: Readonly<Record<string, Pick<ConnectionStatus, 'state'>>>,
+): boolean {
+  return scope.location !== null && statuses[reachScopeOf(scope)]?.state === 'connected';
 }
 
 function scopeOf(project: ProjectInfo): PanelScope {
   const home = homeOfProject(project);
   const setting = project.panel ?? DEFAULT_PANEL_LOCATION;
-  const activeWindow = activeWindowOf(project.id);
+  const activeWindow = activeWindowOf(project.id, home);
   const location = shownLocationOf(setting, home, activeWindow);
   return {
     projectId: project.id,
@@ -154,6 +272,9 @@ export function recomputeNavigation(): void {
 useProjectsStore.subscribe(recomputeNavigation);
 useWorkspaceTabsStore.subscribe(recomputeNavigation);
 useAgentWindowsStore.subscribe(recomputeNavigation);
+useTerminalWindowsStore.subscribe(recomputeNavigation);
+useTerminalFoldersStore.subscribe(recomputeNavigation);
+useMuxTopologyStore.subscribe(recomputeNavigation);
 recomputeNavigation();
 
 const NO_SCOPES: Record<string, PanelScope> = {};
@@ -240,18 +361,21 @@ export function memoryProjectOf(key: string): string | null {
  * projects (`providerFor` refuses `SessionGoneError`), and the showing project's window record or pin names the
  * location. With no connected project at or showing it, the home is addressed through one of its projects (the
  * active one, else the first), which fails until one connects; nothing loads it then (`panelDataSync`).
+ *
+ * "Connected" for a project that SHOWS a location means the presence that reaches it ({@link reachScopeOf}): its
+ * presence on the location's host, which need not be its project folder's.
  */
 export type ReadTarget = { kind: 'project'; projectId: string } | { kind: 'location'; location: Location };
 
 export function readTargetOf(key: string): ReadTarget | null {
   const { activeProjectId, scopes } = useNavigationStore.getState();
-  const statuses = useSessionStore.getState().statuses;
+  const statuses = usePresenceStore.getState().statuses;
   const connected = (projectId: string): boolean => statuses[projectId]?.state === 'connected';
   const homes = Object.values(scopes).filter((s) => s.homeKey === key);
   const atHome = homes.find((s) => connected(s.projectId));
   if (atHome) return { kind: 'project', projectId: atHome.projectId };
   const shown = Object.values(scopes).filter((s) => s.key === key && s.location !== null);
-  const shownConnected = shown.find((s) => connected(s.projectId));
+  const shownConnected = shown.find((s) => shownReachable(s, statuses));
   if (homes.length > 0 && !shownConnected) {
     const pick = homes.find((s) => s.projectId === activeProjectId) ?? homes[0]!;
     return { kind: 'project', projectId: pick.projectId };

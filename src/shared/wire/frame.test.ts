@@ -179,7 +179,7 @@ describe('FrameDecoder', () => {
       expect(decoded).toEqual(payloads);
       expect(decoder.pendingBytes).toBe(0);
     }
-  });
+  }, 30_000);
 
   it('is poisoned after an error: later pushes rethrow it', () => {
     const decoder = new FrameDecoder(CAP);

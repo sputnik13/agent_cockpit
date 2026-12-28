@@ -1,6 +1,6 @@
 /**
  * What the app knows of Antigravity (`agy acp`) that main, the adapter and the renderer share
- * (docs/proposals/_active_agy-harness.md "Launch", "Permissions, consent and trust", "Stability and version policy").
+ * (docs/design/agent-pane-controls.md "Launch", "Permissions, consent and trust", "Stability and version policy").
  * The helper holds the same rules in Go (`remote-helper/agent_spec.go`, `agent_acp.go`).
  */
 
@@ -32,14 +32,55 @@ export const isAgyLevel = (v: unknown): v is AgyLevel => typeof v === 'string' &
 /** The agy modes (everything but the launch flag), strict to loose. */
 export type AgyMode = Exclude<AgyLevel, 'skip-permissions'>;
 
-/** What a session starts at with no record of its own, and when its record cannot be read (decision Q2, A12). */
-export const DEFAULT_AGY_LEVEL: AgyLevel = 'default';
+/**
+ * The level a session runs at when nothing says otherwise or what says it cannot be trusted: no record of its own, a
+ * record that cannot be read, a resume or a fork under a new agent id, a level the session does not offer or that agy
+ * (or an older helper) refuses. Always Ask: a fallback never loosens a session.
+ */
+export const AGY_FALLBACK_LEVEL: AgyLevel = 'default';
 
 /**
- * The modes the picker may offer, and only when the session reports them (decision A11): Ask and Accept edits always,
- * Plan because P0 showed a plan review needs no request of its own. Auto is withheld: never entered with a real model.
+ * The shipped Preferences default: the level a NEW agy session starts at when the profile stores none (the owner's
+ * decision: Auto on every harness). Never a fallback ({@link AGY_FALLBACK_LEVEL} is): a session that does not report
+ * Auto starts at Ask with a notice.
  */
-export const AGY_OFFERED_MODES: readonly AgyMode[] = ['plan', 'default', 'accept-edits'];
+export const DEFAULT_AGY_LEVEL: AgyLevel = 'auto';
+
+/**
+ * The modes the picker may offer, and only when the session reports them (decision A11): Ask always, Plan, Accept
+ * edits and Auto when agy lists them for the session (`modes.availableModes`). Auto is agy's own classifier mode
+ * ("approve edits and safe commands; ask before irreversible actions") and depends on agy's terminal sandbox.
+ */
+export const AGY_OFFERED_MODES: readonly AgyMode[] = ['plan', 'default', 'accept-edits', 'auto'];
+
+/**
+ * How Auto reads in the picker and Preferences: `changed` (the warning badge, no confirm) or `danger` (the `unsafe`
+ * badge, a confirm for a Preferences default, `confirmed: true` and consent for a pick). The ONE place that decides
+ * it: {@link agyLevelDangerous} and the adapter's picker read it. `changed` by the owner's decision after the
+ * real-agy probe (agy 1.6.4, 2026-12-25): Auto is the default, so it is not confirmed pick by pick, and what it does
+ * is said once in {@link AGY_AUTO_DESCRIPTION}.
+ */
+export const AGY_AUTO_TONE: 'changed' | 'danger' = 'changed';
+
+/**
+ * Whether an agy level runs tools with no approval by the user: Skip permissions, and Auto when {@link AGY_AUTO_TONE}
+ * says so. agy's levels are judged here, never by the value-keyed `isDangerousPermission` (an agy `auto` would read
+ * as Claude's `auto`).
+ */
+export const agyLevelDangerous = (level: string): boolean =>
+  level === 'skip-permissions' || (level === 'auto' && (AGY_AUTO_TONE as string) === 'danger');
+
+/**
+ * What Auto does, said once (the picker, Preferences and the consent text all use it). Probed on agy 1.6.4
+ * (2026-12-25): at Auto edits, `ls`, `rm` in the working directory, reads outside it and a network `curl` (first
+ * blocked by agy's sandbox, then retried outside it on agy's own reviewer's say) all ran with no request; one request
+ * came, for `rm -rf` outside the sandbox.
+ */
+export const AGY_AUTO_DESCRIPTION =
+  "agy's own reviewer decides what runs without asking you: files in the workspace are edited, overwritten and deleted, " +
+  "commands run in agy's sandbox, files outside the workspace are read, and the reviewer can let a command use the " +
+  'network outside the sandbox, all without asking. It asks before what it judges irreversible. The reviewer is ' +
+  "agy's own and may change between agy versions, and Auto being offered does not prove the sandbox works on this host";
 
 /**
  * What approving a directory for agy means (proposal "Consent"): agy is not confined to it, and opening a session
@@ -48,7 +89,8 @@ export const AGY_OFFERED_MODES: readonly AgyMode[] = ['plan', 'default', 'accept
  */
 export const AGY_CONSENT_TEXT =
   "Starting Antigravity (agy) in a directory approves it. agy runs there on this host with your account's full access: " +
-  'it can read and change files and run commands anywhere your account can, not only in this directory. At the Ask level ' +
+  'it can read and change files and run commands anywhere your account can, not only in this directory. A new session ' +
+  `starts at the level set in Preferences, Auto unless you changed it. At Auto ${AGY_AUTO_DESCRIPTION}. At the Ask level ` +
   "it asks before edits and commands, unless agy's settings on this host already allow the action; reading is not " +
   'asked. Opening a session loads what the directory carries for agy without asking: its rules file, its skills and its ' +
   'plugins. It also starts the programs they name: hooks, which are shell commands agy runs when a session starts and ' +
@@ -71,9 +113,11 @@ export const AGY_LEVEL_LABELS: Record<AgyLevel, string> = {
  */
 export const AGY_UNASKED_SUFFIX = ": agy's own settings decide";
 
-/** Whether a level the setup panel shows (a label, as the adapter reports it) is unsafe: Skip permissions, or un-asked. */
+/** Whether a level the setup panel shows (a label, as the adapter reports it) is unsafe: Skip permissions, a dangerous Auto, or un-asked. */
 export const agyShownLevelUnsafe = (shown: string): boolean =>
-  shown === AGY_LEVEL_LABELS['skip-permissions'] || shown.endsWith(AGY_UNASKED_SUFFIX);
+  shown === AGY_LEVEL_LABELS['skip-permissions'] ||
+  (shown === AGY_LEVEL_LABELS.auto && agyLevelDangerous('auto')) ||
+  shown.endsWith(AGY_UNASKED_SUFFIX);
 
 /** The setting id the adapter reports the level under (the `settings` event), and the permission record's key. */
 export const AGY_LEVEL_SETTING = 'agyLevel';
@@ -102,9 +146,6 @@ export function agyVersionAtLeast(have: string, need: string = AGY_MIN_VERSION):
 export const AGY_CONFIG_IDS = ['model', 'thought_level'] as const;
 export type AgyConfigId = (typeof AGY_CONFIG_IDS)[number];
 export const isAgyConfigId = (v: unknown): v is AgyConfigId => typeof v === 'string' && (AGY_CONFIG_IDS as readonly string[]).includes(v);
-
-/** The config option that carries agy's permission mode: read as a mode report, never set. */
-export const AGY_MODE_CONFIG_ID = 'mode';
 
 /**
  * Why the pane does not run agy's `/goal` (inventory rank 40, probed on the fake endpoint): it installs a stop hook that

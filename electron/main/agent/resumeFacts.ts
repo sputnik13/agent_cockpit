@@ -30,8 +30,8 @@
  * the file ({@link MAX_FILE_BYTES}), the agents of a project ({@link MAX_AGENTS_PER_PROJECT}, oldest dropped) and
  * every text field.
  */
-import { randomUUID } from 'node:crypto';
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync } from 'node:fs';
+import { writeFileAtomicSync } from '../atomicWrite';
 import { isAbsolute } from 'node:path';
 import type { AgentPaneResume } from '@shared/agent/panes';
 import { HARNESS_IDS, type HarnessId } from '@shared/agent/types';
@@ -370,14 +370,7 @@ export function fileResumeFacts(path: () => string, profileHash: () => string, o
     if (!entries) profiles.set(profile, (entries = new Map()));
     const persist = (): void => {
       if (!writable) throw new Error(`the resume facts file ${file} is unreadable and could not be kept aside; not overwriting it`);
-      const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
-      try {
-        writeFileSync(tmp, serialize(profiles), { encoding: 'utf8', mode: 0o600 });
-        renameSync(tmp, file);
-      } catch (err) {
-        rmSync(tmp, { force: true });
-        throw err;
-      }
+      writeFileAtomicSync(file, serialize(profiles), { mode: 0o600 });
     };
     inner = storeOver(entries, persist);
     pruneProjects(entries, options, persist);

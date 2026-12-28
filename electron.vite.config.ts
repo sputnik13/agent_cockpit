@@ -7,7 +7,10 @@ const r = (p: string) => resolve(__dirname, p);
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin()],
+    // The Claude Agent SDK is a devDependency (types, tests, `npm run dev`) and is never shipped: kept external so
+    // the bundle holds no SDK code. The packaged app loads the copy downloaded into the profile (docs/BUILD.md
+    // "Claude Agent SDK").
+    plugins: [externalizeDepsPlugin({ include: ['@anthropic-ai/claude-agent-sdk'] })],
     resolve: {
       alias: {
         '@shared': r('src/shared'),

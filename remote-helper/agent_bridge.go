@@ -76,20 +76,9 @@ func runAgentBridge(args []string, in io.Reader, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: agent-bridge --profile <hash> --id <id> --from <seq>")
 		return 2
 	}
-	root, err := brokerRoot(profile, false)
+	dir, _, err := readBrokerMeta(profile, id)
 	if err != nil {
 		fmt.Fprintln(stderr, "agent-bridge:", err)
-		return 1
-	}
-	dir := filepath.Join(root, id)
-	raw, err := os.ReadFile(filepath.Join(dir, brokerMetaName))
-	if err != nil {
-		fmt.Fprintln(stderr, "agent-bridge:", err)
-		return 1
-	}
-	var meta brokerMeta
-	if json.Unmarshal(raw, &meta) != nil || meta.ProfileHash != profile || meta.ID != id {
-		fmt.Fprintln(stderr, "agent-bridge: the broker belongs to another profile")
 		return 1
 	}
 	conn, r, rep, err := dialBroker(dir, brokerRequest{Op: "attach", From: from})
@@ -98,7 +87,7 @@ func runAgentBridge(args []string, in io.Reader, out, stderr io.Writer) int {
 		return 1
 	}
 	defer conn.Close()
-	raw, _ = json.Marshal(rep)
+	raw, _ := json.Marshal(rep)
 	fmt.Fprintf(out, "%s\n", raw)
 	if !rep.OK {
 		return 1

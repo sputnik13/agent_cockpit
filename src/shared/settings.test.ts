@@ -5,6 +5,7 @@ import {
   AGENT_IDLE_NEVER,
   AGENT_IDLE_OPTIONS,
   DEFAULT_SETTINGS,
+  LEGACY_MIRROR_KEYS,
   MUX_SCROLLBACK_LINES_MAX,
   SESSION_IDLE_TIMEOUT_MAX_MIN,
   STRUCTURED_FOLD_MAX_MB_MAX,
@@ -14,6 +15,12 @@ import {
   normalizeSettings,
   structuredFoldReadMaxBytes,
 } from './settings';
+
+describe('DEFAULT_SETTINGS.terminalBackend', () => {
+  it('is Cockpit mux, the only backend main runs (the Reset all and first-run value)', () => {
+    expect(DEFAULT_SETTINGS.terminalBackend).toBe('cockpit-mux');
+  });
+});
 
 describe('normalizeSettings — muxPersistScrollback', () => {
   it('defaults to durable recovery and accepts only an explicit false privacy choice', () => {
@@ -130,33 +137,6 @@ describe('structuredFoldReadMaxBytes', () => {
 
   it('is a pure function: same input always yields the same output, no hidden state', () => {
     expect(structuredFoldReadMaxBytes(7)).toBe(structuredFoldReadMaxBytes(7));
-  });
-});
-
-describe('normalizeSettings — tmuxPauseMode', () => {
-  it('defaults to false (opt-in)', () => {
-    expect(normalizeSettings({}).tmuxPauseMode).toBe(false);
-    expect(DEFAULT_SETTINGS.tmuxPauseMode).toBe(false);
-  });
-  it('is true only for an exact boolean true', () => {
-    expect(normalizeSettings({ tmuxPauseMode: true }).tmuxPauseMode).toBe(true);
-    expect(normalizeSettings({ tmuxPauseMode: 'yes' as unknown as boolean }).tmuxPauseMode).toBe(
-      false,
-    );
-  });
-});
-
-describe('normalizeSettings — tmuxFormatSubscriptions', () => {
-  it('defaults to false (opt-in)', () => {
-    expect(normalizeSettings({}).tmuxFormatSubscriptions).toBe(false);
-    expect(DEFAULT_SETTINGS.tmuxFormatSubscriptions).toBe(false);
-  });
-  it('is true only for an exact boolean true', () => {
-    expect(normalizeSettings({ tmuxFormatSubscriptions: true }).tmuxFormatSubscriptions).toBe(true);
-    expect(
-      normalizeSettings({ tmuxFormatSubscriptions: 1 as unknown as boolean })
-        .tmuxFormatSubscriptions,
-    ).toBe(false);
   });
 });
 
@@ -285,18 +265,23 @@ describe('normalizeSettings — devEnv', () => {
   });
 
   it('keeps a valid mode + memory', () => {
-    expect(normalizeSettings({ devEnv: { mode: 'tmux', memoryMaxMb: 8192 } }).devEnv).toEqual({
-      mode: 'tmux',
+    expect(normalizeSettings({ devEnv: { mode: 'none', memoryMaxMb: 8192 } }).devEnv).toEqual({
+      mode: 'none',
       memoryMaxMb: 8192,
       tasksMax: 4096,
     });
+    expect(normalizeSettings({ devEnv: { mode: 'systemd-scope' } }).devEnv.mode).toBe('systemd-scope');
   });
 
-  it('falls back the mode on an unknown value (incl. reserved devcontainer)', () => {
-    expect(normalizeSettings({ devEnv: { mode: 'devcontainer' } }).devEnv.mode).toBe(
-      'systemd-scope',
-    );
-    expect(normalizeSettings({ devEnv: { mode: 'nonsense' } }).devEnv.mode).toBe('systemd-scope');
+  it('reads any other string as no cap: the older uncapped value `tmux`, a reserved or an unknown one', () => {
+    for (const mode of ['tmux', 'devcontainer', 'nonsense', '']) {
+      expect(normalizeSettings({ devEnv: { mode } }).devEnv.mode, mode).toBe('none');
+    }
+  });
+
+  it('reads an absent or a non-string mode as the cap', () => {
+    expect(normalizeSettings({ devEnv: { memoryMaxMb: 8192 } }).devEnv.mode).toBe('systemd-scope');
+    expect(normalizeSettings({ devEnv: { mode: 42 as unknown as 'none' } }).devEnv.mode).toBe('systemd-scope');
   });
 
   it('rejects an out-of-range / non-numeric memory cap and floors fractions', () => {
@@ -339,26 +324,24 @@ describe('normalizeSettings — terminalRenderer', () => {
   });
 });
 
-describe('normalizeSettings — Cockpit-mux default promotion', () => {
-  it('uses a caller-supplied backend default only when no explicit backend exists', () => {
-    expect(normalizeSettings({}, { defaultTerminalBackend: 'cockpit-mux' }).terminalBackend).toBe(
-      'cockpit-mux',
-    );
-    expect(
-      normalizeSettings(
-        { terminalBackend: 'control-mode' },
-        { defaultTerminalBackend: 'cockpit-mux' },
-      ).terminalBackend,
-    ).toBe('control-mode');
+describe('normalizeSettings — terminalBackend is a constant legacy mirror', () => {
+  it('is Cockpit mux whatever the input holds: an older build\'s backend, an unknown value, none', () => {
+    for (const terminalBackend of ['control-mode', 'session-per-tab', 'cockpit-mux', 'x', 42, null, undefined]) {
+      const input = terminalBackend === undefined ? {} : { terminalBackend };
+      expect(normalizeSettings(input).terminalBackend, String(terminalBackend)).toBe('cockpit-mux');
+    }
+    expect(normalizeSettings('not an object').terminalBackend).toBe('cockpit-mux');
   });
 
-  it('ignores the legacy migration flag without changing the selected backend', () => {
-    const normalized = normalizeSettings({
-      terminalBackend: 'session-per-tab',
-      terminalBackendMigration: 'pending',
-    });
+  it('is a legacy mirror: no choice, so a patch naming another value changes nothing', () => {
+    expect(LEGACY_MIRROR_KEYS).toContain('terminalBackend');
+    const patched = normalizeSettings({ ...DEFAULT_SETTINGS, terminalBackend: 'session-per-tab' as never });
+    expect(patched).toEqual(DEFAULT_SETTINGS);
+  });
 
-    expect(normalized.terminalBackend).toBe('session-per-tab');
+  it('drops the legacy migration flag', () => {
+    const normalized = normalizeSettings({ terminalBackend: 'session-per-tab', terminalBackendMigration: 'pending' });
+    expect(normalized.terminalBackend).toBe('cockpit-mux');
     expect(normalized).not.toHaveProperty('terminalBackendMigration');
   });
 });

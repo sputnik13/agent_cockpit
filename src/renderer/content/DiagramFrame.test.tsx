@@ -6,6 +6,7 @@ import '@testing-library/jest-dom/vitest';
 import { DEFAULT_SETTINGS } from '@shared/settings';
 import { useSettingsStore } from '../settings';
 import { DiagramFrame } from './DiagramFrame';
+import { createFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 const HEIGHT_KEY = 'ac:diagramHeight';
 
@@ -31,17 +32,7 @@ beforeEach(() => {
   // This runner's jsdom lacks a working localStorage; provide a fresh
   // in-memory one (same pattern as beads.test.tsx) so the persisted-override
   // read/write path behaves like the real app.
-  const mem = new Map<string, string>();
-  vi.stubGlobal('localStorage', {
-    getItem: (k: string) => mem.get(k) ?? null,
-    setItem: (k: string, v: string) => void mem.set(k, String(v)),
-    removeItem: (k: string) => void mem.delete(k),
-    clear: () => mem.clear(),
-    key: (i: number) => [...mem.keys()][i] ?? null,
-    get length() {
-      return mem.size;
-    },
-  });
+    vi.stubGlobal('localStorage', createFakeLocalStorage());
   stubHeight = 0;
   stubWidth = 0;
   stubViewportWidth = 0;

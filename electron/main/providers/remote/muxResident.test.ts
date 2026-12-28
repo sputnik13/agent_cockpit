@@ -10,11 +10,10 @@ import type { RemoteConnectionSpec } from '../types';
 
 const hoisted = vi.hoisted(() => ({
   settings: {
-    deterministicSessionNames: false,
     terminalBackend: 'cockpit-mux',
     muxPersistScrollback: true,
     muxScrollbackLines: 10_000,
-    devEnv: { mode: 'tmux', memoryMaxMb: 16384 },
+    devEnv: { mode: 'none', memoryMaxMb: 16384 },
   },
   daemon: null as null | FakeMuxDaemon,
   sshConfig: {} as { hostName?: string; port?: number; user?: string },

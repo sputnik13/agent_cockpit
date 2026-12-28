@@ -4,7 +4,6 @@ import { createWorkingTreeWatcher, hasNativeRecursiveWatch } from './workingTree
 describe('hasNativeRecursiveWatch', () => {
   it('is true only where the OS has a single-handle recursive watch', () => {
     expect(hasNativeRecursiveWatch('darwin')).toBe(true);
-    expect(hasNativeRecursiveWatch('win32')).toBe(true);
     expect(hasNativeRecursiveWatch('linux')).toBe(false);
   });
 });
@@ -40,7 +39,7 @@ function fakeChokidar() {
   return { fn, handle, calls, fire: (p: string) => all('add', p) };
 }
 
-describe('createWorkingTreeWatcher — native path (darwin/win32)', () => {
+describe('createWorkingTreeWatcher — native path (darwin)', () => {
   it('opens ONE recursive fs.watch and feeds filtered, non-null paths', () => {
     const fs = fakeFsWatch();
     const onPath = vi.fn();
@@ -71,7 +70,7 @@ describe('createWorkingTreeWatcher — native path (darwin/win32)', () => {
       rootPath: '/repo',
       shouldIgnore: () => false,
       onPath: vi.fn(),
-      platform: 'win32',
+      platform: 'darwin',
       fsWatchFn: fs.fn as never,
       chokidarWatchFn: chok.fn as never,
     });

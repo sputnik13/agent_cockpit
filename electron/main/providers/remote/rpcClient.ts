@@ -81,6 +81,9 @@ export interface CallbackBindResult {
 }
 
 export interface ReadFileResult {
+  /** The path is not a regular file (device, FIFO, socket, directory); the helper never opened it. Absent from an
+   *  older helper, which then keeps its old behavior. */
+  notRegular?: boolean;
   content: string;
   truncated: boolean;
   /** Real binary sniff from the helper (mirrors electron/main/git/files.ts's
@@ -520,6 +523,21 @@ export class HelperRpcClient {
     // resolves a relative `dir` against that worktree root instead of the
     // project root (working-tree read parity with readFile).
     return this.call<ListDirEntry[]>('listDir', { dir, root, worktreePath });
+  }
+
+  /**
+   * The folders directly inside the absolute `path` whose names contain `prefix` (folder names only, bounded by the
+   * helper in names and in time). Additive to protocol version 2: an older helper rejects with
+   * `unknown method "folderList"`. The answer is not trusted as typed: the caller checks its shape
+   * (`electron/main/windows/hostFolders.ts`).
+   */
+  folderList(path: string, prefix: string): Promise<unknown> {
+    return this.call<unknown>('folderList', { path, prefix });
+  }
+
+  /** Whether the absolute `path` is a folder that can be listed, and its git branch. Additive, like `folderList`. */
+  folderCheck(path: string): Promise<unknown> {
+    return this.call<unknown>('folderCheck', { path });
   }
 
   /**

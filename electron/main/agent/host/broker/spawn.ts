@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
+import { shellQuote } from '@shared/shell/quote';
 import type { RemoteTransport } from '../../../providers/remote/transportTypes';
 
 /** A running helper command: raw bytes in and out. */
@@ -48,9 +49,6 @@ export class LocalBrokerSpawn implements BrokerSpawn {
     });
   }
 }
-
-/** One POSIX-shell word: single-quoted, so no byte of an argument is interpreted. */
-export const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /**
  * Only `agent-start`, `agent-trust`, `agent-threads`, `agent-thread-action`, `agent-fork` and `agent-usage` need the

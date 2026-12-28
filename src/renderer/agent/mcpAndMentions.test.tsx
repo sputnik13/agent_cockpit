@@ -3,54 +3,14 @@
  * MCP sign-in and input cards, and `@` file mentions in the composer (docs/design/agent-pane-controls.md
  * "MCP sign-in and input", "File mentions"): each is offered only where the session reports it.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { emptyAgentView, foldAgentEvent, type AgentSnapshot } from '@shared/agent/fold';
+import { LOCAL, agentApi as api, mountAgentPane, setupAgentPaneTest } from '../testing/agentPaneHarness';
+
 import type { AgentEvent } from '@shared/agent/types';
 
-// `agentCockpit` captures `window.api` at import time: install the fake first.
-const api = vi.hoisted(() => {
-  const fake = {
-    homeDir: vi.fn(),
-    provider: { listDir: vi.fn().mockResolvedValue([]), resolvePath: vi.fn() },
-    agent: {
-      attach: vi.fn(),
-      snapshot: vi.fn(),
-      send: vi.fn(),
-      mcpAction: vi.fn(),
-      approve: vi.fn(),
-      answer: vi.fn(),
-      decline: vi.fn(),
-      searchFiles: vi.fn(),
-      harnessStatus: vi.fn(),
-      availability: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
-
-import { useProjectsStore } from '../providerClient';
-import { resetAgentStoreForTest } from './agentStore';
-import { AgentPane } from './AgentPane';
-import { useHarnessStatusStore } from './harnessStatusStore';
-
-const LOCAL = 'p-local';
 const ref = { projectId: LOCAL, agentId: 'am' };
-
-const flush = async (): Promise<void> => {
-  await act(async () => {
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-  });
-};
 
 const session = (harness: 'claude' | 'codex', capabilities: Record<string, boolean>, mcp: Array<{ name: string; state: string }> = []): AgentEvent => ({
   type: 'session',
@@ -60,31 +20,10 @@ const session = (harness: 'claude' | 'codex', capabilities: Record<string, boole
   setup: { permissionMode: 'default', settingSources: ['user'], mcp, notLoaded: [], unsupported: [] },
 });
 
-const mount = async (events: AgentEvent[], harness: 'claude' | 'codex' = 'claude') => {
-  let view = emptyAgentView('e');
-  events.forEach((event, i) => (view = foldAgentEvent(view, { epoch: 'e', seq: i + 1, event })));
-  const snapshot: AgentSnapshot = { ...view, agentId: 'am', cwd: '/repo', harness, link: 'attached', linkDetail: null };
-  api.agent.snapshot.mockResolvedValue(snapshot);
-  const rendered = render(<AgentPane projectId={LOCAL} agentId="am" active onClosed={() => {}} />);
-  await flush();
-  return rendered;
-};
+const mount = (events: AgentEvent[], harness: 'claude' | 'codex' = 'claude') =>
+  mountAgentPane(events, { harness, agentId: 'am', props: { onClosed: () => {} } });
 
-beforeEach(() => {
-  for (const fn of Object.values(api.agent)) {
-    fn.mockReset();
-    fn.mockResolvedValue(undefined);
-  }
-  api.agent.snapshot.mockResolvedValue(null);
-  resetAgentStoreForTest();
-  useHarnessStatusStore.setState({ byProject: {} });
-  useProjectsStore.setState({
-    projects: [{ id: LOCAL, label: LOCAL, kind: 'local', connection: { kind: 'local', rootPath: '/repo' } }] as never,
-    activeId: LOCAL,
-  });
-});
-
-afterEach(() => cleanup());
+setupAgentPaneTest({ snapshot: null });
 
 describe('MCP sign-in and input', () => {
   it('a form from a server is a question card with its title and message; optional fields need no answer', async () => {

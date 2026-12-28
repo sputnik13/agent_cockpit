@@ -1,6 +1,6 @@
 /**
- * Panel locations in main (step 4, P4.3): adoption on listing, the home and panel fields of a listed project, and the
- * rules of a set (a pin is one of the project's own locations; a pin to the home is stored symbolically).
+ * Panel locations in main: adoption on listing, the home and panel fields of a listed project, and the
+ * rules of a set (a pin is one of the project's own locations, on any host; a pin to the home is stored symbolically).
  */
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,7 +13,13 @@ import { getProjectMetaOn } from '../store/projectMeta';
 import type { ConnectionSpec } from '../providers/types';
 import { shownLocationOf } from '@shared/hostProject/panelLocation';
 import { LocationRefusedError } from './errors';
-import { markNewProjectFollows, parsePanelLocation, setProjectPanelLocation, withPanelInfo } from './panelLocations';
+import {
+  markNewProjectFollows,
+  parsePanelLocation,
+  pinnedElsewhereOf,
+  setProjectPanelLocation,
+  withPanelInfo,
+} from './panelLocations';
 
 type DB = Database.Database;
 
@@ -102,28 +108,81 @@ describeDb('panel locations', () => {
     expect(setProjectPanelLocation(db, 'p1', { mode: 'follow' }, home, [])).toEqual({ mode: 'follow' });
   });
 
-  it('a pin on another host than the home is refused (host-mismatch), even a location the project owns there', () => {
+  it('a pin on another host is accepted where the project owns a record there, and stored with its host (T-CH7)', () => {
     const home = { hostId: 'local', root: '/a' };
-    // An owned location on another host (a window left there by an address change): follow does not follow it, and a
-    // pin to it is refused the same way, so main never holds or shows another host's directory for the panels.
+    // The project has a window on another host: which host its own folder is on is no condition for a pin.
     const owned = [{ projectId: 'p1', hostId: 'h-other', root: '/agent' }];
     setProjectPanelLocation(db, 'p1', { mode: 'follow' }, home, []);
-    let err: unknown;
-    try {
-      setProjectPanelLocation(db, 'p1', { mode: 'pinned', hostId: 'h-other', root: '/agent' }, home, owned as never);
-    } catch (e) {
-      err = e;
+    expect(setProjectPanelLocation(db, 'p1', { mode: 'pinned', hostId: 'h-other', root: '/agent/' }, home, owned)).toEqual({
+      mode: 'pinned',
+      hostId: 'h-other',
+      root: '/agent',
+    });
+    expect(getProjectMetaOn(db, 'p1')!.panelLocation).toEqual({ mode: 'pinned', hostId: 'h-other', root: '/agent' });
+    // Exactly the columns an older build already reads: `pinned`, the host id and the root.
+    expect(
+      db.prepare('SELECT panel_mode, pin_host_id, pin_root FROM agent_cockpit_project_meta WHERE project_id = ?').get('p1'),
+    ).toEqual({ panel_mode: 'pinned', pin_host_id: 'h-other', pin_root: '/agent' });
+  });
+
+  it('a pin on another host the project owns no record on is refused (project-mismatch) and nothing is stored', () => {
+    const home = { hostId: 'local', root: '/a' };
+    setProjectPanelLocation(db, 'p1', { mode: 'follow' }, home, []);
+    const refused = (raw: unknown, owned: Array<{ projectId: string; hostId: string; root: string }>): unknown => {
+      try {
+        setProjectPanelLocation(db, 'p1', raw, home, owned);
+      } catch (e) {
+        return e;
+      }
+      return null;
+    };
+    for (const err of [
+      // No record of the project names that directory on that host.
+      refused({ mode: 'pinned', hostId: 'h-other', root: '/agent' }, []),
+      // The same directory on ANOTHER host than the record's.
+      refused({ mode: 'pinned', hostId: 'h-third', root: '/agent' }, [{ projectId: 'p1', hostId: 'h-other', root: '/agent' }]),
+      // The home's directory on another host is not the home.
+      refused({ mode: 'pinned', hostId: 'h-other', root: '/a' }, []),
+      // Another project's record on that host.
+      refused({ mode: 'pinned', hostId: 'h-other', root: '/agent' }, [{ projectId: 'p2', hostId: 'h-other', root: '/agent' }]),
+    ]) {
+      expect(err).toBeInstanceOf(LocationRefusedError);
+      expect((err as LocationRefusedError).reason).toBe('project-mismatch');
     }
-    expect(err).toBeInstanceOf(LocationRefusedError);
-    expect((err as LocationRefusedError).reason).toBe('host-mismatch');
     expect(getProjectMetaOn(db, 'p1')!.panelLocation).toEqual({ mode: 'follow' });
   });
 
-  it('a stored pin on another host shows the home (shownLocationOf)', () => {
+  it('a pin is shown where it points, on any host; following shows the active window on any host (shownLocationOf)', () => {
     const home = { hostId: 'local', root: '/a' };
     const win = { hostId: 'local', root: '/agent' };
-    expect(shownLocationOf({ mode: 'pinned', hostId: 'h-other', root: '/agent' }, home, win)).toEqual(home);
+    const far = { hostId: 'h-other', root: '/agent' };
+    expect(shownLocationOf({ mode: 'pinned', hostId: 'h-other', root: '/agent' }, home, win)).toEqual(far);
     expect(shownLocationOf({ mode: 'pinned', hostId: 'local', root: '/agent' }, home, null)).toEqual(win);
+    expect(shownLocationOf({ mode: 'follow' }, home, far)).toEqual(far);
+    expect(shownLocationOf({ mode: 'follow' }, home, null)).toEqual(home);
+    expect(shownLocationOf({ mode: 'pinned-home' }, home, far)).toEqual(home);
+  });
+
+  it('pinnedElsewhereOf names a pin on another host than the project folder\'s, and nothing else', () => {
+    const home = { hostId: 'local', root: '/a' };
+    const at = () => pinnedElsewhereOf(() => db, 'p1', home);
+    expect(at()).toBeNull(); // no meta row
+    setProjectPanelLocation(db, 'p1', { mode: 'follow' }, home, []);
+    expect(at()).toBeNull();
+    setProjectPanelLocation(db, 'p1', { mode: 'pinned', hostId: 'local', root: '/agent' }, home, [{ projectId: 'p1', hostId: 'local', root: '/agent' }]);
+    expect(at()).toBeNull(); // on the project folder's host: its own presence reaches it
+    setProjectPanelLocation(db, 'p1', { mode: 'pinned', hostId: 'h-other', root: '/far' }, home, [{ projectId: 'p1', hostId: 'h-other', root: '/far' }]);
+    expect(at()).toEqual({ hostId: 'h-other', root: '/far' });
+    expect(pinnedElsewhereOf(() => db, 'p1', null)).toBeNull(); // no project folder main could key
+    expect(
+      pinnedElsewhereOf(
+        () => {
+          throw new Error('locked');
+        },
+        'p1',
+        home,
+      ),
+    ).toBeNull();
   });
 
   it('refuses a malformed setting', () => {

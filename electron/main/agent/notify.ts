@@ -42,8 +42,11 @@ export interface NeedNotifier {
   show: (ref: AgentPaneRef, text: { title: string; body: string }) => boolean;
   /** Close and drop one tab's notification (its session ended or was closed). */
   forget: (ref: AgentPaneRef) => void;
-  /** Close and drop every notification of a project (it disconnected or was removed). */
-  forgetProject: (projectId: string) => void;
+  /**
+   * Close and drop every notification of a project (it disconnected or was removed). `only`: just the agents it
+   * accepts (the project's agents on the one host whose presence went).
+   */
+  forgetProject: (projectId: string, only?: (agentId: string) => boolean) => void;
   /** Close every notification still showing. */
   dispose: () => void;
 }
@@ -103,9 +106,10 @@ export function createNeedNotifier(deps: NeedNotifierDeps): NeedNotifier {
       live.delete(key);
       n?.close();
     },
-    forgetProject: (projectId) => {
+    forgetProject: (projectId, only) => {
+      const prefix = `${projectId} `;
       for (const [key, n] of [...live]) {
-        if (key.startsWith(`${projectId} `)) {
+        if (key.startsWith(prefix) && (!only || only(key.slice(prefix.length)))) {
           live.delete(key);
           n.close();
         }

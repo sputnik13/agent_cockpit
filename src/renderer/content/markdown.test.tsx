@@ -3299,12 +3299,11 @@ describe('RenderedMarkdown — integration verification (local_repo_explorer-ren
     // decorates (docs/design/ui-rendered-markdown-diff.md's own
     // "Compatibility with Existing Note-Anchoring & Verification" section):
     // headings/paragraphs from every file; fenced code from DESIGN.md's
-    // directory-tree fence and the active ghostty/wterm proposal's typescript/sql/
-    // sh fences; tables from ARCHITECTURE.md, ui-design-language.md, and
-    // that proposal; blockquotes from the same proposal (verified via `grep -rn '^>' docs` before
-    // picking this corpus — real blockquotes exist in docs/BUILD.md and
-    // several docs/proposals/*.md, so no synthetic blockquote document was
-    // needed).
+    // directory-tree fence and docs/BUILD.md's sh fences; tables from
+    // ARCHITECTURE.md and ui-design-language.md; blockquotes from
+    // docs/BUILD.md (verified via `grep -rn '^>' docs` before picking this
+    // corpus, so no synthetic blockquote document was needed). Every entry
+    // must ship in the published tree, which has no docs/proposals.
     const CORPUS_FILES = [
       'docs/ARCHITECTURE.md',
       'docs/DESIGN.md',
@@ -3312,7 +3311,7 @@ describe('RenderedMarkdown — integration verification (local_repo_explorer-ren
       'docs/design/ui-design-language.md',
       'docs/design/ui-rendered-markdown-diff.md',
       'docs/TEST_PLAN.md',
-      'docs/proposals/_active_ghostty-wterm-multiplexer.md',
+      'docs/BUILD.md',
     ] as const;
 
     // Resolved from process.cwd() (repo root under every sanctioned

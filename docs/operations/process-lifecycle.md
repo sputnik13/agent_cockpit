@@ -5,10 +5,12 @@
 ## Scope and outcome
 
 This record covers local `cockpit-mux` processes, PTY shells and their child
-helpers, local tmux servers/sessions, Electron/Playwright test processes, and
-packaging commands. Automated teardown is scoped to a unique profile, process
-group, or tmux socket. It must never signal the live Electron instance launched
-from `node_modules` or the production `tmux -L agent-cockpit` server.
+helpers, Electron/Playwright test processes, and packaging commands. Automated
+teardown is scoped to a unique profile, mux home, process group, or temporary
+root. It must never signal the live Electron instance launched from
+`node_modules`, the default mux daemon, or a user profile's mux daemon. Cockpit
+mux is the only terminal backend; terminal sessions an older build left running
+under another backend are never listed, signaled or removed.
 
 ## Root causes and evidence
 
@@ -76,44 +78,50 @@ the operations lock. The attachment's recorder/database handles must not be
 closed by the exit watcher while `Operations.Close()` is finalizing its final
 keyframe.
 
-### tmux integration tests shared the live socket
+### Isolated runs reached shared session resources
 
-`electron/main/providers/local/tmuxControl.test.ts` hard-coded
-`-L agent-cockpit`. E2E launch configured an isolated mux home but did not set
-`AC_TMUX_SOCKET`, so a scenario using the tmux backend could reach the same
-server. Both paths could add sessions to the long-lived production server.
-The integration test now gets a unique `ac-test-*` socket and kills its server
-after each test. If startup fails after tmux has created the test server, the
-fixture closes the manager and kills that exact server before skipping. Packaged
-E2E, explicitly isolated-development, and `bin/run-isolated` runs set a unique
-socket, keep `exit-empty off` (the isolated server is only ever started by a
-variable-free process; it is not allowed to exit on its own), and kill only that
-exact socket during teardown.
-The isolated launcher starts a detached guardian before packaging; it watches
-the launcher and app identities, owns cleanup of the unique socket/profile,
-and removes an incomplete build directory if the launcher dies before app
-launch. A successful isolated app build remains available.
-Production default behavior is unchanged: detached tmux sessions intentionally
-survive application restarts and are not TTL-reaped.
+Test and isolated launches once shared a long-lived terminal server with the
+user's own instance, so a scenario could add sessions to it. Packaged E2E,
+explicitly isolated-development, and `bin/run-isolated` runs now set
+`AC_ISOLATED_RUN=1` together with their own `COCKPIT_MUX_HOME`, so their daemon,
+catalog and sockets live under that run's temporary root. The persistent
+callback e2e run (`tests/e2e/support/callbackRun.ts`) sets only its own
+`COCKPIT_MUX_HOME`: it carries neither the marker nor the ephemeral flag, so it
+is not an isolated run in the sense of this section, though its daemon and
+sockets still live under its own temporary root. Isolated development
+and `bin/run-isolated` also set `COCKPIT_MUX_EPHEMERAL=1`, so the daemon stops
+with the app (owner pipe); E2E scenarios that exercise production lifetime leave
+it unset, and the supervisor stops their daemon (below).
+`bin/run-isolated` starts a detached guardian
+(`scripts/isolated-run-guardian.mjs`) before packaging; it watches the launcher
+and app identities, stops only the processes the run started (and their
+descendants) or whose command line names the run's temporary profile or build
+directory anywhere (this intentionally covers orphaned agent brokers, the
+agent-start helper, crashpad and the callback `cockpit` binary, which carry the
+directory only in their executable path). A bystander such as
+`tail -f <profile>/app.log` is therefore also reaped; keep inspection commands
+off the run's directory names. The guardian removes the temporary profile, and removes an incomplete build
+directory if the launcher dies before app launch. A successful isolated app
+build remains available.
 
 ### Playwright hooks were insufficient on hard termination
 
 The E2E spec had `afterEach` cleanup for ordinary completion, but a SIGKILL of
 the Playwright runner bypasses all test hooks. The old cleanup also waited only
-for SIGTERM of a detached mux and did not verify completion. Direct E2E
-invocation rejects non-isolated tmux sockets, including `agent-cockpit`. The
-suite now runs under `scripts/run-mux-e2e.mjs`: Playwright, Electron, and their non-detached
+for SIGTERM of a detached mux and did not verify completion. The suite now runs
+under `scripts/run-mux-e2e.mjs`: Playwright, Electron, and their non-detached
 children share a dedicated process group; the supervisor terminates/verifies captured, identity-checked groups,
-kills the run's exact tmux socket and profile-scoped mux daemon, removes its
-unique temp root, and checks for app/mux commands scoped to that root. Only
+stops the run's profile-scoped mux daemon (its `--home` is unique to the run;
+never a broad `pkill`), removes its unique temp root, and checks for app/mux
+commands scoped to that root. Only
 the separate owner-pipe SIGKILL regression sets `COCKPIT_MUX_EPHEMERAL=1`.
 A run-scoped bootstrap remains the
 detached-group leader while Playwright runs, so the guardian can identify the
 exact group even if the supervisor dies before publishing the runner owner
 record. Process manifests are atomically published. SIGINT/SIGTERM
 routes through the same bounded teardown. The public-entrypoint SIGKILL
-regression runs a packaged app, mux daemon, Playwright, and live isolated tmux
-server, then verifies all four are gone. The separate owner-pipe check verifies
+regression runs a packaged app, mux daemon, and Playwright, then verifies all
+three are gone. The separate owner-pipe check verifies
 mux shutdown without allowing process-group cleanup to mask a broken owner
 pipe.
 
@@ -122,12 +130,14 @@ launcher starts the guardian in a detached process group before the build
 begins. The launcher owns a local socket connection; if it exits or is
 SIGKILLed, the guardian detects EOF and stops the `electron-vite` process tree
 using captured PID/start-time/command identities. Normal `npm run dev` does
-not override Electron `userData` or persistent session resources, and its
-guardian never signals the default tmux server. It retains the historical
+not override Electron `userData` or the default mux home, and its guardian
+never signals the default mux daemon. It retains the historical
 `agent-cockpit` dev profile, separate from packaged production's `Agent
 Cockpit` profile, because the user chose not to migrate existing profile data.
-`npm run dev:isolated` instead uses a temporary profile, unique tmux socket,
-and mux home; the guardian cleans only those resources. In both modes, the
+`npm run dev:isolated` instead uses a temporary profile and mux home (with
+`AC_ISOLATED_RUN=1` and `COCKPIT_MUX_EPHEMERAL=1`); the guardian cleans only
+those resources. `npm run dev:isolated -- --persist <dir>` keeps its profile and
+mux home under `<dir>` and carries neither the marker nor the ephemeral flag. In both modes, the
 guardian removes its own temporary control root. Process-group signaling is
 permitted only while its exact leader remains present, so an old PGID cannot
 target a later unrelated group. The regression fixture SIGKILLs the controller
@@ -162,13 +172,11 @@ marks the logical session dead.
   into owner-pipe shutdown; their guardian must still reap the exact profile.
 - Closing a pane/session explicitly reaps its persisted catalog/history. A
   normal Cockpit quit is not a session close and must not reap that state.
-- Production tmux sessions survive UI disconnect and app restart by design.
-  Detached status alone is not evidence of abandonment; only an explicit user
-  kill removes them. Never set `exit-empty on` or run `kill-server` on the
-  production `agent-cockpit` socket from test cleanup.
-- Test and isolated-dev tmux servers are intentionally ephemeral, use unique
-  socket names, and are removed after the run. The supervisor never queries or
-  signals the production socket.
+- Test and isolated-dev mux daemons are intentionally ephemeral, use a mux
+  home unique to the run, and are removed after it. The supervisor never
+  queries or signals the default mux daemon or a user profile's daemon.
+- The app, its tests and its scripts start no other terminal multiplexer, and
+  never signal sessions an older build left running under another backend.
 
 ## Verification contract
 
@@ -186,8 +194,7 @@ node scripts/test-isolated-run-guardian.mjs
 
 These checks verify ordinary supervisor cleanup, interrupt cleanup, owner-pipe
 cleanup after forced Playwright termination, public-entrypoint cleanup with a
-live packaged app/mux/tmux server, and dev/isolated-launcher cleanup after
-SIGKILL. Record before/after counts for `cockpit-mux|gitstatusd` and
-`tmux -L agent-cockpit list-sessions`; those global counts must not increase.
-The `agent-cockpit` query is read-only. All cleanup commands operate only on
-the unique test socket and temporary paths created by that run.
+live packaged app and mux daemon, and dev/isolated-launcher cleanup after
+SIGKILL. Record before/after counts for `cockpit-mux|gitstatusd`; those global
+counts must not increase. The count is a read-only process listing. All cleanup
+commands operate only on the processes and temporary paths created by that run.

@@ -4,12 +4,18 @@
  * gate. A view that attaches again after an app restart has no settings yet; it resumes with
  * these, so no restore path can enter a value the user did not confirm for that session.
  *
- * Pi (docs/proposals/pi-harness.md "Tool access"): a session's entry holds `{ toolAccess }`, written
+ * Pi (docs/design/agent-pane-controls.md "Tool access"): a session's entry holds `{ toolAccess }`, written
  * only when the user selects a level in the picker. Every Pi start reads it through {@link PermissionRecord.inspect},
  * which tells "no entry" (the default, full) apart from "an entry or a file that cannot be read" (read-only, with a
  * notice), so a session the user set read-only never silently comes back as a writer.
+ *
+ * A second record of the same shape is kept by HARNESS SESSION ({@link sessionRecordKey}; `agent-session-permissions.json`
+ * in the app profile): what a Claude or Codex conversation last ran with, which outlives its tab (the record by agent
+ * id leaves when the tab is closed). A resume of that conversation under a new agent id starts with it
+ * (docs/design/agent-pane-controls.md "Which mode a start uses"). It is bounded ({@link SESSION_RECORD_LIMIT}).
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { writeFileAtomicSync } from '../atomicWrite';
 import { dirname } from 'node:path';
 import {
   isClaudePermissionMode,
@@ -66,6 +72,15 @@ const entryOf = (raw: unknown): RecordEntry => {
   return permissions ? { state: 'valid', permissions } : { state: 'unreadable' };
 };
 
+/** The by-session record's key: the harness, its own session id, and the host the session is on. Built, never parsed. */
+export const sessionRecordKey = (hostId: string, harness: string, sessionId: string): string => `${harness} ${sessionId} ${hostId}`;
+
+/**
+ * How many harness sessions the by-session record keeps. Past it the entry written longest ago leaves, and a resume
+ * of that conversation then starts as one main has no record of (the Preferences default).
+ */
+export const SESSION_RECORD_LIMIT = 10_000;
+
 /** In memory only (tests, and the fallback when the file cannot be written). */
 export function memoryPermissionRecord(): PermissionRecord {
   const map = new Map<string, unknown>();
@@ -82,8 +97,11 @@ export function memoryPermissionRecord(): PermissionRecord {
  * they were read, so one this build cannot parse is written back unchanged rather than dropped (a dropped Pi entry
  * would read as "no record", which is full access). A file that exists but cannot be read is never overwritten in
  * this run: every entry that is not set in this run then inspects as unreadable.
+ *
+ * `limit` (the by-session record): at most that many entries are kept, in the order they were last written (the
+ * file's own key order); a write past it drops the oldest.
  */
-export function filePermissionRecord(where: () => string): PermissionRecord {
+export function filePermissionRecord(where: () => string, options: { limit?: number } = {}): PermissionRecord {
   let map: Map<string, unknown> | null = null;
   let unreadable = false;
   let path = '';
@@ -105,11 +123,9 @@ export function filePermissionRecord(where: () => string): PermissionRecord {
   // back to the strict default, never to a looser value.
   const save = (): void => {
     if (unreadable) return; // kept in memory for this run; the file is left for the user to look at
-    const tmp = `${path}.tmp`;
     try {
       mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(tmp, JSON.stringify(Object.fromEntries(load())), { mode: 0o600 });
-      renameSync(tmp, path);
+      writeFileAtomicSync(path, JSON.stringify(Object.fromEntries(load())), { mode: 0o600 });
     } catch {
       /* kept in memory for this run */
     }
@@ -117,7 +133,16 @@ export function filePermissionRecord(where: () => string): PermissionRecord {
   return {
     get: (id) => parseStartPermissions(load().get(id)),
     set: (id, p) => {
-      load().set(id, p);
+      const entries = load();
+      if (options.limit !== undefined) {
+        // Written last is kept longest: the entry moves to the end, and the oldest leave past the limit.
+        entries.delete(id);
+        for (const oldest of entries.keys()) {
+          if (entries.size < options.limit) break;
+          entries.delete(oldest);
+        }
+      }
+      entries.set(id, p);
       save();
     },
     delete: (id) => {

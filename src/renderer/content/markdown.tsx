@@ -17,9 +17,9 @@ import type { Root, RootContent, Code } from 'mdast';
 import { MermaidFrame } from './mermaid';
 import { GraphvizFrame } from './graphviz';
 import { openLinkTarget, type LinkContext } from '../links/openLinkTarget';
-import { useProjectsStore } from '../providerClient';
-import { LineNoteThread, lineNotesByLine, useNotesStore } from '../notes';
-import { useContentLocation } from './contentLocation';
+import { LinkMenu, type LinkMenuHandle } from '../links/LinkMenu';
+import { LineNoteThread } from '../notes';
+import { useLineNotes } from './useLineNotes';
 import { StateBlock } from '../ui';
 import { roleWash } from '../ui/wash';
 import {
@@ -154,7 +154,7 @@ export function fenceClosed(source: string, node: Code): boolean {
 /**
  * Sanitization schema for bare/inline HTML in Markdown prose (rehype-raw
  * parses it into real hast nodes; this schema filters that tree before
- * anything else touches it — see docs/proposals/_active_markdown-inline-html.md
+ * anything else touches it — see docs/ARCHITECTURE.md "Untrusted repository content"
  * "Detailed Design"). `hast-util-sanitize`'s `defaultSchema` is imported, not
  * reimplemented — its own docs state it "Follows GitHub style sanitation",
  * verified directly against its published source while designing this
@@ -743,22 +743,9 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
   // TaskDetail/compact uses). A note anchors to a block's source start line;
   // existing notes whose line falls within a block render inline beneath it.
   const notesEnabled = props.filePath != null;
-  // Line notes are those taken at this tab's location (step 4, P4.3; null: the project's home).
-  const location = useContentLocation();
-  const allNotes = useNotesStore((s) => s.notes);
-  const loadNotes = useNotesStore((s) => s.load);
-  const addLineNote = useNotesStore((s) => s.addLineNote);
-  const removeNote = useNotesStore((s) => s.remove);
-  const activeId = useProjectsStore((s) => s.activeId);
-  const [composing, setComposing] = useState<number | null>(null);
-  useEffect(() => {
-    if (notesEnabled) void loadNotes();
-  }, [notesEnabled, activeId, loadNotes]);
+  // Line notes are those taken at this tab's location (step 4; null: the project's home).
+  const { notesByLine, composing, setComposing, addNote, removeNote } = useLineNotes(props.filePath);
   const sourceLines = useMemo(() => props.source.split('\n'), [props.source]);
-  const notesByLine = useMemo(
-    () => lineNotesByLine(props.filePath ? allNotes : [], props.filePath ?? '', location),
-    [allNotes, props.filePath, location],
-  );
 
   useEffect(() => {
     let cancelled = false;
@@ -1352,6 +1339,14 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
     },
     [linkContext],
   );
+  // A right-click on a link opens its own menu (Copy path / Copy link address); see links/LinkMenu.tsx.
+  const linkMenuRef = useRef<LinkMenuHandle>(null);
+  const handleRootContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      linkMenuRef.current?.openFor(e, linkContext);
+    },
+    [linkContext],
+  );
 
   const compact = props.compact ?? false;
   if (renderError) {
@@ -1362,6 +1357,7 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
       ref={markdownRef}
       className="agent-cockpit-markdown"
       onClick={handleRootClick}
+      onContextMenu={handleRootContextMenu}
       style={{
         padding: compact ? '4px 8px' : 16,
         ...(props.inheritFont ? {} : { fontFamily: 'system-ui, sans-serif' }),
@@ -1478,12 +1474,14 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
             composing={composing}
             setComposing={setComposing}
             onAdd={(line, anchorText, body) => {
-              if (props.filePath) void addLineNote(props.filePath, line, anchorText, body, location);
+              addNote(line, anchorText, body);
             }}
-            onDelete={(noteId) => void removeNote(noteId)}
+            onDelete={removeNote}
           />
         );
       })}
+      {/* Inside the root: its clicks reach `handleRootClick`, which acts only on an anchor. */}
+      <LinkMenu ref={linkMenuRef} />
     </div>
   );
 }

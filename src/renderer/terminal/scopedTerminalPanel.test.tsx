@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * The body of a project's attachment to another host (step 4, P4.5): the same mux panel, every terminal and mux call
+ * The body of a project's attachment to another host: the same mux panel, every terminal and mux call
  * and every terminal store addressed by the attachment's scope id, never the project's; the home body beside it is
  * unaffected, and keys typed in one body never act in the other.
  */
@@ -31,6 +31,7 @@ vi.mock('../providerClient', async () => {
     },
     useProjectsStore,
     useSessionStore,
+    usePresenceStore: useSessionStore,
   };
 });
 vi.mock('./XtermView', () => ({
@@ -42,39 +43,35 @@ vi.mock('./terminalRegistry', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./terminalRegistry')>()),
   focusEntry: h.focusEntry,
 }));
-vi.mock('../tmux/ControlTerminalPanel', () => ({ ControlTerminalPanel: () => null }));
 
 import { useSettingsStore } from '../settings';
 import { MuxPanelCatchingUpError, muxTabActionsFor } from './muxTabActions';
 import { ScopedTerminalPanel, TerminalPanel } from './TerminalPanel';
 import { muxSliceOf, useMuxTopologyStore } from './muxTopologyStore';
 import { useTerminalsStore } from './terminalsStore';
-import { useScopeStatusStore } from '../windows/scopeStatusStore';
-import { useProjectsStore } from '../providerClient';
+import { applyScopeStatus } from '../windows/scopeStatusStore';
+import { usePresenceStore, useProjectsStore } from '../providerClient';
 import { FOCUS_TERMINAL_EVENT, TERMINAL_OPENED_EVENT } from './terminalRegistry';
 import { registerUnifiedClose } from '../workspace/unifiedTabNav';
+import { muxPane, muxSession, muxSnapshot, muxWindow } from '../testing/muxFixtures';
 
 const S2 = terminalScopeId('p1', 'h2', 'local') as string;
 
-const snap = (prefix: string, windowIds: string[]): MuxTopologySnapshot => ({
-  epoch: `e-${prefix}`,
-  revision: 1,
-  activeSessionId: `s-${prefix}`,
-  sessions: [
-    {
-      sessionId: `s-${prefix}`,
-      windowOrder: windowIds,
-      activeWindowId: windowIds[0]!,
-      windows: windowIds.map((windowId) => ({
-        windowId,
-        activePaneId: `pn-${windowId}`,
-        zoomedPaneId: null,
-        layout: null,
-        panes: [{ sessionId: `s-${prefix}`, paneId: `pn-${windowId}`, key: `k-${prefix}-${windowId}`, exited: false, cols: 80, rows: 24, actualCols: 80, actualRows: 24 }],
-      })),
-    },
-  ],
-});
+const snap = (prefix: string, windowIds: string[]): MuxTopologySnapshot =>
+  muxSnapshot({
+    epoch: `e-${prefix}`,
+    sessions: [
+      muxSession({
+        sessionId: `s-${prefix}`,
+        windows: windowIds.map((windowId) =>
+          muxWindow({
+            windowId,
+            panes: [muxPane({ sessionId: `s-${prefix}`, paneId: `pn-${windowId}`, key: `k-${prefix}-${windowId}` })],
+          }),
+        ),
+      }),
+    ],
+  });
 
 beforeEach(() => {
   h.topology.mockReset();
@@ -87,9 +84,9 @@ beforeEach(() => {
   h.topology.mockImplementation(async (id: string) => (id === S2 ? snap('away', ['@1']) : snap('home', ['@1'])));
   useMuxTopologyStore.getState().resetAll();
   useTerminalsStore.setState({ byProject: {} });
-  useScopeStatusStore.setState({ byScope: {} });
-  useScopeStatusStore.getState().apply({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state: 'connected', since: 'x' } as never });
-  useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: 'cockpit-mux', terminalRenderer: 'dom' } }));
+  usePresenceStore.setState({ statuses: { p1: { state: 'connected' } } } as never);
+  applyScopeStatus({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state: 'connected', since: 'x' } as never });
+  useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalRenderer: 'dom' } }));
 });
 afterEach(() => cleanup());
 
@@ -205,7 +202,7 @@ describe('ScopedTerminalPanel', () => {
   it('an attachment’s body polls its daemon only while the attachment is connected', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     try {
-      useScopeStatusStore.getState().apply({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state: 'disconnected', since: 'y' } as never });
+      applyScopeStatus({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state: 'disconnected', since: 'y' } as never });
       await mountBoth();
       const awayReads = (): number => h.topology.mock.calls.filter((c) => c[0] === S2).length;
       const homeReads = (): number => h.topology.mock.calls.filter((c) => c[0] === 'p1').length;
@@ -213,7 +210,7 @@ describe('ScopedTerminalPanel', () => {
       await act(async () => void vi.advanceTimersByTime(2000));
       expect(awayReads()).toBe(away0);
       expect(homeReads()).toBeGreaterThan(home0);
-      act(() => useScopeStatusStore.getState().apply({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state: 'connected', since: 'z' } as never }));
+      act(() => applyScopeStatus({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state: 'connected', since: 'z' } as never }));
       await act(async () => void vi.advanceTimersByTime(2000));
       expect(awayReads()).toBeGreaterThan(away0);
     } finally {
@@ -292,14 +289,14 @@ describe('ScopedTerminalPanel', () => {
     await act(async () => {
       outside.dispatchEvent(new KeyboardEvent('keydown', { key: 't', code: 'KeyT', metaKey: true, ctrlKey: true, bubbles: true }));
     });
-    // The home panel owns keys outside every attachment body (as before P4.5); the attachment never does.
+    // The home panel owns keys outside every attachment body; the attachment never does.
     expect(h.newWindow).toHaveBeenCalledTimes(1);
     expect(h.newWindow.mock.calls[0]![2]).toBe('p1');
     outside.remove();
   });
 
   it('a topology the attachment cannot read is a failure only while the ATTACHMENT is connected', async () => {
-    useScopeStatusStore.getState().apply({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state: 'disconnected', since: 'y' } as never });
+    applyScopeStatus({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state: 'disconnected', since: 'y' } as never });
     h.topology.mockImplementation(async (id: string) => {
       if (id === S2) throw new Error('host gone');
       return snap('home', ['@1']);
@@ -309,19 +306,19 @@ describe('ScopedTerminalPanel', () => {
     expect(useMuxTopologyStore.getState().loadError[S2]).toBeUndefined();
     cleanup();
     useMuxTopologyStore.getState().resetAll();
-    useScopeStatusStore.getState().apply({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state: 'connected', since: 'z' } as never });
+    applyScopeStatus({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state: 'connected', since: 'z' } as never });
     await mountBoth();
     expect(useMuxTopologyStore.getState().loadError[S2]).toContain('host gone');
   });
 
   it('terminalsStore: an attachment lists only while its project is active, and never moves the home activation', async () => {
     useProjectsStore.setState({ activeId: 'p2' });
-    await useTerminalsStore.getState().init(false, S2);
+    await useTerminalsStore.getState().init(S2);
     expect(useTerminalsStore.getState().byProject[S2]).toBeUndefined();
     useProjectsStore.setState({ activeId: 'p1' });
     let answer!: (k: string[]) => void;
     h.list.mockImplementationOnce(() => new Promise((r) => (answer = r)));
-    const listing = useTerminalsStore.getState().init(false, S2);
+    const listing = useTerminalsStore.getState().init(S2);
     useProjectsStore.setState({ activeId: 'p2' });
     answer(['k1']);
     await listing;
@@ -329,7 +326,7 @@ describe('ScopedTerminalPanel', () => {
     useProjectsStore.setState({ activeId: 'p1' });
     useTerminalsStore.setState({ projectId: 'p1' });
     h.list.mockResolvedValueOnce(['k1']);
-    await useTerminalsStore.getState().init(false, S2);
+    await useTerminalsStore.getState().init(S2);
     expect(useTerminalsStore.getState().byProject[S2]?.keys).toEqual(['k1']);
     useTerminalsStore.getState().add(undefined, '/d', undefined, S2);
     expect(useTerminalsStore.getState().projectId).toBe('p1');

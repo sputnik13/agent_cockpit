@@ -186,7 +186,7 @@ func parsePane(raw any) *callbackPane {
 	}
 	kind, _ := rec["kind"].(string)
 	id, idOK := rec["id"].(string)
-	if (kind != "tmux" && kind != "mux") || !idOK || !isPaneID(id) {
+	if kind != "mux" || !idOK || !isPaneID(id) {
 		return nil
 	}
 	return &callbackPane{Kind: kind, ID: id}
@@ -238,9 +238,15 @@ func parseCallbackEnvelope(raw []byte) envelopeResult {
 	}
 	res := envelopeResult{ok: true, id: id, op: op, args: rec["args"]}
 	if paneRaw, present := rec["pane"]; present && paneRaw != nil {
+		if rec, isObject := paneRaw.(map[string]any); isObject {
+			if kind, kindIsString := rec["kind"].(string); kindIsString && kind != "mux" {
+				// A pane of another kind (one an older build sent included) is no pane.
+				return res
+			}
+		}
 		pane := parsePane(paneRaw)
 		if pane == nil {
-			return envelopeResult{id: id, message: `pane must be {kind: "tmux" | "mux", id: string}`}
+			return envelopeResult{id: id, message: `pane must be {kind: "mux", id: string}`}
 		}
 		res.pane = pane
 	}
@@ -298,15 +304,10 @@ func parseOpenArgs(raw any) (openArgs, string) {
 
 // paneFromEnv is the pane identity a client reads from its own environment (the
 // Go mirror of paneFromEnv in protocol.ts): the app-chosen mux key WINS when
-// present, because an app launched from a tmux pane makes its mux daemon inherit
-// a stale TMUX_PANE; otherwise tmux's TMUX_PANE; otherwise none (a missing pane
-// is accepted).
+// present; otherwise none (a missing pane is accepted). No other variable is read.
 func paneFromEnv(get func(string) string) *callbackPane {
 	if key := get(callbackMuxKeyEnv); isPaneID(key) {
 		return &callbackPane{Kind: "mux", ID: key}
-	}
-	if pane := get("TMUX_PANE"); isPaneID(pane) {
-		return &callbackPane{Kind: "tmux", ID: pane}
 	}
 	return nil
 }
@@ -314,7 +315,7 @@ func paneFromEnv(get func(string) string) *callbackPane {
 // isInjectableEnvValue reports whether value may be injected into a terminal
 // environment: values are never restricted by charset, only rejected when they
 // contain NUL or a line break, which cannot survive an environment block or a
-// tmux command line.
+// command line.
 func isInjectableEnvValue(value string) bool {
 	for _, r := range value {
 		if r == 0 || r == '\n' || r == '\r' {

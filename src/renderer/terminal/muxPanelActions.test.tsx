@@ -4,8 +4,8 @@
  * only when the daemon has destroyed the window and reject when it did not, and a harness `create` must name the
  * window it made even when the project changed while the daemon was creating it.
  */
-import { act, cleanup, render } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, render } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 import type { MuxTopologySnapshot } from '@shared/providers/types';
 
 const h = vi.hoisted(() => ({
@@ -14,76 +14,37 @@ const h = vi.hoisted(() => ({
   newWindow: vi.fn(),
 }));
 
-vi.mock('../providerClient', async () => {
-  const { create } = await import('zustand');
-  const useProjectsStore = create(() => ({ activeId: 'p1' as string | null, projects: [{ id: 'p1', connection: { kind: 'local', rootPath: '/repo' } }] }));
-  const useSessionStore = create(() => ({ statuses: { p1: { state: 'connected' } } as Record<string, { state: string }> }));
-  const quiet = new Proxy({}, { get: () => vi.fn().mockResolvedValue(undefined) });
-  return {
-    agentCockpit: {
-      terminal: new Proxy({ newWindow: h.newWindow, list: vi.fn().mockResolvedValue([]) }, { get: (t, k) => (t as never)[k] ?? vi.fn().mockResolvedValue(undefined) }),
-      muxSessions: new Proxy({ topology: h.topology, destroyWindow: h.destroyWindow }, { get: (t, k) => (t as never)[k] ?? vi.fn().mockResolvedValue(undefined) }),
-      events: { onTerminalExit: () => () => {}, onTerminalData: () => () => {} },
-      settings: quiet,
-    },
-    useProjectsStore,
-    useSessionStore,
-  };
-});
+vi.mock('../providerClient', async () =>
+  (await import('../testing/muxPanelMocks')).providerClientMock({
+    terminal: { newWindow: h.newWindow },
+    muxSessions: { topology: h.topology, destroyWindow: h.destroyWindow },
+  }),
+);
 vi.mock('./XtermView', () => ({ XtermView: () => null }));
 vi.mock('../sessions', () => ({ SessionsDialog: () => null }));
-vi.mock('../tmux/ControlTerminalPanel', () => ({ ControlTerminalPanel: () => null }));
 
 import { useProjectsStore } from '../providerClient';
-import { useSettingsStore } from '../settings';
 import { muxTabActionsFor } from './muxTabActions';
-import { registerUnifiedClose } from '../workspace/unifiedTabNav';
 import { TerminalPanel } from './TerminalPanel';
 import { useMuxTopologyStore } from './muxTopologyStore';
 import { useTerminalsStore } from './terminalsStore';
-
-const snap = (revision: number, windowIds: string[]): MuxTopologySnapshot => ({
-  epoch: 'e1',
-  revision,
-  activeSessionId: 's1',
-  sessions: windowIds.length
-    ? [
-        {
-          sessionId: 's1',
-          windowOrder: windowIds,
-          activeWindowId: windowIds[0]!,
-          windows: windowIds.map((windowId) => ({
-            windowId,
-            activePaneId: `p-${windowId}`,
-            zoomedPaneId: null,
-            layout: null,
-            panes: [{ sessionId: 's1', paneId: `p-${windowId}`, key: `k-${windowId}`, exited: false, cols: 80, rows: 24, actualCols: 80, actualRows: 24 }],
-          })),
-        },
-      ]
-    : [],
-});
+import { registerUnifiedClose } from '../workspace/unifiedTabNav';
+import { mountMuxPanel, setupMuxPanelTest, windowsSnapshot as snap } from '../testing/muxPanelHarness';
 
 async function mount(windowIds: string[]) {
-  h.topology.mockResolvedValue(snap(1, windowIds));
-  useMuxTopologyStore.getState().commit('p1', snap(1, windowIds));
-  useTerminalsStore.setState({ byProject: { p1: { keys: windowIds.map((w) => `k-${w}`), activeKey: `k-${windowIds[0]}`, loaded: true } } });
-  render(<TerminalPanel hideTabStrip />);
-  await act(async () => {});
+  await mountMuxPanel(h.topology, windowIds);
   const actions = muxTabActionsFor('p1');
   if (!actions) throw new Error('the mux panel did not register its actions');
   return actions;
 }
 
-beforeEach(() => {
-  h.topology.mockReset();
-  h.destroyWindow.mockReset();
-  h.newWindow.mockReset();
-  useMuxTopologyStore.getState().resetAll();
-  useProjectsStore.setState({ activeId: 'p1' });
-  useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: 'cockpit-mux', terminalRenderer: 'dom' } }));
+setupMuxPanelTest({
+  reset: () => {
+    h.topology.mockReset();
+    h.destroyWindow.mockReset();
+    h.newWindow.mockReset();
+  },
 });
-afterEach(() => cleanup());
 
 describe('MuxTabActions.close', () => {
   it('settles only after the daemon destroyed the window', async () => {

@@ -6,7 +6,7 @@
  */
 
 /** Every tool the check looks for, in the order the welcome lists them. */
-export const SETUP_TOOLS = ['git', 'tmux', 'br', 'claude', 'codex', 'pi'] as const;
+export const SETUP_TOOLS = ['git', 'br', 'claude', 'codex', 'pi'] as const;
 
 export type SetupToolName = (typeof SETUP_TOOLS)[number];
 

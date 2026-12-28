@@ -335,6 +335,13 @@ describe('ContentViewer', () => {
       await waitFor(() => expect(readFile).toHaveBeenCalledTimes(2));
     });
 
+    it('a file main refused as not regular (a device or pipe) shows a message, never content or a loading state', async () => {
+      readFile.mockResolvedValue({ content: null, truncated: false, isBinary: false, sizeBytes: 0, notRegular: true });
+      render(<ContentViewer selection={sel('/dev/zero', { kind: 'external-file' })} />);
+      await screen.findByText(/Not a regular file/);
+      expect(screen.queryByText('Loading…')).toBeNull();
+    });
+
     it('an external-file selection (no git tree membership) offers Refresh but never subscribes to a watch match, and never reports stale', async () => {
       readFile.mockResolvedValue({
         content: null,

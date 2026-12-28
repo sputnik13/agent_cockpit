@@ -32,13 +32,37 @@ export interface ConfigVariant {
   name: string;
   followTerminalCwd: boolean;
   terminalBackend: FixtureBackend;
+  /**
+   * The stored agent permission defaults (docs/DESIGN.md "Agent permission defaults (persisted data)"), as plain
+   * data: no variant stores an auto mode, so any Auto read back after an older build's settings save came from
+   * nowhere.
+   */
+  agentPermissions: Record<string, Record<string, string>>;
 }
+
+/** The earlier shipped default (Ask) on every harness, as every build wrote it on any save. */
+const STORED_ASK: ConfigVariant['agentPermissions'] = {
+  claude: { permissionMode: 'default' },
+  codex: { approvalPolicy: 'on-request', sandbox: 'workspace-write' },
+  agy: { agyLevel: 'default' },
+};
+/** Choices the user made: Plan, Read Only, Accept edits. */
+const STORED_CHOICES: ConfigVariant['agentPermissions'] = {
+  claude: { permissionMode: 'plan' },
+  codex: { approvalPolicy: 'on-request', sandbox: 'read-only' },
+  agy: { agyLevel: 'accept-edits' },
+};
+/** A file from before agy had a default: Claude at Ask, a Codex choice, no agy key. */
+const STORED_WITHOUT_AGY: ConfigVariant['agentPermissions'] = {
+  claude: { permissionMode: 'default' },
+  codex: { approvalPolicy: 'untrusted', sandbox: 'read-only' },
+};
 
 /** "followTerminalCwd on in one variant and off in another, each terminalBackend". */
 export const CONFIG_VARIANTS: readonly ConfigVariant[] = [
-  { name: 'control-mode, follow off', followTerminalCwd: false, terminalBackend: 'control-mode' },
-  { name: 'session-per-tab, follow on', followTerminalCwd: true, terminalBackend: 'session-per-tab' },
-  { name: 'cockpit-mux, follow off', followTerminalCwd: false, terminalBackend: 'cockpit-mux' },
+  { name: 'control-mode, follow off', followTerminalCwd: false, terminalBackend: 'control-mode', agentPermissions: STORED_ASK },
+  { name: 'session-per-tab, follow on', followTerminalCwd: true, terminalBackend: 'session-per-tab', agentPermissions: STORED_CHOICES },
+  { name: 'cockpit-mux, follow off', followTerminalCwd: false, terminalBackend: 'cockpit-mux', agentPermissions: STORED_WITHOUT_AGY },
 ];
 
 /** The three schema vintages: the last migration an older build had. */
@@ -222,6 +246,7 @@ export function writeStep4Fixture(
     terminalBackend: opts.variant.terminalBackend,
     followTerminalCwd: opts.variant.followTerminalCwd,
     agentConsent: consent,
+    agentPermissions: opts.variant.agentPermissions,
     agentIdleMinutes: 45,
     // A key no build knows: shows what an older build's settings save does to unknown keys.
     futureKeyFromANewerBuild: { firstRunShown: true },

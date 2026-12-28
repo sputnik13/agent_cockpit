@@ -1,6 +1,8 @@
 /**
- * Typed refusals of a location-addressed call. Each carries a `kind` discriminant that survives the IPC boundary
- * (electron serializes own-enumerable props), like `SessionGoneError`'s `session-gone`.
+ * Typed refusals of a location-addressed call. Each carries a `kind` discriminant for in-process callers and tests.
+ * It does NOT reach the renderer: Electron passes only an invoke error's message across IPC, so the renderer
+ * (`isLocationRefusal`, `src/renderer/locations/refusal.ts`) recognises a refusal by the message prefixes written
+ * here; reword one and that matcher must change with it (`refusal.test.ts` builds its cases from these classes).
  */
 
 /** Why a named location was refused. */

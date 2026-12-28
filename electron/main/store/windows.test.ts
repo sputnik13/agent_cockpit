@@ -1,5 +1,5 @@
 /**
- * Window records (step 4, P4.1): validated writes, tolerant reads, never removed except by a confirmed
+ * Window records: validated writes, tolerant reads, never removed except by a confirmed
  * close, kept when their project is removed (including by an older build's project store code).
  * Real migrations through the real runner over an in-memory SQLite database.
  */

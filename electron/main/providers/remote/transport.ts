@@ -1,16 +1,16 @@
 /**
  * Ssh2Transport — the default `RemoteTransport` implementation, backed by a
  * single ssh2 `Client`. It owns the wire mechanism: connect/auth lifecycle,
- * one-shot and streaming exec, PTY channels (control-mode + terminals), the
- * SFTP file-provisioning session, and the SFTP `stat`/`createReadStream` read
- * primitive behind the Download capability. It maps ssh2's untyped error
- * events into typed `RemoteTransportError`s with a `phase`.
+ * one-shot and streaming exec, the SFTP file-provisioning session, and the SFTP
+ * `stat`/`createReadStream` read primitive behind the Download capability. It
+ * maps ssh2's untyped error events into typed `RemoteTransportError`s with a
+ * `phase`.
  *
  * THIS IS THE ONLY FILE PERMITTED TO IMPORT `ssh2` (enforced by ESLint
  * `no-restricted-imports`). All other remote code depends on the
- * `RemoteTransport` interface in `transportTypes.ts`. The raw-byte invariant
- * (CLAUDE.md) is preserved here: ssh2 yields `Buffer`s with no encoding set, and
- * every channel passes them through undecoded.
+ * `RemoteTransport` interface in `transportTypes.ts`. The raw-byte invariant is
+ * preserved here: ssh2 yields `Buffer`s with no encoding set, and every channel
+ * passes them through undecoded.
  *
  * Security: this module never logs key material, key paths beyond the basename,
  * passwords, or full identity contents.
@@ -27,14 +27,22 @@ import type {
 import type { Readable } from 'node:stream';
 import { Socket } from 'node:net';
 import { readFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { ConnectionState, RemoteConnectionSpec, StatResult } from '../types';
 import { resolveSshTarget } from './sshConfigResolve';
 import { logger } from '../../logger';
-import { TERMINAL_TERM } from '@shared/tmux';
+import {
+  appHostKeyTrust,
+  knownKeyTypes,
+  readKnownHostsFile,
+  verifyHostKey,
+  type HostKeyRefusal,
+  type HostKeyOffer,
+  type HostKeyTrust,
+  type HostKeyVerdict,
+} from './knownHosts';
 import {
   ChannelOpenRefusedError,
   RemoteTransportError,
@@ -42,16 +50,38 @@ import {
   type ExecOptions,
   type ExecResult,
   type HostKeyPolicy,
-  type OpenPtyOptions,
-  type OpenShellOptions,
   type ProvisionSession,
-  type PtyChannel,
   type RemoteConnectOptions,
   type RemoteTransport,
 } from './transportTypes';
 
 /** Default time to wait for the SSH handshake before failing. */
 const DEFAULT_READY_TIMEOUT_MS = 20_000;
+
+/** A connect attempt the host-key check stopped: why, and the key the host presented. */
+interface HostKeyStop {
+  refusal: HostKeyRefusal;
+  host: string;
+  port: number;
+  key: Buffer;
+}
+
+/** The host-key algorithms the client offers by default, most preferred first. */
+const SERVER_HOST_KEY_ALGORITHMS = [
+  'ssh-ed25519',
+  'ecdsa-sha2-nistp256',
+  'ecdsa-sha2-nistp384',
+  'ecdsa-sha2-nistp521',
+  'rsa-sha2-512',
+  'rsa-sha2-256',
+  'ssh-rsa',
+];
+
+/** The algorithms under which a host presents a key of this known-hosts type. */
+function algorithmsForKeyType(type: string): string[] {
+  if (type === 'ssh-rsa') return ['rsa-sha2-512', 'rsa-sha2-256', 'ssh-rsa'];
+  return SERVER_HOST_KEY_ALGORITHMS.includes(type) ? [type] : [];
+}
 
 /**
  * Map a failed channel open to a typed error. ssh2 reports the server's
@@ -91,25 +121,57 @@ function closeChannelQuietly(channel: ClientChannel): void {
   }
 }
 
+/** The ssh2 `Channel` methods that build a packet through the connection's protocol. */
+type ProtocolOp = 'eof' | 'close' | '_write';
+
 /**
- * Wrap an ssh2 `ClientChannel` (which is a PTY/exec stream) as a `PtyChannel`.
- * ssh2 yields raw `Buffer`s (no encoding set), preserving the raw-byte invariant.
+ * Make a channel's own operations safe once its connection is gone.
+ *
+ * When a connection dies, ssh2 tears its protocol down (on the socket's `end` and
+ * `close`) and never marks the channels' outgoing side closed: it stays `open` for
+ * good. Every later `end()` (CHANNEL_EOF), `close()` (CHANNEL_CLOSE), `destroy()`
+ * (both) and `write()` (CHANNEL_DATA) of such a channel therefore still builds a
+ * packet through the dead protocol, which throws SYNCHRONOUSLY into the caller
+ * (`Invalid Zlib instance` once zlib compression was negotiated, which this
+ * transport offers to every server). The callers are whoever holds the channel (the
+ * mux bridge, the helper RPC client, an agent attach), and they close it exactly
+ * when they are told the connection was lost, so one such throw used to end the
+ * loss report itself.
+ *
+ * The three methods that reach the protocol are wrapped on the channel instance: a
+ * throw is logged and dropped. An EOF or close that cannot be sent is not needed
+ * (the channel is gone); data that cannot be sent is dropped and its write
+ * completes (ssh2's own write on a closed channel returns without calling back, which
+ * would stall the writer), and the reader's side of the channel has ended or is about to, which is what tells
+ * its owner.
  */
-function asPtyChannel(channel: ClientChannel): PtyChannel {
-  return {
-    write: (data: string | Uint8Array) => {
-      channel.write(data);
-    },
-    onData: (cb: (chunk: Uint8Array) => void) => {
-      channel.on('data', cb);
-    },
-    onClose: (cb: () => void) => {
-      channel.on('close', cb);
-    },
-    close: () => closeChannelQuietly(channel),
-    // ssh2's setWindow takes rows FIRST, then cols.
-    resize: (cols: number, rows: number) => channel.setWindow(rows, cols, 0, 0),
+function guardChannelOps(channel: ClientChannel): void {
+  const raw = channel as unknown as Partial<Record<ProtocolOp, (...args: unknown[]) => unknown>>;
+  const guard = (op: ProtocolOp, dropped: (args: unknown[]) => void): void => {
+    const original = raw[op];
+    if (typeof original !== 'function') return;
+    raw[op] = function guarded(this: unknown, ...args: unknown[]): unknown {
+      try {
+        return original.apply(this, args);
+      } catch (err) {
+        logger.debug(
+          `SSH channel ${op === '_write' ? 'write' : op} dropped (connection already gone): ` +
+            `${err instanceof Error ? err.message : String(err)}`,
+          'remote-connect',
+        );
+        dropped(args);
+        return undefined;
+      }
+    };
   };
+  guard('eof', () => undefined);
+  guard('close', () => undefined);
+  // `_write(chunk, encoding, callback)`: the write completes, or the stream would
+  // stay mid-write and a later `end()` would never finish.
+  guard('_write', (args) => {
+    const done = args[2];
+    if (typeof done === 'function') (done as () => void)();
+  });
 }
 
 export class Ssh2Transport implements RemoteTransport {
@@ -118,6 +180,10 @@ export class Ssh2Transport implements RemoteTransport {
   private readonly stateHandlers = new Set<(s: ConnectionState) => void>();
   /** Long-lived exec channels must finish before their parent SSH connection. */
   private readonly streams = new Set<ClientChannel>();
+  /** Set by the host verifier when it refuses the key of the attempt in flight. */
+  private hostKeyStop: HostKeyStop | null = null;
+  /** Bumped by every connect, disconnect and destroy: a connect that waited on the user checks it is still the one. */
+  private connectSeq = 0;
 
   /** Current connection state. */
   state(): ConnectionState {
@@ -150,6 +216,23 @@ export class Ssh2Transport implements RemoteTransport {
    */
   protected createSocket(): Socket {
     return new Socket();
+  }
+
+  /**
+   * The app's host-key trust: its own known-hosts file and main's first-use
+   * question. A protected seam so tests supply a temporary file and an answer.
+   */
+  protected hostKeyTrust(): HostKeyTrust {
+    return appHostKeyTrust();
+  }
+
+  /**
+   * Make a new channel's operations safe on a connection that is gone
+   * (`guardChannelOps`). A protected seam so a test can show that the loss report of
+   * the layers above does not depend on it.
+   */
+  protected guardChannel(channel: ClientChannel): void {
+    guardChannelOps(channel);
   }
 
   /**
@@ -190,8 +273,15 @@ export class Ssh2Transport implements RemoteTransport {
    * Open the SSH connection. Resolves on `ready`; rejects with a
    * `RemoteTransportError` on error or handshake timeout, transitioning state to
    * `failed`. Auth uses the explicit identity key when provided, otherwise falls
-   * through to the SSH agent at `$SSH_AUTH_SOCK`. The host key is verified
-   * against known_hosts (a mismatch rejects with `phase:'hostkey'`).
+   * through to the SSH agent at `$SSH_AUTH_SOCK`.
+   *
+   * The host key is checked against the user's known_hosts and the app's own
+   * known-hosts file (`knownHosts.ts`). Anything but a match rejects with
+   * `phase:'hostkey'`. The one exception is a host no line names: the handshake is
+   * ended, the user is asked in main's own dialog with the key's fingerprint, and
+   * only on their yes (which records the key) is the connection opened ONCE more,
+   * where the recorded key is checked like any other. The question is asked with
+   * no handshake pending, so no handshake timeout runs against the user.
    */
   async connect(spec: RemoteConnectionSpec, opts?: RemoteConnectOptions): Promise<void> {
     if (this.conn) {
@@ -199,7 +289,46 @@ export class Ssh2Transport implements RemoteTransport {
     }
 
     this.setState('connecting');
+    const seq = ++this.connectSeq;
 
+    let stop = await this.connectOnce(spec, opts);
+    if (stop?.refusal.kind === 'unknown' && (opts?.hostKeyPolicy?.tofu ?? true)) {
+      let offer: HostKeyOffer;
+      try {
+        offer = await this.hostKeyTrust().offer(stop.host, stop.port, stop.key, spec.host);
+      } catch (err) {
+        // Nothing may escape with the state left `connecting`: a failed question is a refusal.
+        offer = { result: 'not-recorded', detail: err instanceof Error ? err.message : String(err) };
+      }
+      if (seq !== this.connectSeq) {
+        // Disconnected, destroyed or connected again while the user was asked.
+        throw new RemoteTransportError('SSH connect was cancelled', spec.host, 'connect');
+      }
+      if (offer.result === 'pinned') {
+        stop = await this.connectOnce(spec, opts);
+      } else if (offer.result === 'declined') {
+        stop = { ...stop, refusal: { kind: 'declined' } };
+      } else {
+        stop = { ...stop, refusal: { kind: 'not-recorded', detail: offer.detail } };
+      }
+    }
+    if (stop) {
+      const message = this.hostKeyTrust().refused(stop.refusal, stop);
+      this.setState('failed');
+      // The sentence names the resolved host; say which project host that is when it is an alias.
+      const alias = spec.host.toLowerCase() === stop.host.toLowerCase() ? '' : ` for ${spec.host}`;
+      throw new RemoteTransportError(`Host key verification failed${alias}: ${message}`, spec.host, 'hostkey');
+    }
+  }
+
+  /**
+   * One handshake. Resolves `null` once connected, or the host-key stop when the
+   * verifier refused the key (the socket is closed, the state is left
+   * `connecting` for `connect` to settle). Every other failure rejects with the
+   * state `failed`.
+   */
+  private async connectOnce(spec: RemoteConnectionSpec, opts?: RemoteConnectOptions): Promise<HostKeyStop | null> {
+    this.hostKeyStop = null;
     const config = await this.buildConnectConfig(spec, opts).catch((err: unknown) => {
       this.setState('failed');
       throw err;
@@ -226,7 +355,7 @@ export class Ssh2Transport implements RemoteTransport {
         ? `${spec.host}:${config.port}`
         : `${spec.host} -> ${config.host}:${config.port}`;
 
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<HostKeyStop | null>((resolve, reject) => {
       let settled = false;
 
       const cleanup = (): void => {
@@ -241,19 +370,15 @@ export class Ssh2Transport implements RemoteTransport {
         cleanup();
         this.attachLifecycleListeners(conn);
         this.setState('connected');
-        resolve();
+        resolve(null);
       };
 
-      const fail = (
-        phase: RemoteTransportError['phase'],
-        message: string,
-        cause?: unknown,
-      ): void => {
-        if (settled) return;
+      /** End this attempt's client and socket. False when the attempt already settled. */
+      const teardown = (): boolean => {
+        if (settled) return false;
         settled = true;
         cleanup();
-        this.conn = null;
-        this.setState('failed');
+        if (this.conn === conn) this.conn = null;
         try {
           conn.end();
         } catch {
@@ -264,13 +389,29 @@ export class Ssh2Transport implements RemoteTransport {
         // becoming an unhandled 'error' event.
         sock.on('error', () => undefined);
         sock.destroy();
+        return true;
+      };
+
+      const fail = (
+        phase: RemoteTransportError['phase'],
+        message: string,
+        cause?: unknown,
+      ): void => {
+        if (!teardown()) return;
+        this.setState('failed');
         reject(new RemoteTransportError(message, spec.host, phase, cause));
       };
 
       const onError = (err: Error & { level?: string }): void => {
-        // A host-key rejection from our hostVerifier surfaces as an ssh2 error
-        // whose message/level mentions host-key verification.
-        if (/host key verification|hostkey|host-key/i.test(err.message)) {
+        // Our own verifier refused the key: ssh2 reports that as a handshake error
+        // ("Host denied (verification failed)"). What was refused, and why, is what
+        // the verifier recorded, not what the error text says.
+        const stop = this.hostKeyStop;
+        if (stop) {
+          if (teardown()) resolve(stop);
+          return;
+        }
+        if (/host key verification|hostkey|host-key|host denied/i.test(err.message)) {
           fail('hostkey', `Host key verification failed for ${target}: ${err.message}`, err);
           return;
         }
@@ -296,6 +437,7 @@ export class Ssh2Transport implements RemoteTransport {
 
   /** Cleanly end the connection. Idempotent. */
   async disconnect(): Promise<void> {
+    this.connectSeq += 1;
     const conn = this.conn;
     this.conn = null;
     if (!conn) {
@@ -328,6 +470,7 @@ export class Ssh2Transport implements RemoteTransport {
 
   /** Destroy the socket without the graceful close `disconnect()` waits for. */
   destroy(): void {
+    this.connectSeq += 1;
     const conn = this.conn;
     this.conn = null;
     if (conn) {
@@ -420,6 +563,7 @@ export class Ssh2Transport implements RemoteTransport {
           reject(channelOpenError('execStream', err));
           return;
         }
+        this.guardChannel(channel);
         this.streams.add(channel);
         channel.once('close', () => this.streams.delete(channel));
         channel.once('error', () => this.streams.delete(channel));
@@ -455,68 +599,6 @@ export class Ssh2Transport implements RemoteTransport {
   }
 
   /**
-   * Open a non-login SSH exec channel **with a PTY** — the byobu-safe method for
-   * tmux control-mode:
-   * - `exec` (not `shell`) skips /etc/profile.d/*byobu* and login scripts that
-   *   auto-start tmux/byobu on interactive login channels.
-   * - `pty:true` is required by tmux's `-CC` mode (it needs a tty).
-   *
-   * PTY modes: ECHO=0 disables local echo on the remote PTY so bytes written to
-   * the control channel (tmux commands like `new-window\n`) are not echoed back
-   * on stdout into the control stream. ISIG=0 disables signal generation
-   * (SIGINT/SIGQUIT) from Ctrl-C in the control channel. These are control-PTY
-   * hygiene. The returned channel yields raw Buffers (no encoding set),
-   * preserving the CLAUDE.md raw-byte invariant.
-   */
-  openPty(command: string, opts: OpenPtyOptions): Promise<PtyChannel> {
-    return new Promise<PtyChannel>((resolve, reject) => {
-      const conn = this.tryClient(reject);
-      if (!conn) return;
-      conn.exec(
-        command,
-        {
-          pty: {
-            term: TERMINAL_TERM,
-            cols: opts.cols,
-            rows: opts.rows,
-            width: 0,
-            height: 0,
-            modes: { ECHO: 0, ISIG: 0 },
-          },
-        },
-        (err, channel) => {
-          if (err) {
-            reject(channelOpenError('openPty', err));
-            return;
-          }
-          resolve(asPtyChannel(channel));
-        },
-      );
-    });
-  }
-
-  /**
-   * Open a login/interactive shell channel (raw bytes) — terminals. `term`
-   * defaults to `TERMINAL_TERM` (`xterm-256color`).
-   */
-  openShell(opts: OpenShellOptions): Promise<PtyChannel> {
-    return new Promise<PtyChannel>((resolve, reject) => {
-      const conn = this.tryClient(reject);
-      if (!conn) return;
-      conn.shell(
-        { term: opts.term ?? TERMINAL_TERM, cols: opts.cols, rows: opts.rows },
-        (err, channel) => {
-          if (err) {
-            reject(channelOpenError('openShell', err));
-            return;
-          }
-          resolve(asPtyChannel(channel));
-        },
-      );
-    });
-  }
-
-  /**
    * Begin a file-provisioning session over a SINGLE SFTP session, matching the
    * prior open-once / end-in-finally behavior.
    */
@@ -529,7 +611,17 @@ export class Ssh2Transport implements RemoteTransport {
           reject(channelOpenError('open SFTP', err));
           return;
         }
-        resolve(new Ssh2ProvisionSession(sftp));
+        // ssh2 emits the connection's `close` before it fails the requests still
+        // waiting on its channels, so the session is marked in time for those.
+        const gone = (): void => markSftpGone(sftp);
+        conn.prependOnceListener('close', gone);
+        sftp.once('close', () => conn.removeListener('close', gone));
+        resolve(
+          new Ssh2ProvisionSession(
+            sftp,
+            () => this.conn === conn && this.stateValue === 'connected',
+          ),
+        );
       });
     });
   }
@@ -569,6 +661,7 @@ export class Ssh2Transport implements RemoteTransport {
             size: stats.size,
             isDir: stats.isDirectory(),
             mtime: new Date(stats.mtime * 1000).toISOString(),
+            isFile: stats.isFile(),
           });
         });
       });
@@ -584,7 +677,8 @@ export class Ssh2Transport implements RemoteTransport {
    * leaks on any exit path, including a transport disconnect mid-stream
    * (which errors/closes the stream, which releases the channel via these same
    * hooks). Stream errors are never swallowed — only the release listener is
-   * attached here, so `pipeline`/consumer error handling still fires.
+   * attached here, so `pipeline`/consumer error handling still fires. A lost
+   * connection fails the stream itself (`lost` below), read in flight or not.
    */
   createReadStream(remotePath: string, opts?: { start?: number; end?: number }): Promise<Readable> {
     return new Promise<Readable>((resolve, reject) => {
@@ -599,10 +693,19 @@ export class Ssh2Transport implements RemoteTransport {
         if (opts?.start !== undefined) streamOpts.start = opts.start;
         if (opts?.end !== undefined) streamOpts.end = opts.end;
         const stream = sftp.createReadStream(remotePath, streamOpts);
+        // A read asked of a session whose connection is gone is never answered, so
+        // the stream is failed as the connection closes. ssh2 emits that `close`
+        // before it fails the session's waiting requests, among them the handle
+        // close of this destroy, which is what completes it.
+        const lost = (): void => {
+          stream.destroy(new RemoteTransportError('SSH connection lost', '', 'connect'));
+        };
+        conn.prependOnceListener('close', lost);
         let released = false;
         const release = (): void => {
           if (released) return;
           released = true;
+          conn.removeListener('close', lost);
           try {
             sftp.end();
           } catch {
@@ -648,6 +751,7 @@ export class Ssh2Transport implements RemoteTransport {
       'remote-connect',
     );
 
+    const hostKeyOrder = this.serverHostKeyOrder(host, port, opts?.hostKeyPolicy);
     const config: ConnectConfig = {
       host,
       port,
@@ -661,7 +765,10 @@ export class Ssh2Transport implements RemoteTransport {
       // so a server that supports zlib shrinks the dominant bytes on the wire.
       // `none` stays in the list as a fallback so a server without zlib still
       // negotiates successfully — compression is best-effort, never required.
-      algorithms: { compress: ['zlib@openssh.com', 'zlib', 'none'] },
+      algorithms: {
+        compress: ['zlib@openssh.com', 'zlib', 'none'],
+        ...(hostKeyOrder ? { serverHostKey: hostKeyOrder } : {}),
+      },
     };
     if (opts?.keepalive) {
       config.keepaliveInterval = opts.keepalive.intervalMs;
@@ -732,38 +839,81 @@ export class Ssh2Transport implements RemoteTransport {
   }
 
   /**
-   * Build the ssh2 `hostVerifier`. The presented host key (raw SSH wire bytes)
-   * is compared against the entries in known_hosts for this host:port. An entry
-   * that exists but does NOT match is always rejected (closes the silent-accept
-   * MITM gap). An unknown host is accepted only under TOFU (the default), which
-   * preserves the prior connect-anywhere behavior for first contact.
+   * The user's and the system's known-hosts files, read only. An explicit
+   * `knownHostsPath` replaces the whole default set (its own override seam).
+   * A system file that exists and cannot be read refuses like any other.
+   */
+  protected userKnownHostsFiles(policy?: HostKeyPolicy): string[] {
+    if (policy?.knownHostsPath !== undefined) return [policy.knownHostsPath];
+    return [
+      join(homedir(), '.ssh', 'known_hosts'),
+      join(homedir(), '.ssh', 'known_hosts2'),
+      '/etc/ssh/ssh_known_hosts',
+    ];
+  }
+
+  /** The known-hosts files a host key is checked against: the user's and the system's, then the app's own. */
+  private hostKeyFiles(policy?: HostKeyPolicy): string[] {
+    return [...this.userKnownHostsFiles(policy), this.hostKeyTrust().pinnedPath()];
+  }
+
+  /**
+   * Ask the host first for a key of a type already recorded for it, as OpenSSH
+   * does. ssh2 otherwise negotiates by its own order (ed25519 first), so a host
+   * recorded with, say, only its ECDSA key would present a key of another type and
+   * be refused although nothing changed. Best effort: a file that cannot be read
+   * here changes no order (the verifier is what refuses).
+   *
+   * ssh2 keeps a listed algorithm where it stands, so the others are removed and
+   * appended again (the keys of this object are applied in order). The pattern
+   * appends only what this build of ssh2 supports.
+   */
+  private serverHostKeyOrder(
+    host: string,
+    port: number,
+    policy?: HostKeyPolicy,
+  ): NonNullable<ConnectConfig['algorithms']>['serverHostKey'] | undefined {
+    let types: string[];
+    try {
+      const entries = this.hostKeyFiles(policy).flatMap((file) => readKnownHostsFile(file).entries);
+      types = knownKeyTypes(entries, host, port);
+    } catch {
+      return undefined;
+    }
+    const known = new Set(types.flatMap(algorithmsForKeyType));
+    const others = SERVER_HOST_KEY_ALGORITHMS.filter((algorithm) => !known.has(algorithm));
+    if (known.size === 0 || others.length === 0) return undefined;
+    const order = { remove: others, append: [new RegExp(`^(?:${others.join('|')})$`)], prepend: [] };
+    return order as unknown as NonNullable<ConnectConfig['algorithms']>['serverHostKey'];
+  }
+
+  /**
+   * Build the ssh2 `hostVerifier`. The presented host key (raw SSH wire bytes) is
+   * checked by `verifyHostKey` against the user's known_hosts and the app's own
+   * known-hosts file: only a recorded key that is this key verifies. Every other
+   * verdict (changed, revoked, unverifiable, unknown) refuses the handshake and is
+   * recorded in `hostKeyStop` for `connect`, which alone may ask the user about an
+   * unknown host. Nothing is accepted here that is not recorded.
    *
    * `host`/`port` are the RESOLVED values (after `~/.ssh/config` alias
-   * resolution), so the known_hosts lookup matches the real host (FR3).
+   * resolution), so the lookup matches the real host (FR3).
    */
   private buildHostVerifier(
     host: string,
     port: number,
     policy?: HostKeyPolicy,
   ): (key: Buffer, verify: VerifyCallback) => void {
-    const tofu = policy?.tofu ?? true;
-    const path = policy?.knownHostsPath ?? join(homedir(), '.ssh', 'known_hosts');
     return (key: Buffer, verify: VerifyCallback): void => {
-      const presented = parsePublicKeyBytes(key);
-      if (!presented) {
-        // We could not parse the presented key; under TOFU accept, else reject.
-        verify(tofu);
-        return;
+      let verdict: HostKeyVerdict;
+      try {
+        verdict = verifyHostKey({ host, port, key, canonical: parsePublicKeyBytes }, this.hostKeyFiles(policy));
+      } catch (err) {
+        // The app's own file could not even be named: nothing can be verified.
+        const detail = err instanceof Error ? err.message : String(err);
+        verdict = { kind: 'unverifiable', why: 'unreadable-file', detail };
       }
-      const entries = loadKnownHostKeys(path, host, port);
-      if (entries.length === 0) {
-        // Host not in known_hosts: accept under TOFU.
-        verify(tofu);
-        return;
-      }
-      const match = entries.some((e) => e.equals(presented));
-      // Known host: accept iff a recorded key matches; a mismatch is rejected.
-      verify(match);
+      if (verdict.kind !== 'ok') this.hostKeyStop = { refusal: verdict, host, port, key: Buffer.from(key) };
+      verify(verdict.kind === 'ok');
     };
   }
 }
@@ -780,37 +930,68 @@ class PosixRenameUnavailable extends Error {
   }
 }
 
-/** A scoped SFTP-backed provisioning session. */
+/**
+ * Tell ssh2 that an SFTP session's connection is gone.
+ *
+ * ssh2 leaves a dead connection's SFTP session `open` on its outgoing side, like
+ * any other channel (see `guardChannelOps`), and its own file transfer closes the
+ * remote handle on such a session when the connection's end fails a write. That
+ * close is a request on the dead connection: with zlib it throws inside ssh2's
+ * channel cleanup (an uncaught exception that also leaves the connection's other
+ * channels unclosed), without zlib it is never answered and the transfer never
+ * calls back. With the outgoing side marked closed, ssh2 skips it.
+ */
+function markSftpGone(sftp: SFTPWrapper): void {
+  const outgoing = (sftp as unknown as { outgoing?: { state?: string } }).outgoing;
+  if (outgoing) outgoing.state = 'closed';
+}
+
+/**
+ * A scoped SFTP-backed provisioning session.
+ *
+ * A request made on a session whose connection is gone is never answered (ssh2
+ * fails only the requests that were waiting when the connection closed), so every
+ * request goes through `live`, which refuses it at once. That includes a request
+ * made from another request's failure callback, which ssh2 runs while it cleans the
+ * dead connection up.
+ */
 class Ssh2ProvisionSession implements ProvisionSession {
   private ended = false;
-  constructor(private readonly sftp: SFTPWrapper) {}
+  /** The session for one request, or `null` after `refuse` when its connection is gone. */
+  private readonly live: (refuse: (err: RemoteTransportError) => void) => SFTPWrapper | null;
+  private readonly endSession: () => void;
+
+  constructor(sftp: SFTPWrapper, connected: () => boolean) {
+    this.live = (refuse) => {
+      if (connected()) return sftp;
+      refuse(new RemoteTransportError('SSH client is not connected', '', 'connect'));
+      return null;
+    };
+    this.endSession = () => sftp.end();
+  }
 
   exists(path: string): Promise<boolean> {
     return new Promise((resolve) => {
-      this.sftp.exists(path, (has) => resolve(has));
+      this.live(() => resolve(false))?.exists(path, (has) => resolve(has));
     });
   }
 
   mkdirp(dir: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.sftp.mkdir(dir, (err) => {
+      this.live(reject)?.mkdir(dir, (err) => {
         // Tolerate "already exists" (ssh2 surfaces it as a generic failure);
         // re-check existence to decide whether this is fatal.
         if (!err) {
           resolve();
           return;
         }
-        this.sftp.exists(dir, (exists) => {
+        const failed = (): void =>
+          reject(
+            new RemoteTransportError(`failed to create ${dir}: ${err.message}`, '', 'connect', err),
+          );
+        this.live(failed)?.exists(dir, (exists) => {
           if (exists) resolve();
-          else
-            reject(
-              new RemoteTransportError(
-                `failed to create ${dir}: ${err.message}`,
-                '',
-                'connect',
-                err,
-              ),
-            );
+          else failed();
         });
       });
     });
@@ -818,14 +999,14 @@ class Ssh2ProvisionSession implements ProvisionSession {
 
   uploadExecutable(localPath: string, remotePath: string, mode: number): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.sftp.fastPut(localPath, remotePath, (putErr) => {
+      this.live(reject)?.fastPut(localPath, remotePath, (putErr) => {
         if (putErr) {
           reject(
             new RemoteTransportError(`upload failed: ${putErr.message}`, '', 'connect', putErr),
           );
           return;
         }
-        this.sftp.chmod(remotePath, mode, (chmodErr) => {
+        this.live(reject)?.chmod(remotePath, mode, (chmodErr) => {
           if (chmodErr) {
             reject(
               new RemoteTransportError(
@@ -878,7 +1059,7 @@ class Ssh2ProvisionSession implements ProvisionSession {
     }
     await this.unlinkIfPresent(destination);
     await new Promise<void>((resolve, reject) => {
-      this.sftp.rename(source, destination, (err) => {
+      this.live(reject)?.rename(source, destination, (err) => {
         if (err) {
           reject(new RemoteTransportError(`rename failed: ${err.message}`, '', 'connect', err));
         } else {
@@ -891,8 +1072,10 @@ class Ssh2ProvisionSession implements ProvisionSession {
   /** `posix-rename@openssh.com`; rejects with `PosixRenameUnavailable` when the server lacks it. */
   private posixRename(source: string, destination: string): Promise<void> {
     return new Promise<void>((resolve, reject) => {
+      const sftp = this.live(reject);
+      if (!sftp) return;
       try {
-        this.sftp.ext_openssh_rename(source, destination, (err) => {
+        sftp.ext_openssh_rename(source, destination, (err) => {
           if (!err) {
             resolve();
           } else if ((err as { code?: unknown }).code === SFTP_STATUS_OP_UNSUPPORTED) {
@@ -913,7 +1096,7 @@ class Ssh2ProvisionSession implements ProvisionSession {
   /** Remove `path`; a path that is already gone is success. */
   private unlinkIfPresent(path: string): Promise<void> {
     return new Promise<void>((resolve, reject) => {
-      this.sftp.unlink(path, (err) => {
+      this.live(reject)?.unlink(path, (err) => {
         if (!err || (err as { code?: unknown }).code === SFTP_STATUS_NO_SUCH_FILE) {
           resolve();
         } else {
@@ -934,7 +1117,7 @@ class Ssh2ProvisionSession implements ProvisionSession {
   private unlinkQuietly(path: string): Promise<void> {
     return new Promise<void>((resolve) => {
       try {
-        this.sftp.unlink(path, () => resolve());
+        this.live(() => resolve())?.unlink(path, () => resolve());
       } catch {
         resolve();
       }
@@ -945,7 +1128,7 @@ class Ssh2ProvisionSession implements ProvisionSession {
     if (this.ended) return;
     this.ended = true;
     try {
-      this.sftp.end();
+      this.endSession();
     } catch {
       // already closed
     }
@@ -953,8 +1136,9 @@ class Ssh2ProvisionSession implements ProvisionSession {
 }
 
 /**
- * Parse the raw SSH-format public key bytes ssh2 hands the hostVerifier into a
- * canonical public-SSH byte buffer for comparison. Returns null if unparseable.
+ * Parse raw SSH-format public key bytes (the key ssh2 hands the hostVerifier, or a
+ * known-hosts line's key) into a canonical public-SSH byte buffer for comparison.
+ * Returns null if unparseable.
  */
 function parsePublicKeyBytes(key: Buffer): Buffer | null {
   const parsed = ssh2Utils.parseKey(key);
@@ -964,44 +1148,4 @@ function parsePublicKeyBytes(key: Buffer): Buffer | null {
   } catch {
     return null;
   }
-}
-
-/**
- * Read the recorded host keys for `host`/`port` from a known_hosts file. Returns
- * canonical public-SSH byte buffers. Hashed (`|1|...`) entries are ignored
- * (cannot match a plaintext host token); non-default ports use the
- * `[host]:port` token form. Any read/parse failure yields an empty list (treated
- * as "unknown host").
- */
-function loadKnownHostKeys(path: string, host: string, port: number): Buffer[] {
-  let text: string;
-  try {
-    text = readFileSync(path, 'utf8');
-  } catch {
-    return [];
-  }
-  const target = port === 22 ? host : `[${host}]:${port}`;
-  const altTarget = host; // some files store default-port hosts plainly
-  const keys: Buffer[] = [];
-  for (const line of text.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const parts = trimmed.split(/\s+/);
-    if (parts.length < 3) continue;
-    const [hostsField, keyType, keyB64] = parts;
-    if (!hostsField || !keyType || !keyB64) continue;
-    if (hostsField.startsWith('|')) continue; // hashed entry — cannot plain-match
-    const hostTokens = hostsField.split(',');
-    if (!hostTokens.includes(target) && !(port === 22 && hostTokens.includes(altTarget))) {
-      continue;
-    }
-    const parsed = ssh2Utils.parseKey(`${keyType} ${keyB64}`);
-    if (parsed instanceof Error) continue;
-    try {
-      keys.push(parsed.getPublicSSH());
-    } catch {
-      // skip unparseable entry
-    }
-  }
-  return keys;
 }

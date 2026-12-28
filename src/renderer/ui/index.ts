@@ -29,6 +29,8 @@ export {
 export { Row, type RowProps } from './Row';
 export { Badge, StatusDot, type BadgeProps, type StatusDotProps } from './Badge';
 export { Toolbar, ToolbarSpacer } from './Toolbar';
+export { FilterChip, filterChipClass } from './FilterChip';
+export { SearchField, SEARCH_INPUT_CLASS } from './SearchField';
 export {
   StateBlock,
   Spinner,

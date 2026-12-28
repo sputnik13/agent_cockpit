@@ -1,5 +1,5 @@
 /**
- * The location chip (step 4, P4.3; docs/design/ui-host-project-model.md "Panels and the location chip"): at the left
+ * The location chip (step 4; docs/design/ui-host-project-model.md "Panels and the location chip"): at the left
  * of the first toolbar row of Changes, Explorer and Workgraph, it says which location the active project's panels show
  * (the host chip and the directory) and whether they follow the active window (`⇄ following`, outlined) or are pinned
  * (`⊙ pinned`, filled). Its menu sets the mode: follow the active window, pin to this directory, or pin to another
@@ -11,8 +11,13 @@
  * hidden tab (the React tree stays mounted), so a region inside the owning chip's panel would be off the document and
  * silent whenever that panel's tab is not the visible one.
  *
- * "Pin to" lists only locations on the home's host: the panels never show another host's directory (follow refuses
- * one, and main refuses such a pin with `host-mismatch`).
+ * "Pin to" lists every location of the project, on any host: its folder and where its windows are (agent windows,
+ * terminal windows on other hosts, and the folders its terminals on the project folder's host were started in). They
+ * are the locations main accepts a pin on; one on another host names that host.
+ *
+ * A shown location main holds with no watch (too broad a directory: `panelWatchStore`) is marked "not live" on the
+ * chip, in its name and tooltip and at the top of its menu: the panels there are read when shown and on Refresh,
+ * and nothing else updates them.
  */
 import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -26,7 +31,15 @@ import { ipcErrorText } from '@renderer/providerClient/ipcError';
 import { useAgentWindowsStore } from '@renderer/agent/agentWindowsStore';
 import { HostChip, ProjectHostChip } from '@renderer/hosts/HostChip';
 import { useHostsStore } from '@renderer/hosts/hostsStore';
-import { keyOfLocation, useActiveScope, type PanelScope } from '@renderer/workspace/navigationStore';
+import { selectTerminalFolders, useTerminalFoldersStore } from '@renderer/windows/terminalFoldersStore';
+import { selectTerminalWindows, useTerminalWindowsStore } from '@renderer/windows/terminalWindowsStore';
+import { selectPanelUnwatched, usePanelWatchStore } from '@renderer/workspace/panelWatchStore';
+import {
+  keyOfLocation,
+  useActiveScope,
+  windowLocationsFrom,
+  type PanelScope,
+} from '@renderer/workspace/navigationStore';
 
 /** Middle-truncate a directory for the chip (the full path is in its tooltip and name). */
 export function middleTruncate(dir: string, max = 32): string {
@@ -36,18 +49,27 @@ export function middleTruncate(dir: string, max = 32): string {
   return `${dir.slice(0, head)}…${dir.slice(dir.length - tail)}`;
 }
 
-/** The host's display name for the chip's accessible name and announcement. */
-function useHostName(hostId: string, projectId: string): string {
+/**
+ * The host's display name for the chip's accessible name and announcement. A host the list does not have by id is
+ * the project's own host only for a location on the project folder's host (a project main could not key); a
+ * location on another host is never named after the project's host.
+ */
+function useHostName(hostId: string, projectId: string, onProjectHost: boolean): string {
   return useHostsStore((s) => {
-    const host = s.hosts.find((h) => h.hostId === hostId) ?? s.hosts.find((h) => h.projectIds.includes(projectId));
+    const host =
+      s.hosts.find((h) => h.hostId === hostId) ?? (onProjectHost ? s.hosts.find((h) => h.projectIds.includes(projectId)) : undefined);
     return host?.name ?? (hostId === 'local' ? 'this computer' : hostId);
   });
 }
 
 /** The chip's accessible name. */
-export function locationChipName(directory: string, hostName: string, following: boolean): string {
-  return `Panels show ${directory} on ${hostName}, ${following ? 'following the active window' : 'pinned'}`;
+export function locationChipName(directory: string, hostName: string, following: boolean, notLive = false): string {
+  return `Panels show ${directory} on ${hostName}, ${following ? 'following the active window' : 'pinned'}${notLive ? ', not updated live' : ''}`;
 }
+
+/** Why a shown location does not update by itself, and what does update it. */
+export const NOT_LIVE_DETAIL =
+  'Not updated live: this folder is too broad to watch. The panels are read again when you come back to it or refresh a panel.';
 
 /** The setting that pins the panels to `location` (the home is stored symbolically). */
 function pinTo(scope: PanelScope, location: Location): PanelLocation {
@@ -57,16 +79,18 @@ function pinTo(scope: PanelScope, location: Location): PanelLocation {
 }
 
 /**
- * The other locations of the project's windows (and its home), distinct, excluding the shown one, and only those on
- * the home's host: a window on another host is never offered (main would refuse the pin, `host-mismatch`).
+ * The other locations of the project (its home and where its windows are, on any host), distinct, excluding the shown
+ * one. Main accepts a pin on exactly these.
  */
 function useOtherLocations(scope: PanelScope): Location[] {
-  const windows = useAgentWindowsStore((s) => s.locations[scope.projectId]);
+  const agents = useAgentWindowsStore((s) => s.locations[scope.projectId]);
+  const terminals = useTerminalWindowsStore(selectTerminalWindows(scope.projectId));
+  const folders = useTerminalFoldersStore(selectTerminalFolders(scope.projectId));
   const out: Location[] = [];
   const seen = new Set<string>(scope.key ? [scope.key] : []);
-  for (const loc of [scope.home, ...Object.values(windows ?? {})]) {
+  const windows = windowLocationsFrom({ home: scope.home, agents, terminals, folders });
+  for (const loc of [scope.home, ...windows]) {
     if (!loc) continue;
-    if (scope.home && loc.hostId !== scope.home.hostId) continue;
     const k = keyOfLocation(loc);
     if (seen.has(k)) continue;
     seen.add(k);
@@ -124,17 +148,24 @@ function LocationChipBody({
   panel: string;
   announces: boolean;
 }): JSX.Element {
-  const hostName = useHostName(location.hostId, scope.projectId);
+  const onProjectHost = scope.home === null || scope.home.hostId === location.hostId;
+  const hostName = useHostName(location.hostId, scope.projectId, onProjectHost);
   const host = useHostsStore((s) => s.hosts.find((h) => h.hostId === location.hostId));
   const setPanelLocation = useProjectsStore((s) => s.setPanelLocation);
   const others = useOtherLocations(scope);
+  const hosts = useHostsStore((s) => s.hosts);
+  const nameOfHost = (hostId: string): string =>
+    hosts.find((h) => h.hostId === hostId)?.name ?? (hostId === 'local' ? 'this computer' : hostId);
   const following = scope.following;
-  const name = locationChipName(location.root, hostName, following);
+  // Main holds this location with no watch (too broad a directory): said here, never implied live.
+  const notLive = usePanelWatchStore(selectPanelUnwatched(scope.projectId, scope.key));
+  const name = locationChipName(location.root, hostName, following, notLive);
   const elsewhere =
     !following && scope.activeWindow && !sameLocation(scope.activeWindow, location) ? scope.activeWindow : null;
-  const tooltip = elsewhere
+  const where = elsewhere
     ? `${location.root} on ${hostName}. Pinned: the active window is in ${elsewhere.root}.`
     : `${location.root} on ${hostName}${following ? ', following the active window' : ', pinned'}`;
+  const tooltip = notLive ? `${where}${where.endsWith('.') ? '' : '.'} ${NOT_LIVE_DETAIL}` : where;
 
   const apply = (next: PanelLocation): void => {
     void setPanelLocation(scope.projectId, next).catch((err: unknown) => {
@@ -142,6 +173,7 @@ function LocationChipBody({
     });
   };
   const items: MenuEntry[] = [
+    ...(notLive ? ([{ type: 'note', text: NOT_LIVE_DETAIL }, { type: 'separator' }] satisfies MenuEntry[]) : []),
     { label: 'Follow the active window', checked: following, onSelect: () => apply({ mode: 'follow' }) },
     { label: 'Pin to this directory', checked: !following, onSelect: () => apply(pinTo(scope, location)) },
   ];
@@ -149,9 +181,11 @@ function LocationChipBody({
     items.push({ type: 'separator' }, { type: 'label', label: 'Pin to' });
     for (const loc of others) {
       const isHome = scope.home !== null && sameLocation(scope.home, loc);
+      // A location on another host than the shown one says which host: the same path can exist on two.
+      const elsewhere = loc.hostId !== location.hostId ? ` on ${nameOfHost(loc.hostId)}` : '';
       items.push({
         label: middleTruncate(loc.root, 48),
-        description: isHome ? 'The project directory' : 'A window of this project',
+        description: `${isHome ? 'The project folder' : 'A window of this project'}${elsewhere}`,
         onSelect: () => apply(pinTo(scope, loc)),
       });
     }
@@ -177,15 +211,20 @@ function LocationChipBody({
           >
             {host ? (
               <HostChip host={host} tooltip={false} />
-            ) : (
+            ) : onProjectHost ? (
               <ProjectHostChip projectId={scope.projectId} tooltip={false} />
-            )}
+            ) : null}
             <span aria-hidden="true" className="min-w-0 truncate font-mono text-[11px]">
               {middleTruncate(location.root)}
             </span>
             <span aria-hidden="true" className="shrink-0 whitespace-nowrap text-dim">
               {following ? '⇄ following' : '⊙ pinned'}
             </span>
+            {notLive ? (
+              <span aria-hidden="true" data-testid="location-not-live" className="shrink-0 whitespace-nowrap text-warn">
+                not live
+              </span>
+            ) : null}
           </button>
         }
       />

@@ -5,54 +5,16 @@
  * with the message, shown in the transcript as main's thumbnail or a placeholder. An older host (no `images`
  * capability) shows no attach and a paste of an image attaches nothing.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { act, fireEvent, render } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { emptyAgentView, foldAgentEvent, type AgentSnapshot } from '@shared/agent/fold';
+import { LOCAL, agentApi as api, mountAgentPane, setupAgentPaneTest } from '../testing/agentPaneHarness';
+
 import type { AgentEvent, HarnessCapabilities } from '@shared/agent/types';
 import { PNG_1PX, pngImage } from '@shared/agent/fixtures/images';
 
-const api = vi.hoisted(() => {
-  const fake = {
-    homeDir: vi.fn(),
-    provider: { listDir: vi.fn().mockResolvedValue([]), resolvePath: vi.fn() },
-    agent: {
-      attach: vi.fn(),
-      close: vi.fn(),
-      send: vi.fn(),
-      rename: vi.fn(),
-      compact: vi.fn(),
-      goal: vi.fn(),
-      interrupt: vi.fn(),
-      setModel: vi.fn(),
-      setSetting: vi.fn(),
-      sendQueuedNow: vi.fn(),
-      sendAllQueuedNow: vi.fn(),
-      cancelQueued: vi.fn(),
-      takeBackQueued: vi.fn(),
-      pickImages: vi.fn(),
-      harnessStatus: vi.fn(),
-      snapshot: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
-
-import { useProjectsStore } from '../providerClient';
-import { resetAgentStoreForTest } from './agentStore';
-import { AgentPane } from './AgentPane';
 import { useDraftStore } from './draftStore';
-import { useHarnessStatusStore } from './harnessStatusStore';
 
-const LOCAL = 'p-local';
 const ref = { projectId: LOCAL, agentId: 'ag' };
 const flush = async (): Promise<void> => {
   await act(async () => {
@@ -71,32 +33,15 @@ const session = (caps: Partial<HarnessCapabilities>): AgentEvent => ({
 const IDLE: AgentEvent = { type: 'status', state: 'idle' };
 const THUMB = 'data:image/png;base64,' + PNG_1PX;
 
-async function mount(events: AgentEvent[]) {
-  let view = emptyAgentView('e');
-  events.forEach((event, i) => (view = foldAgentEvent(view, { epoch: 'e', seq: i + 1, event })));
-  const snap: AgentSnapshot = { ...view, agentId: 'ag', cwd: '/repo', harness: 'claude', link: 'attached', linkDetail: null };
-  api.agent.snapshot.mockResolvedValue(snap);
-  const r = render(<AgentPane projectId={LOCAL} agentId="ag" active />);
-  await flush();
-  return r;
-}
+const mount = (events: AgentEvent[]) => mountAgentPane(events, { harness: 'claude', flush });
+
 const box = (r: ReturnType<typeof render>) => r.getByRole('textbox') as HTMLTextAreaElement;
 const attachButton = (r: ReturnType<typeof render>) => r.container.querySelector('[data-agent-attach-image]');
 const chips = (r: ReturnType<typeof render>) => r.container.querySelectorAll('[data-agent-attached-image]');
 const pngFile = (name = 'pasted.png'): File => new File([Uint8Array.from(atob(PNG_1PX), (c) => c.charCodeAt(0))], name, { type: 'image/png' });
 const paste = (r: ReturnType<typeof render>, files: File[]) => fireEvent.paste(box(r), { clipboardData: { files, types: ['Files'], getData: () => '' } });
 
-beforeEach(() => {
-  for (const fn of Object.values(api.agent)) {
-    fn.mockReset();
-    fn.mockResolvedValue(undefined);
-  }
-  resetAgentStoreForTest();
-  useHarnessStatusStore.setState({ byProject: {} });
-  useDraftStore.setState({ byKey: {} });
-  useProjectsStore.setState({ projects: [{ id: LOCAL, label: LOCAL, kind: 'local', connection: { kind: 'local', rootPath: '/repo' } }] as never, activeId: LOCAL });
-});
-afterEach(() => cleanup());
+setupAgentPaneTest({ reset: () => useDraftStore.setState({ byKey: {} }) });
 
 describe('attaching images', () => {
   it('an older host (no `images` capability) offers no attach, and a pasted image attaches nothing', async () => {

@@ -3,17 +3,16 @@ import type { DirEntry } from '@shared/providers/types';
 import {
   agentCockpit,
   logDiagnostic,
-  projectLogScope,
+  locationLogScope,
   projectProblemsFilter,
   useProjectsStore,
-  useSessionStore,
-  isDisconnected,
   selectActiveProject,
+  usePresenceStore,
 } from '../providerClient';
 import { ipcErrorText } from '../providerClient/ipcError';
 import { unlistedSelectionOf, useActiveWorktree, useWorktreeStore } from '@renderer/worktree/worktreeStore';
 import type { Location } from '@shared/hostProject/keys';
-import { useActiveScope, useActiveProjectId, activeProjectIdOf } from '@renderer/workspace/navigationStore';
+import { useActiveScope, useActiveProjectId, activeProjectIdOf, reachScopeOf } from '@renderer/workspace/navigationStore';
 import { LocationChip } from '@renderer/locations/LocationChip';
 import { worktreeSelectOptions } from '@renderer/worktree/worktreeOptions';
 import { selectTabs, tabIdFor, useContentSelection } from '../content';
@@ -33,14 +32,16 @@ import {
   PanelBody,
   PanelHeaderActions,
   Row,
+  SEARCH_INPUT_CLASS,
+  SearchField,
   Select,
   Spinner,
   StateBlock,
   StatusDot,
   Toolbar,
 } from '../ui';
-import { ChevronDownIcon, ChevronIcon, CloseIcon, RefreshIcon, SearchIcon } from '../ui/icons';
-import { NoProjectState, OfflineState } from '../workspace/panelStates';
+import { ChevronDownIcon, ChevronIcon, CloseIcon, RefreshIcon } from '../ui/icons';
+import { NoProjectState, ShownConnectingState, ShownOfflineState, useShownConnecting, useShownOffline } from '../workspace/panelStates';
 import { useActiveChanges } from '../changes/changesStore';
 import { ListFooter, StatusBadge, UpdatedAt, changeMarks, type ChangeMarks } from '../changes/changeRows';
 import { useSettingsStore } from '../settings/settingsStore';
@@ -106,7 +107,7 @@ function resolveRowPath(entryPath: string, worktreePath: string | undefined, ext
 }
 
 /**
- * The location the Explorer lists (step 4, P4.3): `key` keys the Explorer's own tree state (expansion, reveal,
+ * The location the Explorer lists: `key` keys the Explorer's own tree state (expansion, reveal,
  * root browsing) per location; `location` is set only when it is not the project's home, and then every listing,
  * file open and Download of the tree is addressed to it (the home reads through the project, as before).
  */
@@ -130,9 +131,17 @@ async function listDirAt(
 
 export function ExplorerPanel(): JSX.Element {
   const activeId = useActiveProjectId();
-  const disconnected = useSessionStore(isDisconnected(activeId));
+  // The presence that reaches the shown location (its own host's), when it is down.
+  const offline = useShownOffline();
+  const disconnected = offline !== null;
+  const connecting = useShownConnecting();
   // The location the panels show (the active project's home, or what it follows or is pinned to).
   const scope = useActiveScope();
+  // The presence that reaches the shown location is still connecting (the project's own included): nothing can be
+  // listed yet (main refuses "helper RPC unavailable"), so the tree is not mounted and no walk runs; it first
+  // mounts at `connected` and lists once. Only `connecting`: a `reconnecting` mux overlay leaves the tree mounted.
+  const reachScope = scope ? reachScopeOf(scope) : null;
+  const reachConnecting = usePresenceStore((s) => (reachScope ? s.statuses[reachScope]?.state === 'connecting' : false));
   const key = scope?.key ?? null;
   const awayLocation = scope && scope.key !== scope.homeKey ? scope.location : null;
   const explorerScope = useMemo<ExplorerScope>(
@@ -183,7 +192,7 @@ export function ExplorerPanel(): JSX.Element {
   // project root). Root selections are external (absolute path, no git diff).
   const base = rootBrowse ? ROOT_VALUE : (activeWorktree ?? undefined);
   const walk = useTreeWalk(
-    activeId !== null && !disconnected && needle !== '',
+    activeId !== null && !disconnected && !reachConnecting && needle !== '',
     `${key ?? ''}:${base ?? ''}:${refreshKey}`,
     (dirPath) => listDirAt(explorerScope, dirPath, base),
     skipEntry,
@@ -196,10 +205,24 @@ export function ExplorerPanel(): JSX.Element {
       </Panel>
     );
   }
-  if (disconnected) {
+  if (offline) {
     return (
       <Panel>
-        <OfflineState projectId={activeId} what="its files" />
+        <ShownOfflineState offline={offline} what="its files" />
+      </Panel>
+    );
+  }
+  if (connecting) {
+    return (
+      <Panel>
+        <ShownConnectingState connecting={connecting} />
+      </Panel>
+    );
+  }
+  if (reachConnecting) {
+    return (
+      <Panel>
+        <StateBlock kind="loading" title="Reading files…" />
       </Panel>
     );
   }
@@ -238,8 +261,7 @@ export function ExplorerPanel(): JSX.Element {
         />
       </Toolbar>
       <Toolbar>
-        <label className="flex h-[24px] min-w-0 flex-1 items-center gap-[4px] rounded border border-control-edge bg-bg px-[6px] focus-within:outline focus-within:outline-2 focus-within:outline-[var(--color-focus)]">
-          <SearchIcon size={12} className="shrink-0 text-dim" aria-hidden />
+        <SearchField className="min-w-0 flex-1">
           <input
             ref={filterRef}
             aria-label="Filter files"
@@ -253,9 +275,9 @@ export function ExplorerPanel(): JSX.Element {
               }
             }}
             placeholder="Filter files"
-            className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-dim"
+            className={SEARCH_INPUT_CLASS}
           />
-        </label>
+        </SearchField>
         {text !== '' ? (
           <IconButton label="Clear filter" size="sm" onClick={clearFilter}>
             <CloseIcon />
@@ -483,7 +505,7 @@ function DirChildren({
           loggedRootFailure.set(projectId ?? '', reason);
           logDiagnostic('error', 'explorer', `Could not list ${dirPath || 'the project root'}: ${reason}`, {
             event: 'explorer.read.failed',
-            scope: projectLogScope(projectId),
+            scope: locationLogScope(projectId, scopeAt.location?.hostId),
           });
         }
         setError(reason);

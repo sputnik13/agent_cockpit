@@ -1,5 +1,5 @@
 ; Seatbelt profile template for running `agy acp` so that it cannot change the machine.
-; docs/proposals/_active_agy-harness.md, "Live testing under an operating-system sandbox".
+; docs/design/agent-pane-controls.md, "Live testing under an operating-system sandbox".
 ; Rendered by scripts/agy-acp-lib.mjs (renderProfile) and written to the run's control directory, a sibling of
 ; @WORK@ that no rule below lets agy write (or read). Placeholders, all absolute, symlink-free paths:
 ;   @WORK@       the run's throwaway directory (the only writable place)
@@ -28,8 +28,8 @@
 (allow process-exec (literal "@AGY@"))
 @EXEC_EXTRA@
 
-; L3 (shape A): no network but TCP to this run's one port. No unix sockets (ssh agent, Docker, tmux, the
-; cockpit's own), no UDP, no DNS, nothing off the machine, and no connection to any other TCP port, the machine's
+; L3 (shape A): no network but TCP to this run's one port. No unix sockets (ssh agent, Docker, a terminal
+; multiplexer, the cockpit's own), no UDP, no DNS, nothing off the machine, and no connection to any other TCP port, the machine's
 ; other listeners included. agy (1.6.1) cannot start a session without a loopback listener of its own on a port
 ; the kernel picks ("language server failed to start: listen tcp 127.0.0.1:0"), so binding and accepting on
 ; loopback stay allowed on any port. Connecting OUT to that listener is not allowed: whether agy needs to (its

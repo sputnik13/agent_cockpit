@@ -17,12 +17,7 @@ if (
   )
 )
   throw new Error('packaged Electron product name must remain unchanged');
-const resourceVariables = [
-  'AC_TMUX_SOCKET',
-  'AC_TMUX_EPHEMERAL',
-  'COCKPIT_MUX_EPHEMERAL',
-  'COCKPIT_MUX_HOME',
-];
+const resourceVariables = ['AC_ISOLATED_RUN', 'COCKPIT_MUX_EPHEMERAL', 'COCKPIT_MUX_HOME'];
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -54,6 +49,10 @@ async function runScenario(isolated, stopWhenAppExits = false, persistDir = null
   const childEnv = { ...process.env };
   for (const key of resourceVariables) delete childEnv[key];
   delete childEnv.AC_DEV_DEBUG_PORT;
+  // The caller may itself be the dev app (REMOTE_DEBUGGING_PORT=9222 reaches its panes): no launch may inherit it.
+  childEnv.REMOTE_DEBUGGING_PORT = '9222';
+  // A stray isolation marker in the caller's environment: only an ephemeral isolated launch may carry one.
+  if (!isolated || persistDir) childEnv.AC_ISOLATED_RUN = '1';
   Object.assign(childEnv, {
     AC_DEV_TEST_READY_FILE: readyFile,
     AC_DEV_TEST_CHILD_PID: childPidFile,
@@ -88,43 +87,37 @@ async function runScenario(isolated, stopWhenAppExits = false, persistDir = null
       const kept = persistResources(persistDir);
       if (!launch.commandArgs.includes(`--user-data-dir=${kept.profile}`))
         throw new Error('persistent dev launch did not receive its kept profile');
-      if (
-        launch.environment.AC_TMUX_SOCKET !== kept.tmuxSocket ||
-        launch.environment.COCKPIT_MUX_HOME !== kept.muxHome
-      )
-        throw new Error('persistent dev launch did not receive its kept tmux socket and mux home');
-      if (launch.environment.AC_TMUX_EPHEMERAL || launch.environment.COCKPIT_MUX_EPHEMERAL)
+      if (launch.environment.COCKPIT_MUX_HOME !== kept.muxHome)
+        throw new Error('persistent dev launch did not receive its kept mux home');
+      if (launch.environment.COCKPIT_MUX_EPHEMERAL)
         throw new Error('persistent dev launch must not end its sessions on quit');
-      if (launch.cleanupSocket !== null)
-        throw new Error('persistent dev cleanup must not target a tmux socket');
+      if (launch.environment.AC_ISOLATED_RUN !== null)
+        throw new Error('persistent dev launch must not be marked an isolated run');
     } else if (isolated) {
       if (launch.commandArgs.includes('--remoteDebuggingPort'))
         throw new Error('isolated dev launch must not open a debug port unless asked');
+      if (launch.environment.REMOTE_DEBUGGING_PORT !== null)
+        throw new Error('isolated dev launch inherited the real dev app\'s REMOTE_DEBUGGING_PORT');
       if (!launch.commandArgs.some((arg) => arg.startsWith('--user-data-dir=')))
         throw new Error('isolated dev launch did not receive a temporary user-data directory');
-      if (!launch.environment.AC_TMUX_SOCKET?.startsWith('ac-dev-'))
-        throw new Error('isolated dev launch did not receive its unique tmux socket');
-      if (
-        launch.environment.AC_TMUX_EPHEMERAL !== '1' ||
-        launch.environment.COCKPIT_MUX_EPHEMERAL !== '1'
-      )
+      if (launch.environment.COCKPIT_MUX_EPHEMERAL !== '1')
         throw new Error('isolated dev launch did not enable ephemeral session cleanup');
+      if (launch.environment.AC_ISOLATED_RUN !== '1')
+        throw new Error('isolated dev launch was not marked an isolated run');
       if (launch.environment.COCKPIT_MUX_HOME !== join(runRoot, 'mux-home'))
         throw new Error(
           `isolated dev mux home was ${launch.environment.COCKPIT_MUX_HOME}; expected ${join(runRoot, 'mux-home')}`,
         );
-      if (launch.cleanupSocket !== launch.environment.AC_TMUX_SOCKET)
-        throw new Error('isolated dev cleanup target does not match its unique tmux socket');
     } else {
       const portAt = launch.commandArgs.indexOf('--remoteDebuggingPort');
       if (portAt < 0 || launch.commandArgs[portAt + 1] !== '9222')
         throw new Error('normal dev launch must open the debug port 9222');
+      if (launch.environment.REMOTE_DEBUGGING_PORT !== null)
+        throw new Error('normal dev launch must set the port only through its flag, never inherit it');
       if (launch.commandArgs.some((arg) => arg.startsWith('--user-data-dir=')))
         throw new Error('normal dev launch must not override Electron userData');
       if (resourceVariables.some((key) => launch.environment[key] !== null))
         throw new Error('normal dev launch must inherit default persistent session resources');
-      if (launch.cleanupSocket !== null)
-        throw new Error('normal dev cleanup must not target a tmux socket');
     }
 
     if (stopWhenAppExits) {

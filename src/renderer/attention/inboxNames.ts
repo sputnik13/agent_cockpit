@@ -11,7 +11,16 @@ export function projectLabelOf(projectId: string): string {
   return useProjectsStore.getState().projects.find((p) => p.id === projectId)?.label ?? 'Unknown project';
 }
 
-/** Where a project runs: the remote host's name, or `local`. */
+/**
+ * Where an inbox item's agent runs: the host main's record of the agent names, else (an agent on the project folder's
+ * host) the project folder's: the remote host's name, or `local`. Never the project's folder host for an agent main
+ * placed on another host.
+ */
+export function itemHostOf(item: Pick<InboxItem, 'projectId' | 'host'>): string {
+  return item.host ?? projectHostOf(item.projectId);
+}
+
+/** Where a project's folder is: the remote host's name, or `local`. */
 export function projectHostOf(projectId: string): string {
   const p = useProjectsStore.getState().projects.find((x) => x.id === projectId);
   return p?.connection.kind === 'remote' ? p.connection.host : 'local';

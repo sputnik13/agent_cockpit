@@ -2,21 +2,16 @@
 /**
  * The Agents panel's tab store (HT2): its own per-project order and active tab,
  * merged from the registry, and untouched by anything that happens to terminal
- * windows (an authoritative `syncFromTmux` prune, a control-session teardown).
+ * windows (a mux topology that drops a window, a terminal retire on disconnect).
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentHostInfo } from '@shared/agent/types';
+import type { MuxTopologySnapshot, MuxTopologyWindow } from '@shared/providers/types';
 
 const windowsChanged = vi.hoisted(() => ({ handler: null as null | ((e: { projectId: string }) => void) }));
 const api = vi.hoisted(() => {
   const fake = {
-    tmuxControl: {
-      command: vi.fn(),
-      capturePane: vi.fn().mockResolvedValue([]),
-      input: vi.fn(),
-      resize: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
+    events: { onAgent: () => () => {} },
     agent: { list: vi.fn() },
     windows: {
       list: vi.fn().mockResolvedValue([]),
@@ -31,8 +26,9 @@ const api = vi.hoisted(() => {
 });
 
 import { useSessionStore } from '../providerClient';
-import { resetControlSession, syncFromTmux, teardownControlSession } from '../tmux/controlSession';
-import { useTmuxStore } from '../tmux/tmuxStore';
+import { muxSliceOf, useMuxTopologyStore } from '../terminal/muxTopologyStore';
+import { useTerminalEpochStore } from '../terminal/terminalEpochStore';
+import { muxPane, muxWindow } from '../testing/muxFixtures';
 import { restoreHarnessTabs, useHarnessStore, type HarnessTab } from './harnessStore';
 import { useAgentWindowsStore } from './agentWindowsStore';
 
@@ -50,9 +46,7 @@ const slice = () => useHarnessStore.getState().byProject[P];
 
 beforeEach(() => {
   useHarnessStore.setState({ byProject: {}, listFailed: {} });
-  useTmuxStore.getState().reset();
-  resetControlSession();
-  api.tmuxControl.command.mockReset();
+  useMuxTopologyStore.getState().evict(P);
   api.agent.list.mockReset();
   useSessionStore.setState({ statuses: {} });
 });
@@ -147,27 +141,32 @@ describe('a failed registry listing', () => {
 });
 
 describe('terminal windows never touch harness tabs (HT2)', () => {
-  it('an authoritative syncFromTmux prune and a control-session teardown leave them as they are', async () => {
+  const win = (windowId: string): MuxTopologyWindow =>
+    muxWindow({ windowId, panes: [muxPane({ sessionId: `ps-${windowId}`, paneId: `p-${windowId}`, key: windowId })] });
+  const snap = (revision: number, windows: MuxTopologyWindow[]): MuxTopologySnapshot => ({
+    epoch: 'e1',
+    revision,
+    activeSessionId: 's1',
+    sessions: [
+      { sessionId: 's1', windowOrder: windows.map((w) => w.windowId), activeWindowId: windows[0]?.windowId ?? null, windows },
+    ],
+  });
+
+  it('a mux topology that drops a window and a terminal retire leave them as they are', () => {
     const { addTab } = useHarnessStore.getState();
     addTab(P, tab('a'), false);
     addTab(P, tab('b'), true);
     const before = useHarnessStore.getState().byProject;
 
-    const tmux = useTmuxStore.getState();
-    tmux.setActiveProject(P);
-    tmux.applyNotification(P, { type: 'window-add', windowId: '@1' });
-    tmux.applyNotification(P, { type: 'window-add', windowId: '@2' });
-    // The live session lists only @1: @2 is pruned.
-    api.tmuxControl.command.mockImplementation(async (args: string) =>
-      args.startsWith('list-windows -F "#{window_id} #{window_name}"')
-        ? { num: 1, error: false, lines: ['@1 zsh'] }
-        : { num: 1, error: false, lines: [] },
-    );
-    await syncFromTmux(P);
-    expect(useTmuxStore.getState().byProject[P]?.windowOrder).toEqual(['@1']);
+    const mux = useMuxTopologyStore.getState();
+    expect(mux.commit(P, snap(1, [win('w1'), win('w2')]))).toBe(true);
+    // The live topology lists only w1: w2 is gone.
+    expect(mux.commit(P, snap(2, [win('w1')]))).toBe(true);
+    expect(muxSliceOf(useMuxTopologyStore.getState(), P).snapshot.sessions[0]?.windowOrder).toEqual(['w1']);
     expect(useHarnessStore.getState().byProject).toBe(before);
 
-    teardownControlSession(P);
+    useMuxTopologyStore.getState().clearForDisconnect(P);
+    useTerminalEpochStore.getState().retire(P);
     expect(useHarnessStore.getState().byProject).toBe(before);
     expect(slice()).toEqual({ tabs: [tab('a'), tab('b')], active: 'b', loaded: false });
   });
@@ -210,7 +209,7 @@ describe('pending (not yet started) tabs', () => {
   });
 });
 
-describe('main\'s window records (P4.4)', () => {
+describe('main\'s window records', () => {
   const record = (id: string) => ({ id, projectId: P, kind: 'agent' as const, hostId: 'local', directory: '/repo', harness: 'codex' as const, title: null });
   const settle = () => new Promise((r) => setTimeout(r, 0));
 

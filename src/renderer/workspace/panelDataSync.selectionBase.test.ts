@@ -58,6 +58,7 @@ vi.mock('@renderer/providerClient', async () => {
       location: h.location,
     },
     useSessionStore: sessions.useSessionStore,
+    usePresenceStore: sessions.useSessionStore,
     useProjectsStore: projects.useProjectsStore,
     logDiagnostic: vi.fn(),
     projectLogScope: () => 'project',
@@ -69,7 +70,6 @@ vi.mock('@renderer/watch/hub', () => ({
     return () => {};
   }),
 }));
-vi.mock('@renderer/tmux/controlSession', () => ({ teardownControlSession: vi.fn() }));
 vi.mock('@renderer/terminal/terminalRegistry', () => ({ disposeProject: vi.fn() }));
 
 import { initPanelDataSync } from './panelDataSync';
@@ -216,5 +216,66 @@ describe('a home no connected project is at, shown by a connected project (follo
     useWorktreeStore.getState().setWorktree(KB, '/b/.wt/x');
     expect(h.setActiveWorktreeAt).toHaveBeenCalledWith({ hostId: 'local', root: '/b' }, '/b/.wt/x');
     expect(h.setActiveWorktree).not.toHaveBeenCalledWith('B', expect.anything());
+  });
+});
+
+describe('a home on another host no connected project is at, shown through the showing project\'s presence THERE', () => {
+  it('is read and told its selection by location while that presence is connected, whatever the showing project\'s own host does', async () => {
+    const FAR = { hostId: 'h-other', root: '/b' };
+    h.listWorktrees.mockImplementation(async (projectId: string) => {
+      if (useSessionStore.getState().statuses[projectId]?.state !== 'connected') throw new Error(`session gone: ${projectId}`);
+      return [wt('/a')];
+    });
+    h.location.listWorktrees.mockResolvedValue([wt('/b'), wt('/b/.wt/x')]);
+    // B's project folder is /b on h-other; A follows its tab there. B was never opened.
+    seedProjects([localProject('A', '/a', { mode: 'follow' }), { ...localProject('B', '/b'), home: FAR }], 'A');
+    useAgentWindowsStore.getState().set('A', new Set(['w']), { w: FAR });
+    useWorkspaceTabsStore.getState().setActive('A', 'agent:w');
+    // A's own presence alone reaches nothing on h-other: nothing is read there, by location or through B.
+    useSessionStore.setState({ statuses: { A: { state: 'connected', since: '' } } } as never);
+    dispose = initPanelDataSync();
+    await flush();
+    expect(h.location.listWorktrees).not.toHaveBeenCalled();
+    expect(h.listWorktrees).not.toHaveBeenCalledWith('B');
+
+    // A's presence on h-other connects, and A's own host goes down: read and told by location all the same.
+    useSessionStore.setState({
+      statuses: { A: { state: 'disconnected', since: '' }, 'A\u0000h-other': { state: 'connected', since: '' } },
+    } as never);
+    await flush();
+    const KB = keyAt('/b', 'h-other');
+    expect(h.location.listWorktrees).toHaveBeenCalledWith(FAR);
+    expect(h.listWorktrees).not.toHaveBeenCalledWith('B');
+    expect(useWorktreeStore.getState().byLocation[KB]).toMatchObject({ activeWorktree: '/b' });
+    h.setActiveWorktreeAt.mockClear();
+    h.setActiveWorktree.mockClear();
+    useWorktreeStore.getState().setWorktree(KB, '/b/.wt/x');
+    expect(h.setActiveWorktreeAt).toHaveBeenCalledWith(FAR, '/b/.wt/x');
+    expect(h.setActiveWorktree).not.toHaveBeenCalledWith('B', expect.anything());
+  });
+});
+
+describe('a kept location shown again re-sends its selection (the extra worktree watch resumes)', () => {
+  it('show, hide, show with a chosen worktree tells main the selection again', async () => {
+    h.listWorktrees.mockResolvedValue([wt('/a')]);
+    h.location.listWorktrees.mockResolvedValue([wt('/b'), wt('/elsewhere/x')]);
+    seedProjects([localProject('A', '/a', { mode: 'follow' }), localProject('B', '/b')], 'A');
+    useAgentWindowsStore.getState().set('A', new Set(['w']), { w: { hostId: 'local', root: '/b' } });
+    useWorkspaceTabsStore.getState().setActive('A', 'agent:w');
+    useSessionStore.setState({ statuses: { A: { state: 'connected', since: '' } } } as never);
+    dispose = initPanelDataSync();
+    await flush();
+    const KB = keyAt('/b');
+    useWorktreeStore.getState().setWorktree(KB, '/elsewhere/x');
+    expect(h.setActiveWorktreeAt).toHaveBeenLastCalledWith({ hostId: 'local', root: '/b' }, '/elsewhere/x');
+    // Hide: a tab that is no window there; the slice is kept (a window still lives there) but unwatched in main.
+    useWorkspaceTabsStore.getState().setActive('A', 'term:none');
+    await flush();
+    expect(useWorktreeStore.getState().byLocation[KB]?.activeWorktree).toBe('/elsewhere/x');
+    h.setActiveWorktreeAt.mockClear();
+    // Show again: the kept selection is valid, so no transition fires; it must be sent anyway.
+    useWorkspaceTabsStore.getState().setActive('A', 'agent:w');
+    await flush();
+    expect(h.setActiveWorktreeAt).toHaveBeenCalledWith({ hostId: 'local', root: '/b' }, '/elsewhere/x');
   });
 });

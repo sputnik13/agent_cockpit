@@ -7,7 +7,7 @@
  *
  * Rules (docs/DESIGN.md "Projects and windows (persisted data)"):
  * - A project with no meta row has the DEFAULT panel location ({@link defaultPanelLocation}). Adoption
- *   ({@link adoptPanelLocationOn}, P4.3) writes that default once, so a later change of "Follow terminal
+ *   ({@link adoptPanelLocationOn}) writes that default once, so a later change of "Follow terminal
  *   cwd" no longer moves it.
  * - `pinned-home` is symbolic: it follows the home, so an older build editing the project's connection
  *   carries the panels with it.
@@ -16,7 +16,7 @@
  * - A homeless project is promoted, in one transaction, by inserting its row into
  *   `agent_cockpit_projects` under the SAME id when its first window gets a host and directory.
  *
- * The panel location is read and written from package P4.3 on (`electron/main/locations/panelLocations.ts`):
+ * The panel location is read and written now (`electron/main/locations/panelLocations.ts`):
  * every project without a stored mode is ADOPTED once ({@link adoptPanelLocationOn}). Each function takes an
  * explicit database (`*On`), as in ./projects.ts.
  */
@@ -150,7 +150,7 @@ export function setPanelLocationOn(db: DB, projectId: string, location: PanelLoc
 }
 
 /**
- * Adopt a project (P4.3, plan Q6): store the default panel location (from "Follow terminal cwd" as it is NOW) when the
+ * Adopt a project (plan Q6): store the default panel location (from "Follow terminal cwd" as it is NOW) when the
  * project has no stored mode at all. A stored mode is never replaced, including one this build does not know (a newer
  * build's); only this one new table is written. Returns whether a mode was stored.
  */
@@ -206,6 +206,15 @@ export function createHomelessProjectOn(db: DB, label: string): ProjectMeta {
   return getProjectMetaOn(db, id)!;
 }
 
+/** Rename a homeless project. Returns false, changing nothing, when there is no such project. */
+export function renameHomelessProjectOn(db: DB, projectId: string, label: string): boolean {
+  if (typeof label !== 'string' || label.trim().length === 0) throw new ProjectMetaError('project name is empty');
+  return (
+    db.prepare('UPDATE agent_cockpit_project_meta SET label = ? WHERE project_id = ? AND homeless = 1').run(label, projectId)
+      .changes > 0
+  );
+}
+
 /** Delete a homeless project (it has no window by definition). Returns false when there is no such project. */
 export function deleteHomelessProjectOn(db: DB, projectId: string): boolean {
   return db.prepare('DELETE FROM agent_cockpit_project_meta WHERE project_id = ? AND homeless = 1').run(projectId).changes > 0;
@@ -236,7 +245,7 @@ export function promoteHomelessProjectOn(db: DB, projectId: string, home: Connec
 }
 
 /**
- * Undo a promotion made moments ago (P4.6: a window move located a name-only project, then the host refused the
+ * Undo a promotion made moments ago (a window move located a name-only project, then the host refused the
  * move): the project's row leaves and it is name-only again under the same id, label and order. Only a project the
  * caller just promoted (and told nobody about) may be demoted. Returns false, changing nothing, when the project is
  * not a promoted one (no row, or its meta row is not the promoted shape).

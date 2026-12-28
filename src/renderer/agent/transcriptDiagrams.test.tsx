@@ -7,6 +7,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, render, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
+import '../testing/agentApiFake'; // before anything that loads `providerClient`
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import type { Code, Root } from 'mdast';
@@ -23,16 +24,6 @@ vi.mock('mermaid', () => ({ default: mermaid }));
 vi.mock('@mermaid-js/layout-elk', () => ({ default: [] }));
 const dot = vi.hoisted(() => vi.fn((_src: string) => '<svg><text>dot</text></svg>'));
 vi.mock('@hpcc-js/wasm-graphviz', () => ({ Graphviz: { load: () => Promise.resolve({ dot }) } }));
-
-vi.hoisted(() => {
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = { events: { onTmux: () => () => {}, onAgent: () => () => {} } };
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-});
 
 import { Transcript } from './Transcript';
 import { fenceClosed, RenderedMarkdown } from '../content/markdown';

@@ -5,8 +5,8 @@
 ## Summary
 
 The `terminal` dock panel renders `TerminalWorkspace`: the unified tab strip on top and the tab
-bodies below. The strip is a pure derivation over three inputs: the active terminal backend's tab
-list (read through one `TerminalTabsSource` adapter per backend), the project's agent tabs
+bodies below. The strip is a pure derivation over three inputs: the Cockpit mux terminal tab
+list (read through the `TerminalTabsSource` adapter), the project's agent tabs
 (`harnessStore`), and the saved order and selection (`workspaceTabsStore`). Every opened body stays
 mounted and the inactive ones are hidden, so no terminal, draft or scroll state is lost on a switch.
 Agent consent is decided and enforced in the main process; agent attention comes from a per-host
@@ -19,21 +19,14 @@ Tabs". Scenarios and gaps: [docs/test/unified-tabs.md](../test/unified-tabs.md).
 ## Diagram
 
 Strip composition and bodies (as built:
-[src/renderer/workspace/useUnifiedStrip.ts:254](../../src/renderer/workspace/useUnifiedStrip.ts#L254),
-[src/renderer/workspace/workspaceTabsStore.ts:181](../../src/renderer/workspace/workspaceTabsStore.ts#L181),
-[src/renderer/workspace/terminalTabsSource.ts:75](../../src/renderer/workspace/terminalTabsSource.ts#L75),
-[src/renderer/workspace/TerminalWorkspace.tsx:104](../../src/renderer/workspace/TerminalWorkspace.tsx#L104)):
+[src/renderer/workspace/useUnifiedStrip.ts:253](../../src/renderer/workspace/useUnifiedStrip.ts#L253),
+[src/renderer/workspace/workspaceTabsStore.ts:184](../../src/renderer/workspace/workspaceTabsStore.ts#L184),
+[src/renderer/workspace/terminalTabsSource.ts:150](../../src/renderer/workspace/terminalTabsSource.ts#L150),
+[src/renderer/workspace/TerminalWorkspace.tsx:106](../../src/renderer/workspace/TerminalWorkspace.tsx#L106)):
 
 ```mermaid
 flowchart LR
-  subgraph backends["terminal backends (unchanged)"]
-    CM["tmuxStore<br/>(control-mode)"]
-    SP["terminalsStore<br/>(session-per-tab)"]
-    MX["muxTopologyStore<br/>(cockpit mux)"]
-  end
-  CM --> AD["TerminalTabsSource<br/>adapter for the backend"]
-  SP --> AD
-  MX --> AD
+  MX["muxTopologyStore<br/>(cockpit mux)"] --> AD["TerminalTabsSource<br/>(mux adapter)"]
   HS["harnessStore<br/>(agent tabs)"] --> CS
   AD --> CS["composeStrip<br/>(useUnifiedStrip)"]
   WT["workspaceTabsStore<br/>saved order + active"] --> CS
@@ -76,21 +69,20 @@ sequenceDiagram
 
 - **The strip owns identity, order and selection only.** Terminal state stays in the backend stores
   and agent state in `harnessStore`/`agentStore`. A strip that held terminal state would have to
-  reconcile with three protocols; a strip that only orders keys cannot corrupt them, and a backend's
-  own list sync can never remove an agent tab.
-- **Adapters read stores, never mounted components.** The mux topology and the session-per-tab list
-  were moved out of `TerminalPanel` component state into per-project stores
-  (`muxTopologyStore`, `terminalsStore`) so every adapter, the attention jump and the hand-offs can
-  read a project's tabs without a mounted panel.
+  reconcile with the daemon's protocol; a strip that only orders keys cannot corrupt it, and the
+  backend's own list sync can never remove an agent tab.
+- **Adapters read stores, never mounted components.** The mux topology and the terminal key list live
+  in per-project stores (`muxTopologyStore`, `terminalsStore`), not in `TerminalPanel` component state,
+  so the adapter, the attention jump and the hand-offs can read a project's tabs without a mounted
+  panel.
 - **Keep bodies mounted, hide the inactive ones.** Unmounting a body on each switch would lose state
-  held only in components: control-mode's selected window, pending active pane and reattach listener,
-  its resize baseline, the mux's issued-key and retired-epoch bookkeeping (the "never reuse a key"
-  rule), and an agent pane's slot. Hiding has its own trap: a hidden host measures 0x0. Every
-  size-producing path therefore treats a zero box as "no observation": control-mode checks `isHostVisible`;
-  session-per-tab and mux terminals fit only with a non-zero container and skip a same-size push.
+  held only in components: the mux's issued-key and retired-epoch bookkeeping (the "never reuse a key"
+  rule) and an agent pane's slot. Hiding has its own trap: a hidden host measures 0x0. Every
+  size-producing path therefore treats a zero box as "no observation": a terminal fits only with a
+  non-zero container and skips a same-size push.
 - **Consent is a main-process decision.** The renderer asks first (to show the disclosure without a
-  round trip at Start), but `agent:start`, `agent:restart` and every harness terminal window resolve
-  the directory with `realpath` once, check the record under the resolved path and start the harness
+  round trip at Start), but `agent:start`, `agent:restart`, `agent:change-directory` (`/cd`) and every
+  harness terminal window resolve the directory with `realpath` once, check the record under the resolved path and start the harness
   in that resolved path, so a renderer bug or a symlink swapped after the check cannot start a harness
   in an unapproved directory.
 - **Attention is computed in main.** Live turn and approval state lives in `agentStore` slots that only a
@@ -103,21 +95,24 @@ sequenceDiagram
 ## Walkthrough
 
 Grounding example: a local project at `<project>` on the cockpit-mux backend with one terminal tab
-(`Tab 1`, app-side name `<project-basename>`) and no recorded consent.
+(`Tab 1`, named "shell", started in `<project>`) and no recorded consent.
 
-1. The user opens the `+` menu and chooses New Claude session. `createTab('claude')` asks the strip for
-   the launching directory: the active terminal is a mux tab, which reports no live directory, so the
-   active worktree (here `<project>`) is used.
-2. `openPendingAgent` adds a pending agent tab (`agent:pending-<n>`, phase `checking`) at the end of the
-   strip and selects it. Its key is never persisted.
-3. Main answers `agent:consent-check` with `{consented: false}`; the tab switches to phase `asking` and
-   shows "Start this session?", the directory `<project>`, Start and Cancel. No host and no harness
-   process exist.
-4. The user presses Start: `agent:consent-record` stores the resolved real path under `claude` in the
-   settings file, then `agent:start` re-checks it in main (`consentedRoot`) and starts the host in the
-   resolved path.
-5. The pending key is replaced in place (`replaceKey`), any draft attached to the pending tab moves to
-   the real session, and the composer takes focus once the session is attached.
+1. The user presses primary+Shift+T (or chooses New agent… in the chevron menu beside `+`). The New agent
+   dialog opens with Claude chosen (the harness used last, else the first), the project folder's host and
+   the folder `<project>`: the active terminal tab's kept folder.
+2. Main answers `folders:check` (the folder exists, can be read, and its git branch), shown under the field,
+   and `agent:consent-check` with `{consented: false}`: the dialog shows the approval text for `<project>`.
+   No host and no harness process exist.
+3. The user presses ↵ (or Start): `agent:consent-record` stores the resolved real path under `claude` in the
+   settings file, then `agent:start` validates the request's options, re-checks the approval in main
+   (`consentedRoot`) and starts the host in the resolved path.
+4. The dialog closes, the session's agent tab is added at the end of the strip and selected, Claude is
+   remembered as the harness used last, `<project>` becomes a recent folder of the host, and the composer
+   takes focus once the session is attached. (A no-dialog entry, such as a hand-off's new agent, opens a
+   pending agent tab `agent:pending-<n>` instead, which asks for the approval in the tab and is replaced in
+   place by `replaceKey` once the session started.)
+5. The user presses primary+T: main creates a second terminal in `<project>` and answers with it; its tab
+   appears named "shell". Both terminal tabs are in one folder, so neither shows a folder hint.
 6. Later the agent asks to run `<command>` (one line). The approval card offers "Type in terminal tab";
    the user picks `Tab 1`. The pane's input broadcast is read from the daemon inventory (off), the text
    is pasted through the pane's renderer with no newline, and `Tab 1` is selected and focused. The
@@ -131,11 +126,11 @@ Grounding example: a local project at `<project>` on the cockpit-mux backend wit
 
 - A `TabKey` is `{kind:'terminal', backend, epoch, id}` or `{kind:'agent', id}`; its saved form
   (`tabKeyId`) is `term:<backend>:<epoch>:<id>` or `agent:<agentId>`
-  ([src/renderer/workspace/workspaceTabsStore.ts:36](../../src/renderer/workspace/workspaceTabsStore.ts#L36),
+  ([src/renderer/workspace/workspaceTabsStore.ts:39](../../src/renderer/workspace/workspaceTabsStore.ts#L39),
   [src/renderer/workspace/workspaceTabsStore.ts:31](../../src/renderer/workspace/workspaceTabsStore.ts#L31)).
-  The epoch is the backend's session identity: the tmux session id on control-mode (tmux window ids
-  restart with the server), the topology epoch on the mux, and empty on session-per-tab. Because control
-  ids repeat across tmux servers, every per-tab cache is scoped by project.
+  The backend is `mux` for a terminal tab on the project folder's host and `host` for a window on another host
+  (`term:host:<hostId>:<recordId>`, docs/ARCHITECTURE.md "Windows on Other Hosts"); the epoch of a mux tab is the daemon's topology epoch. Window ids are unique only
+  within one daemon, so every per-tab cache is scoped by project.
 - `composeStrip(saved, sources)` keeps the saved order filtered to keys that still exist, then appends any
   live key not yet ordered. A saved key missing from every source is dropped only when every source that
   could own it is authoritative; each source declares the id namespace it owns (`term:` or `agent:`), so a
@@ -144,41 +139,41 @@ Grounding example: a local project at `<project>` on the cockpit-mux backend wit
   a new topology epoch, so its adapter maps a saved `term:mux:<old epoch>:<window id>` to the listed tab with the
   same window id. `composeStrip` then keeps the saved slot for the new id (only for a live id no saved slot claims
   already) and reports the pair; `useUnifiedStrip` moves the tab's app-side name and the saved active entry to the
-  new id. Control-mode is not rebased (tmux window ids restart with the server). Not kept across the restart: links
+  new id. Not kept across the restart: links
   held by other per-tab stores (`harnessTabsStore`); and a daemon started on a fresh home that reuses a window id
   gives the old slot and name to whatever window now has that id.
-- Authority: a terminal source is authoritative when its list is loaded and the project is connected
-  (control-mode additionally waits for the control session's first non-empty sync of the current channel
-  epoch); the agent source is authoritative once the host registry was read on a connected project, local or
+- Authority: the terminal source is authoritative when its list is loaded and the project is connected;
+  the agent source is authoritative once the host registry was read on a connected project, local or
   remote (a remote project's list is its host's helper's).
 - The active tab: the saved active wins when it is an agent tab that exists; otherwise the backend's own
   current terminal tab wins (on the mux the window `shownTerminalWindow` picks: the daemon's active window when it
-  holds a terminal pane, else the first terminal window, the same rule the terminal panel renders by) (tab cycling inside a backend, a shell's `select-window` and a reattach move it
+  holds a terminal pane, else the first terminal window, the same rule the terminal panel renders by) (tab cycling inside the mux, a window change made in the daemon and a reattach move it
   without going through the strip), then the saved active, then the first tab. A backend's notion of its
   active window never moves the strip off a selected agent tab.
 - An adapter whose `list()` throws yields an empty, non-authoritative list and a visible error line under
   the strip; the saved order is untouched and agent tabs keep working
-  ([src/renderer/workspace/useUnifiedStrip.ts:151](../../src/renderer/workspace/useUnifiedStrip.ts#L151)).
+  ([src/renderer/workspace/useUnifiedStrip.ts:162](../../src/renderer/workspace/useUnifiedStrip.ts#L162)).
 
 ### Adapters
 
 `TerminalTabsSource` exposes `list`, `select`, `create(directory?, harness?)`, `rename`, `close`,
-`subscribe`, and optionally `currentDirectory`, `tabIdFor` and `health`
-([src/renderer/workspace/terminalTabsSource.ts:75](../../src/renderer/workspace/terminalTabsSource.ts#L75)).
+`subscribe`, and optionally `tabIdFor` and `health`
+([src/renderer/workspace/terminalTabsSource.ts:58](../../src/renderer/workspace/terminalTabsSource.ts#L58)).
+There is one adapter, the Cockpit mux's (`muxTabsSource`,
+[src/renderer/workspace/terminalTabsSource.ts:150](../../src/renderer/workspace/terminalTabsSource.ts#L150)):
 
-| Backend | List source | Label | Rename | Live directory |
-| --- | --- | --- | --- | --- |
-| control-mode ([:160](../../src/renderer/workspace/terminalTabsSource.ts#L160)) | `tmuxStore` visible windows | tmux window name (index fallback) | `rename-window` with `#` escaped as `##` | `display-message -p -t <window> '#{pane_current_path}'`, project-addressed |
-| cockpit mux ([:275](../../src/renderer/workspace/terminalTabsSource.ts#L275)) | `muxTopologyStore` active session windows that hold a terminal pane | app-side name, else project basename | app-side (`terminalTabLabelsStore`) | none |
-| session-per-tab ([:363](../../src/renderer/workspace/terminalTabsSource.ts#L363)) | `terminalsStore` key list | app-side name, else project basename | app-side | none |
+| List source | Label | Rename | Live directory |
+| --- | --- | --- | --- |
+| `muxTopologyStore` active session windows that hold a terminal pane | app-side name, else "shell" | app-side (`terminalTabLabelsStore`) | none (the topology carries no pane directory; the folder the terminal was started in is main's, see "Tab names and the folder hint") |
 
-When a backend panel is mounted, select, create, rename and close go through that panel's registered
-actions so its own bookkeeping runs; otherwise the adapter issues the store-level command. Session-per-tab
-create and close address only the project on screen.
+Select, create and close go through the mounted `TerminalPanel`'s registered actions
+(`muxTabActions`), so its own daemon bookkeeping runs; with no panel mounted they reject
+(`NotWiredError`). A harness create waits for the window and resolves to its id (read from a fresh
+topology when the panel has not committed it yet).
 
-### Agent panes in the mux topology (cockpit-mux only)
+### Agent panes in the mux topology
 
-On the cockpit-mux backend an agent session may also have a daemon pane (kind `agent`, no pty), placed by
+An agent session may also have a daemon pane (kind `agent`, no pty), placed by
 `agent:start`'s optional `place` or by main's reconcile ([docs/design/mux-agent-panes.md](mux-agent-panes.md)). The renderer
 reads two facts: main's `AgentPanesReport` (`agentPanesStore`: `supported`, and per pane `live` or `ended`) and the
 topology (`muxTopologyStore`, where the pane sits). `useAgentPlacement` derives from them; nothing is stored.
@@ -203,14 +198,14 @@ topology (`muxTopologyStore`, where the pane sits). `useAgentPlacement` derives 
 - Placing an agent in a new window (no place, or a gone split target) does not change the window the user is in:
   main restores the daemon's previous active window after the create, as reconcile does, and only while the
   window it created is still the active one (a window the user switched to meanwhile is kept).
-- Closing an agent stops its host, then destroys its pane. When the pane cannot be destroyed then (the backend is
-  not the mux right now, the daemon refused, or the topology could not be read) main marks the agent closed in its
+- Closing an agent stops its host, then destroys its pane. When the pane cannot be destroyed then (the daemon is
+  not reachable, it refused, or the topology could not be read) main marks the agent closed in its
   resume facts and publishes a report without it (when the fresh report cannot be read either, the last published
   report without the agent, so the renderer stops awaiting it and strip pruning settles; main drops that last report
   when the project's connection ends, when a reconcile fails and on an `unsupported` answer, so a report of an
-  earlier connection is never re-published). On the mux a bounded retry
+  earlier connection is never re-published). A bounded retry
   (1 s, 5 s, 15 s; `CLOSED_PANE_RETRY_MS`) destroys the pane and publishes a fresh report, so it does not stay an
-  empty box until the next connect; after that the next reconcile on the mux, or the Sessions dialog, removes it
+  empty box until the next connect; after that the next reconcile, or the Sessions dialog, removes it
   instead of showing it ended. An agent whose host was lost (never closed in the app) has no such mark and still
   reads ended.
   Limitation: with no facts entry for the agent (the facts file was unreadable and kept aside), the pane reads
@@ -259,24 +254,24 @@ topology (`muxTopologyStore`, where the pane sits). `useAgentPlacement` derives 
   is refused with a pointer to Sessions.
 - `session.list` agent rows are never terminal keys: the mux terminal manager skips them when listing or hydrating
   sessions and refuses to open an `agent:` key, so a relaunch never asks to attach a terminal to an agent pane.
-- `supported: false` (another backend, a daemon without the operation) changes nothing: no placement, no ended pane.
+- `supported: false` (a daemon without the operation) changes nothing: no placement, no ended pane.
 
 ### Panel and bodies
 
 - `TerminalWorkspace` is registered for the `terminal` panel id (the title stays "Terminal") and is not keyed
   by project: the terminal backend body switches projects itself, as the Terminal panel always did. Agent
   bodies are rendered per agent tab of the project on screen
-  ([src/renderer/workspace/TerminalWorkspace.tsx:1168](../../src/renderer/workspace/TerminalWorkspace.tsx#L1168)).
+  ([src/renderer/workspace/TerminalWorkspace.tsx:1184](../../src/renderer/workspace/TerminalWorkspace.tsx#L1184)).
 - One terminal body (`TerminalPanel hideTabStrip`) shows the backend's own current window; its tab strip is
   hidden and its toolbar actions stay. Agent bodies are siblings outside the terminal's
   `data-terminal-shortcut-scope` root, so terminal shortcuts never fire in an agent body.
-- Inactive bodies get `display:none`. `isHostVisible(el)` is true only for an attached element with a
-  non-zero box ([src/renderer/terminal/hostVisibility.ts:7](../../src/renderer/terminal/hostVisibility.ts#L7));
-  control-mode skips client-size pushes and background-tab refresh queueing for a hidden host
-  ([src/renderer/tmux/ControlTerminalPanel.tsx:78](../../src/renderer/tmux/ControlTerminalPanel.tsx#L78)).
-- Session-per-tab and mux terminals skip a resize equal to the last size sent (or in flight) for that
-  terminal and retry after a failed push
-  ([src/renderer/terminal/terminalRegistry.ts:177](../../src/renderer/terminal/terminalRegistry.ts#L177)), so
+- Inactive bodies get `display:none`. A terminal fits only when its container has a non-zero box
+  (`fitTerminal`,
+  [src/renderer/terminal/terminalRegistry.ts:404](../../src/renderer/terminal/terminalRegistry.ts#L404)),
+  so a hidden host never sizes.
+- A terminal skips a resize equal to the last size sent (or in flight) and retries after a failed push
+  (`lastGeometry`,
+  [src/renderer/terminal/terminalRegistry.ts:163](../../src/renderer/terminal/terminalRegistry.ts#L163)), so
   showing the body after an agent tab sends no same-size push.
 
 ### Strip chrome and verbs
@@ -286,30 +281,193 @@ topology (`muxTopologyStore`, where the pane sits). `useAgentPlacement` derives 
   programmatic focus move takes focus from the rename input (`isTabRenameFocused`: the tab-body focus, every pane
   renderer, and an agent body's composer, which an in-split agent focuses when the topology reports its pane
   active, a round trip after the click that selected its tab or window). Drag reorders both types
-  and writes the order to the store. The `+` stays outside the scrolling row, the active tab is scrolled into
-  view, and an "All tabs" menu lists every tab while the row overflows.
+  and writes the order to the store. The `+` button and the chevron menu beside it (see "Creating a tab") stay
+  outside the scrolling row, the active tab is scrolled into view, and an "All tabs" menu lists every tab while
+  the row overflows.
 - Accessibility: a `tablist` that owns only `role=tab` elements, one tab stop (roving tabindex), Arrow
   Left/Right, Home and End move focus with wrap, Enter and Space select, F2 renames, Delete closes; each tab
   has `aria-controls` naming its body. The close button and the rename input are siblings of the tablist.
-- Agent state marks ([src/renderer/workspace/UnifiedTabStrip.tsx:44](../../src/renderer/workspace/UnifiedTabStrip.tsx#L44)):
+- Agent state marks ([src/renderer/workspace/UnifiedTabStrip.tsx:47](../../src/renderer/workspace/UnifiedTabStrip.tsx#L47)):
   needs-you is a filled badge with `!`, running a hollow pulsing ring, ended a small square, and a session main is
   starting again (see "Remembered sessions") the small word "Restoring…"; idle and unknown show nothing. The words
   `, needs you` / `, running` / `, ended` / `, restoring` are in the accessible name and the tooltip adds the
   waiting request's title (or says the session is being started again).
 - Agent tab names are stored by the app in `terminalTabLabelsStore` under `agent:<id>` keys, kept while the
-  agent list is not authoritative and dropped once the agent is gone; the harness's own session title is not
-  changed (no harness rename call is wired).
+  agent list is not authoritative and dropped once the agent is gone. A strip rename of an agent tab is the
+  pane's `/rename` (one call, `renameAgentTab`): the name is cleaned by the one title rule
+  (`src/shared/agent/sessionTitle.ts`), the tab takes it, then the harness's own session is renamed. When the
+  session keeps its own name (a harness that cannot rename, a refusal, or a session main does not hold), the tab
+  stays renamed and the strip says why; an empty or over-long name renames neither. The renderer does not gate the
+  call on having shown the tab: main decides whether it holds the session, and a restored tab that was never shown
+  in this window is held (the restore pass started its session again under its own agent id), so it is renamed like
+  any other.
 - Tooltip context: agent tabs carry their session directory and the branch of the worktree containing it
-  (`branchForPath`). Control-mode terminal tabs read the pane directory on hover or focus through
-  `describe` ([src/renderer/workspace/useUnifiedStrip.ts:590](../../src/renderer/workspace/useUnifiedStrip.ts#L590)),
-  one addressed query per hover, never polled; the answer is kept per project, dropped on a project switch
-  and pruned with its tab ([src/renderer/workspace/UnifiedTabStrip.tsx:150](../../src/renderer/workspace/UnifiedTabStrip.tsx#L150)).
-  Mux and session-per-tab tabs show the project directory with the active worktree's branch.
+  (`branchForPath`). A terminal tab on the project folder's host shows the folder it was started in and that folder's branch (main
+  keeps the folder, see "Tab names and the folder hint"); a terminal whose folder was not kept shows the
+  project directory and the active worktree's branch. It is never the pane's live directory (the topology
+  carries none; `terminalContext`,
+  [src/renderer/workspace/useUnifiedStrip.ts:171](../../src/renderer/workspace/useUnifiedStrip.ts#L171)).
+
+### Tab names and the folder hint
+
+- **A tab's name is never its directory.** An agent tab is named by its session title, else its harness label;
+  a terminal tab reads "shell" (`DEFAULT_TERMINAL_LABEL`) until the user renames it, on the project folder's host and on another
+  host alike (the own title of a window on another host, when it has one, comes first). Earlier builds named a terminal
+  after the project directory's basename, which made every terminal of a project read the same and said
+  nothing a project tab does not already say.
+- **The folder hint** ([src/renderer/workspace/tabHints.ts](../../src/renderer/workspace/tabHints.ts)) follows
+  the name in dim text only where it tells two tabs apart. Tabs read alike when they are of the same kind,
+  carry the same name and run on the same host (tabs on different hosts are told apart by their host chips).
+  Among such tabs the hint is shown when they are in two or more folders, and it is the shortest tail of each
+  folder that no other folder of the group shares (`/work/api` and `/work/web` hint `api` and `web`; `/x/api`
+  and `/api` hint `x/api` and `api`). A tab alone under its name, tabs that all run in one folder and a tab
+  whose folder is not known get no hint, so the hint goes when the tab it told apart closes or is renamed.
+  The accessible name reads it as ", in <hint>".
+- **Where a terminal's folder comes from.** Main keeps the folder every terminal was created in: in the window
+  record on another host, and by pane key for a terminal on the project folder's host (see
+  [docs/ARCHITECTURE.md](../ARCHITECTURE.md) "Windows on Other Hosts", "A terminal's folder"). The strip reads
+  the latter from `terminalFoldersStore` (main's `windows:terminal-folders`); the folder of a window on the project folder's host is that of
+  its first terminal pane with a kept folder (an agent pane in a split never names it). A terminal with no kept
+  folder (started by an older build) stands for the project's own folder in the hint rule and in "here".
+
+### Creating a tab
+
+One create path serves every host
+([src/renderer/workspace/TerminalWorkspace.tsx](../../src/renderer/workspace/TerminalWorkspace.tsx),
+[src/renderer/windows/createTerminal.ts](../../src/renderer/windows/createTerminal.ts)):
+
+| Entry | What it does |
+| --- | --- |
+| `+` button, primary+T | A terminal at once on the active tab's host, in the active tab's folder. No dialog. |
+| Chevron menu: New terminal | The same. |
+| Chevron menu: New agent…, primary+Shift+T | The New agent dialog. |
+| Chevron menu: New terminal in another folder… | The Host and Folder controls with no agent fields; ↵ at once equals primary+T. |
+| Tab menu: New terminal in…, New <harness> in… | The same work elsewhere: the Host and Folder dialog for a terminal tab, the New agent dialog with that tab's harness chosen for an agent tab, each starting from the tab's own host and folder. A new session; nothing moves. Not offered on a tab that is not a session yet (pending, or waiting for its host). |
+| Chevron menu: New <harness> session beside this pane | On the Cockpit mux with agent panes only: a pending agent tab split beside the active pane (see "Agent panes in the mux topology"). |
+
+- **Main creates the terminal and answers with it.** The renderer asks `windows:create {projectId, hostId,
+  kind: 'terminal', directory}`; main checks the request, connects the host, creates the window through that
+  host's daemon and answers with its pane key (and, on another host, its window record). The renderer then only
+  shows what the answer names: the key joins the scope's terminal list (its view mounts and attaches the pane
+  main created), the topology is read once so the tab exists now and not at the next poll, and the tab is
+  selected. No mounted body is needed to create, so the path is the same from an agent tab, from the empty
+  strip and on a host whose body was never shown. Nothing is shown or selected once the user left the project;
+  a refusal is main's sentence, shown above the strip (or as the empty strip's body when there is no tab).
+- **"Here" is the active tab's host and folder**: an agent tab's session directory, a terminal's kept folder,
+  the recorded directory of a window on another host, on that host; with no tab, the project's own folder. On a host the
+  project is not connected to, the create is accepted as a tab that waits (see "A tab that waits for its
+  host"). A project with no folder of its own has nothing to name: its primary+T falls back to the
+  terminal backend's own new tab.
+- **The New agent dialog** ([src/renderer/agent/AgentLauncher.tsx](../../src/renderer/agent/AgentLauncher.tsx))
+  is the one way to start an agent session with a choice. Fields, each with a default so ↵ starts and Esc
+  cancels and starts nothing: the agent (the harness used last is preselected; Alt+1..4 choose, matched by the
+  physical digit key; in a text field a key that types a plain character on the user's layout stays the
+  field's, see "Shortcuts"), the host (any host main lists for the project: the active tab's by default, so from a tab on another host
+  the dialog starts on that host in that tab's folder; a host that is down is offered too, see "A tab that
+  waits for its host"), the folder (the active tab's by default), the session (new, or an earlier one of that harness and folder, each with its archive and delete;
+  a session already open in a tab is offered as Show), and the model, approval and effort (see
+  [agent-pane-controls.md](agent-pane-controls.md) "Start options"). ↵ pressed while the folder is still being
+  checked queues the start; a refused folder keeps Start disabled. The harness used last is remembered in the
+  window's `localStorage` under the versioned key `agent-cockpit:agent-dialog:v1` (written merged onto a fresh
+  read, only after a start succeeded; an id this build does not know is ignored); nothing else is stored.
+- **No-dialog agent entries remain**: a hand-off's new agent and "beside this pane" open a pending agent tab
+  that asks for the folder's approval in the tab (see "Launch and consent").
+- **What still creates through the terminal source of the project folder's host**: a hand-off's "type in a new
+  terminal" for an agent on that host, a harness terminal window (the two views, the dialog's terminal path) and
+  the fallback for a project with no folder. They run on the project folder's host only, through the mounted mux
+  panel as before; main keeps the folder of a pane created with a directory there too. A hand-off's new terminal
+  for an agent on another host is created by main on that host (see "Hand-offs").
+- **Focus.** The new terminal takes the keyboard once it is the shown tab, unless the user moved to another
+  panel meanwhile; the wait ends after 6 s so a later unrelated tab never takes focus. A dialog that created a
+  tab does not return focus to where it was: the tab that now shows gets it.
+
+### A tab that waits for its host
+
+A terminal asked for on a host the project is not connected to (the project's presence there is not
+`connected`: docs/ARCHITECTURE.md "One Status per Presence") is never refused with "reconnect first". The
+rules:
+
+- **Accepted at once.** A tab joins the strip and is selected. It is named "shell", carries the folder that
+  was asked for, is struck through while its host is down, and its body is the same offline card every tab on
+  that host shows, with one line saying what opens once the host is connected. The connect is asked for at
+  once (`windows:create` with `connectOnly`: no window is made); a host that cannot be reached leaves the tab
+  waiting with the card's reason and Reconnect.
+- **Opened when ITS host connects**, by any route (the card, the status bar, the host list, the Hosts
+  dialog, another tab's create). The workspace then asks main for the terminal; the answered window takes
+  the waiting tab's place in the strip, and the selection when the waiting tab was the shown one. Another
+  host connecting, or the project's own folder's host, opens nothing. A tab is asked for once.
+- **Ended with the reason** when main refuses that create (the folder is not there, or cannot be read, on
+  that host): the tab stays, says "The terminal was not opened on <host>" with main's sentence, and offers
+  Close tab. Nothing was created on the host. A connect refused for a reason that no connect can cure (an
+  unknown host or project) ends the tab the same way.
+- **Close.** A waiting or ended tab closes at once with no dialog (nothing runs on the host). While its
+  terminal is being opened it cannot be closed ("Its terminal is opening. Close it once it is shown.").
+  It cannot be renamed or moved to another project.
+- **Memory only** ([src/renderer/windows/waitingTabsStore.ts](../../src/renderer/windows/waitingTabsStore.ts)).
+  Its id is `term:host:<hostId>:wait-<n>`: the namespace of recorded windows with an id no record has, so a
+  saved order entry for one is dropped once the records are read. A waiting tab is lost at quit and on a
+  renderer reload, and no older build ever sees one.
+
+**An agent tab waits the same way.** A start asked for on a host the project is not connected to (from the
+New agent dialog, "New <harness> in…" on a tab, or a hand-off) is accepted as a pending agent tab on that host
+([src/renderer/agent/pendingAgent.ts](../../src/renderer/agent/pendingAgent.ts)):
+
+- **Waiting.** The tab joins the strip, is selected and reads "<Harness> starts in <folder> when its host is
+  connected." The connect is asked for at once (`windows:create` with `connectOnly`); main is asked for no
+  approval and no start while the host is down, and the dialog's own approval step is skipped.
+- **On ITS host's connect** (the tab's own presence, never the project folder's and never another host's) the
+  folder is checked on that host (`folders:check`), then the approval (`agent:consent-check` naming the host).
+  An approved folder starts at once (`agent:start` naming the host); an unapproved one shows the approval text
+  in the tab, and Start records it for that host and starts there. The tab keeps its place in the strip, and
+  the started session takes it.
+- **Ended with the reason.** A folder that is not on that host, or cannot be read, is said in the tab with
+  main's sentence and Try again; no approval is asked and nothing starts. A host main will never connect (an
+  unknown host or project) ends the tab at once. The host dropping again before the start puts the tab back
+  to waiting.
+- **Memory only**, like a waiting terminal tab: a pending agent tab has no record and no memory entry until
+  its session starts, and is lost at quit and on a reload.
+
+### Choosing a folder
+
+The Host and Folder controls
+([src/renderer/folders/HostFolderControl.tsx](../../src/renderer/folders/HostFolderControl.tsx)) are shared by
+the New agent dialog and "New terminal in another folder…".
+
+- **Host.** A select of the hosts the create may use, each with its connection state in words. The New agent
+  dialog and "New terminal in another folder…" both offer every host main lists for the project.
+- **Folder.** An editable absolute path, a combobox with a list: typing lists the folders of the typed path's
+  parent on the chosen host (`folders:list`), narrowed by the name being typed (names that start with it
+  first, then names that contain it, case ignored; a dot name only once a dot is typed; at most 50 shown). A
+  link to a folder is listed with "(link)" after its name and completes like a folder. A listing holds at most
+  500 names and takes at most 5 s: one that was cut short says so in the list's last row ("More folders are
+  here than are listed: keep typing to narrow the list." or "<host> answered slowly: the list may not be
+  whole."),
+  and the next typed character asks the host again for the names that match. A whole listing is kept while the
+  dialog is open, so typing in one folder asks once. ↑ and ↓ choose, ⌥↑ goes to the parent, Tab
+  completes the highlighted folder while the list is open, Esc closes the list first (the dialog's own Esc
+  comes after) and ↵ completes a folder chosen with the arrows, else it is the dialog's ↵. Browse opens the
+  directory tree. Path arithmetic: [folderPath.ts](../../src/renderer/folders/folderPath.ts).
+- **Quick picks** only fill the field (they start nothing): this tab's folder, the project's folders on that
+  host (its own, then each tab's) and up to five recent folders of the host (`folders:recent`).
+- **The check under the field** is main's (`folders:check`), asked after typing rests (250 ms; at once for the
+  folder the dialog opened with): that the folder was found and its git branch (or that it is not a git
+  repository; neither when git could not say), or why it cannot be used (no such folder, cannot be read). A path whose shape main would refuse (not absolute, a control
+  character, too long) is refused in the field with the same words and no call. An answer is stored with the
+  host and path it was asked about, so an answer for an earlier path is never read as the current one; a check
+  that fails to reach main reads as refused.
+- **What works where.** Completion, Browse and the check work on this computer and on any listed host that
+  is already connected, whichever project connected it; they never connect a host. On a host that is not
+  connected, or one whose helper is older than these calls, the path is typed or filled from a quick pick,
+  Browse is disabled with the reason, the field says the folder is checked when the window opens, and main
+  refuses a missing one at the create. A host that answers too slowly, or a read that fails, also defers the
+  check to the create and leaves Start enabled; only a folder that is missing or cannot be read disables it.
+- The typing handlers never set state from a native `input` listener on the controlled field (a real browser
+  flushes it before React's own change event and drops the keystroke).
 
 ### Close rules
 
-- Closing a terminal tab is unchanged and never refused; control-mode keeps one tab because its panel
-  respawns a window when the last closes.
+- Closing a terminal tab asks nothing; a window that also holds an agent pane is decided as in "Agent panes
+  in the mux topology" above.
 - A started agent tab asks first when main's feed says `needs-you` or `running`, or `unknown` while the
   link is still connecting, or the mounted pane's view shows a running turn or pending requests
   (`agentTabBusy`, [src/renderer/workspace/twoViews.ts:56](../../src/renderer/workspace/twoViews.ts#L56),
@@ -322,26 +480,18 @@ topology (`muxTopologyStore`, where the pane sits). `useAgentPlacement` derives 
 
 ### Launch and consent
 
-- Launching directory: an agent tab's session directory; a control-mode terminal tab's pane path; else the
-  active worktree; else the project directory (the remote path for a remote project). Control-mode creates
-  with `new-window -c <dir>` (the directory-basename rename is unchanged)
-  ([src/renderer/tmux/controlSession.ts:239](../../src/renderer/tmux/controlSession.ts#L239)), the mux passes the
-  directory to `window.new`, and session-per-tab opens the new terminal's first session there.
-- tmux format-expands the `-c` argument and `rename-window` names, so `escapeFormat` writes a literal `#` as
-  `##` ([src/shared/tmux/commands.ts:18](../../src/shared/tmux/commands.ts#L18)) at every `-c` site (control-mode
-  `new-window` and `split-window`, the local and remote session-per-tab `new-session`, the local and remote
-  control-mode openers); every user-supplied control-mode rename writes `#` as `##` the same way. A pty's own `cwd` is passed raw, and the
-  creation-time `rename-window '#{b:pane_current_path}'` stays a deliberate format.
-- The `+` menu holds New terminal, then one "New <harness> session" entry per id of `HARNESS_IDS`
-  ([src/shared/agent/types.ts:13](../../src/shared/agent/types.ts#L13)) in that order (today Claude, Codex, Pi and Antigravity),
-  then, on the Cockpit mux with agent panes, one "New <harness> session beside this pane" entry per id, then New
-  session with options
-  ([src/renderer/workspace/UnifiedTabStrip.tsx:588](../../src/renderer/workspace/UnifiedTabStrip.tsx#L588)). The
-  entries are built from that list, so a harness id added there gets its entries with no UI edit. A shortcut is
-  shown only for a harness that has one (`HARNESS_TAB_SHORTCUTS`: Claude and Codex; Pi and Antigravity have none). Every entry
+- Launching directory (`launchDirectory`,
+  [src/renderer/workspace/useUnifiedStrip.ts:584](../../src/renderer/workspace/useUnifiedStrip.ts#L584)): an
+  agent tab's session directory; a terminal tab's kept folder (one whose folder was not kept leaves the default
+  standing); else the active worktree, else the project directory (the remote path for a remote project). The
+  mux passes the directory to `window.new` as it is (no format expansion).
+- The entries that create a tab are listed in "Creating a tab". The chevron menu's "New <harness> session beside
+  this pane" entries are built from `HARNESS_IDS`
+  ([src/shared/agent/types.ts:13](../../src/shared/agent/types.ts#L13)) in that order (today Claude, Codex, Pi
+  and Antigravity), so a harness id added there gets its entry with no UI edit. Every no-dialog agent entry
   opens the same pending tab and calls the same `agent:start` with the harness, the directory and the title only:
   for Pi, main picks the tool level from the session's permission record (a new session starts at full access),
-  and the renderer never names one. Without a project directory every harness entry is disabled with the reason.
+  and the renderer never names one. Without a project directory "New agent…" is disabled with the reason.
 - The pending tab ([src/renderer/agent/pendingAgent.ts:44](../../src/renderer/agent/pendingAgent.ts#L44)) lives
   only in `harnessStore` (never in the host registry, so a restart drops it) with phases `checking`,
   `asking`, `starting` and `error`. Consented: the host starts and the tab is replaced in place (same strip
@@ -349,8 +499,10 @@ topology (`muxTopologyStore`, where the pane sits). `useAgentPlacement` derives 
   refused with `agent-consent-required` (the approval was removed meanwhile) returns to `asking`. Try again
   after an error asks the record again rather than approving unseen. A tab closed while its host is starting
   ends that host.
-- "New session with options" (`AgentLauncher`) shows the same disclosure only while the chosen harness and
-  directory have no record; Start there records the approval. It is also the resume path (the picker lists
+- The New agent dialog (`AgentLauncher`) shows the same disclosure only while the chosen harness and
+  directory have no record; Start there records the approval through main (`agent:consent-record`) and then
+  starts, and main checks the folder's approval again for its real path before anything spawns. It is also the
+  resume path (the picker lists
   earlier sessions; a session already open in either view is offered as Show, never started twice). A
   remote project's list is read on its host: `agent:list-sessions` asks the project's helper
   (`agent-threads <claude|codex> <cwd>`, at most 50, newest first, `{sessions: AgentSessionInfo[]}`). Codex
@@ -370,8 +522,9 @@ topology (`muxTopologyStore`, where the pane sits). `useAgentPlacement` derives 
   transcript yet answers `found: false` and nothing is written; locally the SDK's "not found" is read the
   same way. Either way the adapter keeps the title, says it takes effect when the first turn is saved, and
   writes it when a turn ends (a later rename replaces it; a failed write is reported once). A helper that
-  predates the command is reported as "update the remote helper by reconnecting the project". A resume from this list is a new session in the app, so
-  it takes the Preferences permission default like any start (agent-pane-controls.md "Permission modes"); a
+  predates the command is reported as "update the remote helper by reconnecting the project". A resume from this list is a new tab (a new agent id) on an existing conversation: it starts at the level
+  main recorded for that harness session when it has one, unless the dialog names another, and at the
+  Preferences permission default when it has none (agent-pane-controls.md "Which mode a start uses"); a
   restart or reattach of it keeps the mode its view showed (`restorePermissions`), on either host.
 - A resume of a harness session that a live session of this profile already runs is that session, not a
   new one, for every harness (one writer per session; agy's stricter per-host rule is in
@@ -380,8 +533,11 @@ topology (`muxTopologyStore`, where the pane sits). `useAgentPlacement` derives 
   Claude refuses nothing, so a second process would append to the same transcript as the first, interleaved.
   A broker keeps running after its view detaches (leaving a pane, a disconnect or a quit is a detach), so the picker's Show, which knows only the
   open tabs, does not cover it. `BrokerAgentManager.start` therefore asks the project's helper
-  (`agent-list`) first and attaches to the OLDEST broker on the project's host with the same harness, directory and
-  harness session id that is `live` and not `exited` (the liveness `viewEnded` reads), returning its agent id: nothing
+  (`agent-list`) first and attaches to the OLDEST broker on the project's host with the same harness and harness
+  session id, for Claude and Codex whatever its directory (a `/cd` moves a session's broker, and a failed `/cd` restart
+  leaves the broker's directory behind its binary; Pi, which keeps a session under its directory, matches it too; agy
+  keeps its own rule), that is `live` and not `exited` (the liveness `viewEnded`
+  reads), returning its agent id: nothing
   is started or stopped, its trust decision and permission mode are the ones it runs with, and the tab
   shows it (an existing tab of it is focused). The match has no project filter (a broker's stored project id is
   only its origin label, and a tab moved or imported into this project keeps a broker started under another): the
@@ -393,7 +549,7 @@ topology (`muxTopologyStore`, where the pane sits). `useAgentPlacement` derives 
   or a second process started before this lookup existed (Claude); attaching to the oldest reaches the
   holder, or resumes the session again if the holder has gone. A helper
   that cannot be asked, an ended broker, or no match launches as before
-  ([electron/main/agent/brokerManager.ts:661](../../electron/main/agent/brokerManager.ts#L661), `liveHolder`). A launch that
+  ([electron/main/agent/brokerManager.ts:795](../../electron/main/agent/brokerManager.ts#L795), `liveHolder`). A launch that
   codex still refuses (the holder is another profile, another machine's app, or a Codex client outside the
   app) shows "This thread is still open in another Codex process (a session on this host or another Codex
   client). Close it there, or stop that session, then try again."; codex's own text is logged as a warning
@@ -408,16 +564,18 @@ topology (`muxTopologyStore`, where the pane sits). `useAgentPlacement` derives 
   app profile, and a `pi` the user starts in a terminal on the same session.
 - The launcher picks the directory with `DirectoryTree`
   ([src/renderer/agent/DirectoryTree.tsx](../../src/renderer/agent/DirectoryTree.tsx)), a lazy tree of the
-  project's host from `/` (`provider.listDir(rel, '/', projectId)`, `.git` and `node_modules` hidden) whose
-  branch holding the typed directory is open; it replaces the local-only system folder picker, so a remote
+  chosen host from `/` (`folders:list {hostId, path}`: folder names only, so dot folders are not shown, and
+  `node_modules` is hidden; a link to a folder is marked; a folder whose list was cut short or could not be
+  read says so in a line under the tree) whose branch holding the typed directory is open; it replaces the local-only system folder picker, so a remote
   project picks a host directory the same way. A typed remote directory that is not one is refused with the
   host's own words: `RemoteProvider.resolveAgentDirectory` throws `not a directory on <host>: <dir>
   (<reason>)` from `probeRemoteDirectory` (the last line of `cd`'s stderr), which the consent check and the
   start show.
 - With "Follow terminal cwd" on, showing an agent tab (its own body, or a mux agent pane in a window's split)
   selects the worktree its session directory is in (`worktreeForCwd`), or the directory itself as the ad-hoc
-  selection when no listed worktree contains it, so Changes, Explorer and the Workgraph follow it as
-  Changes and Explorer follow a control-mode terminal pane ([src/renderer/workspace/TerminalWorkspace.tsx](../../src/renderer/workspace/TerminalWorkspace.tsx)).
+  selection when no listed worktree contains it, so Changes, Explorer and the Workgraph follow it
+  ([src/renderer/workspace/TerminalWorkspace.tsx](../../src/renderer/workspace/TerminalWorkspace.tsx)). A terminal
+  tab moves nothing: the mux topology carries no pane directory.
 - What approving a directory means for Pi is its own paragraph in `ConsentDisclosure`: Pi does not ask before
   it uses a tool and has no sandbox (it edits files and runs shell commands, each command seen when it starts),
   a session can be switched to read-only tools in its picker, the user's own Pi extensions, skills and settings
@@ -429,13 +587,13 @@ topology (`muxTopologyStore`, where the pane sits). `useAgentPlacement` derives 
   app settings file (`userData/config.json`), default empty so an older file loads unchanged
   ([src/shared/settings.ts:253](../../src/shared/settings.ts#L253)). Four IPC calls (check, record, list,
   remove) reach `electron/main/agent/consent.ts`; `settings:set` strips the key from any renderer patch
-  (`withoutConsent`, [electron/main/ipc/index.ts:1678](../../electron/main/ipc/index.ts#L1678)). Settings lists
+  (`withoutConsent`, [electron/main/ipc/index.ts:1347](../../electron/main/ipc/index.ts#L1347)). Settings lists
   the entries, flags a directory that no longer exists as missing, and removes one; a missing directory
   never matches at launch.
 - Enforcement: `consentedRoot`
   ([electron/main/agent/consent.ts:71](../../electron/main/agent/consent.ts#L71)) is called by `agent:start`
-  ([electron/main/agent/ipc.ts:357](../../electron/main/agent/ipc.ts#L357)), by `agent:restart` against the
-  session's own harness and directory ([electron/main/agent/ipc.ts:414](../../electron/main/agent/ipc.ts#L414)),
+  ([electron/main/agent/ipc.ts:427](../../electron/main/agent/ipc.ts#L427)), by `agent:restart` against the
+  session's own harness and directory ([electron/main/agent/ipc.ts:492](../../electron/main/agent/ipc.ts#L492)),
   by every harness terminal window (`guardHarnessSpec`) and by Resume of a recovered harness window
   (`resumeHarnessGuarded`, [electron/main/ipc/harnessTerminal.ts:61](../../electron/main/ipc/harnessTerminal.ts#L61)).
   A refused restart in an existing tab shows the disclosure in that tab (Approve and restart / Cancel).
@@ -503,9 +661,9 @@ Primary is Cmd on macOS and Ctrl elsewhere. Matching uses the produced character
 
 | Action | Chord | Notes |
 | --- | --- | --- |
-| New terminal tab | primary+T | From the strip or an agent body; inside a control-mode or mux terminal the backend handler delegates to the strip; session-per-tab claims it inside the terminal on macOS only (off macOS Ctrl+T reaches the shell). Off macOS control-mode also leaves Ctrl+T to the shell (its handler requires the Meta key), while the mux claims it. |
-| New agent tab | primary+Shift+T | A Claude session (the default agent). |
-| New Codex tab | primary+Shift+X | A Codex session; the same create path as the `+` menu's New Codex session. No other registered key uses X. |
+| New terminal | primary+T | At once on the active tab's host, in the active tab's folder. Wherever the window has the keyboard and nothing else owns it: the strip, an agent body (its message box included), another panel, a panel's own root (where a click on the offline card or the empty strip's text leaves the keyboard) and with nothing focused (no tab open, a dialog cancelled); inside a mux terminal the mux keyboard handler (`muxKeyboard.ts`) delegates to the strip, on every platform (off macOS it claims Ctrl+T from the shell). Never from a text field, inside this workspace or outside it (only this workspace's agent message box and its own terminals keep the chord; another panel's terminal does not), from an open menu or while one is open, from the All projects area, from a hidden body, during IME composition, or with a dialog open. When the Terminal panel is a background tab or behind another maximized group, the key first brings it on screen; a Terminal panel already on screen is left as it is. |
+| New agent… | primary+Shift+T | Opens the New agent dialog; ↵ there starts with every field defaulted. There is no chord per harness (primary+Shift+X is not bound). Where it acts is the same as primary+T, a mux terminal of this workspace included. |
+| Choose the agent | Alt+1..4 | In the New agent dialog only: the harness at that position of `HARNESS_IDS`. Matched by the physical digit key, because Option and a digit types a symbol on macOS; no other modifier. While a text field of the dialog has the keyboard (the dialog opens in the folder field), the key is the field's when it types a plain ASCII character other than the digit on the user's layout (`@`, `#`, `|` on some macOS layouts) and the dialog's otherwise (another symbol, or nothing off macOS); on any other control it is always the dialog's. No application menu accelerator or registered key uses Alt with a digit. |
 | Jump to the next tab that needs you | primary+Shift+J | Continues into other projects when the active one has none (the attention inbox). Window-level capture handler, so it works from any panel and ahead of a focused terminal; never in a text input or while a modal dialog is open. Plain primary+J is avoided because Ctrl+J is a newline off macOS. |
 | Ask an agent about the selection | primary+Shift+K | Claimed only by a terminal that has a selection; otherwise the chord reaches the program. |
 | Previous / next tab | primary+Shift+[ and ] | Follows the unified strip order; the byobu prefix n/p and the mux window move delegate to it. |
@@ -518,13 +676,12 @@ on the page body or already inside the pane).
 
 ### Empty start state
 
-With the mux, session-per-tab or an agent-only strip and no tabs, the body shows "No tabs yet" with New
-terminal and one "New <harness> session" button per id of `HARNESS_IDS`, the same list as the `+` menu (today
-Claude, Codex, Pi and Antigravity)
-([src/renderer/workspace/TerminalWorkspace.tsx:1141](../../src/renderer/workspace/TerminalWorkspace.tsx#L1141)).
+With no tabs (no terminal window and no agent tab), the body shows "No tabs yet" with New
+terminal, New agent… and New terminal in another folder…, the same three ways to open a tab as the strip's `+`
+and its menu
+([src/renderer/workspace/TerminalWorkspace.tsx:1146](../../src/renderer/workspace/TerminalWorkspace.tsx#L1146)).
 It waits for the terminal list to be authoritative and, on a project with agents, for the host registry read (a
-failed read counts as read). Control-mode keeps its respawn rule, because tmux ends without a window. The mux
-needs no terminal to stay alive, so the panel never starts a shell by itself: a project with no terminal window,
+failed read counts as read). The mux needs no terminal to stay alive, so the panel never starts a shell by itself: a project with no terminal window,
 including one with only agent windows, shows the start state, and New terminal from it starts a root shell in the
 launching directory. A root shell whose open fails, or finishes while another project is on screen, releases the
 project's root claim, drops its dead tab and shows the reason, so the next create works.
@@ -532,22 +689,11 @@ project's root claim, drops its dead tab and shows the reason, so the next creat
 **Backend cannot start.** When the terminal backend cannot start, the terminal body shows the shared error state
 ([src/renderer/terminal/TerminalFailedState.tsx](../../src/renderer/terminal/TerminalFailedState.tsx)): "The terminal
 could not start", the reason, Retry, Terminal settings and, when main wrote the failure to its log, Show in Logs.
-Main logs every terminal or control-mode open it refuses (a guard that refuses before the backend is reached
-included), a local control session that ends, and a mux topology read that fails while the project is connected; a
-failure only the renderer saw (an open that failed before it reached main, a refused window close) shows the state
-without Show in Logs. The three backends reach it in their own way:
+Main logs every terminal open it refuses (a guard that refuses before the backend is reached included) and a mux
+topology read that fails while the project is connected, once until a read succeeds; a failure only the renderer
+saw (an open that failed before it reached main, a refused window close) shows the state without Show in Logs. It
+is reached two ways:
 
-- **Control mode:** the control session could not be opened, or a LOCAL tmux ended it (`%exit`, or the client
-  process exiting) while nothing re-opens it. Both set the project's `openError` in `tmuxStore`; a new `attached`
-  epoch clears it, and while the connection is `reconnecting` the terminal and Run panels show "Reconnecting…"
-  instead. Main does not forward a REMOTE `exit` (`electron/main/ipc/index.ts`, the remote notification
-  forwarder): tmux's `%exit` arrives before the manager reattaches, and a Disconnect closes the manager before the
-  status changes, so it would show a failure for a link that is reconnecting or was closed on purpose. The
-  connection status carries a remote outcome instead: the manager's hooks move it to `reconnecting` on a drop, back
-  to `connected` on a reattach, and to `failed` when the manager gives up (`RemoteProvider.tmuxControl`; a channel
-  that flaps is back in `connected` at that point, so the hook passes through `reconnecting`, the only legal way to
-  `failed`). `failed` tears the control session down and shows the offline state with Reconnect. A user Disconnect
-  is `disconnected`. The manager logs tmux's `%exit` reason. Retry runs `acquireControlSession`.
 - **Cockpit mux:** the topology has never been read for the project. The panel's topology reads (first read and
   the half-second poll) record the failure in `muxTopologyStore.loadError`, only while no model was loaded and the
   project is connected (a read that fails while the link is down is the link; the terminal keeps its offline state
@@ -555,8 +701,9 @@ without Show in Logs. The three backends reach it in their own way:
   is connected. A root shell create that fails shows the same state over the empty strip; a failure reported while
   any tab exists (a refused close) is dropped, so it never shows later when the strip empties. Retry forgets the
   failure and lets the next poll read again, or creates the root shell again.
-- **Session-per-tab** (and a mux window whose own open failed): the terminal view covers its host with the same
-  state; Retry resets the registry entry and opens it again. The host stays mounted and is sized as before.
+- **A mux window whose own open failed** (a pane that cannot be attached, or no Cockpit mux build for the
+  machine: `no valid local cockpit-mux artifact for <os>-<arch>`): the terminal view covers its host with the
+  same state; Retry resets the registry entry and opens it again. The host stays mounted and is sized as before.
 
 ### Attention, jump and notification
 
@@ -566,10 +713,10 @@ without Show in Logs. The three backends reach it in their own way:
   build does not know), plus the pending count and the first waiting item's title clipped to 120 characters.
   An older host's welcome without the field degrades to `idle` or `unknown` and never throws.
 - `agent:status-watch(projectId)` attaches main to every host the registry lists for the project and returns the
-  snapshot (`watchProject`, [electron/main/agent/brokerManager.ts:486](../../electron/main/agent/brokerManager.ts#L486)); changes arrive as
+  snapshot (`watchProject`, [electron/main/agent/brokerManager.ts:520](../../electron/main/agent/brokerManager.ts#L520)); changes arrive as
   `evt:agent-status {projectId, agentId, attention}` (`null` when a tab was closed for good). Every status
   carries a revision from one counter that only rises over a main run
-  (`attentionRev`, [electron/main/agent/brokerManager.ts:1658](../../electron/main/agent/brokerManager.ts#L1658)). The call is refused for a
+  (`attentionRev`, [electron/main/agent/brokerManager.ts:1792](../../electron/main/agent/brokerManager.ts#L1792)). The call is refused for a
   project that is not connected (a remote project's hosts are its helper's, watched the same way).
 - `attentionStore` keeps the newest revision per agent and the highest revision after removal (a late push
   cannot resurrect a removed session), ignores pushes for a project that is not connected, and holds a
@@ -609,23 +756,44 @@ without Show in Logs. The three backends reach it in their own way:
   dropped; any other line break (LF, CR, U+2028, U+2029, U+0085) refuses as multi-line; C0 and C1 controls and DEL
   refuse; Unicode format characters (category Cf: bidi overrides and isolates, zero-width, tag characters, the BOM)
   refuse; more than 4096 characters refuses. The same check runs again at send time.
-- Delivery: `typeAtPrompt` ([src/renderer/workspace/terminalInput.ts:177](../../src/renderer/workspace/terminalInput.ts#L177))
-  resolves the tab's active pane (control-mode through an addressed `display-message`; the mux through the
-  window's active pane key; session-per-tab by its key), reveals the tab when it has no live renderer yet and waits
-  up to 2.5 s for one, then calls `PaneRenderer.paste(text)`
-  ([src/renderer/tmux/paneRenderer/index.ts:64](../../src/renderer/tmux/paneRenderer/index.ts#L64)), which wraps in
+- Delivery: `typeAtPrompt` ([src/renderer/workspace/terminalInput.ts:93](../../src/renderer/workspace/terminalInput.ts#L93))
+  resolves the tab's active pane through the window's active pane key, reveals the tab when it has no live renderer
+  yet and waits up to 2.5 s for one, then calls `PaneRenderer.paste(text)`
+  ([src/renderer/terminal/paneRenderer/index.ts:63](../../src/renderer/terminal/paneRenderer/index.ts#L63)), which wraps in
   bracketed-paste markers only when the pane's application enabled them. Nothing adds a newline or a marker.
-- Residuals of the delivery: a pane can enter copy-mode between the check and the paste (a few milliseconds,
-  narrowed by a second check after any wait for a renderer, not guarded further); text typed into a brand-new
+- Residuals of the delivery: a pane's input broadcast can be turned on between the check and the paste (a few
+  milliseconds, not guarded further); text typed into a brand-new
   terminal before its prompt is drawn is buffered by the tty and echoed; a project switch while a hand-off is in
   flight leaves a newly opened terminal open in its original project with nothing typed, and the message says so;
   text typed into a program running in the terminal arrives as keystrokes, and the chooser says so.
-- Fail-closed refusals ([src/renderer/workspace/terminalInput.ts:71](../../src/renderer/workspace/terminalInput.ts#L71)):
-  a tmux pane in a mode such as copy-mode, a tmux window with synchronize-panes on, a mux pane with input broadcast
-  on, and any of those states that cannot be read. Control-mode asks `#{pane_synchronized} #{pane_in_mode}` in the
-  addressed query and asks again once a pane that had no renderer mounts; session-per-tab asks main
-  (`terminal:pane-state`, local only, exact session match), so a remote session-per-tab project always refuses.
-- The chooser lists live terminal tabs, shows the requesting agent's directory, and offers New terminal opened there.
+- Fail-closed refusals ([src/renderer/workspace/terminalInput.ts:55](../../src/renderer/workspace/terminalInput.ts#L55)):
+  a mux pane with input broadcast on; broadcast not positively known to be off: the inventory cannot be read, main
+  names the project unread (`unreadProjectIds`: its per-project listing failed, so its rows are absent, never
+  reported as an empty inventory) or the pane is not in it (a split not listed yet); an
+  agent pane as the window's selected pane (never redirected to another pane); and a terminal tab on another host
+  whose window record is not known. Broadcast is read once, before any wait for a renderer.
+- **The host rule.** A command is typed only into a terminal on the host it comes from: a path in it is a path on
+  that host. The source of a hand-off is the agent whose approval card offered it, and its host is that agent
+  tab's (the tab's own host, else the host main's window record names). `HandoffHost.terminalTabs(source)` lists
+  only the terminal tabs on that host whose presence is connected (a tab that waits for its host, or whose host is
+  down, is not listed), and `typeInTerminal` compares the chosen tab's host with the source's again at the moment
+  of sending, whatever the chooser listed: a tab on any other host is refused with both hosts named and nothing
+  typed. The rule compares hosts only: which host the project folder is on never decides, so an agent on host-b
+  reaches the project's terminals on host-b and an agent on the project folder's host does not. A source that
+  nothing places on a host (its tab and its record are both gone) lists nothing and types nothing; the project
+  folder's host is never used in its place. With no source at all (a chooser opened with no agent) the tabs on the
+  project folder's host are listed, as before this rule. When the project has terminal tabs that are not listed
+  for this reason the chooser says so and names the host (`terminalHostNote`).
+- **A tab on another host is typed through its own presence.** `typeAtPrompt` takes the terminal scope and the
+  pane key of the tab's window record (`AwayTerminal`): the window is found in that presence's topology by the
+  pane key, broadcast is read from that presence's own rows of the every-presence listing
+  (`muxSessions.list`; a row with another scope id, or with none, is never that pane's, because pane keys repeat
+  across daemons), and the live renderer is the one registered under that scope. The same refusals apply: a
+  listing that fails, no row for the pane, broadcast on, an agent pane, or a window that is gone.
+- The chooser lists those terminal tabs, shows the requesting agent's directory, and offers New terminal opened
+  there. For an agent on a host other than the project folder's, main creates that terminal on the agent's host in
+  the agent's folder (`windows:create`, the one create path), and the text is typed once its tab is listed and its
+  presence connected; with no known folder nothing is opened on any host and the chooser says why.
   Afterwards the tab is selected and focused through the strip's select path. A project switch during a hand-off
   types where it was addressed and selects nothing on the project now showing. While any modal dialog is open,
   tab cycling and the jump chord do not act behind it.
@@ -639,14 +807,14 @@ without Show in Logs. The three backends reach it in their own way:
 
 ### Two views of one session
 
-- An agent tab's header offers the harness TUI where a harness terminal window exists: the mux and session-per-tab on
-  a local project whose backend reports `harnessSupport.open`. It is hidden on control-mode tmux, on remote projects,
-  on a daemon that reports `{open:false}`, and on a mux project with no terminal window (a harness window is created
+- An agent tab's header offers the harness TUI where a harness terminal window exists: the mux on a local project
+  whose backend reports `harnessSupport.open`. It is hidden on remote projects (`harnessTerminalSupport` answers
+  `{open:false}` there), on a daemon that reports `{open:false}`, and on a mux project with no terminal window (a harness window is created
   next to an existing one). A daemon that reports `{open:true, resume:false}` keeps the toggle; only Resume of a
   recovered pane is refused with "this mux daemon cannot resume a pane; restart the mux to update it".
 - Order: every pre-check that can fail without side effects (backend support, directory still approved, valid
   session id) runs first; then the view being left is ended ("ended" means the backend's own close resolved: the
-  native `agent:close`, the mux daemon destroying the window, or the tmux session being killed); a rejected close
+  native `agent:close`, or the mux daemon destroying the window); a rejected close
   leaves the user where they were. Native to terminal then creates the terminal tab (the backend returns the tab it
   reserved) and watches it for up to about 5 s, requiring it to be running and stay so for 2.5 s
   ([src/renderer/workspace/twoViews.ts:73](../../src/renderer/workspace/twoViews.ts#L73)). A refused create, a missing
@@ -654,9 +822,7 @@ without Show in Logs. The three backends reach it in their own way:
   cannot be ended, or a window may exist whose key is unknown, nothing is restarted and the message says so.
 - Edge cases of the watch and the placement: a terminal still starting when the watch ends is accepted
   unconfirmed. A project switch while the window is being created leaves the window linked to the session and kept
-  (the strip of that project is not on screen to place or watch it), never replaced by a native view. A
-  session-per-tab key reused by another tab meanwhile is neither accepted nor ended: the backend's creation token
-  must stay the same one. Placement in the strip waits for the strip to list the new tab.
+  (the strip of that project is not on screen to place or watch it), never replaced by a native view. Placement in the strip waits for the strip to list the new tab.
 - Resume of a terminal tab uses `pane.respawn` on a recovered pane, started in the directory main resolved when
   consent was checked (never the stored one), after re-reading the stored spec and refusing when the recorded
   session changed meanwhile. After the respawn main sends the size the terminal kept while the pane was a
@@ -676,20 +842,18 @@ without Show in Logs. The three backends reach it in their own way:
   cannot be read), or the default when no tab holds it, both when the window opens and when a recovered window
   is resumed. The id must be the shared UUID pattern.
 - The terminal tab takes the agent tab's strip slot and carries its draft through a link in `harnessTabsStore`
-  (renderer memory). On the mux the link is recognised again after a reload from the daemon's stored spec; on
-  session-per-tab it is lost (accepted residual). One toggle per session runs at a time and the picker treats the
+  (renderer memory). The link is recognised again after a reload from the daemon's stored spec. One toggle per session runs at a time and the picker treats the
   session as open meanwhile. If the project is switched while a view is being ended, the switch finishes in the
   background (native to terminal then restores the native view, since a terminal cannot be created for a project
   not on screen) and a failure message is shown when the user returns.
 - Not guaranteed: a crash between ending one view and opening the other leaves neither until the session is resumed
   from the picker or the harness's history; a harness that exits after the watch window is not rolled back (on
-  session-per-tab the ended terminal stays with "Native view"; on the mux the window closes like any exited
-  terminal).
+  the mux the window closes like any exited terminal).
 
 ### Persistence and migration
 
 - The tab order and active tab: `localStorage` key `agent-cockpit:tabs:<projectId>`
-  ([src/renderer/workspace/workspaceTabsStore.ts:150](../../src/renderer/workspace/workspaceTabsStore.ts#L150)),
+  ([src/renderer/workspace/workspaceTabsStore.ts:153](../../src/renderer/workspace/workspaceTabsStore.ts#L153)),
   separate from the layout key (a layout save overwrites the whole layout value and Reset deletes it). It does not
   include the layout version and survives a layout reset. Pending agent keys are dropped on save and on load.
 - App-side tab names: `agent-cockpit:tab-labels:<projectId>`, keyed by `tabKeyId`, so a reused id after an epoch
@@ -711,8 +875,12 @@ without Show in Logs. The three backends reach it in their own way:
 
 ### Disconnect and reconnect
 
-- On a project's `connected → disconnected/failed` edge, `panelDataSync` retires the project's session-per-tab and
-  mux terminals in the renderer (`terminalEpochStore.retire` disposes their registry entries), marks the terminal
+- Every tab's connection is the status of its **presence**: its project's session on the host the tab runs
+  on (docs/ARCHITECTURE.md "One Status per Presence"). One rule strikes a tab through (its presence is
+  `disconnected` or `failed`, or was never connected on another host), and one offline card with one
+  Reconnect covers the shown terminal tab's body on every host, the project folder's included. A drop of
+  one host changes only the tabs on that host.
+- On a project's `connected → disconnected/failed` edge, `panelDataSync` retires the project's mux terminals in the renderer (`terminalEpochStore.retire` disposes their registry entries), marks the terminal
   lists non-authoritative, clears the agent tab list and the attention slice, and keeps drafts and the saved order.
   On the next `connected` edge it bumps the project's terminal epoch so mounted `XtermView`s acquire fresh entries,
   restores agent tabs from main's listing (same order, since the saved order was untouched), and restarts the
@@ -738,9 +906,10 @@ tab went with the broker although the harness still had the conversation.
   version-1 entry of `agent-pane-resume.json`: for each agent the app started or found running on a connect, the mark
   `tab`, the harness, the directory, the harness's own session id, whether a turn was seen (`conversed`), the tab's
   title, and two fields that bound the restore (`halted`, `tries`)
-  ([electron/main/agent/resumeFacts.ts:51](../../electron/main/agent/resumeFacts.ts#L51)). Every caller still names
-  `(projectId, agentId)`; the store reads the entry under the project's home host (agent windows run only at a
-  project's home), so an entry held under another host is never restored on the wrong machine. The permission mode a
+  ([electron/main/agent/resumeFacts.ts:51](../../electron/main/agent/resumeFacts.ts#L51)). A caller names
+  `(projectId, agentId)` for a session on the project folder's host and the host as well for a session on another
+  (`agentWindowFacts.on(hostId)`); the store reads the entry only under the host named, so an entry held under one
+  host is never restored on another machine (docs/ARCHITECTURE.md "Agents on Any Host"). The permission mode a
   restart would use is the session's own entry in `agent-permissions.json`, the place in the strip is
   `workspaceTabsStore`'s saved order and the user's name for the tab is `terminalTabLabelsStore`'s, all keyed by the
   agent id. **The helper learns nothing about tabs**: no tab, panel or order field is in a broker's metadata, in the
@@ -783,7 +952,7 @@ tab went with the broker although the harness still had the conversation.
   ([electron/main/agent/restore.ts:158](../../electron/main/agent/restore.ts#L158)). The renderer's existing calls on a
   project's own `connected` edge (`agent:list`, `agent:status-watch`, `agent:panes-reconcile`, all issued by
   `panelDataSync` per project, never for `activeId` alone) each start that pass if it is not running yet and **none
-  of them waits for it** ([electron/main/agent/ipc.ts:237](../../electron/main/agent/ipc.ts#L237)), so the project's
+  of them waits for it** ([electron/main/agent/ipc.ts:251](../../electron/main/agent/ipc.ts#L251)), so the project's
   agent tabs appear at once. The pass's own `agent-list` is shared by the passes of one helper that ask while one is
   in flight (the projects of one remote host, or the local projects; `SharedListing`,
   [electron/main/agent/sharedListing.ts](../../electron/main/agent/sharedListing.ts)), each keeping its own sessions.
@@ -791,7 +960,7 @@ tab went with the broker although the harness still had the conversation.
   not run (no start time), leaving out a remembered tab the plan would forget
   ([electron/main/agent/restore.ts:233](../../electron/main/agent/restore.ts#L233)). A project's disconnect, failed
   or eviction edge ends the connection for the restorer
-  ([electron/main/ipc/index.ts:395](../../electron/main/ipc/index.ts#L395)); the pass of the next connection starts
+  ([electron/main/ipc/index.ts:397](../../electron/main/ipc/index.ts#L397)); the pass of the next connection starts
   only after the previous one settled, and a pass cut short because the connection went is not kept as that
   connection's pass.
 - **Restoring, until each start settles.** From the call that starts the pass (synchronously, before the helper is
@@ -799,10 +968,10 @@ tab went with the broker although the harness still had the conversation.
   ([electron/main/agent/restore.ts:213](../../electron/main/agent/restore.ts#L213)); once the helper answered, only
   the ones the pass starts stay so, and each of those is attached so its status reaches the strip unmounted. While a
   session is restoring, main's view of it has link `connecting` with `restoring: true` on its snapshot and on its
-  per-host status ([electron/main/agent/brokerManager.ts:1495](../../electron/main/agent/brokerManager.ts#L1495)),
+  per-host status ([electron/main/agent/brokerManager.ts:1629](../../electron/main/agent/brokerManager.ts#L1629)),
   never `not-running`; the tab shows a small "Restoring…" status in the strip and "Restoring…" in its pane, with no
   Restart and no Close offered. When its start settles the restorer asks main to look at the session again
-  (`recheck`, [electron/main/agent/brokerManager.ts:1452](../../electron/main/agent/brokerManager.ts#L1452)), and the
+  (`recheck`, [electron/main/agent/brokerManager.ts:1586](../../electron/main/agent/brokerManager.ts#L1586)), and the
   usual reload and status push turn the tab running, or not running with the reason. `restoring` is an additive
   optional field: with link `connecting` underneath, a consumer that does not know it shows the tab connecting and
   offers no Restart. On the mux, a pane whose session is restoring is reported `live`, never `ended`, so its
@@ -826,7 +995,7 @@ tab went with the broker although the harness still had the conversation.
 
   A dead broker the helper still lists whose session cannot be resumed is left as the helper shows it.
 - **Consent, trust and permissions apply as for a restart from the tab.** The start goes through
-  `BrokerAgentManager.revive` ([electron/main/agent/brokerManager.ts:1365](../../electron/main/agent/brokerManager.ts#L1365))
+  `BrokerAgentManager.revive` ([electron/main/agent/brokerManager.ts:1499](../../electron/main/agent/brokerManager.ts#L1499))
   with `consentedRoot` as its authorizer ([electron/main/agent/index.ts:155](../../electron/main/agent/index.ts#L155)):
   the directory is resolved and checked in main, the Codex trust decision is made by the helper, and the session
   starts with its own recorded permission mode (the strictest values when none is recorded), never the Preferences
@@ -843,7 +1012,7 @@ tab went with the broker although the harness still had the conversation.
   listed with `exited`), never from a view that says `ended`, because a lost helper channel ends the view as well. A
   start interrupted by the connection going counts one `tries` and is no verdict. `tries` returns to 0 and `halted` is
   cleared when main sees the session up (attached, and idle, running or waiting)
-  ([electron/main/agent/brokerManager.ts:1669](../../electron/main/agent/brokerManager.ts#L1669)), so a session that
+  ([electron/main/agent/brokerManager.ts:1803](../../electron/main/agent/brokerManager.ts#L1803)), so a session that
   works is started again every time its broker is gone. A restart from the tab clears both.
 - **A tab that is not running** (its restore settled without starting it) is an ordinary agent tab whose link is `not-running`: the pane says why
   ("The session host is not running (reason)."), and offers Restart, which resumes from the remembered facts, and
@@ -892,7 +1061,7 @@ sequenceDiagram
 (30 minutes) is unchanged. Preferences → Agents → "End idle sessions after" (`agentIdleMinutes` in the app settings:
 0 the default, -1 never, or minutes up to 7 days; choices Default (30 minutes), 2 hours, 8 hours, 24 hours, 7 days,
 Never) is given to the helper when a broker is **started**, as the launch spec's `idleMinutes`
-([electron/main/agent/brokerManager.ts:1578](../../electron/main/agent/brokerManager.ts#L1578)); the helper validates
+([electron/main/agent/brokerManager.ts:1712](../../electron/main/agent/brokerManager.ts#L1712)); the helper validates
 it (-1, 0, or 1 to 10080) and a broker started with -1 is never stopped for being idle
 ([remote-helper/agent_spec.go:46](../../remote-helper/agent_spec.go#L46),
 [remote-helper/agent_broker.go:852](../../remote-helper/agent_broker.go#L852)). A running broker keeps the period it
@@ -911,7 +1080,9 @@ sessions and starts them again on connect.
 - A start refused by main for consent: the pending tab returns to the disclosure; a refused restart shows the
   disclosure in the existing tab.
 - A hand-off whose tab was closed: "That terminal tab was closed. Choose another one."; a pane whose state cannot be
-  read: refused with a message, never assumed safe.
+  read: refused with a message, never assumed safe; a tab on a host other than the command's: "That terminal is on
+  host-b and this command is for host-a. Choose a terminal tab on host-a."; an agent whose tab and record are gone:
+  "The agent this command comes from is not open any more, so nothing was typed.".
 - A status push for a disconnected project, a duplicate or an out-of-order push: dropped by revision and connection
   checks.
 - A resumed session whose earlier conversation cannot be read: it resumes, with one notice naming the reason

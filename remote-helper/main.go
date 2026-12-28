@@ -226,6 +226,10 @@ func (s *server) handle(req Request) (interface{}, error) {
 		return handleBeadsExec(req.Params)
 	case "listDir":
 		return handleListDir(req.Params)
+	case "folderList":
+		return handleFolderList(req.Params)
+	case "folderCheck":
+		return handleFolderCheck(req.Params)
 	case "watch.subscribe":
 		return s.watch.subscribe(req.Params)
 	case "watch.unsubscribe":

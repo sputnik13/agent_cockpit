@@ -348,10 +348,7 @@ export class RemoteHelperLauncher {
       // Drain + surface the helper's stderr so remote errors/panics reach the
       // app's diagnostics instead of being silently dropped (an unread stderr
       // stream can also back-pressure the remote process).
-      stream.stderr.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8').trimEnd();
-        if (text) logger.warn(`remote helper stderr: ${text}`, 'remote-helper');
-      });
+      stream.stderr.on('data', (chunk: Buffer) => logHelperStderr(chunk.toString('utf8')));
       return stream;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -412,5 +409,23 @@ export class RemoteHelperLauncher {
       }
       throw err;
     }
+  }
+}
+
+/**
+ * The helper's (remote-helper/main.go, callback_server.go) own lifecycle lines: "starting ...", "callback listening
+ * ..." and "clean shutdown". They are information, not problems, so they log at info; every other stderr line
+ * (errors, panics, a closed stdin, anything unknown) stays WARN. The helper's `log` writes
+ * `<date> <time> remote-helper: <message>`; the prefix is optional here.
+ */
+const HELPER_LIFECYCLE_LINE = /^(?:\S+ \S+ )?(?:remote-helper: )?(?:starting |callback listening |clean shutdown$)/;
+
+/** Log what the helper wrote on stderr, line by line, at the level each line deserves. */
+export function logHelperStderr(text: string): void {
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trimEnd();
+    if (!trimmed) continue;
+    if (HELPER_LIFECYCLE_LINE.test(trimmed)) logger.info(`remote helper stderr: ${trimmed}`, 'remote-helper');
+    else logger.warn(`remote helper stderr: ${trimmed}`, 'remote-helper');
   }
 }

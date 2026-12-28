@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { HOST_ADDRESS_FIELD_MAX, HOST_NAME_MAX, type HostAddress, type HostEditPreview, type HostEditResult, type HostInfo } from '@shared/hosts';
+import { HOST_ADDRESS_FIELD_MAX, HOST_NAME_MAX, type HostEditPreview, type HostEditResult, type HostInfo } from '@shared/hosts';
 import { useProjectsStore } from '../providerClient';
 import { Button, Field } from '../ui';
 import { useHostsStore } from './hostsStore';
+import { ipcErrorText } from '../providerClient/ipcError';
+import { AddressFields, addressFieldClass, addressFrom, addressReady, type AddressState } from './AddressFields';
 
 /**
  * The Hosts dialog's address forms (docs/ARCHITECTURE.md "Hosts (first-class, derived from projects)"; docs/design/ui-host-project-
@@ -10,93 +12,6 @@ import { useHostsStore } from './hostsStore';
  * that changes and what disconnects, then an explicit confirm). Main validates every field and owns the outcome; the
  * form checks only what it can say at once (required fields, the port's range).
  */
-
-const field =
-  'h-[28px] w-full rounded border border-control-edge bg-bg px-[8px] text-[13px] text-fg outline-none focus-ring aria-[invalid=true]:border-removed';
-
-function message(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-/** A port as typed: empty means 22; otherwise a whole number from 1 to 65535. */
-function portOf(text: string): { port: number; error: string | null } {
-  const port = text.trim() === '' ? 22 : Number(text);
-  return Number.isInteger(port) && port >= 1 && port <= 65535
-    ? { port, error: null }
-    : { port, error: 'Use a number, 1 to 65535.' };
-}
-
-interface AddressState {
-  host: string;
-  user: string;
-  port: string;
-}
-
-/** Host, user and port, labelled, with the port checked as typed. */
-function AddressFields({
-  value,
-  onChange,
-  firstRef,
-}: {
-  value: AddressState;
-  onChange: (next: AddressState) => void;
-  firstRef?: React.Ref<HTMLInputElement>;
-}): JSX.Element {
-  const { error: portError } = portOf(value.port);
-  return (
-    <>
-      <Field label="Host" help="A host name, or an alias from your SSH config.">
-        {(control) => (
-          <input
-            {...control}
-            ref={firstRef}
-            className={field}
-            placeholder="build-box.example.com"
-            autoComplete="off"
-            spellCheck={false}
-            maxLength={HOST_ADDRESS_FIELD_MAX.host}
-            value={value.host}
-            onChange={(e) => onChange({ ...value, host: e.target.value })}
-          />
-        )}
-      </Field>
-      <Field label="User" help="The account to sign in as on that host.">
-        {(control) => (
-          <input
-            {...control}
-            className={field}
-            placeholder="me"
-            autoComplete="off"
-            spellCheck={false}
-            maxLength={HOST_ADDRESS_FIELD_MAX.user}
-            value={value.user}
-            onChange={(e) => onChange({ ...value, user: e.target.value })}
-          />
-        )}
-      </Field>
-      <Field label="Port" hint="optional" help="Leave empty to use 22." error={portError}>
-        {(control) => (
-          <input
-            {...control}
-            className={field}
-            inputMode="numeric"
-            placeholder="22"
-            value={value.port}
-            onChange={(e) => onChange({ ...value, port: e.target.value })}
-          />
-        )}
-      </Field>
-    </>
-  );
-}
-
-function addressReady(value: AddressState): boolean {
-  return value.host.trim() !== '' && value.user.trim() !== '' && portOf(value.port).error === null;
-}
-
-function addressFrom(value: AddressState): Pick<HostAddress, 'user' | 'host' | 'port'> {
-  return { user: value.user.trim(), host: value.host.trim(), port: portOf(value.port).port };
-}
 
 /**
  * How long the confirm of an address edit stays inert after its preview appears. The Enter that asked for the preview
@@ -145,7 +60,7 @@ export function AddHostForm({ onDone }: { onDone: (added: HostInfo | null) => vo
       });
       onDone(host);
     } catch (err) {
-      setError(message(err));
+      setError(ipcErrorText(err));
     } finally {
       setSaving(false);
     }
@@ -163,7 +78,7 @@ export function AddHostForm({ onDone }: { onDone: (added: HostInfo | null) => vo
         {(control) => (
           <input
             {...control}
-            className={field}
+            className={addressFieldClass}
             placeholder="~/.ssh/id_ed25519"
             autoComplete="off"
             spellCheck={false}
@@ -177,7 +92,7 @@ export function AddHostForm({ onDone }: { onDone: (added: HostInfo | null) => vo
         {(control) => (
           <input
             {...control}
-            className={field}
+            className={addressFieldClass}
             autoComplete="off"
             maxLength={HOST_NAME_MAX}
             value={name}
@@ -267,7 +182,7 @@ export function EditAddressForm({
     try {
       setPreview(await previewEdit(host.hostId, addressFrom(address)));
     } catch (err) {
-      setError(message(err));
+      setError(ipcErrorText(err));
     } finally {
       setBusy(null);
     }
@@ -282,7 +197,7 @@ export function EditAddressForm({
     } catch (err) {
       // A refused edit (the state moved, a disconnect failed) changed nothing: back to the form to review again.
       setPreview(null);
-      setError(message(err));
+      setError(ipcErrorText(err));
     } finally {
       setBusy(null);
     }

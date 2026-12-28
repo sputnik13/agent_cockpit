@@ -10,9 +10,8 @@
  *   project on the same directory, can list a session another project's tab holds. A harness window of this
  *   profile's local cockpit-mux daemon, of ANY project (the harness and session id the window was started with,
  *   stored with it by the daemon), holds its session too. Anything that cannot be read fails closed, and the list
- *   says why (`actionsUnavailable`). Not covered: a harness window of the session-per-tab backend (tmux keeps no spec
- *   main reads), a harness typed at a shell prompt, a new Codex window, a session switched to inside the harness, a
- *   harness run outside this profile.
+ *   says why (`actionsUnavailable`). Not covered: a harness typed at a shell prompt, a new Codex window, a session
+ *   switched to inside the harness, a harness run outside this profile.
  * - A delete is irreversible: main asks for it itself, in a native dialog that names the session (title and id) and
  *   says it cannot be undone, after finding the session among the directory's; the renderer cannot skip it.
  * - Pi's earlier sessions are listed only for a directory Pi is approved to run in, from Pi's own session files read

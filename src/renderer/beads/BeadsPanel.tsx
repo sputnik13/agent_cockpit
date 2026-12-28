@@ -5,6 +5,8 @@ import {
   PanelBody,
   PanelHeaderActions,
   Row,
+  SEARCH_INPUT_CLASS,
+  SearchField,
   StateBlock,
   StatusDot,
   Toolbar,
@@ -28,9 +30,9 @@ import {
   type WorkgraphState,
 } from './graphSelectors';
 import type { BeadsTaskGraph } from '@shared/ipc/channels';
-import { projectProblemsFilter, useSessionStore, isDisconnected } from '../providerClient';
-import { CloseIcon, RefreshIcon, SearchIcon } from '../ui/icons';
-import { OfflineState } from '../workspace/panelStates';
+import { projectProblemsFilter } from '../providerClient';
+import { CloseIcon, RefreshIcon } from '../ui/icons';
+import { ShownConnectingState, ShownOfflineState, useShownConnecting, useShownOffline } from '../workspace/panelStates';
 import { useActiveKey, useActiveProjectId } from '../workspace/navigationStore';
 import { LocationChip } from '../locations/LocationChip';
 
@@ -64,8 +66,11 @@ export function BeadsPanel(): JSX.Element {
   const unpinEpic = useBeadsStore((s) => s.unpinEpic);
   const columnsSoftCap = useSettingsStore((s) => s.settings.workgraphColumnsSoftCap);
   const activeId = useActiveProjectId();
-  const disconnected = useSessionStore(isDisconnected(activeId));
-  // The location the panels show (step 4, P4.3): the workgraph slice is keyed by it.
+  // The presence that reaches the shown location (its own host's), when it is down.
+  const offline = useShownOffline();
+  const disconnected = offline !== null;
+  const connecting = useShownConnecting();
+  // The location the panels show: the workgraph slice is keyed by it.
   const key = useActiveKey();
 
   // Filter state is component-local but persisted per project (FA-5). Restore on
@@ -161,17 +166,16 @@ export function BeadsPanel(): JSX.Element {
       <Toolbar className="flex-nowrap">
         <LocationChip panel="Workgraph" />
         {hasGraph && (
-          <label className="flex h-[24px] w-[180px] min-w-[96px] shrink items-center gap-[4px] rounded border border-control-edge bg-bg px-[6px] text-dim hover:border-accent focus-within:outline focus-within:outline-2 focus-within:outline-[var(--color-focus)]">
-            <SearchIcon size={12} />
+          <SearchField className="w-[180px] min-w-[96px] shrink text-dim hover:border-accent">
             <input
               aria-label="Search tasks"
               type="search"
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
               placeholder="Search title, id or text"
-              className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-dim"
+              className={SEARCH_INPUT_CLASS}
             />
-          </label>
+          </SearchField>
         )}
       </Toolbar>
       {hasGraph && !disconnected && graph && (
@@ -195,8 +199,10 @@ export function BeadsPanel(): JSX.Element {
         </div>
       )}
       <PanelBody>
-        {disconnected ? (
-          activeId && <OfflineState projectId={activeId} what="its tasks" />
+        {offline ? (
+          activeId && <ShownOfflineState offline={offline} what="its tasks" />
+        ) : connecting ? (
+          <ShownConnectingState connecting={connecting} />
         ) : (
           renderBody({
             graph,

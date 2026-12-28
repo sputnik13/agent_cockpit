@@ -1,9 +1,38 @@
 import { useEffect, useRef, type KeyboardEvent } from 'react';
-import { cn, ContextMenu, HeaderActionsShownProvider, IconButton, StateBlock, type MenuItemDef } from '../ui';
+import {
+  cn,
+  ContextMenu,
+  HeaderActionsShownProvider,
+  IconButton,
+  StateBlock,
+  usePanelHeaderSlot,
+  type MenuEntry,
+} from '../ui';
+import { useProjectsStore } from '../providerClient';
+import { copyToClipboard, notifyRowAction } from '../files/rowMenu';
+import { isModalDialogOpen } from '../terminal/keyboardScope';
+import { focusPanelForce } from '../workspace/panelFocus';
+import { PanelIds } from '../workspace/panelIds';
+import { isMacPlatform } from '../workspace/tabShortcuts';
 import { ContentViewer } from './ContentViewer';
 import { selectTabs, useContentSelection } from './selectionStore';
-import { bulkCloseIds, type BulkCloseKind } from './tabState';
+import { bulkCloseIds, tabPaths, type BulkCloseKind } from './tabState';
 import { CloseIcon } from '../ui/icons';
+
+export const COPY_TAB_PATH_LABEL = 'Copy path';
+export const COPY_TAB_RELATIVE_PATH_LABEL = 'Copy relative path';
+
+/** primary+W (Cmd on macOS, Ctrl elsewhere) with no other modifier, not held. */
+export function isCloseTabKey(e: globalThis.KeyboardEvent, isMac: boolean): boolean {
+  if (e.repeat || e.isComposing || e.shiftKey || e.altKey) return false;
+  if (!(isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) return false;
+  return e.key.toLowerCase() === 'w';
+}
+
+/** A text field holding the user's own words (a line note being written): primary+W never closes the tab under it. */
+function isTextEntry(target: Element): boolean {
+  return target.closest('textarea, [contenteditable="true"], [contenteditable=""]') !== null;
+}
 
 function basename(path: string): string {
   const trimmed = path.replace(/\/+$/, '');
@@ -22,7 +51,12 @@ export function ContentTabs({ projectId }: { projectId: string }): JSX.Element {
   const activate = useContentSelection((s) => s.activate);
   const close = useContentSelection((s) => s.close);
   const closeMany = useContentSelection((s) => s.closeMany);
+  const project = useProjectsStore((s) => (s.projects ?? []).find((p) => p.id === projectId) ?? null);
   const stripRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const headerSlot = usePanelHeaderSlot();
+  // Set by primary+W: once the close rendered, the keyboard stays in this panel (see the effect below).
+  const refocusAfterClose = useRef(false);
 
   let visited = visitedByProject.get(projectId);
   if (!visited) {
@@ -39,6 +73,44 @@ export function ContentTabs({ projectId }: { projectId: string }): JSX.Element {
     const el = stripRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
     el?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [activeId]);
+
+  /**
+   * primary+W with the keyboard in the Content panel (its body, its tab strip or its actions in the group header)
+   * closes the active tab, the same as its Close. The menu's Close Window never closes the main window, so without
+   * this the key did nothing here. Keys from elsewhere (a terminal or agent tab, another panel) are not this panel's:
+   * the terminal workspace keeps its own primary+W. A dialog's keys, a held key, IME composition and a text field
+   * holding the user's words are left alone; with no tab open there is nothing to close and the key is not taken.
+   */
+  useEffect(() => {
+    if (!activeId) return;
+    const isMac = isMacPlatform();
+    const onKey = (e: globalThis.KeyboardEvent): void => {
+      if (e.defaultPrevented || !isCloseTabKey(e, isMac)) return;
+      const target = e.target;
+      if (!(target instanceof Element) || isTextEntry(target) || isModalDialogOpen()) return;
+      const root = rootRef.current;
+      const panel = root?.closest('[data-panel-id]') ?? root;
+      if (!panel?.contains(target) && !headerSlot?.contains(target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      refocusAfterClose.current = true;
+      close(projectId, activeId);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [activeId, close, headerSlot, projectId]);
+
+  // After primary+W, a keyboard left on the closed tab's (now removed) content goes to the tab now in front, or,
+  // with none left, to the panel itself through the focus seam, so the next primary+W still reaches this panel.
+  useEffect(() => {
+    if (!refocusAfterClose.current) return;
+    refocusAfterClose.current = false;
+    const at = document.activeElement;
+    if (at && at !== document.body && at.isConnected) return;
+    const tab = stripRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    if (tab) tab.focus();
+    else focusPanelForce(PanelIds.content);
+  }, [activeId, tabs.length]);
 
   if (tabs.length === 0) {
     return (
@@ -71,7 +143,7 @@ export function ContentTabs({ projectId }: { projectId: string }): JSX.Element {
     }
   };
 
-  const menuItemsFor = (tabId: string, index: number): MenuItemDef[] => {
+  const menuItemsFor = (tabId: string, index: number): MenuEntry[] => {
     const run = (kind: BulkCloseKind): void =>
       closeMany(projectId, bulkCloseIds({ tabs, activeId }, tabId, kind), tabId);
     const last = tabs.length - 1;
@@ -96,11 +168,32 @@ export function ContentTabs({ projectId }: { projectId: string }): JSX.Element {
         title: index <= 0 ? 'No tabs to the left' : undefined,
       },
       { label: 'Close all', onSelect: () => run('all') },
+      ...copyItemsFor(tabId),
     ];
   };
 
+  // The tab's file paths (where the tab reads it: its worktree, its location, else the project folder); an item
+  // with no path to copy is left out.
+  const copyItemsFor = (tabId: string): MenuEntry[] => {
+    const tab = tabs.find((t) => t.id === tabId);
+    if (!tab) return [];
+    const { absolute, relative } = tabPaths(tab.selection, project);
+    const copy = (text: string, message: string): void =>
+      void copyToClipboard(text).then((ok) => {
+        if (ok) notifyRowAction(message);
+      });
+    const items: MenuEntry[] = [];
+    if (absolute !== null) {
+      items.push({ label: COPY_TAB_PATH_LABEL, onSelect: () => copy(absolute, 'Copied path') });
+    }
+    if (relative !== null) {
+      items.push({ label: COPY_TAB_RELATIVE_PATH_LABEL, onSelect: () => copy(relative, 'Copied relative path') });
+    }
+    return items.length > 0 ? [{ type: 'separator' }, ...items] : [];
+  };
+
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div ref={rootRef} className="flex h-full min-h-0 flex-col">
       <div
         ref={stripRef}
         role="tablist"

@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+// The harness installs the fake `window.api` that `providerClient` captures at import: it comes first.
+import { LOCAL, agentApi as api, flush, setupAgentPaneTest } from '../testing/agentPaneHarness';
 import { tabLabelsOf, useTerminalTabLabelsStore } from '../workspace/terminalTabLabelsStore';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -7,63 +9,11 @@ import { emptyAgentView, foldAgentEvent, type AgentSnapshot } from '@shared/agen
 import { AGENT_TEXT_LIMIT, type AgentEvent, type AgentPushEvent } from '@shared/agent/types';
 import { CODEX_PRESETS, PERMISSION_LABELS, codexPermissionChoice, type CodexPermissions } from '@shared/agent/permissions';
 
-// `agentCockpit` captures `window.api` at import time: install the fake first.
-const api = vi.hoisted(() => {
-  const agentHandlers = new Set<(e: unknown) => void>();
-  const fake = {
-    homeDir: vi.fn(),
-    provider: { listDir: vi.fn().mockResolvedValue([]), resolvePath: vi.fn() },
-    agent: {
-      chooseDir: vi.fn(),
-      start: vi.fn(),
-      list: vi.fn(),
-      close: vi.fn(),
-      attach: vi.fn(),
-      restart: vi.fn(),
-      consentRecord: vi.fn(),
-      send: vi.fn(),
-      rename: vi.fn(),
-      cancelQueued: vi.fn(),
-      sendQueuedNow: vi.fn(),
-      sendAllQueuedNow: vi.fn(),
-      harnessStatus: vi.fn(),
-      interrupt: vi.fn(),
-      setModel: vi.fn(),
-      setSetting: vi.fn(),
-      mcpAction: vi.fn(),
-      availability: vi.fn(),
-      approve: vi.fn(),
-      answer: vi.fn(),
-      decline: vi.fn(),
-      stop: vi.fn(),
-      snapshot: vi.fn(),
-    },
-    events: {
-      onTmux: () => () => {},
-      onAgent: (h: (e: unknown) => void) => {
-        agentHandlers.add(h);
-        return () => agentHandlers.delete(h);
-      },
-    },
-    emitAgent: (e: unknown) => agentHandlers.forEach((h) => h(e)),
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
-
-import { useProjectsStore } from '../providerClient';
 import {
   agentSlotKey,
   applyAgentPush,
   clearAgentProject,
   openAgentSlot,
-  resetAgentStoreForTest,
   useAgentStore,
 } from './agentStore';
 import { AgentPane } from './AgentPane';
@@ -72,7 +22,6 @@ import { useDraftStore } from './draftStore';
 import { useHarnessStatusStore } from './harnessStatusStore';
 import { locationKey } from '@shared/hostProject/keys';
 
-const LOCAL = 'p-local';
 const OTHER = 'p-other-local';
 const REMOTE = 'p-remote';
 const project = (id: string, kind: 'local' | 'remote'): unknown => ({
@@ -81,12 +30,6 @@ const project = (id: string, kind: 'local' | 'remote'): unknown => ({
   kind,
   connection: kind === 'local' ? { kind, rootPath: '/repo' } : { kind, host: 'h', remotePath: '/r' },
 });
-
-const flush = async (): Promise<void> => {
-  await act(async () => {
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-  });
-};
 
 const snapshotOf = (
   agentId: string,
@@ -103,28 +46,14 @@ const message = (text: string, id = text): AgentEvent => ({
   item: { id, kind: 'message', title: '', status: 'completed', output: text },
 });
 
-beforeEach(() => {
-  for (const fn of Object.values(api.agent)) fn.mockReset();
-  for (const fn of Object.values(api.agent)) fn.mockResolvedValue(undefined);
-  api.agent.snapshot.mockResolvedValue(null);
-  api.agent.attach.mockResolvedValue(undefined);
-  closed.mockReset();
-  for (const fn of [api.agent.send, api.agent.interrupt, api.agent.setModel, api.agent.setSetting, api.agent.mcpAction, api.agent.approve, api.agent.answer, api.agent.decline])
-    fn.mockResolvedValue(undefined);
-  resetAgentStoreForTest();
-  useHarnessStatusStore.setState({ byProject: {} });
-  useProjectsStore.setState({
-    projects: [project(LOCAL, 'local'), project(OTHER, 'local'), project(REMOTE, 'remote')] as never,
-    activeId: LOCAL,
-  });
-});
-
-afterEach(() => {
-  cleanup();
-  vi.useRealTimers();
-});
-
 const closed = vi.fn();
+setupAgentPaneTest({
+  projects: [project(LOCAL, 'local'), project(OTHER, 'local'), project(REMOTE, 'remote')],
+  activeId: LOCAL,
+  snapshot: null,
+  reset: () => closed.mockReset(),
+  after: () => vi.useRealTimers(),
+});
 function renderAgent(projectId: string, agentId: string) {
   return render(<AgentPane projectId={projectId} agentId={agentId} active onClosed={closed} />);
 }
@@ -362,6 +291,21 @@ describe('local-file links in assistant messages', () => {
     }
   });
 
+  it('a right-click on a link offers Copy path: the path the click would open, against the session directory, opening nothing', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    api.agent.snapshot.mockResolvedValue(snapshotOf('agent-l', [message('See [x](docs/x.md#L12).')], { cwd: '/repo' }));
+    const view = renderAgent(LOCAL, 'agent-l');
+    await waitFor(() => expect(view.getByRole('link', { name: 'x' })).toBeInTheDocument());
+    // The platform's own context menu is suppressed.
+    expect(fireEvent.contextMenu(view.getByRole('link', { name: 'x' }))).toBe(false);
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Copy path' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('/repo/docs/x.md'));
+    expect(api.provider.resolvePath).toHaveBeenCalledWith('docs/x.md', { base: '/repo' }, LOCAL);
+    expect(await selection()).toBeNull();
+    expect(view.container.querySelector('[data-agent-link-notice]')).toBeNull();
+  });
+
   it('resolves a relative path with a #L suffix against the session directory', async () => {
     await clickLink('See [x](docs/x.md#L12).', 'x');
     expect(api.provider.resolvePath).toHaveBeenCalledWith('docs/x.md', { base: '/repo' }, LOCAL);
@@ -378,34 +322,38 @@ describe('local-file links in assistant messages', () => {
     expect(await selection()).toEqual({ path: 'b.ts', worktreePath: '/wt', kind: 'file' });
   });
 
-  it('refuses an existing file outside the project, absolute or by climbing out, and says so', async () => {
+  it('opens an existing file outside the project as an external file, absolute or by climbing out, with no notice', async () => {
+    // `../home/me/.ssh/id_rsa` from the session directory /repo is /home/me/.ssh/id_rsa: it climbs out of the project.
     const view = await clickLink('[key](/home/me/.ssh/id_rsa) and [up](../home/me/.ssh/id_rsa)', 'key');
+    expect(await selection()).toEqual({ path: '/home/me/.ssh/id_rsa', worktreePath: '', kind: 'external-file' });
+    expect(view.container.querySelector('[data-agent-link-notice]')).toBeNull();
+    const { useContentSelection } = await import('../content/selectionStore');
+    useContentSelection.getState().resetAll();
     expect(await selection()).toBeNull();
-    expect(view.container.querySelector('[data-agent-link-notice]')?.textContent).toContain('outside the project');
     fireEvent.click(view.getByRole('link', { name: 'up' }));
     await flush();
-    expect(await selection()).toBeNull();
     expect(api.provider.resolvePath).toHaveBeenLastCalledWith('../home/me/.ssh/id_rsa', { base: '/repo' }, LOCAL);
+    expect(await selection()).toEqual({ path: '/home/me/.ssh/id_rsa', worktreePath: '', kind: 'external-file' });
   });
 
-  it("opens a file in the session's own directory outside the project, and still refuses one beside it", async () => {
-    api.homeDir.mockResolvedValue('/home/me');
-    const view = await clickLink('[plan](plan.md#L3) and [key](../.ssh/id_rsa)', 'plan', '/home/me/notes');
+  it('words each outcome that opens nothing (a scheme the markdown renderer leaves inert never reaches the click)', async () => {
+    const { linkNotice } = await import('./Transcript');
+    expect(linkNotice({ kind: 'refused', target: 'irc://example.com/room', reason: 'scheme' })).toBe(
+      'Not opened: irc://example.com/room is not a web or file link',
+    );
+    expect(linkNotice({ kind: 'missing', target: 'a.md' })).toBe('Not found: a.md');
+    expect(linkNotice({ kind: 'unavailable' })).toBe('Not opened: the project is not connected');
+    expect(linkNotice({ kind: 'revealed-dir' })).toBeNull();
+  });
+
+  it("opens a file in the session's own directory outside the project, and says Not found for a missing one beside it", async () => {
+    const view = await clickLink('[plan](plan.md#L3) and [key](../.ssh/gone)', 'plan', '/home/me/notes');
     expect(api.provider.resolvePath).toHaveBeenLastCalledWith('plan.md', { base: '/home/me/notes' }, LOCAL);
     expect(await selection()).toEqual({ path: '/home/me/notes/plan.md', worktreePath: '', kind: 'external-file' });
     expect(view.container.querySelector('[data-agent-link-notice]')).toBeNull();
     fireEvent.click(view.getByRole('link', { name: 'key' }));
     await flush();
-    expect(view.container.querySelector('[data-agent-link-notice]')?.textContent).toContain('outside the project');
-    expect((await selection())?.path).toBe('/home/me/notes/plan.md');
-  });
-
-  it("refuses every outside link when the session runs in the user's home directory", async () => {
-    api.homeDir.mockResolvedValue('/home/me');
-    const view = await clickLink('[key](.ssh/id_rsa)', 'key', '/home/me');
-    expect(api.provider.resolvePath).toHaveBeenLastCalledWith('.ssh/id_rsa', { base: '/home/me' }, LOCAL);
-    expect(await selection()).toBeNull();
-    expect(view.container.querySelector('[data-agent-link-notice]')?.textContent).toContain('outside the project');
+    expect(view.container.querySelector('[data-agent-link-notice]')?.textContent).toContain('Not found');
   });
 
   it('opens an http link externally as before, without resolving a path', async () => {
@@ -1608,6 +1556,24 @@ describe('agent view', () => {
     await flush();
     expect(view.getByText(/The tab is renamed, but the session could not be/)).toBeTruthy();
     expect(tabLabelsOf(useTerminalTabLabelsStore.getState(), LOCAL)['agent:a2']).toBe('later');
+  });
+
+  it('/rename takes the same cleaned title as a strip rename, for the tab and the session; an over-long name renames neither', async () => {
+    const view = await mount([session, { type: 'status', state: 'idle' }]);
+    fireEvent.change(view.getByRole('textbox'), {
+      target: { value: `/rename fix${String.fromCharCode(0x0a)}login${String.fromCharCode(0x200b)}now` },
+    });
+    fireEvent.click(view.getByRole('button', { name: 'Send' }));
+    await flush();
+    expect(api.agent.rename).toHaveBeenCalledWith(ref, 'fix login now');
+    expect(tabLabelsOf(useTerminalTabLabelsStore.getState(), LOCAL)['agent:a2']).toBe('fix login now');
+    api.agent.rename.mockClear();
+    fireEvent.change(view.getByRole('textbox'), { target: { value: `/rename ${'x'.repeat(201)}` } });
+    fireEvent.click(view.getByRole('button', { name: 'Send' }));
+    await flush();
+    expect(view.getByText('A session name is at most 200 characters')).toBeTruthy();
+    expect(api.agent.rename).not.toHaveBeenCalled();
+    expect(tabLabelsOf(useTerminalTabLabelsStore.getState(), LOCAL)['agent:a2']).toBe('fix login now');
   });
 
   it('sends from the send button only when there is text, and offers Interrupt only while busy', async () => {

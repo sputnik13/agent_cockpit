@@ -1,5 +1,5 @@
 /**
- * LocationManager (step 4, P4.2): one primary watch per live location shared by a SET of holders, at most one extra
+ * LocationManager: one primary watch per live location shared by a SET of holders, at most one extra
  * external-worktree watch per location, hand-off when the holder carrying a watch leaves. T12 and T13 of
  * docs/ARCHITECTURE.md "Watch ownership by location (host and root)", at the manager.
  */
@@ -343,7 +343,7 @@ describe('LocationManager extra external-worktree watch (T13: at most one per lo
   });
 });
 
-describe('a full source takes over a rooted primary (P4.3 panel holds on another project\'s home)', () => {
+describe('a full source takes over a rooted primary (panel holds on another project\'s home)', () => {
   const B: Location = { hostId: 'local', root: '/repo-b' };
   /** A rooted source (a panel hold): its primary is a worktree watch rooted at the location. */
   function rooted(name: string) {

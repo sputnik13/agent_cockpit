@@ -15,7 +15,7 @@ import {
 // be installed before the panel/store modules are dynamically imported.
 
 const PROJECT = 'test-project';
-/** The project's home location key (step 4, P4.3): the panel stores are keyed by it. */
+/** The project's home location key: the panel stores are keyed by it. */
 const K = locationKey('local', '/repo/main');
 
 function makeWorktree(over: Partial<WorktreeRecord> = {}): WorktreeRecord {
@@ -520,6 +520,30 @@ describe('ChangesPanel states (shared state blocks)', () => {
   });
 });
 
+describe('the log scope of a failed read names the location host', () => {
+  it('a changeset read that fails at a location on another host is logged against that host', async () => {
+    const getChangeset = vi.fn(() => Promise.reject(new Error('git exited 128')));
+    const api = installApi({ getChangeset });
+    const { useChangesStore } = await loadModules();
+    const { localProject, seedProjects, keyAt } = await import('@renderer/testing/locationFixtures');
+    const { useHostsStore } = await import('@renderer/hosts/hostsStore');
+    useHostsStore.setState({
+      hosts: [
+        { hostId: 'local', kind: 'local', name: 'This computer', projectIds: [PROJECT], addressFields: null },
+        { hostId: 'host-b-id', kind: 'remote', name: 'host-b', projectIds: [], addressFields: { user: 'me', host: 'host-b.example', port: 22 } },
+      ] as never,
+    });
+    seedProjects([localProject(PROJECT, '/repo/main', { mode: 'pinned', hostId: 'host-b-id', root: '/srv/app' })], PROJECT);
+    const { useWorktreeStore } = await import('@renderer/worktree/worktreeStore');
+    await act(async () => {
+      await useWorktreeStore.getState().loadWorktrees(keyAt('/srv/app', 'host-b-id'));
+      await useChangesStore.getState().refresh(keyAt('/srv/app', 'host-b-id'));
+    });
+    const entry = api.logs.append.mock.calls.map(([e]) => e as { event?: string; scope?: Record<string, string> }).find((e) => e.event === 'changes.read.failed');
+    expect(entry?.scope).toMatchObject({ project: PROJECT, hostId: 'host-b-id', hostName: 'host-b', host: 'host-b.example' });
+  });
+});
+
 describe('row context menu', () => {
   it('opens on a context-menu event with exactly the three expected labels', async () => {
     installApi();
@@ -773,7 +797,7 @@ describe('manual refresh (vqyh)', () => {
     expect(getChangeset).toHaveBeenCalledTimes(1);
 
     const refresh = screen.getByRole('button', { name: 'Refresh changes' });
-    // Consistent with the TerminalPanel/RunPanel/ControlTerminalPanel
+    // Consistent with the TerminalPanel/RunPanel
     // precedent: an IconButton whose only child is the shared refresh icon.
     expect(refresh.querySelector('svg[aria-hidden]')).not.toBeNull();
     expect(refresh.textContent).toBe('');

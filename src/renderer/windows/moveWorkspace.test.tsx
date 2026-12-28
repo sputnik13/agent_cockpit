@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * Moving a window from the terminal workspace (step 4, P4.6; docs/design/ui-host-project-model.md "Window strip",
+ * Moving a window from the terminal workspace (step 4; docs/design/ui-host-project-model.md "Window strip",
  * journey "Reorganise"): the tab menu's Move to project…, the dialog (no preselection, every target, the refusal of
  * each reason with its follow-up), and a drag onto a project tab, whose every outcome is said in a toast.
  */
@@ -19,6 +19,7 @@ const h = vi.hoisted(() => ({
   navigate: vi.fn(),
   reconnect: vi.fn(),
   create: vi.fn(),
+  windowsCreate: vi.fn(),
   statuses: { p1: { state: 'connected', since: 1 } } as Record<string, { state: string; since: number }>,
 }));
 
@@ -47,16 +48,17 @@ vi.mock('../providerClient', async () => {
         harnessInfo: vi.fn().mockResolvedValue(null),
         harnessResume: vi.fn(),
       },
-      windows: { move: h.move, list: h.list, listTerminals: h.listTerminals, create: vi.fn(), forgetTerminal: vi.fn() },
+      windows: { move: h.move, list: h.list, listTerminals: h.listTerminals, create: h.windowsCreate, forgetTerminal: vi.fn() },
       muxSessions: { topology: h.topology },
     },
     useSessionStore,
+    usePresenceStore: useSessionStore,
     useProjectsStore,
   };
 });
 
 vi.mock('../workspace/terminalTabsSource', () => ({
-  terminalTabsSource: (_b: string, projectId: string): TerminalTabsSource => ({
+  terminalTabsSource: (projectId: string): TerminalTabsSource => ({
     backend: 'mux',
     projectId,
     authoritative: true,
@@ -71,7 +73,6 @@ vi.mock('../workspace/terminalTabsSource', () => ({
     },
     select: vi.fn().mockResolvedValue(undefined),
     create: h.create,
-    currentDirectory: vi.fn().mockResolvedValue(null),
     rename: vi.fn().mockResolvedValue(undefined),
     close: vi.fn().mockResolvedValue(undefined),
     tabIdFor: (keyId: string) => `term:mux:e:${keyId}`,
@@ -87,8 +88,8 @@ vi.mock('../terminal/TerminalPanel', () => ({
 vi.mock('../agent/AgentLauncher', () => ({ AgentLauncher: () => null }));
 vi.mock('../agent/PendingAgentBody', () => ({ PendingAgentBody: () => null }));
 
-import { useSettingsStore } from '../settings';
 import { useHarnessStore } from '../agent/harnessStore';
+import { useHarnessTabsStore } from '../workspace/harnessTabsStore';
 import { useWorkspaceTabsStore } from '../workspace/workspaceTabsStore';
 import { TerminalWorkspace } from '../workspace/TerminalWorkspace';
 import { registerUnifiedNewTab, requestUnifiedNewTab, resetUnifiedSelectForTest } from '../workspace/unifiedTabNav';
@@ -100,8 +101,10 @@ import { useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { useToastStore } from '../ui/Toast';
 import { useNameOnlyProjectsStore } from './projectsAsNames';
 import { beginWindowDrag, currentWindowDrag, dropWindowOnProject, resetWindowDragForTest } from './windowDrag';
-import { ENDED_TARGET_REASON, OTHER_HOST_REASON, resetRememberedMoveRefusalsForTest } from './windowMove';
+import { ENDED_TARGET_REASON, resetRememberedMoveRefusalsForTest } from './windowMove';
+import { openNewTabIn } from './moveOutcome';
 import { useHostsStore } from '../hosts/hostsStore';
+import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 const topo = (revision = 1): MuxTopologySnapshot =>
   ({
@@ -140,21 +143,15 @@ async function openMoveDialog(): Promise<HTMLElement> {
 
 beforeEach(() => {
   cleanup();
-  const store = new Map<string, string>();
-  (globalThis as unknown as { localStorage: Storage }).localStorage = {
-    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-    setItem: (k: string, v: string) => void store.set(k, String(v)),
-    removeItem: (k: string) => void store.delete(k),
-    clear: () => store.clear(),
-  } as unknown as Storage;
+  installFakeLocalStorage();
   seedProjects(
     [localProject('p1', '/p1'), localProject('p2', '/p2'), { ...localProject('p3', '/p3'), home: { hostId: 'h9', root: '/p3' } } as never],
     'p1',
   );
   h.statuses.p1 = { state: 'connected', since: 1 };
-  useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: 'cockpit-mux' } }));
   useWorkspaceTabsStore.setState({ byProject: {} });
   useHarnessStore.setState({ byProject: {} });
+  useHarnessTabsStore.setState({ byProject: {} });
   useMuxTopologyStore.getState().resetAll();
   useMuxTopologyStore.getState().commit('p1', topo());
   useNameOnlyProjectsStore.setState({ projects: [{ id: 'n1', label: 'release', sortOrder: 4 }], loaded: true, error: null } as never);
@@ -170,6 +167,7 @@ beforeEach(() => {
   h.navigate.mockReset().mockResolvedValue(undefined);
   h.reconnect.mockReset().mockResolvedValue(undefined);
   h.create.mockReset().mockResolvedValue(null);
+  h.windowsCreate.mockReset().mockResolvedValue({ ok: false, reason: 'failed', message: 'not in this test' });
   useSessionStore.setState({ statuses: h.statuses });
 });
 afterEach(() => cleanup());
@@ -197,7 +195,7 @@ describe('Move to project… in the tab menu', () => {
     expect(items.indexOf('Move to project…')).toBe(items.indexOf('Move right') + 1);
   });
 
-  it('opens a dialog listing every project with nothing chosen; another host is off with the reason and its action', async () => {
+  it('opens a dialog listing every project with nothing chosen; a terminal window can go to a project of another host too', async () => {
     render(<TerminalWorkspace />);
     const dialog = await openMoveDialog();
     const radios = within(dialog).getAllByRole('radio');
@@ -205,16 +203,32 @@ describe('Move to project… in the tab menu', () => {
     expect(within(dialog).getByRole('button', { name: 'Move' })).toBeDisabled();
     expect(within(dialog).getByRole('radio', { name: 'beta' })).toBeEnabled();
     expect(within(dialog).getByRole('radio', { name: 'release' })).toHaveAccessibleDescription(/No windows yet/);
+    // gamma's home is on another host: the terminal keeps running here and becomes gamma's window on this host.
     const far = within(dialog).getByRole('radio', { name: 'gamma' });
-    expect(far).toBeDisabled();
-    expect(far).toHaveAccessibleDescription(OTHER_HOST_REASON);
-    // "Open a new terminal there": switches to that project and opens a terminal once its workspace is up.
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Open a new terminal there: gamma' }));
-    expect(h.navigate).toHaveBeenCalledWith('p3');
-    const create = vi.fn();
-    registerUnifiedNewTab('p3', create);
-    expect(create).toHaveBeenCalledWith('terminal');
-    expect(h.move).not.toHaveBeenCalled();
+    expect(far).toBeEnabled();
+    expect(far).not.toHaveAccessibleDescription(/another host/);
+    expect(within(dialog).queryByRole('button', { name: /there: gamma/ })).toBeNull();
+    fireEvent.click(far);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Move' }));
+    await flush();
+    expect(h.move).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p1', targetProjectId: 'p3' }));
+  });
+
+  it('a terminal tab that runs a harness can go to a project of another host like any terminal window: main decides, nothing is refused here', async () => {
+    useHarnessTabsStore.setState({
+      byProject: { p1: { 'term:mux:e:w1': { harness: 'codex', sessionId: null, cwd: '/p1', title: 't', draft: '' } } },
+    });
+    h.move.mockResolvedValue({ ...ok, targetProjectId: 'p3', scopes: ['p1', 'p3\u0000local'] });
+    render(<TerminalWorkspace />);
+    const dialog = await openMoveDialog();
+    const far = within(dialog).getByRole('radio', { name: 'gamma' });
+    expect(far).toBeEnabled();
+    expect(within(dialog).queryByRole('button', { name: /session there/ })).toBeNull();
+    fireEvent.click(far);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Move' }));
+    await flush();
+    expect(h.move).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p1', targetProjectId: 'p3' }));
+    expect(h.navigate).not.toHaveBeenCalled();
   });
 
   it('moves to the chosen project, reads both scopes again, and says so with a way to go there', async () => {
@@ -306,18 +320,23 @@ describe('Move to project… in the tab menu', () => {
     render(<TerminalWorkspace />);
     act(() => requestUnifiedNewTab('p1', 'terminal'));
     await flush();
-    expect(h.create).not.toHaveBeenCalled();
+    expect(h.windowsCreate).not.toHaveBeenCalled();
     act(() => useSessionStore.setState({ statuses: { ...h.statuses, p1: { state: 'connected', since: 3 } } }));
     await flush();
-    expect(h.create).toHaveBeenCalledTimes(1);
+    // The terminal is asked of main (it creates it), in the project's folder on the project folder's host.
+    expect(h.windowsCreate).toHaveBeenCalledTimes(1);
+    expect(h.windowsCreate).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'local', kind: 'terminal', directory: '/p1' });
+    expect(h.create).not.toHaveBeenCalled();
   });
 
   it('a held new tab that no workspace takes in time is dropped and said in a toast', async () => {
     render(<TerminalWorkspace />);
-    const dialog = await openMoveDialog();
+    await flush();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     try {
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Open a new terminal there: gamma' }));
+      // A new tab asked for a project whose workspace is not up (a name-only project's first agent window).
+      act(() => openNewTabIn('p3', 'terminal'));
+      expect(h.navigate).toHaveBeenCalledWith('p3');
       expect(toasts()).toEqual([]);
       act(() => void vi.advanceTimersByTime(10_001));
       expect(toasts().at(-1)).toMatchObject({ tone: 'error', message: 'A terminal could not be opened in gamma.' });
@@ -331,7 +350,6 @@ describe('Move to project… in the tab menu', () => {
   });
 
   const CASES: Array<[WindowMoveRefusal, string | null]> = [
-    ['other-host', 'Open a new terminal there'],
     ['mux-update-required', 'Reconnect to update'],
     ['host-not-connected', 'Reconnect'],
     ['first-tab', null],
@@ -339,7 +357,6 @@ describe('Move to project… in the tab menu', () => {
     ['run-window', null],
     ['exited', 'Refresh tabs'],
     ['target-exited', 'Choose another project'],
-    ['tmux-window', null],
     ['invalid', null],
     ['unknown-project', null],
     ['unknown-window', null],
@@ -392,7 +409,8 @@ describe('Move to project… in the tab menu', () => {
     expect(within(dialog).queryByRole('alert')).toBeNull();
     expect(within(dialog).getAllByRole('radio').every((r) => !(r as HTMLInputElement).checked)).toBe(true);
     expect(within(dialog).getByRole('button', { name: 'Move' })).toBeDisabled();
-    expect(document.activeElement).toBe(within(dialog).getByRole('radio', { name: 'release' }));
+    // The first project that can still take it has the focus (gamma: a terminal can go to another host's project).
+    expect(document.activeElement).toBe(within(dialog).getByRole('radio', { name: 'gamma' }));
     // The other project still takes it.
     h.move.mockResolvedValue({ ...ok, targetProjectId: 'n1' });
     fireEvent.click(within(dialog).getByRole('radio', { name: 'release' }));
@@ -461,16 +479,27 @@ describe('dragging a tab onto a project tab', () => {
     expect(toasts().at(-1)).toMatchObject({ tone: 'success', message: 'Moved “web” to beta.' });
   });
 
-  it('a drop on a project of another host asks nothing of main and says why, with the action', async () => {
+  it('a terminal window dropped on a project of another host is moved there by main', async () => {
+    h.move.mockResolvedValue({ ...ok, targetProjectId: 'p3', scopes: ['p1', 'p3\u0000local'] });
     render(<TerminalWorkspace />);
     startDrag('web');
     act(() => void dropWindowOnProject('p3'));
     await flush();
-    expect(h.move).not.toHaveBeenCalled();
-    const t = toasts().at(-1)!;
-    expect(t).toMatchObject({ tone: 'error', message: 'The window was not moved.' });
-    expect(t.detail).toContain(OTHER_HOST_REASON);
-    expect(t.actions!.map((a) => a.label)).toEqual(['Open a new terminal there']);
+    expect(h.move).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p1', targetProjectId: 'p3' }));
+    expect(toasts().at(-1)).toMatchObject({ tone: 'success', message: 'Moved “web” to gamma.' });
+  });
+
+  it('a harness terminal tab dropped on a project of another host is asked of main like any terminal window', async () => {
+    useHarnessTabsStore.setState({
+      byProject: { p1: { 'term:mux:e:w1': { harness: 'codex', sessionId: null, cwd: '/p1', title: 't', draft: '' } } },
+    });
+    h.move.mockResolvedValue({ ...ok, targetProjectId: 'p3', scopes: ['p1', 'p3\u0000local'] });
+    render(<TerminalWorkspace />);
+    startDrag('web');
+    act(() => void dropWindowOnProject('p3'));
+    await flush();
+    expect(h.move).toHaveBeenCalledWith(expect.objectContaining({ projectId: 'p1', targetProjectId: 'p3' }));
+    expect(toasts().at(-1)).toMatchObject({ tone: 'success', message: 'Moved “web” to gamma.' });
   });
 
   it("a refusal from main is told with its sentence; a drop while disconnected offers Reconnect", async () => {

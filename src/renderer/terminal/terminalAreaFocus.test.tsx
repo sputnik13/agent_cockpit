@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
  * A project switch while the keyboard is in the All projects area leaves it there (docs/design/ui-global-area.md,
- * decision 6). Runs the REAL Cockpit mux and session-per-tab panels and views (TerminalPanel, XtermView): the panel's restored-selection
+ * decision 6). Runs the REAL Cockpit mux panel and views (TerminalPanel, XtermView): the panel's restored-selection
  * focus (next frame and at 75 ms), the view's mount focus and its focus-on-visible must not take the keyboard from
  * the area. The registry's focus calls are spied (they are the only way either reaches the keyboard); everything else
  * in the registry is real. With the keyboard elsewhere they still fire, and Ctrl+` still does from the area.
@@ -10,20 +10,7 @@ import { act, cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MuxTopologySnapshot } from '@shared/providers/types';
 
-const h = vi.hoisted(() => {
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.matchMedia ??= (query: string) => ({
-    matches: false, media: query, onchange: null,
-    addListener: () => {}, removeListener: () => {},
-    addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false,
-  });
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return { topology: vi.fn(), selectPane: vi.fn(), focusEntry: vi.fn(), focus: vi.fn() };
-});
+const h = vi.hoisted(() => ({ topology: vi.fn(), selectPane: vi.fn(), focusEntry: vi.fn(), focus: vi.fn() }));
 
 vi.mock('./terminalRegistry', async (orig) => ({
   ...(await orig<typeof import('./terminalRegistry')>()),
@@ -31,56 +18,41 @@ vi.mock('./terminalRegistry', async (orig) => ({
   focus: h.focus,
 }));
 
-vi.mock('../providerClient', async () => {
-  const { create } = await import('zustand');
-  const project = (id: string) => ({ id, connection: { kind: 'local', rootPath: `/${id}` } });
-  const useProjectsStore = create(() => ({ activeId: 'p1' as string | null, projects: [project('p1'), project('p2')] }));
-  const useSessionStore = create(() => ({
-    statuses: { p1: { state: 'connected' }, p2: { state: 'connected' } } as Record<string, { state: string }>,
-  }));
-  const quiet = new Proxy({}, { get: () => vi.fn().mockResolvedValue(undefined) });
-  return {
-    agentCockpit: {
-      terminal: new Proxy({ list: vi.fn().mockResolvedValue([]) }, { get: (t, k) => (t as never)[k] ?? vi.fn().mockResolvedValue(undefined) }),
-      muxSessions: new Proxy({ topology: h.topology, selectPane: h.selectPane }, { get: (t, k) => (t as never)[k] ?? vi.fn().mockResolvedValue(undefined) }),
-      events: { onTerminalExit: () => () => {}, onTerminalData: () => () => {} },
-      settings: quiet,
-    },
-    useProjectsStore,
-    useSessionStore,
-  };
-});
+vi.mock('../providerClient', async () =>
+  (await import('../testing/muxPanelMocks')).providerClientMock({
+    projects: [{ id: 'p1', rootPath: '/p1' }, { id: 'p2', rootPath: '/p2' }],
+    muxSessions: { topology: h.topology, selectPane: h.selectPane },
+  }),
+);
 vi.mock('../sessions', () => ({ SessionsDialog: () => null }));
-vi.mock('../tmux/ControlTerminalPanel', () => ({ ControlTerminalPanel: () => null }));
 
 import { useProjectsStore } from '../providerClient';
 import { useSettingsStore } from '../settings';
+import { installTerminalDomStubs } from '../testing/muxPanelMocks';
 import { TerminalPanel } from './TerminalPanel';
 import { FOCUS_TERMINAL_EVENT, TERMINAL_OPENED_EVENT, stopReaper } from './terminalRegistry';
 import { useMuxTopologyStore } from './muxTopologyStore';
 import { useTerminalsStore } from './terminalsStore';
+import { muxPane, muxSession, muxSnapshot, muxWindow } from '../testing/muxFixtures';
 
-const snap = (projectId: string, revision = 1): MuxTopologySnapshot => ({
-  epoch: 'e1',
-  revision,
-  activeSessionId: `s-${projectId}`,
-  sessions: [
-    {
-      sessionId: `s-${projectId}`,
-      windowOrder: [`w-${projectId}`],
-      activeWindowId: `w-${projectId}`,
-      windows: [
-        {
-          windowId: `w-${projectId}`,
-          activePaneId: `pane-${projectId}`,
-          zoomedPaneId: null,
-          layout: null,
-          panes: [{ sessionId: `s-${projectId}`, paneId: `pane-${projectId}`, key: `k-${projectId}`, exited: false, cols: 80, rows: 24, actualCols: 80, actualRows: 24 }],
-        },
-      ],
-    },
-  ],
-});
+installTerminalDomStubs();
+
+const snap = (projectId: string, revision = 1): MuxTopologySnapshot =>
+  muxSnapshot({
+    epoch: 'e1',
+    revision,
+    sessions: [
+      muxSession({
+        sessionId: `s-${projectId}`,
+        windows: [
+          muxWindow({
+            windowId: `w-${projectId}`,
+            panes: [muxPane({ sessionId: `s-${projectId}`, paneId: `pane-${projectId}`, key: `k-${projectId}` })],
+          }),
+        ],
+      }),
+    ],
+  });
 
 const settle = async (): Promise<void> => {
   await act(async () => {
@@ -105,7 +77,7 @@ beforeEach(() => {
   h.focus.mockReset();
   useMuxTopologyStore.getState().resetAll();
   useProjectsStore.setState({ activeId: 'p1' });
-  useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: 'cockpit-mux', terminalRenderer: 'dom' } }));
+  useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalRenderer: 'dom' } }));
   for (const p of ['p1', 'p2']) useMuxTopologyStore.getState().commit(p, snap(p));
   useTerminalsStore.setState({
     byProject: {
@@ -196,23 +168,5 @@ describe('Cockpit mux: late focus moves after the keyboard went to the All proje
     });
     expect(h.focusEntry).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(row);
-  });
-});
-
-describe('session-per-tab: a project switch with the keyboard in the All projects area', () => {
-  beforeEach(() => {
-    useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: 'session-per-tab' } }));
-  });
-
-  it("leaves the keyboard in the area: the new project's view does not focus itself", async () => {
-    const row = await mountOnP1AndSwitch(true);
-    expect(h.focus).not.toHaveBeenCalled();
-    expect(h.focusEntry).not.toHaveBeenCalled();
-    expect(document.activeElement).toBe(row);
-  });
-
-  it("with the keyboard in the project, the new project's view still focuses itself (unchanged)", async () => {
-    await mountOnP1AndSwitch(false);
-    expect(h.focus.mock.calls.map((c) => (c[0] as { key?: string }).key)).toContain('k-p2');
   });
 });

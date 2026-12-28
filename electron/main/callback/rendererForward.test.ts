@@ -78,7 +78,7 @@ describe('forwardCallbackOpens (evt:callback-open, main leg)', () => {
     });
     emit({
       projectId: 'p1',
-      pane: { kind: 'tmux', id: '%3' },
+      pane: { kind: 'mux', id: 'term-3' },
       selection: {
         kind: 'file',
         path: 'a.md',

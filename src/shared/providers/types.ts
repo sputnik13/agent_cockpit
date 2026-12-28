@@ -13,7 +13,7 @@
  * read-only model. Methods are async because the renderer always reaches a
  * provider over IPC (and, for remote, over SSH).
  *
- * See docs/proposals/_active_agent-cockpit-local-remote.md (#workspaceprovider-interface-if-1).
+ * See docs/ARCHITECTURE.md "System Overview and Boundaries".
  */
 import type { HarnessTerminalSpec } from '../agent/terminalCommand';
 import type {
@@ -65,10 +65,9 @@ export interface ConnectionStatus {
 // ---- Terminal --------------------------------------------------------------
 
 /**
- * Terminal kind, which selects the tmux session namespace:
- * - `terminal` → `agent-cockpit-terminal-<projectId>-<key>` (many per project)
- * - `run` → `agent-cockpit-run-<projectId>` (one per project; the key is ignored
- *   for the session name)
+ * Terminal kind:
+ * - `terminal`: a pane of the project's terminal workspace (many per project)
+ * - `run`: the Run panel's private terminal (one per project, its own one-pane mux session, never a workspace tab)
  */
 export type TerminalKind = 'terminal' | 'run';
 
@@ -87,7 +86,7 @@ export interface ResumeExpectation {
 
 /**
  * What a project's terminal backend can do for a harness session as a terminal window. `open`: the backend can
- * run the harness TUI in a window (cockpit-mux, session-per-tab, local projects). `resume`: a recovered window
+ * run the harness TUI in a window (cockpit-mux, local projects). `resume`: a recovered window
  * can be started again (the mux daemon has `pane.respawn`). Both false hides every harness-terminal affordance.
  */
 export interface HarnessTerminalSupport {
@@ -114,10 +113,9 @@ export interface TerminalOpenOptions {
   cols: number;
   rows: number;
   /**
-   * Stable per-terminal key. For `terminal` kind it maps to a dedicated tmux
-   * session (`agent-cockpit-terminal-<projectId>-<key>`) so the terminal
-   * persists across restarts and multiple terminals can coexist per project.
-   * Omitted = provider generates one.
+   * Stable per-terminal key: the mux pane's key, so the terminal persists across
+   * restarts and multiple terminals can coexist per project. Omitted = provider
+   * generates one.
    */
   key?: string;
   /** Session namespace. Defaults to `terminal`. See {@link TerminalKind}. */
@@ -145,12 +143,12 @@ export interface TerminalOpenOptions {
 }
 
 export interface TerminalHandle {
-  /** The terminal key (also the tmux session suffix). */
+  /** The terminal key (the mux pane's key). */
   id: string;
 }
 
 export interface TerminalCloseOptions {
-  /** End the underlying tmux session (kills the agent). Default: detach only. */
+  /** End the underlying mux pane (kills what runs in it). Default: detach only. */
   kill?: boolean;
 }
 
@@ -162,13 +160,7 @@ export interface TerminalExitInfo {
 /** Origin of bytes written to a terminal. Mux broadcast forwards only input. */
 export type TerminalWriteKind = 'input' | 'reply';
 
-/** A tmux pane's input-routing state: synchronized panes type into several panes, a mode (copy-mode) takes keys as commands. */
-export interface TerminalPaneState {
-  synchronized: boolean;
-  inMode: boolean;
-}
-
-/** PTY output is text for legacy backends and raw bytes for cockpit-mux. */
+/** PTY output: text (a fake or test provider) or raw bytes (cockpit-mux). */
 export type TerminalData = string | Uint8Array;
 export type TerminalDataHandler = (data: TerminalData) => void;
 export type TerminalExitHandler = (info: TerminalExitInfo) => void;
@@ -321,11 +313,17 @@ export interface FileReadResult {
   truncated: boolean;
   isBinary: boolean;
   sizeBytes: number;
+  /**
+   * The path exists but is not a regular file (after following links): a device, a named pipe, a socket or a
+   * directory. Such a path is never opened (a FIFO or `/dev/zero` read never ends). Optional and additive: an
+   * older renderer or helper never sets or reads it, and a renderer that ignores it shows "not found".
+   */
+  notRegular?: boolean;
 }
 
 /** Why `readFileBytes` returned no bytes for an existing path (or `missing`
  *  when the path itself does not exist). */
-export type FileBytesUnavailableReason = 'missing' | 'too-large' | 'is-dir';
+export type FileBytesUnavailableReason = 'missing' | 'too-large' | 'is-dir' | 'not-regular';
 
 /** Options for `readFileBytes`. `ref`, added by local_repo_explorer-bn8a, is
  *  the byte-safe counterpart to `FileReadOptions.ref` — see the method's doc
@@ -370,6 +368,9 @@ export interface StatResult {
   size: number;
   isDir: boolean;
   mtime: string | null;
+  /** False for an existing path that is not a regular file (device, FIFO, socket, directory). Absent: not reported
+   *  (an older source); readers then fall back to `isDir`. */
+  isFile?: boolean;
 }
 
 export interface DirEntry {
@@ -427,9 +428,9 @@ export interface WorkspaceProvider {
   status(): ConnectionStatus;
   onStatusChange(handler: (status: ConnectionStatus) => void): () => void;
 
-  // Terminal (the sole write path into the project). Each terminal is a
-  // dedicated tmux session, so multiple coexist per project and persist across
-  // restarts. `listTerminals` returns existing session keys for tab restore.
+  // Terminal (the sole write path into the project). Each terminal is a mux
+  // pane, so multiple coexist per project and persist across restarts.
+  // `listTerminals` returns existing pane keys for tab restore.
   openTerminal(opts: TerminalOpenOptions): Promise<TerminalHandle>;
   splitMuxTerminal(
     sourceId: string,
@@ -443,6 +444,11 @@ export interface WorkspaceProvider {
     cwd?: string,
     harness?: HarnessTerminalSpec,
   ): Promise<TerminalHandle>;
+  /**
+   * A new terminal window in `cwd` (an absolute directory on the provider's host), created with no view attached:
+   * main makes it for `windows:create` and the view that mounts for `id` attaches it with `openTerminal`.
+   */
+  createMuxWindow(id: string, cwd: string): Promise<TerminalHandle>;
   /** Whether this project's terminal backend can run a harness in a terminal window, and resume one. */
   harnessTerminalSupport(): Promise<HarnessTerminalSupport>;
   /** The harness session a terminal window was started for; null for a plain terminal or an unknown one. */
@@ -451,13 +457,6 @@ export interface WorkspaceProvider {
   resumeHarnessTerminal(id: string, expected?: ResumeExpectation): Promise<void>;
   writeTerminal(id: string, data: string, kind?: TerminalWriteKind): Promise<void>;
   resizeTerminal(id: string, cols: number, rows: number): Promise<void>;
-  /**
-   * What the tmux pane a session-per-tab terminal's input reaches is doing (`#{pane_synchronized}`,
-   * `#{pane_in_mode}`), asked of tmux for exactly that session. `null` when it cannot be known (no tmux,
-   * the session is gone, a remote project, a mux terminal): a caller that must not type into the wrong
-   * place treats that as a refusal.
-   */
-  terminalPaneState(id: string): Promise<TerminalPaneState | null>;
   setTerminalBroadcast(id: string, enabled: boolean): Promise<void>;
   setTerminalBroadcastScope(id: string, scope: 'window' | 'session'): Promise<void>;
   scrollbackTerminal(id: string, before: number, count: number): Promise<TerminalScrollbackLine[]>;

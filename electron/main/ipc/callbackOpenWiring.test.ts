@@ -75,16 +75,10 @@ vi.mock('../store/notes', () => ({
 }));
 vi.mock('../config', () => ({
   onSettingsSaved: () => () => undefined,
-  loadSettings: () => ({ deterministicSessionNames: false, tmuxPauseMode: false }),
+  loadSettings: () => ({}),
   saveSettings: () => ({}),
 }));
 vi.mock('../fonts', () => ({ listSystemFonts: async () => [] }));
-vi.mock('../sessions', () => ({
-  killCockpitSession: () => undefined,
-  killDetachedCockpitSessions: () => undefined,
-  listCockpitSessions: () => [],
-}));
-
 import { logger } from '../logger';
 import { registerIpc } from './index';
 
@@ -120,7 +114,7 @@ describe('evt:callback-open wiring in registerIpc', () => {
     emitOpen({
       projectId: 'p2',
       selection: { kind: 'file', path: 'src/a.ts', worktreePath: '/repo-2' },
-      pane: { kind: 'tmux', id: '%4' },
+      pane: { kind: 'mux', id: 'term-4' },
     });
     expect(callbackPushes(main)).toEqual([
       [

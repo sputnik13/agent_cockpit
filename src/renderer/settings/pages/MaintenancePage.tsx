@@ -3,8 +3,8 @@
  * destructive confirm, which lists what ends or is lost before anything changes.
  */
 import { useEffect, useRef, useState } from 'react';
-import { DEFAULT_AGENT_PERMISSIONS } from '@shared/agent/permissions';
-import { DEFAULT_SETTINGS } from '@shared/settings';
+import { CODEX_PRESETS, codexPresetOf, DEFAULT_AGENT_PERMISSIONS, DEFAULT_CODEX_REVIEWER, newlyDangerous } from '@shared/agent/permissions';
+import { DEFAULT_SETTINGS, type AppSettings } from '@shared/settings';
 import { Button, ConfirmDialog, openLogs } from '../../ui';
 import { agentCockpit } from '../../providerClient';
 import { ipcErrorText } from '../../providerClient/ipcError';
@@ -192,10 +192,12 @@ function MuxShutdownRow(): JSX.Element {
         </ul>
       }
       run={async () => {
-        const { failedProjectIds, stopped, unreached } = await agentCockpit.muxSessions.shutdown();
+        const { failedProjectIds, refusedProjectIds, stopped, unreached } = await agentCockpit.muxSessions.shutdown();
         return failedProjectIds.length > 0
           ? `Could not stop the mux daemon for ${String(failedProjectIds.length)} project(s).`
-          : stopped
+          : refusedProjectIds.length > 0
+            ? 'The Cockpit mux daemon still has live terminals; close them and try again.'
+            : stopped
             ? 'Cockpit mux daemons stopped.'
             : unreached
               ? 'The Cockpit mux daemon was not reached; it may still be running.'
@@ -247,9 +249,21 @@ export function scrollbackResetLine(current: number, fallback: number): string |
     : `Cockpit mux scrollback goes up from ${n(current)} to ${n(fallback)} lines, for open panes too, as soon as their project receives it.`;
 }
 
+/**
+ * What Reset all says when the shipped permission defaults hold a dangerous value the profile does not hold now
+ * (Codex Auto-review, once the user moved off it). The dialog's own confirm then is the confirm main asks for.
+ */
+export function permissionsResetLine(current: AppSettings['agentPermissions']): string | null {
+  if (newlyDangerous(DEFAULT_AGENT_PERMISSIONS, current).length === 0) return null;
+  const d = DEFAULT_AGENT_PERMISSIONS.codex;
+  const preset = codexPresetOf({ ...d, approvalsReviewer: d.approvalsReviewer ?? DEFAULT_CODEX_REVIEWER }) ?? CODEX_PRESETS[0]!;
+  return `New Codex sessions start with ${preset.label} again: ${preset.description}.`;
+}
+
 function ResetAllRow(): JSX.Element {
   const lines = useSettingsStore((s) => s.settings.muxScrollbackLines);
   const scrollbackLine = scrollbackResetLine(lines, DEFAULT_SETTINGS.muxScrollbackLines);
+  const permissionsLine = useSettingsStore((s) => permissionsResetLine(s.settings.agentPermissions));
   return (
     <DangerRow
       id="resetAll"
@@ -260,7 +274,15 @@ function ResetAllRow(): JSX.Element {
       busyLabel="Resetting…"
       body={
         <>
-          <p>Every preference goes back to its default, including the agent permission defaults.</p>
+          <p>
+            Every preference goes back to its default, including the agent permission defaults (new sessions start at
+            Auto).
+          </p>
+          {permissionsLine ? (
+            <p className="mt-[8px] text-warn" data-reset-permissions>
+              {permissionsLine}
+            </p>
+          ) : null}
           {scrollbackLine ? (
             <p className="mt-[8px]" data-reset-scrollback>
               {scrollbackLine}
@@ -273,8 +295,10 @@ function ResetAllRow(): JSX.Element {
       }
       run={async () => {
         const store = useSettingsStore.getState();
+        // Confirmed only when this dialog named the dangerous default it goes back to (read before the reset).
+        const confirmed = permissionsResetLine(store.settings.agentPermissions) !== null;
         const ok = await store.set(resetAllPatch());
-        const permissionsOk = await store.setAgentPermissions(DEFAULT_AGENT_PERMISSIONS, false);
+        const permissionsOk = await store.setAgentPermissions(DEFAULT_AGENT_PERMISSIONS, confirmed);
         if (!ok || !permissionsOk) throw new Error('some preferences were not saved; see the footer');
         return 'Preferences are back to their defaults.';
       }}

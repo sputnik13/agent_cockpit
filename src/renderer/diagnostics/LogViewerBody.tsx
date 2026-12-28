@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { LOG_LEVELS, LOG_SOURCES, type LogLevel, type LogsFilter, type LogSource } from '@shared/logs';
-import { Button, cn, DropdownMenu, IconButton, showToast, StateBlock, type MenuEntry, type StateAction } from '../ui';
+import { Button, cn, DropdownMenu, IconButton, SEARCH_INPUT_CLASS, SearchField, showToast, StateBlock, type MenuEntry, type StateAction } from '../ui';
 import {
   AlertIcon,
   ArrowDownIcon,
@@ -21,7 +21,6 @@ import {
   InfoIcon,
   MinusIcon,
   MoreIcon,
-  SearchIcon,
   SpinGlyph,
   WrapIcon,
 } from '../ui/icons';
@@ -56,6 +55,7 @@ import {
   type TimeRange,
   type ViewFilter,
 } from './logModel';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 /** Rows drawn at once; older matching rows are one click away ("Show more rows"). */
 export const RENDER_PAGE = 1000;
@@ -419,7 +419,7 @@ export function LogViewerBody({ home: viewHome = 'window' }: { home?: 'window' |
       await navigator.clipboard.writeText(text);
       showToast({ tone: 'success', message: `Copied ${what}` });
     } catch (err) {
-      showToast({ tone: 'error', message: 'Could not copy', detail: err instanceof Error ? err.message : String(err) });
+      showToast({ tone: 'error', message: 'Could not copy', detail: ipcErrorText(err) });
     }
   };
 
@@ -439,7 +439,7 @@ export function LogViewerBody({ home: viewHome = 'window' }: { home?: 'window' |
         showToast({ tone: 'success', message: `Exported ${n(shown.length)} entries`, detail: replaceHome(path, homeForCopy) });
       }
     } catch (err) {
-      showToast({ tone: 'error', message: 'Could not export the entries', detail: err instanceof Error ? err.message : String(err) });
+      showToast({ tone: 'error', message: 'Could not export the entries', detail: ipcErrorText(err) });
     }
   };
 
@@ -447,7 +447,7 @@ export function LogViewerBody({ home: viewHome = 'window' }: { home?: 'window' |
     void Promise.resolve()
       .then(() => window.api.logs.reveal())
       .catch((err: unknown) =>
-        showToast({ tone: 'error', message: 'Could not show the log file', detail: err instanceof Error ? err.message : String(err) }),
+        showToast({ tone: 'error', message: 'Could not show the log file', detail: ipcErrorText(err) }),
       );
   };
 
@@ -466,14 +466,14 @@ export function LogViewerBody({ home: viewHome = 'window' }: { home?: 'window' |
         if (!ok) showToast({ tone: 'error', message: 'The main window is not open' });
       })
       .catch((err: unknown) =>
-        showToast({ tone: 'error', message: 'Could not go to the window', detail: err instanceof Error ? err.message : String(err) }),
+        showToast({ tone: 'error', message: 'Could not go to the window', detail: ipcErrorText(err) }),
       );
   };
   const openHosts = (): void => {
     void Promise.resolve()
       .then(() => window.api.logs.goTo({ target: 'hosts' }))
       .catch((err: unknown) =>
-        showToast({ tone: 'error', message: 'Could not open Hosts', detail: err instanceof Error ? err.message : String(err) }),
+        showToast({ tone: 'error', message: 'Could not open Hosts', detail: ipcErrorText(err) }),
       );
   };
 
@@ -622,7 +622,7 @@ export function LogViewerBody({ home: viewHome = 'window' }: { home?: 'window' |
       searchRef.current?.focus();
       return;
     }
-    if (e.key === 'Escape' && !isEditable(e.target)) {
+    if (e.key === 'Escape' && !chord && !isEditable(e.target)) {
       if (detailsOpen && selectedRow) {
         e.preventDefault();
         setDetailsOpen(false);
@@ -871,8 +871,7 @@ export function LogViewerBody({ home: viewHome = 'window' }: { home?: 'window' |
       className="flex h-full min-h-0 flex-col bg-bg text-[12px] text-fg outline-none"
     >
       <div className="flex shrink-0 flex-wrap items-center gap-[6px] border-b border-edge bg-panel px-[8px] py-[6px]">
-        <label className="flex h-[24px] min-w-[160px] max-w-[260px] flex-1 items-center gap-[4px] rounded border border-control-edge bg-bg px-[6px] focus-within:outline focus-within:outline-2 focus-within:outline-[var(--color-focus)]">
-          <SearchIcon size={12} className="text-dim" />
+        <SearchField className="min-w-[160px] max-w-[260px] flex-1">
           <input
             ref={searchRef}
             type="search"
@@ -881,12 +880,12 @@ export function LogViewerBody({ home: viewHome = 'window' }: { home?: 'window' |
             value={filter.search}
             onChange={(e) => setFilter({ search: e.target.value })}
             onKeyDown={onSearchKey}
-            className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-dim"
+            className={SEARCH_INPUT_CLASS}
           />
           <kbd aria-hidden className="rounded-sm border border-edge px-[4px] text-[10px] text-dim">
             /
           </kbd>
-        </label>
+        </SearchField>
         <div role="group" aria-label="Levels" className="flex items-center gap-[4px]">
           {LOG_LEVELS.map((l) => (
             <LevelChip key={l} level={l} count={counts[l]} on={filter.levels.has(l)} onToggle={() => toggleLevel(l)} />

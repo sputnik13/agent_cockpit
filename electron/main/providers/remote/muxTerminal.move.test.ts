@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * `RemoteMuxTerminalManager.moveWindow` (step 4, P4.6): the old project's manager lets the moved panes go without an
+ * `RemoteMuxTerminalManager.moveWindow`: the old project's manager lets the moved panes go without an
  * exit, never creates a shell under a moved key again (a remount would otherwise start a second shell with the same
  * key in the old project), attaches it again once its project lists it (moved back), and an older daemon's
  * "unknown mux operation" is the typed `MuxMoveUnsupportedError`.

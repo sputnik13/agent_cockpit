@@ -13,7 +13,7 @@
  *
  * Trust model: by default the project is the one that owns the socket a
  * request arrived on (the listener is created per project and closes over its
- * id); a request never names a project. One exception (step 4, P4.6): a request
+ * id); a request never names a project. One exception: a request
  * whose `pane` is a cockpit-mux pane key that main's window record now places in
  * another project homed on the SAME host (its window moved there) is opened in
  * that project (`setMuxPaneOwner`). `pane` is still metadata main cannot verify:
@@ -94,7 +94,7 @@ export class CallbackBroker {
   private readonly openListeners = new Set<(event: CallbackOpenEvent) => void>();
   private readonly now: () => number;
   private readonly realpath: (path: string) => Promise<string>;
-  /** Where a mux pane's window moved (step 4, P4.6); null: it did not move (see {@link setMuxPaneOwner}). */
+  /** Where a mux pane's window moved; null: it did not move (see {@link setMuxPaneOwner}). */
   private muxPaneOwner: ((projectId: string, paneKey: string) => string | null) | null = null;
 
   /** The allowlist, as data: adding an operation means adding a handler here (the
@@ -109,7 +109,7 @@ export class CallbackBroker {
   }
 
   /**
-   * Install how a request from a mux pane whose window MOVED to another project is attributed (step 4, P4.6): the
+   * Install how a request from a mux pane whose window MOVED to another project is attributed: the
    * shells of a moved window keep the callback socket of the project they started in, so `owner(arrival, paneKey)`
    * names the project main's window record now gives that pane (null: the arrival project's). The open then goes to
    * that project, classified against ITS root and only while IT is connected; nothing else changes (the arrival
@@ -234,7 +234,6 @@ export class CallbackBroker {
    * must never fail the session.
    */
   startLocalListener(projectId: string): Promise<void> {
-    if (process.platform === 'win32') return Promise.resolve(); // named pipes are out of scope
     return this.serialized(projectId, () => this.bindListener(projectId));
   }
 

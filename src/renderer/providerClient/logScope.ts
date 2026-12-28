@@ -25,6 +25,25 @@ export function projectLogScope(projectId: string | null | undefined): LogScope 
   return scope;
 }
 
+/**
+ * The scope of a renderer entry about a read AT a location: the project, with the host of that location (its id,
+ * name and address), never the host of the project's own folder. A read of a location on another host that fails is
+ * about that host.
+ */
+export function locationLogScope(projectId: string | null | undefined, hostId: string | null | undefined): LogScope | undefined {
+  const scope = projectLogScope(projectId);
+  if (!scope || !hostId) return scope;
+  const host = useHostsStore.getState().hosts.find((h) => h.hostId === hostId);
+  delete scope.host;
+  delete scope.hostName;
+  scope.hostId = hostId;
+  if (host) {
+    scope.hostName = host.name;
+    if (host.kind === 'remote') scope.host = host.addressFields?.host ?? host.name;
+  }
+  return scope;
+}
+
 /** The same, about one window (tab) of the project: a terminal's backend id or an agent id, and its name. */
 export function windowLogScope(
   projectId: string | null | undefined,

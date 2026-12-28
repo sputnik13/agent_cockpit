@@ -21,11 +21,10 @@ import (
 // codex state belong to the host, not to the machine the app runs on.
 
 const (
-	maxThreads        = 50
-	maxThreadScan     = 400      // newest files examined to find maxThreads titled sessions
-	threadEdge        = 64 << 10 // head and tail read of a transcript for its title and branch
-	maxTitleRunes     = 200
-	claudeFirstPrompt = 8 << 10
+	maxThreads    = 50
+	maxThreadScan = 400      // newest files examined to find maxThreads titled sessions
+	threadEdge    = 64 << 10 // head and tail read of a transcript for its title and branch
+	maxTitleRunes = 200
 )
 
 // threadInfo is src/shared/agent/types.ts AgentSessionInfo (without fromCockpit, set by the app).

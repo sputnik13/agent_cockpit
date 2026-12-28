@@ -1,12 +1,13 @@
+import { lcsIndexPairs } from './lcs';
+
 /**
  * Pure word-level diff between two strings (see
  * docs/design/ui-rendered-markdown-diff.md, Decision item 3). No DOM, no
  * React — usable both from RenderedMarkdown's DOM-splicing mapper
  * (markdown.tsx's `applyIntralineSpans`) and standalone in tests.
  *
- * Algorithm mirrors `markdownItemDiff.ts`'s own hand-rolled LCS (same
- * DP-table + backtrack shape, retargeted at string tokens instead of
- * `MdListItem`s) — this repo has no diff library (jsdiff/diff-match-patch/
+ * Algorithm is the shared `lcs.ts` DP-table + backtrack (the one
+ * `markdownItemDiff.ts` also uses, there over `MdListItem`s) — this repo has no diff library (jsdiff/diff-match-patch/
  * fast-diff) and must not gain one for this.
  */
 
@@ -88,7 +89,7 @@ export function computeWordDiff(oldText: string, newText: string): WordDiffResul
 }
 
 function diffTokens(oldTokens: string[], newTokens: string[]): WordDiffSegment[] {
-  const anchors = longestCommonSubsequence(oldTokens, newTokens);
+  const anchors = lcsIndexPairs(oldTokens, newTokens, (x, y) => x === y);
   const segments: WordDiffSegment[] = [];
   const push = (kind: WordDiffSegment['kind'], value: string): void => {
     if (value === '') return;
@@ -109,34 +110,4 @@ function diffTokens(oldTokens: string[], newTokens: string[]): WordDiffSegment[]
   for (let k = oldCursor; k < oldTokens.length; k++) push('del', oldTokens[k]);
   for (let k = newCursor; k < newTokens.length; k++) push('add', newTokens[k]);
   return segments;
-}
-
-/** Standard O(n*m) LCS via DP table + backtrack, matching on exact token
- *  equality. Returns matched index pairs `[oldIndex, newIndex]`, strictly
- *  increasing on both sides. `computeWordDiff`'s `MAX_WORD_DIFF_TOKENS` gate
- *  bounds `n`/`m` before this ever runs. */
-function longestCommonSubsequence(a: string[], b: string[]): Array<[number, number]> {
-  const n = a.length;
-  const m = b.length;
-  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-    }
-  }
-  const pairs: Array<[number, number]> = [];
-  let i = 0;
-  let j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) {
-      pairs.push([i, j]);
-      i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      i++;
-    } else {
-      j++;
-    }
-  }
-  return pairs;
 }

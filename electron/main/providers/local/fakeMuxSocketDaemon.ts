@@ -10,6 +10,11 @@
  * into a current one, keeping every pane (a live handoff). As the real daemon, a client must send the protocol hello
  * (`{protocol: 1}`) first: a request before it closes the connection unanswered. Knobs model a daemon that answers but
  * cannot be read: an error, a reply that never comes, a reply of another shape.
+ *
+ * `mux.shutdown` answers as the real daemon: refused while a live pane remains ("mux shutdown refused while live
+ * sessions exist"), else accepted, after which the daemon stops listening (its socket is gone) and ends its clients.
+ * A handoff is NOT refused for a daemon without panes unless the test says so (`fail`), which is where the real daemon
+ * differs: it answers "mux handoff requires at least one live pane".
  */
 import { createServer, type Server, type Socket } from 'node:net';
 import { PassThrough } from 'node:stream';
@@ -51,6 +56,12 @@ export function fakeMuxSocketDaemon() {
     upgrades: [] as Array<Record<string, unknown>>,
     /** Called as a `mux.upgrade` arrives, before it is answered. */
     onUpgrade: null as (() => void) | null,
+    /** Called when an accepted `mux.shutdown` stopped the listeners, before it is answered. */
+    onShutdown: null as (() => void) | null,
+    /** An accepted `mux.shutdown` stopped this daemon. */
+    stopped: false,
+    /** The answer to an accepted `mux.shutdown` never arrives: the clients are dropped as the daemon stops. */
+    dropShutdownAnswer: false,
 
     /** Put a pane straight into the daemon (as if another client created it). */
     put(pane: Omit<FakeMuxSocketPane, 'sessionId' | 'paneId'> & Partial<Pick<FakeMuxSocketPane, 'sessionId' | 'paneId'>>): FakeMuxSocketPane {
@@ -126,6 +137,21 @@ export function fakeMuxSocketDaemon() {
           daemon.onUpgrade?.();
           daemon.upgrades.push(data);
           daemon.respawn = 'current';
+          return {};
+        case 'mux.shutdown':
+          if ([...panes.values()].some((p) => !p.exited)) throw new Error('mux shutdown refused while live sessions exist');
+          // Stops listening at once (Node removes the socket path with the listener); the clients are ended after the
+          // answer went out.
+          for (const server of servers.splice(0)) server.close();
+          daemon.stopped = true;
+          daemon.onShutdown?.();
+          if (daemon.dropShutdownAnswer) {
+            for (const socket of sockets) socket.destroy();
+            return 'hang';
+          }
+          setImmediate(() => {
+            for (const socket of sockets) socket.end();
+          });
           return {};
         case 'pane.respawn':
           if (data['command']) return {};

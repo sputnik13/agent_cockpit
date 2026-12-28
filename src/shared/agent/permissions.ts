@@ -7,12 +7,17 @@
  * the deprecated `on-failure` and the granular form, the three `SandboxMode` values, and the
  * `ApprovalsReviewer` values minus the legacy alias `guardian_subagent` (read as `auto_review`),
  * offered as Codex's own presets of the three ({@link CODEX_PRESETS}), one picker, as Codex's CLI
- * does. The reviewer has an opt-in Preferences default (`agentPermissions.codex.approvalsReviewer`):
- * absent means `user`, so a config without it starts every session as before.
+ * does. The reviewer is part of the Preferences default (`agentPermissions.codex.approvalsReviewer`):
+ * in a STORED Codex default an absent reviewer means `user`, so a config written before the reviewer
+ * existed, or by a user who chose Ask for approval, starts every session as it always did.
+ *
+ * The shipped default ({@link DEFAULT_AGENT_PERMISSIONS}) is Auto on every harness (the owner's
+ * decision). It is in force only where it was written into a profile; a value that is not stored, and
+ * every other fallback, is Ask ({@link ASK_PERMISSIONS}), never the shipped default.
  */
 
 import { unknownHarness, type HarnessId } from './types';
-import { AGY_LEVEL_SETTING, AGY_OFFERED_MODES, DEFAULT_AGY_LEVEL, isAgyLevel, type AgyLevel } from './agy';
+import { AGY_AUTO_DESCRIPTION, AGY_FALLBACK_LEVEL, AGY_LEVEL_SETTING, AGY_OFFERED_MODES, agyLevelDangerous, DEFAULT_AGY_LEVEL, isAgyLevel, type AgyLevel } from './agy';
 
 export const CLAUDE_PERMISSION_MODES = ['default', 'dontAsk', 'acceptEdits', 'auto', 'plan', 'bypassPermissions'] as const;
 export type ClaudePermissionMode = (typeof CLAUDE_PERMISSION_MODES)[number];
@@ -29,7 +34,10 @@ export type CodexSandbox = (typeof CODEX_SANDBOXES)[number];
  */
 export const CODEX_REVIEWERS = ['user', 'auto_review'] as const;
 export type CodexReviewer = (typeof CODEX_REVIEWERS)[number];
-/** What a Codex session starts with when neither its own confirmed record nor the Preferences default names one. */
+/**
+ * The reviewer an ABSENT `approvalsReviewer` stands for, wherever one is stored or passed (a stored Preferences
+ * default, a session's record, start values): the user answers. Not the shipped default, which names `auto_review`.
+ */
 export const DEFAULT_CODEX_REVIEWER: CodexReviewer = 'user';
 
 /**
@@ -46,7 +54,7 @@ export const PERMISSION_SETTING = {
 export const PERMISSION_SETTING_IDS: readonly string[] = Object.values(PERMISSION_SETTING);
 
 /**
- * Pi's tool level (docs/proposals/pi-harness.md "Tool access"). Pi has no approval step and no sandbox: the level is
+ * Pi's tool level (docs/design/agent-pane-controls.md "Tool access"). Pi has no approval step and no sandbox: the level is
  * which tools it is STARTED with, so a change is a restart of Pi on the same session. The ids are Pi's own
  * (`read-only` already means something else for Codex, and labels are keyed by value alone).
  *  - `tools-configured`: whatever the user's Pi setup selects (by default read, bash, edit, write, plus extension and
@@ -55,7 +63,10 @@ export const PERMISSION_SETTING_IDS: readonly string[] = Object.values(PERMISSIO
  */
 export const PI_TOOL_ACCESS = ['tools-configured', 'tools-read-only'] as const;
 export type PiToolAccess = (typeof PI_TOOL_ACCESS)[number];
-/** What every new Pi session starts with (no Preferences default): the user's own configured tools. */
+/**
+ * What every new Pi session starts with (no Preferences default): the user's own configured tools. This is Pi's
+ * "Auto": Pi has no approval step at all, so there is no mode to add; a new session never asks.
+ */
 export const DEFAULT_PI_TOOL_ACCESS: PiToolAccess = 'tools-configured';
 /** What a Pi session starts with when its recorded level cannot be read: never a writer by accident. */
 export const PI_FALLBACK_TOOL_ACCESS: PiToolAccess = 'tools-read-only';
@@ -161,7 +172,7 @@ export function codexPermissionsLabel(p: CodexPermissions): string {
   return codexPresetOf(p)?.label ?? codexCustomLabel(p);
 }
 
-/** The tone of Codex values: `danger` as {@link codexPermissionsDangerous}, else `changed` unless they are today's default. */
+/** The tone of Codex values: `danger` as {@link codexPermissionsDangerous}, else `changed` unless they are Ask for approval. */
 export function codexPermissionsTone(p: CodexPermissions): 'danger' | 'changed' | undefined {
   if (codexPermissionsDangerous(p)) return 'danger';
   return codexPresetOf(p)?.id === 'ask' ? undefined : 'changed';
@@ -192,8 +203,8 @@ export function isDangerousPermissionChoice(settingId: string, value: string): b
   }
   // Anything but the read-only level counts as dangerous (the manager refuses an unknown value anyway).
   if (settingId === PERMISSION_SETTING.pi) return value !== 'tools-read-only';
-  // agy: Skip permissions, and anything that is not one of the modes the pane may offer (Auto is withheld).
-  if (settingId === PERMISSION_SETTING.agy) return !(AGY_OFFERED_MODES as readonly string[]).includes(value);
+  // agy: Skip permissions, anything that is not one of the modes the pane may offer, and Auto when its tone says so.
+  if (settingId === PERMISSION_SETTING.agy) return agyLevelDangerous(value) || !(AGY_OFFERED_MODES as readonly string[]).includes(value);
   return false;
 }
 
@@ -201,13 +212,13 @@ export function isDangerousPermissionChoice(settingId: string, value: string): b
 export interface AgentPermissions {
   claude: { permissionMode: ClaudePermissionMode };
   /**
-   * `approvalsReviewer` is opt-in: absent means {@link DEFAULT_CODEX_REVIEWER}. The parsers keep it only
-   * when it is not the default, so a config that never chose Auto-review never carries the key.
+   * `approvalsReviewer` absent means {@link DEFAULT_CODEX_REVIEWER} (`user`). The parsers keep it only when it
+   * is not `user`, so a stored default that asks the user never carries the key.
    */
   codex: { approvalPolicy: CodexApprovalPolicy; sandbox: CodexSandbox; approvalsReviewer?: CodexReviewer };
   /**
-   * The level a NEW agy session starts at (decision Q2: Ask). Never what a restore, a restart or a session without a
-   * record of its own uses (those read the session's record, else Ask): this default may be Skip permissions.
+   * The level a NEW agy session starts at. Never what a restore, a restart, a resume or a session without a record
+   * of its own uses (those read the session's record, else Ask): this default may be Skip permissions.
    */
   agy: { agyLevel: AgyLevel };
 }
@@ -225,10 +236,35 @@ export interface StartPermissions {
   agyLevel?: AgyLevel;
 }
 
-/** Today's behaviour: Claude asks (`default`), Codex asks on request in a workspace-write sandbox. */
-export const DEFAULT_AGENT_PERMISSIONS: AgentPermissions = {
+/**
+ * Ask on every harness: Claude `default`, Codex's Ask for approval preset (on request, workspace-write, the user
+ * answering), agy Ask. What every fallback uses (a value that is not stored or cannot be read, a session with nothing
+ * known about it, a harness that refuses the wanted mode) and the baseline the `changed` badge is measured against.
+ * Never loosened: the shipped default below is separate so that changing it cannot move a fallback.
+ */
+export const ASK_PERMISSIONS: AgentPermissions = {
   claude: { permissionMode: 'default' },
   codex: { approvalPolicy: 'on-request', sandbox: 'workspace-write' },
+  agy: { agyLevel: AGY_FALLBACK_LEVEL },
+};
+
+/**
+ * The shipped default (the owner's decision: Auto on every harness): Claude `auto`, Codex's Auto-review preset, agy
+ * Auto. Pi has no entry: it has no approval step, so its new sessions start at {@link DEFAULT_PI_TOOL_ACCESS}.
+ *
+ * It is a value that gets WRITTEN, never what an absent one reads as: into a brand-new profile's first settings file
+ * (`normalizeConfigSettings`, `'fresh'`), by the one-time conversion of a profile that stored the earlier Ask default
+ * (`electron/main/agent/permissionDefaultsMigration.ts`), and by Reset in Preferences. A value that is not stored reads
+ * as Ask ({@link normalizeAgentPermissions}): an older build's settings save drops keys it does not know, and that
+ * must never loosen a profile. It decides only NEW sessions (a restart, a restore and a reattach read the session's
+ * own record). Where a new profile or the conversion wrote it, it is in force without a Preferences confirm although Codex Auto-review
+ * is a dangerous value: the confirm gates compare a change with what is in force ({@link newlyDangerous}), and
+ * `settings:set` refuses every dangerous default ({@link dangerousDefaults}). A harness that cannot run it starts at
+ * Ask with a notice (the adapters).
+ */
+export const DEFAULT_AGENT_PERMISSIONS: AgentPermissions = {
+  claude: { permissionMode: 'auto' },
+  codex: { approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'auto_review' },
   agy: { agyLevel: DEFAULT_AGY_LEVEL },
 };
 
@@ -276,11 +312,11 @@ export const AGY_PREFERENCE_DESCRIPTIONS: Record<AgyLevel, string> = {
   plan: 'agy plans first and writes its plan in its own data directory; your next message reviews it',
   default: "Asks before edits and commands, unless agy's own settings on the host already allow the action; reading is not asked",
   'accept-edits': 'Edits in the workspace go without asking; whether commands ask is not yet verified for agy',
-  auto: 'Not offered',
+  auto: `${AGY_AUTO_DESCRIPTION}. Only in a session whose agy offers Auto: otherwise the session starts at Ask and says so`,
   'skip-permissions': "agy's --dangerously-skip-permissions: nothing asks, every tool runs",
 };
 
-/** The agy levels Preferences offers for a new session: the modes the pane may offer, and Skip permissions. */
+/** The agy levels Preferences offers for a new session: the modes the pane may offer (Auto included), and Skip permissions. */
 export const AGY_DEFAULT_CHOICES: readonly AgyLevel[] = [...AGY_OFFERED_MODES, 'skip-permissions'];
 
 const DANGEROUS = new Set<string>(['bypassPermissions', 'never', 'danger-full-access', 'auto_review', 'tools-configured', 'skip-permissions']);
@@ -291,13 +327,14 @@ export function isDangerousPermission(value: string): boolean {
 }
 
 /**
- * How a Claude mode differs from today's behaviour: shown with a glyph and a word, never colour
+ * How a Claude mode differs from Ask ({@link ASK_PERMISSIONS}, never the shipped default: Auto keeps its
+ * `changed` badge although new sessions start in it): shown with a glyph and a word, never colour
  * alone. Codex values are judged as a whole by {@link codexPermissionsTone}.
  */
 export function permissionTone(settingId: string, value: string): 'danger' | 'changed' | undefined {
   if (isDangerousPermission(value)) return 'danger';
   const base: Record<string, string> = {
-    [PERMISSION_SETTING.claude]: DEFAULT_AGENT_PERMISSIONS.claude.permissionMode,
+    [PERMISSION_SETTING.claude]: ASK_PERMISSIONS.claude.permissionMode,
   };
   return settingId in base && base[settingId] !== value ? 'changed' : undefined;
 }
@@ -308,7 +345,7 @@ export const isCodexApprovalPolicy = (v: unknown): v is CodexApprovalPolicy => i
 export const isCodexSandbox = (v: unknown): v is CodexSandbox => isOneOf(CODEX_SANDBOXES, v);
 export const isCodexReviewer = (v: unknown): v is CodexReviewer => isOneOf(CODEX_REVIEWERS, v);
 export const isPiToolAccess = (v: unknown): v is PiToolAccess => isOneOf(PI_TOOL_ACCESS, v);
-/** An agy level Preferences may store as the default: an offered mode or Skip permissions (never Auto). */
+/** An agy level Preferences may store as the default: an offered mode (Auto included) or Skip permissions. */
 export const isAgyDefaultLevel = (v: unknown): v is AgyLevel => isAgyLevel(v) && AGY_DEFAULT_CHOICES.includes(v);
 /** A reviewer as Codex reports it: its legacy alias `guardian_subagent` is `auto_review`; anything else unknown is null. */
 export const codexReviewerOf = (v: unknown): CodexReviewer | null => (v === 'guardian_subagent' ? 'auto_review' : isCodexReviewer(v) ? v : null);
@@ -324,7 +361,8 @@ export const codexDefaultReviewer = (p: AgentPermissions): CodexReviewer => p.co
 
 /**
  * A complete, valid value, or null. Strict: an unknown key or value is refused (a settings patch
- * from the renderer is checked with this before it is saved).
+ * from the renderer is checked with this before it is saved). What a patch does not name is the strict
+ * reading, never the shipped default: no `agy` is Ask, no reviewer is `user`.
  */
 export function parseAgentPermissions(v: unknown): AgentPermissions | null {
   const o = record(v);
@@ -333,8 +371,8 @@ export function parseAgentPermissions(v: unknown): AgentPermissions | null {
   if (!o || !claude || !codex) return null;
   if (Object.keys(o).some((k) => k !== 'claude' && k !== 'codex' && k !== 'agy')) return null;
   if (Object.keys(claude).some((k) => k !== 'permissionMode')) return null;
-  // agy is optional (absent: Ask, the safe default); named, it holds exactly a level Preferences offers.
-  let agy: AgentPermissions['agy'] = { agyLevel: DEFAULT_AGY_LEVEL };
+  // agy is optional (absent: Ask, the strict reading); named, it holds exactly a level Preferences offers.
+  let agy: AgentPermissions['agy'] = { agyLevel: AGY_FALLBACK_LEVEL };
   if ('agy' in o) {
     const a = record(o['agy']);
     if (!a || Object.keys(a).some((k) => k !== 'agyLevel') || !isAgyDefaultLevel(a['agyLevel'])) return null;
@@ -349,23 +387,84 @@ export function parseAgentPermissions(v: unknown): AgentPermissions | null {
   return { claude: { permissionMode }, codex: { approvalPolicy, sandbox, ...reviewerField(approvalsReviewer) }, agy };
 }
 
-/** A stored value made whole: each field that is not valid falls back to the default (an invalid reviewer to absent, `user`). */
+/**
+ * A stored value made whole (the persisted-data rule, docs/DESIGN.md "Agent permission defaults (persisted data)"):
+ * each field that is stored and valid is kept exactly; everything else reads as Ask ({@link ASK_PERMISSIONS}). That
+ * covers a field, a harness or the whole key that is NOT stored, a value of the wrong shape (a string, `null`) and
+ * an unknown value (a newer build's mode). Never the shipped default: an older build's settings save drops this key
+ * (or the harnesses it does not know) from the file, and a profile must not start sessions at Auto because of that.
+ * The shipped Auto is in force only where it was written into the file.
+ *
+ * In a stored Codex value an absent or invalid reviewer means `user`; it is never filled in from Auto-review.
+ */
 export function normalizeAgentPermissions(v: unknown): AgentPermissions {
   const o = record(v);
   const claude = record(o?.['claude']);
   const codex = record(o?.['codex']);
-  const d = DEFAULT_AGENT_PERMISSIONS;
+  const agy = record(o?.['agy']);
+  const ask = ASK_PERMISSIONS;
   return {
-    claude: {
-      permissionMode: isClaudePermissionMode(claude?.['permissionMode']) ? claude['permissionMode'] : d.claude.permissionMode,
-    },
+    claude: { permissionMode: isClaudePermissionMode(claude?.['permissionMode']) ? claude['permissionMode'] : ask.claude.permissionMode },
     codex: {
-      approvalPolicy: isCodexApprovalPolicy(codex?.['approvalPolicy']) ? codex['approvalPolicy'] : d.codex.approvalPolicy,
-      sandbox: isCodexSandbox(codex?.['sandbox']) ? codex['sandbox'] : d.codex.sandbox,
+      approvalPolicy: isCodexApprovalPolicy(codex?.['approvalPolicy']) ? codex['approvalPolicy'] : ask.codex.approvalPolicy,
+      sandbox: isCodexSandbox(codex?.['sandbox']) ? codex['sandbox'] : ask.codex.sandbox,
       ...reviewerField(codex?.['approvalsReviewer']),
     },
-    agy: { agyLevel: isAgyDefaultLevel(record(o?.['agy'])?.['agyLevel']) ? (record(o?.['agy'])!['agyLevel'] as AgyLevel) : d.agy.agyLevel },
+    agy: { agyLevel: isAgyDefaultLevel(agy?.['agyLevel']) ? agy['agyLevel'] : ask.agy.agyLevel },
   };
+}
+
+/** Which harnesses of a stored value {@link convertOldPermissionDefaults} converted. */
+export type ConvertedHarness = 'claude' | 'codex' | 'agy';
+
+/**
+ * The one-time conversion of a profile that stored the EARLIER shipped default (Ask) to the present one (Auto), per
+ * harness, on the value AS STORED (not normalized): Claude `default` becomes `auto`; Codex `on-request` +
+ * `workspace-write` with the user answering (no reviewer, or `user`) gains `auto_review`; agy `default` becomes
+ * `auto`. Any other stored value (Plan, Accept edits, Don't ask, Read Only, Full Access, a custom pair, a reviewer
+ * that is not `user`, ...) is kept exactly, and a harness with nothing stored is not converted (it reads as Ask).
+ * Returns null when nothing converts. Run once per profile by `electron/main/agent/permissionDefaultsMigration.ts`.
+ */
+export function convertOldPermissionDefaults(stored: unknown): { permissions: AgentPermissions; converted: ConvertedHarness[] } | null {
+  const o = record(stored);
+  const claude = record(o?.['claude']);
+  const codex = record(o?.['codex']);
+  const agy = record(o?.['agy']);
+  const old = ASK_PERMISSIONS;
+  const next = DEFAULT_AGENT_PERMISSIONS;
+  const permissions = normalizeAgentPermissions(stored);
+  const converted: ConvertedHarness[] = [];
+  if (claude?.['permissionMode'] === old.claude.permissionMode) {
+    permissions.claude = { ...next.claude };
+    converted.push('claude');
+  }
+  const reviewer = codex?.['approvalsReviewer'];
+  if (
+    codex?.['approvalPolicy'] === old.codex.approvalPolicy &&
+    codex['sandbox'] === old.codex.sandbox &&
+    (reviewer === undefined || reviewer === DEFAULT_CODEX_REVIEWER)
+  ) {
+    permissions.codex = { ...next.codex };
+    converted.push('codex');
+  }
+  if (agy?.['agyLevel'] === old.agy.agyLevel) {
+    permissions.agy = { ...next.agy };
+    converted.push('agy');
+  }
+  return converted.length > 0 ? { permissions, converted } : null;
+}
+
+/**
+ * The one-time notice of {@link convertOldPermissionDefaults} having changed a profile's stored default, as main hands
+ * it to the window (`electron/main/agent/permissionDefaultsNotice.ts`).
+ */
+export interface PermissionDefaultsNotice {
+  /** The harnesses whose stored Ask default became Auto. */
+  converted: ConvertedHarness[];
+  /** The file name of the copy of the settings file as it was, or null when none is recorded. */
+  backup: string | null;
+  /** The folder the settings file and that copy are in. */
+  folder: string;
 }
 
 /** The start values for one harness from a whole {@link AgentPermissions}. */
@@ -392,14 +491,35 @@ export function hasDangerous(p: StartPermissions): boolean {
   return Object.values(p).some((v) => typeof v === 'string' && isDangerousPermission(v));
 }
 
-/** The dangerous values in `next` that `current` does not already hold: each needs a confirm. */
-export function newlyDangerous(next: AgentPermissions, current: AgentPermissions): string[] {
-  const pairs: Array<[string, string]> = [
-    [next.claude.permissionMode, current.claude.permissionMode],
-    [next.codex.approvalPolicy, current.codex.approvalPolicy],
-    [next.codex.sandbox, current.codex.sandbox],
-    [codexDefaultReviewer(next), codexDefaultReviewer(current)],
-    [next.agy.agyLevel, current.agy.agyLevel],
+/** Each field of a Preferences default with whether its value is dangerous (agy's levels by their own rule). */
+function defaultFields(p: AgentPermissions): Array<{ value: string; dangerous: boolean }> {
+  return [
+    ...[p.claude.permissionMode, p.codex.approvalPolicy, p.codex.sandbox, codexDefaultReviewer(p)].map((value) => ({
+      value,
+      dangerous: isDangerousPermission(value),
+    })),
+    { value: p.agy.agyLevel, dangerous: agyLevelDangerous(p.agy.agyLevel) },
   ];
-  return pairs.filter(([n, c]) => n !== c && isDangerousPermission(n)).map(([n]) => n);
+}
+
+/**
+ * Every dangerous value a Preferences default holds. `settings:set` refuses a patch that holds any (the shipped
+ * Auto-review included): the only writer of a dangerous default is `agent:set-permission-defaults`.
+ */
+export function dangerousDefaults(p: AgentPermissions): string[] {
+  return defaultFields(p)
+    .filter((f) => f.dangerous)
+    .map((f) => f.value);
+}
+
+/**
+ * The dangerous values in `next` that `current` does not already hold: each needs a confirm. `current` is what is in
+ * force, so the shipped default's Auto-review needs none on a profile that never changed it, and needs one again
+ * (a Reset to the default included) once the user moved off it.
+ */
+export function newlyDangerous(next: AgentPermissions, current: AgentPermissions): string[] {
+  const now = defaultFields(current);
+  return defaultFields(next)
+    .filter((f, i) => f.dangerous && f.value !== now[i]!.value)
+    .map((f) => f.value);
 }

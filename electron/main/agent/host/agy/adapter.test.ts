@@ -1,7 +1,7 @@
 // @vitest-environment node
 /**
  * AgyAdapter over an in-memory stand-in for the helper's ACP proxy (`fakeAcpProxy.ts`) replaying recorded agy shapes
- * (fixtures/*.jsonl, placeholder content): no agy, no helper, no model (docs/proposals/_active_agy-harness.md AT1 to
+ * (fixtures/*.jsonl, placeholder content): no agy, no helper, no model (docs/design/agent-pane-controls.md AT1 to
  * AT8, AT27, AT31, AT32, AT34, AT35).
  */
 import { readFileSync } from 'node:fs';
@@ -10,7 +10,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { AgentEvent, AgentLogEntry, AgentSetting } from '@shared/agent/types';
 import { HostSession } from '../session';
 import { EventLog } from '../log';
-import type { AgyLevel } from '@shared/agent/agy';
+import { AGY_AUTO_DESCRIPTION, type AgyLevel } from '@shared/agent/agy';
 import type { BrokerClient } from '../broker';
 import type { StartOptions } from '../adapter';
 import {
@@ -21,10 +21,12 @@ import {
   HISTORY_GAP_NO_RELOAD_MESSAGE,
   isAgySessionGone,
   NO_STATE_MESSAGE,
+  requestFacts,
   RESTART_NEEDED,
   SIGN_IN_MESSAGE,
   STRICT_FALLBACK_MESSAGE,
 } from './adapter';
+import { flush, of, startAgy } from './agyRig';
 import { FAKE_DATA_DIR, FAKE_SESSION, FakeAcpProxy, MODELS, MODES, OTHER_SESSION, type FakeOptions } from './fakeAcpProxy';
 
 type Line = { update?: Record<string, unknown>; request?: string; params?: Record<string, unknown> };
@@ -46,10 +48,6 @@ function play(t: FakeAcpProxy, lines: Line[]): string[] {
   return ids;
 }
 
-const flush = async (): Promise<void> => {
-  for (let i = 0; i < 10; i++) await new Promise<void>((r) => setImmediate(r));
-};
-
 interface Setup {
   adapter: AgyAdapter;
   t: FakeAcpProxy;
@@ -62,30 +60,10 @@ function setup(
   opts: FakeOptions = {},
   start: { sessionId?: string; level?: AgyLevel; allowBypass?: boolean; strictFallback?: boolean; settleWaitMs?: number; stateTimeoutMs?: number } = {},
 ): Setup {
-  const t = new FakeAcpProxy(opts);
-  const events: AgentEvent[] = [];
-  const stop = vi.fn(async () => {});
-  const client = { stop } as unknown as BrokerClient;
-  const adapter = new AgyAdapter({ transport: () => t, version: async () => '1.6.1', settleWaitMs: start.settleWaitMs ?? 50, stateTimeoutMs: start.stateTimeoutMs ?? 200 });
-  const so: StartOptions = {
-    cwd: '/w',
-    ...(start.level ? { permissions: { agyLevel: start.level } } : {}),
-    broker: {
-      client,
-      id: 'broker-1',
-      from: 0,
-      sessionId: start.sessionId ?? '',
-      ...(start.allowBypass ? { allowBypass: true } : {}),
-      ...(start.strictFallback ? { strictFallback: true } : {}),
-    },
-  } as StartOptions;
-  const started = adapter.start(so, (e) => events.push(e));
-  started.catch(() => undefined);
+  const { adapter, t, events, stop, started } = startAgy(opts, start);
   return { adapter, t, events, stop, started };
 }
 
-const of = <T extends AgentEvent['type']>(events: AgentEvent[], type: T): Extract<AgentEvent, { type: T }>[] =>
-  events.filter((e): e is Extract<AgentEvent, { type: T }> => e.type === type);
 const lastSettings = (events: AgentEvent[]): AgentSetting => of(events, 'settings').at(-1)!.settings[0]!;
 const notices = (events: AgentEvent[], code?: string): string[] => of(events, 'notice').filter((n) => !code || n.code === code).map((n) => n.text);
 
@@ -107,13 +85,25 @@ describe('AgyAdapter start (AT6, AT8)', () => {
     expect(session.setup?.permissionMode).toBe('Ask');
   });
 
-  it('the picker offers Plan, Ask, Accept edits and Skip permissions, never Auto (A11)', async () => {
+  it('the picker offers Plan, Ask, Accept edits, Auto (each only when the session reports it) and Skip permissions (A11)', async () => {
     const s = setup();
     await s.started;
     const setting = lastSettings(s.events);
-    expect(setting.choices.map((c) => c.id)).toEqual(['plan', 'default', 'accept-edits', 'skip-permissions']);
+    expect(setting.choices.map((c) => c.id)).toEqual(['plan', 'default', 'accept-edits', 'auto', 'skip-permissions']);
     expect(setting.current).toBe('default');
     expect(setting.choices.find((c) => c.id === 'skip-permissions')!.tone).toBe('danger');
+    // Auto: the warning badge (`changed`), not danger, so the pane sends its pick with no confirm; what it does is said once.
+    expect(setting.choices.find((c) => c.id === 'auto')).toEqual({ id: 'auto', label: 'Auto', description: AGY_AUTO_DESCRIPTION, tone: 'changed' });
+    // Ask is the baseline: no badge, also now that a new session starts at Auto.
+    expect(setting.choices.find((c) => c.id === 'default')).not.toHaveProperty('tone');
+  });
+
+  it('a session that does not report Auto does not offer it', async () => {
+    const s = setup({ availableModes: ['plan', 'default', 'accept-edits'] });
+    await s.started;
+    expect(lastSettings(s.events).choices.map((c) => c.id)).toEqual(['plan', 'default', 'accept-edits', 'skip-permissions']);
+    await expect(s.adapter.setSetting('agyLevel', 'auto')).rejects.toThrow(/Auto is not on offer for this session/);
+    expect(s.t.sent('session/set_mode').map((m) => m.params?.['modeId'])).toEqual(['default']);
   });
 
   it('a recorded level is set at start; Plan the session does not report runs at Ask with a notice', async () => {
@@ -131,11 +121,43 @@ describe('AgyAdapter start (AT6, AT8)', () => {
     expect(s.events.some((e) => e.type === 'status')).toBe(false);
   });
 
-  it('a recorded Auto (never offered) starts at Ask with a notice', async () => {
+  it('a session started at Auto (the shipped default) sets it with session/set_mode, never a config option, and shows Auto', async () => {
     const s = setup({}, { level: 'auto' });
     await s.started;
-    expect(s.t.sent('session/set_mode')[0]!.params).toMatchObject({ modeId: 'default' });
-    expect(notices(s.events, 'permission-mode').join(' ')).toMatch(/Auto is not on offer/);
+    expect(s.t.methods()).toEqual(['initialize', 'session/new', 'session/set_mode']);
+    expect(s.t.sent('session/set_mode')[0]!.params).toEqual({ sessionId: FAKE_SESSION, modeId: 'auto' });
+    expect(s.t.sent('session/set_config_option')).toEqual([]);
+    expect(lastSettings(s.events).current).toBe('auto');
+    expect(of(s.events, 'session').at(-1)!.setup?.permissionMode).toBe('Auto');
+    expect(notices(s.events, 'permission-mode')).toEqual([]);
+    // agy's own report of Auto (its `current_mode_update` after the set) is the mode asked for: the session goes on.
+    s.t.update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' });
+    expect(s.stop).not.toHaveBeenCalled();
+    expect(s.events.some((e) => e.type === 'status' || e.type === 'error')).toBe(false);
+  });
+
+  it('Auto on a session that does not report it starts at Ask, with a notice that says so', async () => {
+    const s = setup({ availableModes: ['plan', 'default', 'accept-edits'] }, { level: 'auto' });
+    await s.started;
+    expect(s.t.sent('session/set_mode').map((m) => m.params?.['modeId'])).toEqual(['default']);
+    expect(lastSettings(s.events).current).toBe('default');
+    expect(of(s.events, 'session').at(-1)!.setup?.permissionMode).toBe('Ask');
+    expect(notices(s.events, 'permission-mode')).toEqual(['Auto is not on offer for this session (agy does not list it): it runs at Ask']);
+  });
+
+  it('Auto that agy refuses at start falls back to Ask with a notice; a helper too old to forward it says to update it', async () => {
+    const s = setup({ refuseModes: ['auto'] }, { level: 'auto' });
+    await s.started;
+    expect(s.t.sent('session/set_mode').map((m) => m.params?.['modeId'])).toEqual(['auto', 'default']);
+    expect(lastSettings(s.events).current).toBe('default');
+    expect(notices(s.events, 'permission-mode').join(' ')).toMatch(/agy refused the Auto level \(mode not available\): the session runs at Ask/);
+    const old = setup({ refuseModes: ['auto'], refuseModeMessage: 'the cockpit does not offer this mode' }, { level: 'auto' });
+    await old.started;
+    expect(old.t.sent('session/set_mode').map((m) => m.params?.['modeId'])).toEqual(['auto', 'default']);
+    expect(lastSettings(old.events).current).toBe('default');
+    expect(notices(old.events, 'permission-mode')).toEqual([
+      "This host's helper is older than this app and cannot set the Auto level: the session runs at Ask. Reconnect the project to update it.",
+    ]);
   });
 
   it('a mode agy refuses at start falls back to Ask with a notice', async () => {
@@ -433,6 +455,33 @@ describe('AgyAdapter requests (AT3, AT4, AT35)', () => {
     expect(s.t.answerTo(rid3!)!['result']).toEqual({ action: 'decline' });
   });
 
+  it("a request agy's Auto review escalated, for a command outside its sandbox, says both ahead of agy's own title", async () => {
+    const s = setup({}, { level: 'auto' });
+    await s.started;
+    s.t.request('session/request_permission', {
+      toolCall: { toolCallId: 'b1', kind: 'execute', title: 'Remove files', rawInput: { CommandLine: 'rm -rf build', BypassSandbox: true } },
+      options: [
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+      _meta: { antigravity: { autoReview: { decision: 'escalated', mode: 'auto' } } },
+    });
+    const card = of(s.events, 'approval').at(-1)!;
+    expect(card.title).toBe("[asks to run outside agy's sandbox; agy's Auto review: escalated] Remove files");
+    // The command the hand-off types is agy's own, unchanged.
+    expect(card.command).toBe('rm -rf build');
+    expect(card.detail).toBe('rm -rf build');
+    // A request that says neither is titled as before; a false or non-boolean flag is not a bypass.
+    s.t.request('session/request_permission', {
+      toolCall: { toolCallId: 'b2', kind: 'execute', title: 'List', rawInput: { CommandLine: 'ls', BypassSandbox: 'true' } },
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+    });
+    expect(of(s.events, 'approval').at(-1)!.title).toBe('List');
+    expect(requestFacts({ toolCall: { _meta: { antigravity: { autoReview: { decision: 'escalated\u202e\nx' } } } } }, { rawInput: {} })).toEqual([
+      "agy's Auto review: escalated x",
+    ]);
+  });
+
   it('an option of an always kind is not offered (agy may keep it in its own settings); an unknown kind neither', async () => {
     const s = setup();
     await s.started;
@@ -483,6 +532,45 @@ describe('AgyAdapter requests (AT3, AT4, AT35)', () => {
     expect(log).not.toMatch(/PAYLOAD|FREE-TEXT|Placeholder|x{65}/);
   });
 
+  it('REL-007: options with equal titles get distinct labels and the answer carries the chosen value', async () => {
+    const s = setup();
+    await s.started;
+    const schema = (opts: { const: string; title: string }[]) => ({ type: 'object', properties: { q1: { type: 'string', title: 'Pick', oneOf: opts } } });
+    const rid = s.t.request('elicitation/create', { mode: 'form', toolCallId: 't1', message: 'm', requestedSchema: schema([{ const: 'a', title: 'Yes' }, { const: 'b', title: 'Yes\u200b' }]) });
+    const q = of(s.events, 'question')[0]!;
+    const labels = q.questions[0]!.options!.map((o) => o.label);
+    expect(new Set(labels).size).toBe(2);
+    s.adapter.answer(q.requestId, { q1: [labels[1]!] });
+    expect(JSON.stringify(s.t.answerTo(rid))).toContain('"q1":"b"');
+  });
+
+  it('REL-007: options whose labels still clash refuse the question', async () => {
+    const s = setup();
+    await s.started;
+    const rid = s.t.request('elicitation/create', { mode: 'form', requestedSchema: { type: 'object', properties: { q1: { type: 'string', oneOf: [{ const: 'a', title: 'Yes' }, { const: 'x', title: 'Yes (a)' }, { const: 'a', title: 'Yes' }] } } } });
+    expect(s.t.answerTo(rid)!['result']).toEqual({ action: 'decline' });
+    expect(of(s.events, 'question')).toEqual([]);
+  });
+
+  it('REL-007: a two-property form whose second property clashes is declined whole, with no question event', async () => {
+    const s = setup();
+    await s.started;
+    const ok = { type: 'string', title: 'First', oneOf: [{ const: 'a', title: 'A' }, { const: 'b', title: 'B' }] };
+    const clash = { type: 'string', title: 'Second', oneOf: [{ const: 'a', title: 'Yes' }, { const: 'x', title: 'Yes (b)' }, { const: 'b', title: 'Yes' }] };
+    const rid = s.t.request('elicitation/create', { mode: 'form', toolCallId: 't1', message: 'm', requestedSchema: { type: 'object', properties: { q1: ok, q2: clash } } });
+    expect(s.t.answerTo(rid)!['result']).toEqual({ action: 'decline' });
+    expect(of(s.events, 'question')).toEqual([]);
+  });
+
+  it('REL-007: a clashing label is told apart by exactly "label (value)"; an invisible title shows the value', async () => {
+    const s = setup();
+    await s.started;
+    const schema = { type: 'object', properties: { q1: { type: 'string', title: 'Pick', oneOf: [{ const: 'a', title: 'Yes' }, { const: 'b', title: 'Yes\u200b' }, { const: 'c', title: '\u200b' }] } } };
+    s.t.request('elicitation/create', { mode: 'form', toolCallId: 't1', message: 'm', requestedSchema: schema });
+    const q = of(s.events, 'question')[0]!;
+    expect(q.questions[0]!.options!.map((o) => o.label)).toEqual(['Yes', 'Yes (b)', 'c']);
+  });
+
   it('a question that is not a form is declined; an unknown request is answered method-not-found', async () => {
     const s = setup();
     await s.started;
@@ -522,15 +610,40 @@ describe('AgyAdapter mode rule after the initial set (AT6)', () => {
     expect(s.stop).not.toHaveBeenCalled();
   });
 
-  it('a pick sets the mode at once; Skip and Auto are refused', async () => {
+  it('a pick sets the mode at once, Auto included; Skip is refused', async () => {
     const s = setup();
     await s.started;
     await s.adapter.setSetting('agyLevel', 'accept-edits');
     expect(s.t.sent('session/set_mode').at(-1)!.params).toMatchObject({ modeId: 'accept-edits' });
     expect(lastSettings(s.events).current).toBe('accept-edits');
     await expect(s.adapter.setSetting('agyLevel', 'skip-permissions')).rejects.toThrow(RESTART_NEEDED);
-    await expect(s.adapter.setSetting('agyLevel', 'auto')).rejects.toThrow(/not on offer/);
+    await s.adapter.setSetting('agyLevel', 'auto');
+    expect(s.t.sent('session/set_mode').at(-1)!.params).toEqual({ sessionId: FAKE_SESSION, modeId: 'auto' });
+    expect(s.t.sent('session/set_config_option')).toEqual([]);
+    expect(lastSettings(s.events).current).toBe('auto');
     expect(s.stop).not.toHaveBeenCalled();
+  });
+
+  it('the unrequested-mode rule with Auto: a session at Ask ends on an Auto report; one at Auto adopts a stricter report and ends on an unknown one', async () => {
+    const ask = setup();
+    await ask.started;
+    ask.t.update({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' });
+    await flush();
+    expect(of(ask.events, 'error').at(-1)!.message).toMatch(/switched this session to Auto, which is looser than the Ask level/);
+    expect(ask.stop).toHaveBeenCalled();
+
+    const auto = setup({}, { level: 'auto' });
+    await auto.started;
+    auto.t.update({ sessionUpdate: 'current_mode_update', currentModeId: 'accept-edits' });
+    expect(lastSettings(auto.events).current).toBe('accept-edits');
+    expect(notices(auto.events, 'permission-mode').join(' ')).toMatch(/stricter than Auto/);
+    expect(auto.stop).not.toHaveBeenCalled();
+
+    const loose = setup({}, { level: 'auto' });
+    await loose.started;
+    loose.t.update({ sessionUpdate: 'current_mode_update', currentModeId: 'yolo' });
+    await flush();
+    expect(loose.stop).toHaveBeenCalled();
   });
 
   it('a pick agy refuses keeps the mode it had', async () => {
@@ -587,6 +700,16 @@ describe('AgyAdapter un-asked actions (AT31)', () => {
     expect(of(s.events, 'session').at(-1)!.setup?.permissionMode).toBe("Ask: agy's own settings decide");
     play(s.t, fixture('unasked-command.jsonl').map((l) => JSON.parse(JSON.stringify(l).replaceAll('tc-2', 'tc-5')) as Line));
     expect(notices(s.events, 'unasked-action')).toHaveLength(1);
+  });
+
+  it('at Auto an action that ran with no request is Auto working as designed: nothing is flagged', async () => {
+    const s = await turn('auto');
+    play(s.t, fixture('unasked-command.jsonl'));
+    s.t.update({ sessionUpdate: 'tool_call', toolCallId: 'tc-8', kind: 'edit', status: 'completed', locations: [{ path: '/w/a' }] });
+    s.t.update({ sessionUpdate: 'tool_call', toolCallId: 'tc-9', kind: 'delete', status: 'completed', locations: [{ path: '/w/a' }] });
+    expect(notices(s.events, 'unasked-action')).toEqual([]);
+    expect(lastSettings(s.events).choices.find((c) => c.id === 'auto')).toMatchObject({ label: 'Auto', tone: 'changed' });
+    expect(of(s.events, 'session').at(-1)!.setup?.permissionMode).toBe('Auto');
   });
 
   it("this session's own plan file is not counted; another session's is", async () => {
@@ -682,7 +805,7 @@ describe('AgyAdapter allowlist (AT7)', () => {
     await s.adapter.setSetting('agyLevel', 'default');
     await s.adapter.interrupt();
     await flush();
-    await Promise.allSettled([s.adapter.setModel('m'), s.adapter.rename('n'), s.adapter.mcpAction({} as never), s.adapter.setSetting('agyLevel', 'skip-permissions')]);
+    await Promise.allSettled([s.adapter.setModel('m'), s.adapter.rename(), s.adapter.mcpAction(), s.adapter.setSetting('agyLevel', 'skip-permissions')]);
     await s.adapter.stopSession();
     const allowed = new Set(['initialize', 'session/new', 'session/load', 'session/prompt', 'session/set_mode', 'session/cancel']);
     expect(s.t.methods().filter((m) => !allowed.has(m))).toEqual([]);
@@ -719,8 +842,8 @@ describe('AgyAdapter surface', () => {
   it('rename and MCP are refused; a model before the start is refused', async () => {
     const a = new AgyAdapter();
     await expect(a.setModel('m')).rejects.toThrow(/starting/);
-    await expect(a.rename('n')).rejects.toThrow(/do not support/);
-    await expect(a.mcpAction({} as never)).rejects.toThrow(/do not support/);
+    await expect(a.rename()).rejects.toThrow(/do not support/);
+    await expect(a.mcpAction()).rejects.toThrow(/do not support/);
   });
 });
 

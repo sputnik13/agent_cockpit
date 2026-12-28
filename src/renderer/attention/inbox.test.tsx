@@ -20,6 +20,7 @@ const api = vi.hoisted(() => {
       setVisible: vi.fn(),
     },
     projects: { connect: vi.fn(), activate: vi.fn() },
+    windows: { create: vi.fn() },
     events: { onAttention: vi.fn() },
   };
   (globalThis as unknown as { window: Record<string, unknown> }).window.api = fake;
@@ -58,6 +59,7 @@ beforeEach(() => {
   for (const fn of Object.values(api.attention)) fn.mockReset().mockResolvedValue(undefined);
   api.attention.dismiss.mockResolvedValue({ dismissed: true });
   api.projects.connect.mockReset().mockResolvedValue(undefined);
+  api.windows.create.mockReset().mockResolvedValue({ ok: true });
   api.events.onAttention.mockReset().mockReturnValue(() => {});
   activate.mockClear();
   useProjectsStore.setState({
@@ -199,6 +201,23 @@ describe('the inbox list (T21, T22)', () => {
     expect(trigger).toHaveFocus();
   });
 
+  it('the popover does not keep the keyboard in the list: a focused row that leaves drops it to the page', () => {
+    setInbox([inboxItem({ projectId: 'p1', agentId: 'a' }), inboxItem({ projectId: 'p2', agentId: 'b' })]);
+    render(<AttentionButton />);
+    const pop = openPopover();
+    fireEvent.click(within(pop).getByRole('button', { name: 'This project only' }));
+    const row = pop.querySelector<HTMLElement>('[data-inbox-project="p1"]')!;
+    act(() => row.focus());
+    expect(row).toHaveFocus();
+    act(() => useProjectsStore.setState({ activeId: 'p2' }));
+    expect(pop.querySelector('[data-inbox-project="p1"]')).toBeNull();
+    const root = pop.querySelector<HTMLElement>('[data-inbox-surface="popover"]')!;
+    // The popover's root is not a focus target (only the docked panel's is), so the keeper has nowhere to send it.
+    expect(root).not.toHaveAttribute('tabindex');
+    expect(root).not.toHaveFocus();
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it('"This project only" filters the list; "Clear finished" clears the scope shown', () => {
     render(<AttentionButton />);
     fill();
@@ -259,7 +278,35 @@ describe('the inbox list (T21, T22)', () => {
   });
 });
 
+describe('an agent on another host than the project folder (labels)', () => {
+  it('the row names the host main places the agent on, never the project folder host', () => {
+    render(<AttentionButton />);
+    // p1's folder is on this computer; its agent runs on host-b.
+    setInbox([
+      inboxItem({ projectId: 'p1', agentId: 'away', host: 'host-b' }),
+      inboxItem({ projectId: 'p1', agentId: 'here', host: null }),
+    ]);
+    const pop = openPopover();
+    const rows = [...pop.querySelectorAll<HTMLElement>('[data-inbox-row]')];
+    const tags = rows.map((r) => r.querySelector('[data-host-tag]')?.textContent);
+    expect(tags).toEqual(['host-b', 'local']);
+    expect(rows[0]!.getAttribute('aria-label')).toContain('host host-b');
+    expect(rows[0]!.getAttribute('aria-label')).not.toContain('host local');
+  });
+});
+
 describe('coverage (T23)', () => {
+  it('a presence on another host than the project folder is connected through its own Reconnect', async () => {
+    render(<AttentionButton />);
+    setInbox([], [{ projectId: 'p1', label: 'billing', host: 'host-b', hostId: 'h-b', agents: 1, state: 'disconnected' }]);
+    const line = openPopover().querySelector('[data-inbox-coverage="host-b"]')!;
+    expect(line).toHaveTextContent('host-b is not connected: its agents are not listed (billing).');
+    fireEvent.click(within(line as HTMLElement).getByRole('button', { name: 'Connect host-b' }));
+    await waitFor(() => expect(api.windows.create).toHaveBeenCalledTimes(1));
+    expect(api.windows.create.mock.calls[0]![0]).toMatchObject({ projectId: 'p1', hostId: 'h-b', connectOnly: true });
+    expect(api.projects.connect).not.toHaveBeenCalled();
+  });
+
   it('names each host it cannot see, with the projects there, and Connect connects them', () => {
     render(<AttentionButton />);
     setInbox(

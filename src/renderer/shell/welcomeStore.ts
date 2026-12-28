@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { SetupCheckResult } from '@shared/setupCheck';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 /**
  * First run (docs/design/ui-ux-revamp.md, "First run"): whether the welcome was hidden, and the last setup
@@ -65,7 +66,7 @@ export const useWelcomeStore = create<WelcomeState>((set) => ({
       const setup = await window.api.setup.check();
       if (mine === seq) set({ setup, setupLoad: 'ready' });
     } catch (err) {
-      if (mine === seq) set({ setupLoad: 'error', setupError: err instanceof Error ? err.message : String(err) });
+      if (mine === seq) set({ setupLoad: 'error', setupError: ipcErrorText(err) });
     }
   },
 }));

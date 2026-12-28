@@ -1,6 +1,6 @@
 /**
- * The main-side gate in front of every harness terminal window (docs/proposals/_active_harness-panels.md
- * "Terminal windows that run a harness"). The renderer names a harness, a directory and a session id; nothing
+ * The main-side gate in front of every harness terminal window (docs/design/unified-tabs.md
+ * "Launch and consent"). The renderer names a harness, a directory and a session id; nothing
  * else is trusted: the backend must be able to run a harness window, the directory must already be approved for
  * that harness (the same record `agent:start` answers to, resolved to its real path once), and the command is
  * built and validated by the backend from the returned spec.

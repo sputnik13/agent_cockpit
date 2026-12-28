@@ -4,56 +4,16 @@
  * the generic one, fed by the adapter's `models` event; `/model` runs through it where the session reports
  * `capabilities.modelCommand`, and is sent as text where it does not (an older host).
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { emptyAgentView, foldAgentEvent, type AgentSnapshot, type AgentView } from '@shared/agent/fold';
+import { LOCAL, agentApi as api, flush, mountAgentPane, setupAgentPaneTest } from '../testing/agentPaneHarness';
+import type { AgentView } from '@shared/agent/fold';
 import type { AgentEvent, HarnessCapabilities } from '@shared/agent/types';
 
-// `agentCockpit` captures `window.api` at import time: install the fake first.
-const api = vi.hoisted(() => {
-  const fake = {
-    homeDir: vi.fn(),
-    provider: { listDir: vi.fn().mockResolvedValue([]), resolvePath: vi.fn() },
-    agent: {
-      attach: vi.fn(),
-      close: vi.fn(),
-      send: vi.fn(),
-      rename: vi.fn(),
-      compact: vi.fn(),
-      goal: vi.fn(),
-      interrupt: vi.fn(),
-      setModel: vi.fn(),
-      setSetting: vi.fn(),
-      harnessStatus: vi.fn(),
-      snapshot: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
-
-import { useProjectsStore } from '../providerClient';
-import { resetAgentStoreForTest } from './agentStore';
-import { AgentPane } from './AgentPane';
-import { useHarnessStatusStore } from './harnessStatusStore';
 import { parseModelCommand } from './modelCommand';
 
-const LOCAL = 'p-local';
 const ref = { projectId: LOCAL, agentId: 'ag' };
-
-const flush = async (): Promise<void> => {
-  await act(async () => {
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-  });
-};
 
 const piSession = (caps: Partial<HarnessCapabilities>, model = 'fake-a'): AgentEvent => ({
   type: 'session',
@@ -73,16 +33,7 @@ const MODELS: AgentEvent = {
   current: 'fake/fake-a',
 };
 
-async function mount(events: AgentEvent[], strip?: (v: AgentView) => void) {
-  let view = emptyAgentView('e');
-  events.forEach((event, i) => (view = foldAgentEvent(view, { epoch: 'e', seq: i + 1, event })));
-  strip?.(view);
-  const snap: AgentSnapshot = { ...view, agentId: 'ag', cwd: '/repo', harness: 'pi', link: 'attached', linkDetail: null };
-  api.agent.snapshot.mockResolvedValue(snap);
-  const r = render(<AgentPane projectId={LOCAL} agentId="ag" active />);
-  await flush();
-  return r;
-}
+const mount = (events: AgentEvent[], strip?: (v: AgentView) => void) => mountAgentPane(events, { harness: 'pi', strip });
 
 async function type(r: ReturnType<typeof render>, text: string): Promise<void> {
   fireEvent.change(r.getByRole('textbox'), { target: { value: text } });
@@ -92,17 +43,7 @@ async function type(r: ReturnType<typeof render>, text: string): Promise<void> {
 
 const draftOf = (r: ReturnType<typeof render>): string => (r.getByRole('textbox') as HTMLTextAreaElement).value;
 
-beforeEach(() => {
-  for (const fn of Object.values(api.agent)) {
-    fn.mockReset();
-    fn.mockResolvedValue(undefined);
-  }
-  resetAgentStoreForTest();
-  useHarnessStatusStore.setState({ byProject: {} });
-  useProjectsStore.setState({ projects: [{ id: LOCAL, label: LOCAL, kind: 'local', connection: { kind: 'local', rootPath: '/repo' } }] as never, activeId: LOCAL });
-});
-
-afterEach(() => cleanup());
+setupAgentPaneTest();
 
 describe('the Pi model picker', () => {
   it('shows the model Pi reports and asks for another when one is picked; the menu says it is for this session only', async () => {

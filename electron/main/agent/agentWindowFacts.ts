@@ -16,8 +16,10 @@
  * saves nothing, neither to it, nor to the older builds' file, nor to the window records (one log line). A file that
  * cannot be read at all (no readable version) is kept aside, as in version 1.
  *
- * Addressing is unchanged: every method names `(projectId, agentId)`, meaning the agent on the host the project's
- * agent sessions run on (`homeOf`: in this package the project's home, the only host a project attaches).
+ * Addressing: every method names `(projectId, agentId)`, meaning the agent on the project folder's host (`homeOf`).
+ * A project's agents on ANOTHER host (a presence there) are addressed through `on(hostId)`, the same methods over that
+ * host's entries; the host's typed address comes from `presenceOf`. Such an entry is never written to the older
+ * builds' file (an older build would list its tab and act on it on the project's own host).
  *
  * **A host id that changed under the same address follows; a changed address stays behind.** A project's host id is
  * the host record its typed address resolves to, so an `~/.ssh/config` change (HostName, User, Port, IdentityFile)
@@ -50,7 +52,7 @@
  *   strip tab fields on any write, so a removal is not evidence of a close): a tab closed in an older build may
  *   reappear, nothing is lost.
  *
- * - **A moved entry** (step 4, P4.6: `moveTab`) is listed in the old file under its ORIGIN, the project its broker
+ * - **A moved entry** (`moveTab`) is listed in the old file under its ORIGIN, the project its broker
  *   stores (an older build attaches only to a broker of the section's project), with its current facts: the move removes
  *   nothing there, and an older build that lists the origin shows the tab there. Facts an older build learned about it
  *   come in through that section.
@@ -59,8 +61,9 @@
  * to the window registry (`windowRegistry.ts`), and each open makes sure every remembered tab has its record on its
  * project's home host.
  */
-import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { writeFileAtomicSync } from '../atomicWrite';
 import { resumesWithoutTurn } from '@shared/agent/types';
 import {
   bound,
@@ -101,6 +104,11 @@ export interface AgentWindowFactsOptions {
   profileHash: () => string;
   /** The project's home (its host and address); null for a project the app does not list or that has no home. */
   homeOf: (projectId: string) => AgentHome | null;
+  /**
+   * The project's presence on a host other than its home: that host and its typed address; null when the host is not
+   * known. Absent: a project has agents on its home only.
+   */
+  presenceOf?: (projectId: string, hostId: string) => AgentHome | null;
   windows?: AgentWindowSink;
   mirrorMark?: MirrorMark;
   warn?: (message: string) => void;
@@ -116,7 +124,7 @@ const V1_KEYS = ['harness', 'cwd', 'sessionId', 'conversed', 'closed', 'tab', 'p
 /** The keys of a version-2 entry this build reads; any other is kept as it is. */
 const V2_KEYS = new Set(['projectId', ...V1_KEYS]);
 /**
- * A moved entry's ORIGIN (step 4, P4.6): the project its broker stores, under which the older builds' file keeps listing
+ * A moved entry's ORIGIN: the project its broker stores, under which the older builds' file keeps listing
  * it (an older build lists a tab by that file's section, and attaches only to a broker of the section's project). Kept
  * as an extra field of the entry, so an older version-2 build keeps it as it is; absent when the entry never moved (or
  * moved back to its origin).
@@ -126,14 +134,7 @@ const ORIGIN_KEY = 'originProjectId';
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 function writeAtomic(file: string, content: string): void {
-  const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
-    renameSync(tmp, file);
-  } catch (err) {
-    rmSync(tmp, { force: true });
-    throw err;
-  }
+  writeFileAtomicSync(file, content, { mode: 0o600 });
 }
 
 /** The canonical form of one profile's section of the old file: what the mirror hash is over. */
@@ -316,6 +317,11 @@ export function mergeOlderFacts(ours: StoredFacts, theirs: StoredFacts): StoredF
 
 /** The tab memory, with an explicit open (the import and the reconcile run on the first use otherwise). */
 export interface AgentWindowFactsStore extends ResumeFactsStore {
+  /**
+   * The same store over the project's agents on `hostId` (its presence there; the project folder's host gives the
+   * store itself). Nothing is read or written for a host that is not known.
+   */
+  on(hostId: string): ResumeFactsStore;
   /** Read the file now: import or reconcile, and make sure every remembered tab has its record. Idempotent. */
   open(): void;
   /**
@@ -333,16 +339,16 @@ export interface AgentWindowFactsStore extends ResumeFactsStore {
   heldSessions(): Array<{ harness: string; sessionId: string; agentId: string }>;
   /**
    * Move an agent's tab memory from one project to another on `hostId`, the host its window record is on (step 4,
-   * P4.6: a window move). Only the entry's project changes; the older builds' file keeps listing it under its origin
+   * a window move). Only the entry's project changes; the older builds' file keeps listing it under its origin
    * (the project its broker stores), with its current facts. The source may be a project that no longer exists (an
    * orphan: its entry is under the host, or held in `unhomed` when an older build removed it). Returns false when the
    * agent has no entry of `fromProjectId` there. Throws, changing nothing, when the move cannot be saved (a newer or
-   * unreadable file, the import not done), when the target's home is not `hostId`, or when the target already holds
-   * the most agents a project keeps.
+   * unreadable file, the import not done), when the target has no presence on `hostId` (its home, or a host main
+   * knows), or when the target already holds the most agents a project keeps.
    */
   moveTab(fromProjectId: string, toProjectId: string, agentId: string, hostId: string): boolean;
   /**
-   * Forget an ORPHAN agent tab (P4.6: the user forgot a window whose project is gone): its entry under `projectId` on
+   * Forget an ORPHAN agent tab (the user forgot a window whose project is gone): its entry under `projectId` on
    * `hostId` (or held in `unhomed`) leaves, and so does its entry in the older builds' file under its origin, so its
    * harness session no longer counts as held. Returns false when there is no such entry. Throws, changing nothing,
    * when `projectId` still has a home (close the tab instead) or when the memory cannot be saved now.
@@ -463,6 +469,28 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
     }
   };
 
+  /** A project's presence on a host other than its home, or null (not known, or it could not be read). */
+  const presenceRead = (projectId: string, hostId: string): AgentHome | null => {
+    try {
+      return options.presenceOf?.(projectId, hostId) ?? null;
+    } catch (err) {
+      warn(`agent tab memory: a project's presence on a host was not read: ${errorText(err)}`);
+      return null;
+    }
+  };
+
+  /**
+   * Where `(projectId, hostId)` is: the project's home (`hostId` absent or the home's own) or its presence on another
+   * host. `home` says which; null when the project has no home or the host is not known.
+   */
+  const placeRead = (projectId: string, hostId?: string): { place: AgentHome; home: boolean } | null => {
+    const { home } = homeRead(projectId);
+    if (!home) return null;
+    if (hostId === undefined || hostId === home.hostId) return { place: home, home: true };
+    const place = presenceRead(projectId, hostId);
+    return place ? { place, home: false } : null;
+  };
+
   /**
    * Bring entries of the old file in: all of them (the import), or those this store does not know (a reconcile). A
    * project whose home cannot be read is not taken in (`failed`), so the caller does not mark it done.
@@ -547,6 +575,7 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
     settled.add(key);
     const moved: string[] = [];
     let left = 0;
+    let dropped = 0;
     for (const [hostId, entries] of [...s.hosts]) {
       if (hostId === home.hostId) continue;
       const project = entries.get(projectId);
@@ -555,10 +584,18 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
       for (const [agentId, facts] of [...project]) {
         const address = written !== undefined ? written : recordAddress(agentId);
         if (address === undefined || !sameAddress(address, home.conn)) {
-          left += 1;
+          // The project's agents on another host it is present on are where they belong.
+          if (presenceRead(projectId, hostId) === null) left += 1;
           continue;
         }
         project.delete(agentId);
+        if (s.hosts.get(home.hostId)?.get(projectId)?.has(agentId)) {
+          // The agent is already remembered under the project's own host: that entry is the session's own (its
+          // placement, halt and tries) and is never overwritten by a copy held under a second record of that account.
+          s.extras.get(hostId)?.delete(agentId);
+          dropped += 1;
+          continue;
+        }
         putEntry(hostMap(s, home.hostId), projectId, agentId, facts);
         const extra = s.extras.get(hostId)?.get(agentId);
         if (extra) {
@@ -576,13 +613,16 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
       // An emptied host map stays: a store cached over it (`storeOf`) must never write into a detached map. An empty
       // map is not serialized.
     }
-    if (moved.length > 0) {
-      setAddress(s, home.hostId, projectId, home.conn);
+    if (moved.length > 0 || dropped > 0) {
+      if (moved.length > 0) setAddress(s, home.hostId, projectId, home.conn);
       try {
         persist(s);
       } catch (err) {
         warn(`agent tab memory not saved: ${errorText(err)}`);
       }
+      if (dropped > 0) warn(`agent tab memory: ${dropped} copy(ies) of a remembered agent session held under a second host record were dropped; the session's own entry is kept`);
+    }
+    if (moved.length > 0) {
       for (const agentId of moved) {
         try {
           options.windows?.rehome(agentId, home.hostId, home.conn);
@@ -605,13 +645,13 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
     if (!sink || s.newer !== null) return;
     for (const [hostId, entries] of s.hosts) {
       for (const [projectId, project] of entries) {
-        const { home } = homeRead(projectId);
-        // An entry held under another host keeps the record it got when it opened there.
-        if (!home || home.hostId !== hostId) continue;
+        // An entry held under a host the project is not present on keeps the record it got when it opened there.
+        const at = placeRead(projectId, hostId);
+        if (!at) continue;
         for (const [agentId, f] of project) {
           if (f.tab !== true || f.closed === true) continue;
-          sink.opened({ agentId, projectId, hostId, conn: home.conn, directory: f.cwd, harness: f.harness, title: f.title ?? null });
-          sink.rehome(agentId, hostId, home.conn);
+          sink.opened({ agentId, projectId, hostId, conn: at.place.conn, directory: f.cwd, harness: f.harness, title: f.title ?? null });
+          if (at.home) sink.rehome(agentId, hostId, at.place.conn);
         }
       }
     }
@@ -718,17 +758,26 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
     return store;
   };
 
-  /** The store of the host the project's sessions run on, or null (then nothing is read or written). */
-  const at = (projectId: string): { s: Opened; home: AgentHome; store: ResumeFactsStore } | null => {
+  /**
+   * The store of the host the project's sessions run on (`hostId`: its presence on another host), or null (then
+   * nothing is read or written). `home` is that place: the host and the typed address its entries are written under.
+   */
+  const at = (projectId: string, hostId?: string): { s: Opened; home: AgentHome; store: ResumeFactsStore } | null => {
     const s = open();
-    const { home } = homeRead(projectId);
-    if (!home) return null;
-    settle(s, projectId, home);
-    return { s, home, store: storeOf(s, home.hostId) };
+    const found = placeRead(projectId, hostId);
+    if (!found) return null;
+    if (found.home) settle(s, projectId, found.place);
+    return { s, home: found.place, store: storeOf(s, found.place.hostId) };
   };
 
-  /** Mirror the project's home-host entries to the old file (plus the removal of `touched` when it left this store). */
-  const mirror = (s: Opened, projectId: string, home: AgentHome, touched: string): void => {
+  /**
+   * Mirror the entries listed under `projectId` in the old file (plus the removal of `touched` when it left this
+   * store), after a change on `hostId`. Only entries on the project folder's host of the project they are listed
+   * under are written: an older build lists that section's tabs and reaches them only there, so an entry on another
+   * host (a presence) is never added. With a section project the app no longer lists, an entry already in the file
+   * keeps its facts current and nothing is added.
+   */
+  const mirror = (s: Opened, projectId: string, hostId: string, touched: string): void => {
     if (!s.mirrorOld) return;
     const legacy = options.legacyPath();
     const old = readOld(legacy);
@@ -742,8 +791,12 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
     // The entries listed under this project in the older builds' file: those whose origin it is (a moved entry stays
     // listed under its origin, wherever it is now).
     const desired = new Map<string, StoredFacts>();
-    for (const [pid, project] of s.hosts.get(home.hostId) ?? []) {
-      for (const [agentId, f] of project) if (originOf(s, home.hostId, agentId, pid) === projectId) desired.set(agentId, f);
+    const sectionHome = homeRead(projectId).home;
+    for (const [pid, project] of s.hosts.get(hostId) ?? []) {
+      for (const [agentId, f] of project) {
+        if (originOf(s, hostId, agentId, pid) !== projectId) continue;
+        if (sectionHome ? sectionHome.hostId === hostId : agentId in before) desired.set(agentId, f);
+      }
     }
     for (const [agentId, facts] of desired) {
       const kept = isPlainObject(next[agentId]) ? { ...(next[agentId] as Record<string, unknown>) } : {};
@@ -777,12 +830,14 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
     const s = open();
     if (s.newer !== null) throw new Error('the agent tab memory was written by a newer build; nothing is moved');
     if (!s.persistV2) throw new Error('the agent tab memory cannot be saved now; nothing is moved');
-    const to = homeRead(toProjectId).home;
-    if (!to) throw new Error('the target project has no home');
-    if (to.hostId !== hostId) throw new Error('an agent tab moves only to a project whose home is its host');
+    const toHome = homeRead(toProjectId).home;
+    if (!toHome) throw new Error('the target project has no home');
+    // The target's presence on the window's host: its own folder's host, or a host main knows.
+    const to = placeRead(toProjectId, hostId)?.place;
+    if (!to) throw new Error("the target project cannot be placed on the window's host");
     const from = homeRead(fromProjectId).home;
     if (from) settle(s, fromProjectId, from);
-    settle(s, toProjectId, to);
+    settle(s, toProjectId, toHome);
     const entries = hostMap(s, hostId);
     if (fromProjectId === toProjectId) return entries.get(fromProjectId)?.has(agentId) === true;
     // An orphan an older build removed the project of: its entry was held as read in `unhomed`.
@@ -846,7 +901,7 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
       throw err;
     }
     // The older builds' file: the entry stays under its origin (with its facts); nothing is removed from it.
-    for (const pid of new Set([origin, fromProjectId, toProjectId])) mirror(s, pid, to, agentId);
+    for (const pid of new Set([origin, fromProjectId, toProjectId])) mirror(s, pid, hostId, agentId);
     return true;
   };
 
@@ -920,8 +975,9 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
     if (!sink) return;
     if (after?.tab && !before?.tab) {
       sink.opened({ agentId, projectId, hostId: home.hostId, conn: home.conn, directory: after.cwd, harness: after.harness, title: after.title });
-    } else if (after?.tab && before?.tab && after.title !== before.title) {
-      sink.renamed(agentId, after.title);
+    } else if (after?.tab && before?.tab && (after.title !== before.title || after.cwd !== before.cwd)) {
+      if (after.title !== before.title) sink.renamed(agentId, after.title);
+      if (after.cwd !== before.cwd) sink.moved?.(agentId, after.cwd);
     } else if (before?.tab && after && !after.tab && closed) {
       sink.closed(agentId);
     }
@@ -929,10 +985,14 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
   };
 
   /** A write to one agent's entry: the registry is told and the old file mirrored when something changed. */
-  const write = (projectId: string, agentId: string, op: (store: ResumeFactsStore) => void): void => {
-    const x = at(projectId);
+  const write = (projectId: string, agentId: string, op: (store: ResumeFactsStore) => void, hostId?: string): void => {
+    const x = at(projectId, hostId);
     if (!x) {
-      warn('agent tab memory: a project with no home has no agent tabs; nothing written');
+      warn(
+        hostId === undefined
+          ? 'agent tab memory: a project with no home has no agent tabs; nothing written'
+          : 'agent tab memory: the project is not known on that host; nothing written',
+      );
       return;
     }
     const addressed = setAddress(x.s, x.home.hostId, projectId, x.home.conn);
@@ -951,8 +1011,8 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
     }
     // Under a newer file nothing is saved, the shared records included (they are that build's to keep).
     if (x.s.newer === null) tell(x.home, projectId, agentId, before, after, closed);
-    mirror(x.s, projectId, x.home, agentId);
-    if (origin !== projectId) mirror(x.s, origin, x.home, agentId);
+    mirror(x.s, projectId, x.home.hostId, agentId);
+    if (origin !== projectId) mirror(x.s, origin, x.home.hostId, agentId);
   };
 
   const heldSessions = (): Array<{ harness: string; sessionId: string; agentId: string }> => {
@@ -978,22 +1038,21 @@ export function agentWindowFacts(options: AgentWindowFactsOptions): AgentWindowF
     return out;
   };
 
-  return {
-    open: () => void open(),
-    heldSessions,
-    moveTab,
-    forgetOrphanTab,
-    get: (projectId, agentId) => at(projectId)?.store.get(projectId, agentId) ?? null,
-    entry: (projectId, agentId) => at(projectId)?.store.entry(projectId, agentId) ?? null,
-    tabs: (projectId) => at(projectId)?.store.tabs(projectId) ?? [],
-    agents: (projectId) => at(projectId)?.store.agents(projectId) ?? [],
-    mayHavePane: (projectId, agentId) => at(projectId)?.store.mayHavePane(projectId, agentId) ?? false,
-    isClosed: (projectId, agentId) => at(projectId)?.store.isClosed(projectId, agentId) ?? false,
-    record: (projectId, agentId, facts) => write(projectId, agentId, (st) => st.record(projectId, agentId, facts)),
-    openTab: (projectId, agentId, facts, how) => write(projectId, agentId, (st) => st.openTab(projectId, agentId, facts, how)),
-    mark: (projectId, agentId, change) => write(projectId, agentId, (st) => st.mark(projectId, agentId, change)),
-    noteTurn: (projectId, agentId) => write(projectId, agentId, (st) => st.noteTurn(projectId, agentId)),
-    markClosed: (projectId, agentId) => write(projectId, agentId, (st) => st.markClosed(projectId, agentId)),
-    forget: (projectId, agentId) => write(projectId, agentId, (st) => st.forget(projectId, agentId)),
-  };
+  /** The store's methods over one host's entries (`hostId` absent: the project folder's host). */
+  const over = (hostId?: string): ResumeFactsStore => ({
+    get: (projectId, agentId) => at(projectId, hostId)?.store.get(projectId, agentId) ?? null,
+    entry: (projectId, agentId) => at(projectId, hostId)?.store.entry(projectId, agentId) ?? null,
+    tabs: (projectId) => at(projectId, hostId)?.store.tabs(projectId) ?? [],
+    agents: (projectId) => at(projectId, hostId)?.store.agents(projectId) ?? [],
+    mayHavePane: (projectId, agentId) => at(projectId, hostId)?.store.mayHavePane(projectId, agentId) ?? false,
+    isClosed: (projectId, agentId) => at(projectId, hostId)?.store.isClosed(projectId, agentId) ?? false,
+    record: (projectId, agentId, facts) => write(projectId, agentId, (st) => st.record(projectId, agentId, facts), hostId),
+    openTab: (projectId, agentId, facts, how) => write(projectId, agentId, (st) => st.openTab(projectId, agentId, facts, how), hostId),
+    mark: (projectId, agentId, change) => write(projectId, agentId, (st) => st.mark(projectId, agentId, change), hostId),
+    noteTurn: (projectId, agentId) => write(projectId, agentId, (st) => st.noteTurn(projectId, agentId), hostId),
+    markClosed: (projectId, agentId) => write(projectId, agentId, (st) => st.markClosed(projectId, agentId), hostId),
+    forget: (projectId, agentId) => write(projectId, agentId, (st) => st.forget(projectId, agentId), hostId),
+  });
+
+  return { open: () => void open(), heldSessions, moveTab, forgetOrphanTab, on: (hostId) => over(hostId), ...over() };
 }

@@ -5,59 +5,17 @@
  * is generic pane plumbing fed by the adapter's events and gated on the capabilities the session reports; a view
  * without them (an older host) sends the text as before.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { emptyAgentView, foldAgentEvent, type AgentSnapshot } from '@shared/agent/fold';
+import { LOCAL, agentApi as api, flush, mountAgentPane, setupAgentPaneTest } from '../testing/agentPaneHarness';
+
 import type { AgentEvent, AgentSetting, HarnessCapabilities } from '@shared/agent/types';
 
-// `agentCockpit` captures `window.api` at import time: install the fake first.
-const api = vi.hoisted(() => {
-  const fake = {
-    homeDir: vi.fn(),
-    provider: { listDir: vi.fn().mockResolvedValue([]), resolvePath: vi.fn() },
-    agent: {
-      attach: vi.fn(),
-      close: vi.fn(),
-      send: vi.fn(),
-      rename: vi.fn(),
-      compact: vi.fn(),
-      goal: vi.fn(),
-      interrupt: vi.fn(),
-      setModel: vi.fn(),
-      setSetting: vi.fn(),
-      sendQueuedNow: vi.fn(),
-      cancelQueued: vi.fn(),
-      harnessStatus: vi.fn(),
-      snapshot: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
-
-import { useProjectsStore } from '../providerClient';
-import { resetAgentStoreForTest } from './agentStore';
-import { AgentPane } from './AgentPane';
-import { useHarnessStatusStore } from './harnessStatusStore';
 import { parseThinkingCommand } from './thinkingCommand';
 
-const LOCAL = 'p-local';
 const ref = { projectId: LOCAL, agentId: 'ag' };
 const PI_CAPS: Partial<HarnessCapabilities> = { steer: true, compact: true, compactInstructions: true, modelCommand: true, thinkingCommand: true };
-
-const flush = async (): Promise<void> => {
-  await act(async () => {
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-  });
-};
 
 const piSession = (caps: Partial<HarnessCapabilities>): AgentEvent => ({
   type: 'session',
@@ -87,15 +45,7 @@ const THINKING: AgentSetting = {
 const SETTINGS: AgentEvent = { type: 'settings', settings: [TOOLS, THINKING] };
 const IDLE: AgentEvent = { type: 'status', state: 'idle' };
 
-async function mount(events: AgentEvent[]) {
-  let view = emptyAgentView('e');
-  events.forEach((event, i) => (view = foldAgentEvent(view, { epoch: 'e', seq: i + 1, event })));
-  const snap: AgentSnapshot = { ...view, agentId: 'ag', cwd: '/repo', harness: 'pi', link: 'attached', linkDetail: null };
-  api.agent.snapshot.mockResolvedValue(snap);
-  const r = render(<AgentPane projectId={LOCAL} agentId="ag" active />);
-  await flush();
-  return r;
-}
+const mount = (events: AgentEvent[]) => mountAgentPane(events, { harness: 'pi' });
 
 async function type(r: ReturnType<typeof render>, text: string): Promise<void> {
   fireEvent.change(r.getByRole('textbox'), { target: { value: text } });
@@ -105,17 +55,7 @@ async function type(r: ReturnType<typeof render>, text: string): Promise<void> {
 
 const draftOf = (r: ReturnType<typeof render>): string => (r.getByRole('textbox') as HTMLTextAreaElement).value;
 
-beforeEach(() => {
-  for (const fn of Object.values(api.agent)) {
-    fn.mockReset();
-    fn.mockResolvedValue(undefined);
-  }
-  resetAgentStoreForTest();
-  useHarnessStatusStore.setState({ byProject: {} });
-  useProjectsStore.setState({ projects: [{ id: LOCAL, label: LOCAL, kind: 'local', connection: { kind: 'local', rootPath: '/repo' } }] as never, activeId: LOCAL });
-});
-
-afterEach(() => cleanup());
+setupAgentPaneTest();
 
 describe('the Pi thinking picker', () => {
   it('names the level Pi reports and sends a pick as the thinking setting, for this session only', async () => {

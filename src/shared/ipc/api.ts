@@ -17,13 +17,15 @@ import type {
   OrphanAcknowledgeResult,
   OrphanForgetResult,
   ProjectCreateResult,
+  ProjectRenameResult,
   NameOnlyProjectInfo,
   ProjectDeleteDisposition,
   ProjectDeleteResult,
 } from '@shared/windows';
 import type { SetupCheckResult } from '@shared/setupCheck';
-import type { AgentPanePlace, AgentPanesReport } from '@shared/agent/panes';
+import type { AgentPanesReport } from '@shared/agent/panes';
 import type { AgentSessionAction } from '@shared/agent/sessionActions';
+import type { ClaudeSdkState } from '@shared/agent/claudeSdk';
 import type { AgentSnapshot } from '@shared/agent/fold';
 import type { AgentImage } from '@shared/agent/images';
 import type { ParsedHarnessStatus } from '@shared/agent/harnessStatus';
@@ -33,6 +35,7 @@ import type {
   AgentHostInfo,
   AgentPushEvent,
   AgentRewindResult,
+  AgentChangeDirectoryResult,
   AgentSessionInfo,
   HarnessId,
   McpAction,
@@ -58,9 +61,6 @@ import type {
   ProjectInfo,
   ReviewTargetKind,
   StatusEvent,
-  TmuxCommandReply,
-  TmuxEvent,
-  TmuxSessionInfo,
   TerminalDataEvent,
   TerminalExitEvent,
   WatchPushEvent,
@@ -82,7 +82,6 @@ import type {
   HarnessTerminalSupport,
   TerminalOpenOptions,
   TerminalScrollbackLine,
-  TerminalPaneState,
   TerminalWriteKind,
   MuxSessionInfo,
   MuxTopologySnapshot,
@@ -90,7 +89,9 @@ import type {
 import type { AppSettings } from '@shared/settings';
 import type { SchemeId } from '@shared/schemes';
 import type { UserSchemesState } from '@shared/userSchemes';
-import type { AgentPermissions } from '@shared/agent/permissions';
+import type { AgentPermissions, PermissionDefaultsNotice } from '@shared/agent/permissions';
+import type { AgentStartChoices, AgentStartRequest, AgentStartResult } from '@shared/agent/startOptions';
+import type { FolderCheckRequest, FolderCheckResult, FolderListRequest, FolderListResult, TerminalFolders } from '@shared/folders';
 
 /**
  * `window.api` — the narrow preload bridge. Provider/terminal/watch calls
@@ -100,8 +101,8 @@ import type { AgentPermissions } from '@shared/agent/permissions';
 export interface RendererApi {
   ping(): Promise<{ ok: true; at: string }>;
   /**
-   * The home directory of the user on THIS machine (the app's host), for the directory floor of a local project
-   * (`@shared/paths/directoryFloor`). Says nothing about a remote host.
+   * The home directory of the user on THIS machine (the app's host), for display (Maintenance, the log viewer).
+   * Says nothing about a remote host.
    */
   homeDir(): Promise<string>;
 
@@ -128,7 +129,7 @@ export interface RendererApi {
     /** Connect the project's session without making it the active project (a no-op when it is connected). */
     connect(id: string): Promise<void>;
     /**
-     * Set where the project's panels show (step 4, P4.3). A pin to a location must name one of the project's own
+     * Set where the project's panels show. A pin to a location must name one of the project's own
      * (its home, one of its windows' locations, or its current pin); a pin to the home is stored as `pinned-home`.
      * Resolves to the setting now stored.
      */
@@ -245,20 +246,22 @@ export interface RendererApi {
   watch: {
     setActiveWorktree(projectId: string, worktreePath: string | null): Promise<void>;
     /**
-     * The selection of a LOCATION (step 4, P4.2): at most one extra watch per
+     * The selection of a LOCATION: at most one extra watch per
      * location, shared by every project showing it. Refused unless a record main
      * owns names the location on that host.
      */
     setActiveWorktreeAt(location: LocationAddress, worktreePath: string | null): Promise<void>;
     /**
-     * The location the project's panels show (step 4, P4.3): main keeps one that is not the project's home watched
+     * The location the project's panels show: main keeps one that is not the project's home watched
      * for the project while it is connected (null, or the home, releases it). Refused unless it is the project's.
+     * `unwatched`: main holds it read-only, with no watch (too broad a directory: `/`, a home directory, one that
+     * contains a project folder), so its panels are read when shown and do not update by themselves.
      */
-    holdPanelLocation(projectId: string, location: LocationAddress | null): Promise<void>;
+    holdPanelLocation(projectId: string, location: LocationAddress | null): Promise<{ unwatched: boolean }>;
   };
 
   /**
-   * Location-addressed reads (step 4, P4.2): the same reads as `provider`, naming
+   * Location-addressed reads: the same reads as `provider`, naming
    * a directory root on a host (`{hostId, root}`) instead of a project. Main serves
    * a location only when a record it owns (a project's home, a window record) names
    * it on that host, and never connects a host for it: a refusal rejects with a
@@ -290,8 +293,8 @@ export interface RendererApi {
     beadsListComments(location: LocationAddress, issueId: string, base?: string): Promise<BeadsComment[]>;
     resolveBranchPoint(location: LocationAddress, worktreePath: string): Promise<BranchPoint | null>;
     /**
-     * As `files.saveAs`. A remote location's bytes go over the SFTP of a connected project on that host (step 4,
-     * P4.3); with none connected it is refused (`location-read-unsupported`).
+     * As `files.saveAs`. A remote location's bytes go over the SFTP of a connected project on that
+     * host; with none connected it is refused (`location-read-unsupported`).
      */
     saveAs(
       location: LocationAddress,
@@ -301,7 +304,7 @@ export interface RendererApi {
   };
 
   /**
-   * Session-per-tab and Cockpit mux terminals. `projectId` is REQUIRED: a terminal
+   * Cockpit mux terminals. `projectId` is REQUIRED: a terminal
    * scope id (a project id for its home, `projectId NUL hostId` for its attachment
    * to another host). No terminal call resolves through the active project.
    */
@@ -334,8 +337,6 @@ export interface RendererApi {
       projectId: string,
     ): Promise<void>;
     resize(terminalId: string, cols: number, rows: number, projectId: string): Promise<void>;
-    /** The tmux pane state behind a session-per-tab terminal; null when it cannot be known. */
-    paneState(terminalId: string, projectId: string): Promise<TerminalPaneState | null>;
     setBroadcast(terminalId: string, enabled: boolean, projectId: string): Promise<void>;
     setBroadcastScope(
       terminalId: string,
@@ -352,33 +353,6 @@ export interface RendererApi {
     list(projectId: string): Promise<string[]>;
   };
 
-  /**
-   * tmux control-mode (`-CC`), one control session per project. Every call names
-   * its project (`projectId`, REQUIRED): main resolves that exact live session and
-   * throws `SessionGoneError` when it is gone, so a multi-step sequence can never
-   * drift to another project's session (local, or another tmux server whose pane
-   * and window ids collide). The ONE exception is {@link commandOnScreen}.
-   */
-  tmuxControl: {
-    open(opts: { cols?: number; rows?: number } | undefined, projectId: string): Promise<string>;
-    close(kill: boolean | undefined, projectId: string): Promise<void>;
-    command(args: string, projectId: string): Promise<TmuxCommandReply>;
-    /**
-     * A single-shot user action on the terminal on screen (a chord, a tab or pane
-     * click, the toolbar's split/zoom buttons): the one tmux call main resolves
-     * against the project that is active in main right now. Never use it for a
-     * sequence or for anything a project-scoped flow issues; the reply's
-     * `projectId` names the project it ran against.
-     */
-    commandOnScreen(args: string): Promise<TmuxCommandReply>;
-    /** Keystrokes for a pane of `projectId` (pane ids are only unique per tmux server). */
-    input(paneId: string, hex: string, projectId: string): Promise<void>;
-    /** The control client's size for `projectId`. */
-    resize(cols: number, rows: number, projectId: string): Promise<void>;
-    /** `capture-pane` of a pane of `projectId`: it paints the pane's visible content. */
-    capturePane(paneId: string, startLine: number | undefined, projectId: string): Promise<string[]>;
-  };
-
   notes: {
     create(input: {
       projectId: string;
@@ -387,7 +361,7 @@ export interface RendererApi {
       body: string;
       line?: number | null;
       anchorText?: string | null;
-      /** The location the note is about (step 4, P4.3); omitted or the home records none. */
+      /** The location the note is about; omitted or the home records none. */
       location?: LocationAddress;
     }): Promise<NoteRecord>;
     update(id: number, body: string): Promise<NoteRecord | null>;
@@ -396,7 +370,7 @@ export interface RendererApi {
     remove(id: number): Promise<void>;
     list(
       projectId: string,
-      /** `location` (step 4, P4.3): only the project's notes about that location. */
+      /** `location`: only the project's notes about that location. */
       filter?: { targetKind?: ReviewTargetKind; targetId?: string; location?: LocationAddress },
     ): Promise<NoteRecord[]>;
     exportMarkdown(projectId: string): Promise<string>;
@@ -417,21 +391,27 @@ export interface RendererApi {
     initialScheme?: SchemeId;
   };
 
-  sessions: {
-    list(): Promise<TmuxSessionInfo[]>;
-    kill(name: string): Promise<void>;
-    killDetached(): Promise<string[]>;
-  };
-
   muxSessions: {
-    list(): Promise<Array<MuxSessionInfo & { projectId: string }>>;
+    /**
+     * The mux sessions of EVERY presence, for display (the Sessions dialog): each open project's sessions on its own
+     * folder's host and on every other host it is attached to. A row on another host carries `hostId` and the
+     * `scopeId` that `destroy` and `pin` take in place of the project id. A presence whose inventory could not be
+     * read lists none.
+     */
+    list(): Promise<Array<MuxSessionInfo & { projectId: string; hostId?: string; scopeId?: string }>>;
+    /**
+     * The same inventory for a decision: `unreadProjectIds` names the open projects whose inventory could not be
+     * read, so a caller can tell "not listed" from "could not be read" and fail closed.
+     */
+    inventory(): Promise<{ sessions: Array<MuxSessionInfo & { projectId: string }>; unreadProjectIds: string[] }>;
     destroy(projectId: string, sessionId: string): Promise<void>;
     pin(projectId: string, sessionId: string, pinned: boolean): Promise<void>;
     /**
-     * `stopped`: some daemon was stopped. With nothing stopped and no failure, `unreached` means a remote project
+     * `refusedProjectIds`: projects whose daemon answered and kept running because it still holds live terminals
+     * (not a failure). `stopped`: some daemon was stopped. With nothing stopped and no failure, `unreached` means a remote project
      * could not reach its daemon (it may still run); otherwise none was running.
      */
-    shutdown(): Promise<{ failedProjectIds: string[]; stopped: boolean; unreached: boolean }>;
+    shutdown(): Promise<{ failedProjectIds: string[]; refusedProjectIds: string[]; stopped: boolean; unreached: boolean }>;
     topology(projectId: string): Promise<MuxTopologySnapshot>;
     selectWindow(
       projectId: string,
@@ -465,19 +445,32 @@ export interface RendererApi {
   };
 
   /**
-   * Harness panels (experimental; local only). Every call names its
-   * project and agent id explicitly; none targets "the active project".
+   * Harness panels (experimental). Every call names its project and agent id explicitly; none targets "the active
+   * project". A call on an existing agent names no host: main reads it from its own record of that agent. A call
+   * that names no agent takes an optional `hostId` (`local`, or a host id): the project folder's host when absent,
+   * else another host the project is connected to now (main refuses any other).
    */
   agent: {
     /** Native directory chooser; null when cancelled. */
     chooseDir(defaultPath?: string): Promise<string | null>;
     /** Which harnesses can be offered for a local project, with why not. */
-    availability(projectId: string): Promise<AgentAvailability>;
+    availability(projectId: string, hostId?: string): Promise<AgentAvailability>;
+    /**
+     * Install Anthropic's Claude Agent SDK into the app's profile (Install / Retry). Main asks in its own dialog unless
+     * the user already agreed for this version; answers the state afterwards (never throws for a decline or a failed
+     * download: the state says it).
+     */
+    installClaudeSdk(): Promise<ClaudeSdkState>;
     /**
      * Prior sessions of `harness` for `cwd` (any origin), newest first, each with the actions main allows on it.
      * `archived`: only the archived ones. Starts nothing.
      */
-    listSessions(projectId: string, harness: HarnessId, cwd: string, opts?: { archived?: boolean }): Promise<AgentSessionInfo[]>;
+    listSessions(
+      projectId: string,
+      harness: HarnessId,
+      cwd: string,
+      opts?: { archived?: boolean; hostId?: string },
+    ): Promise<AgentSessionInfo[]>;
     /**
      * Archive, unarchive or delete a prior session the list offered the action for. A delete is irreversible: main
      * asks for it itself in a dialog that names the session (`cancelled`: the user declined). Main refuses any action
@@ -485,35 +478,39 @@ export interface RendererApi {
      */
     sessionAction(req: {
       projectId: string;
+      /** The host the session is on, when it is not the project folder's. */
+      hostId?: string;
       harness: HarnessId;
       cwd: string;
       sessionId: string;
       action: AgentSessionAction;
       archived: boolean;
     }): Promise<{ cancelled: boolean }>;
-    /** The harness status config on the project's host (`config: null` when it has none or it is unusable). */
-    harnessStatus(projectId: string): Promise<ParsedHarnessStatus>;
+    /** The harness status config on the host (`config: null` when it has none or it is unusable). */
+    harnessStatus(projectId: string, hostId?: string): Promise<ParsedHarnessStatus>;
     /**
      * Start a detached session host in `cwd` for the project; `resume` continues a
      * prior session. Resolves with the new session's agent id (main attaches).
      */
-    start(req: {
-      projectId: string;
-      cwd: string;
-      harness: HarnessId;
-      resume?: string;
-      title?: string;
-      /** Local mux only: a split of this daemon pane instead of a new window. */
-      place?: AgentPanePlace;
-    }): Promise<string>;
+    start(req: AgentStartRequest): Promise<string>;
+    /**
+     * The same start, answering with what main could not apply: a model or effort the session did not take in time
+     * (`unapplied`; it runs with the harness's own), or every named option when the resume only joined the session
+     * already running (`attached`). Main refuses an approval the harness does not offer, a dangerous
+     * one that was not confirmed, and a model or effort the harness has not reported on the project's host.
+     */
+    startSession(req: AgentStartRequest): Promise<AgentStartResult>;
+    /** The models and efforts `harness` reported on the host in this run: what a start there may name. */
+    startChoices(projectId: string, harness: HarnessId, hostId?: string): Promise<AgentStartChoices>;
     /**
      * Whether the user approved `dir` (resolved by main to its real path) for `harness`.
      * `path` is the resolved path, null when `dir` does not exist (never consented). With a
-     * `projectId`, `dir` is a directory on that project's host and is resolved there.
+     * `projectId`, `dir` is a directory on that project's host (`hostId`: another host the project is connected to)
+     * and is resolved there; the approval is that host's only.
      */
-    consentCheck(harness: HarnessId, dir: string, projectId?: string): Promise<{ consented: boolean; path: string | null }>;
-    /** Record the approval of `dir` for `harness` in the app's own settings. Resolves the real path. */
-    consentRecord(harness: HarnessId, dir: string, projectId?: string): Promise<string>;
+    consentCheck(harness: HarnessId, dir: string, projectId?: string, hostId?: string): Promise<{ consented: boolean; path: string | null }>;
+    /** Record the approval of `dir` for `harness` in the app's own settings, for that host. Resolves the real path. */
+    consentRecord(harness: HarnessId, dir: string, projectId?: string, hostId?: string): Promise<string>;
     /** Every remembered approval, with whether its directory still exists. */
     consentList(): Promise<AgentConsentEntry[]>;
     /** Forget one approval; resolves with the remaining list. */
@@ -521,9 +518,10 @@ export interface RendererApi {
     /**
      * The project's agent tabs: the sessions its helper holds (live or ended, oldest first), then the sessions the
      * app remembers for the project that are not running. Main first starts again the remembered sessions whose
-     * host is gone (once per connection of the project), so this resolves after that.
+     * host is gone (once per connection of the project), so this resolves after that. `hostId`: the project's agent
+     * tabs on that host instead (its own helper's sessions and the tabs remembered there).
      */
-    list(projectId: string): Promise<AgentHostInfo[]>;
+    list(projectId: string, hostId?: string): Promise<AgentHostInfo[]>;
     /** Attach to the session's host. Idempotent; progress arrives as pushes. */
     attach(ref: AgentPaneRef): Promise<void>;
     /** Restart the session, resuming it; main stops a host still listening and starts the new one. */
@@ -577,6 +575,13 @@ export interface RendererApi {
     setSetting(ref: AgentPaneRef, setting: string, value: string, confirmed?: boolean): Promise<void>;
     /** Saves the Preferences permission defaults; a new dangerous value needs `confirmed`. */
     setPermissionDefaults(permissions: AgentPermissions, confirmed?: boolean): Promise<AppSettings>;
+    /**
+     * The one-time notice that this profile's stored permission defaults were converted to Auto, while it is due (once
+     * per profile, in one run of the app, until dismissed); null otherwise.
+     */
+    permissionDefaultsNotice(): Promise<PermissionDefaultsNotice | null>;
+    /** The user dismissed that notice. */
+    dismissPermissionDefaultsNotice(): Promise<void>;
     /** Enable, disable or reconnect an MCP server of the session. */
     mcpAction(ref: AgentPaneRef, server: string, action: McpAction): Promise<void>;
     approve(ref: AgentPaneRef, requestId: string, choiceId: string, message?: string): Promise<void>;
@@ -586,9 +591,10 @@ export interface RendererApi {
     snapshot(ref: AgentPaneRef): Promise<AgentSnapshot | null>;
     /**
      * Start the project's per-host status feed (main attaches to every session host it lists) and
-     * resolve with each host's current status. Idempotent; later changes arrive as `onAgentStatus`.
+     * resolve with each host's current status. Idempotent; later changes arrive as `onAgentStatus`. `hostId`: the
+     * feed of the project's agents on that host instead.
      */
-    statusWatch(projectId: string): Promise<AgentStatusEntry[]>;
+    statusWatch(projectId: string, hostId?: string): Promise<AgentStatusEntry[]>;
     /**
      * Local mux only: compare the topology's agent panes with the helper's live sessions (a live session with
      * no pane gets one in a new last window; a pane whose session is gone is reported `ended`, never removed)
@@ -624,6 +630,13 @@ export interface RendererApi {
      * line, a directory not consented, a turn running).
      */
     shell(ref: AgentPaneRef, command: string, opts: { excludeFromContext?: boolean; confirmed: true }): Promise<void>;
+    /**
+     * `/cd <directory>` (where the session reports `capabilities.changeDirectory`): main resolves `path` from the
+     * session's directory on its host and checks its consent, then restarts the harness there resuming the
+     * conversation. Resolves `{ consent }` (the real path) when the directory is not approved for the harness, changing
+     * nothing; `{ cwd, changed }` otherwise (`changed` false: already there). Rejects with why it refused.
+     */
+    changeDirectory(ref: AgentPaneRef, path: string): Promise<AgentChangeDirectoryResult>;
     /**
      * `@` mention: the files of the session's directory matching `query` (paths relative to it, at most 50), where the
      * session reports `capabilities.fileMentions`. Only paths: the message names the file, nothing reads it.
@@ -693,7 +706,6 @@ export interface RendererApi {
     onSettingsChanged(handler: (s: AppSettings) => void): () => void;
     onTerminalData(handler: (e: TerminalDataEvent) => void): () => void;
     onTerminalExit(handler: (e: TerminalExitEvent) => void): () => void;
-    onTmux(handler: (e: TmuxEvent) => void): () => void;
     onWatch(handler: (e: WatchPushEvent) => void): () => void;
     /**
      * @deprecated `evt:status`: a project's own (home) connection status, a projection of its host's status. Kept
@@ -731,21 +743,28 @@ export interface RendererApi {
     list(projectId: string): Promise<AgentWindowInfo[]>;
     /** A project's window records changed (re-read `list`). */
     onChanged(handler: (e: WindowsChangedEvent) => void): () => void;
-    /** A new window on a host (New window, ⇧⌘O): main checks, attaches the host and checks consent (P4.5). */
+    /**
+     * A new window on a host: main checks the request and attaches the host. A terminal is created by main, which
+     * answers with it; an agent request is only checked (start it with `agent.startSession`).
+     */
     create(req: WindowCreateRequest): Promise<WindowCreateResult>;
-    /** The project's recorded terminal windows on hosts other than its home (P4.5), oldest first. */
+    /** The folder each terminal pane on the project folder's host was started in, by pane key. */
+    terminalFolders(projectId: string): Promise<TerminalFolders>;
+    /** The project's recorded terminal windows on hosts other than its home, oldest first. */
     listTerminals(projectId: string): Promise<TerminalWindowInfo[]>;
     /** Forget a recorded terminal window (the user closed it while its host could not destroy it). */
     forgetTerminal(projectId: string, windowId: string): Promise<WindowForgetResult>;
-    /** Move one window into another project on the same host (P4.6); re-read the windows and scopes it names. */
+    /** Move one window into another project on the same host; re-read the windows and scopes it names. */
     move(req: WindowMoveRequest): Promise<WindowMoveResult>;
-    /** Windows whose project is gone, and whether the one-time notice shows (P4.6). */
+    /** Windows whose project is gone, and whether the one-time notice shows. */
     listOrphans(): Promise<OrphanWindowsList>;
     acknowledgeOrphans(ids: string[]): Promise<OrphanAcknowledgeResult>;
     /** Forget an orphan's record; nothing on its host is touched. */
     forgetOrphan(windowId: string): Promise<OrphanForgetResult>;
-    /** A project with a name only (P4.6): located by its first window. */
+    /** A project with a name only: located by its first window. */
     createProject(label: string): Promise<ProjectCreateResult>;
+    /** Rename a project, listed or name-only; only its name changes (its sessions stay connected). */
+    renameProject(projectId: string, label: string): Promise<ProjectRenameResult>;
     listNameOnlyProjects(): Promise<NameOnlyProjectInfo[]>;
     /** Delete a project; `disposition` says what happens to its windows (no default). */
     deleteProject(projectId: string, disposition: ProjectDeleteDisposition): Promise<ProjectDeleteResult>;
@@ -753,12 +772,25 @@ export interface RendererApi {
     mergeProjects(from: string, into: string): Promise<ProjectDeleteResult>;
   };
 
-  /** Navigation (step 4, P4.5): persists and connects in the background; resolves at once. */
+  /** Folders on a host, for the Host and Folder controls (read only). */
+  folders: {
+    /** Check a typed folder on a host before a create: it is a folder, it can be listed, its git branch. Never connects. */
+    check(req: FolderCheckRequest): Promise<FolderCheckResult>;
+    /**
+     * The folders directly inside an absolute path on a host: names only, at most 500, within 5 s, and it says when
+     * it was cut short. Addressed by host id and path; never connects a host.
+     */
+    list(req: FolderListRequest): Promise<FolderListResult>;
+    /** The folders last used to start something on `hostId`, newest first. */
+    recent(hostId: string): Promise<string[]>;
+  };
+
+  /** Navigation: persists and connects in the background; resolves at once. */
   nav: {
     set(req: NavSetRequest): Promise<void>;
   };
 
-  /** Attachments of projects to hosts other than their home (P4.5): their status, never a project's own. */
+  /** Attachments of projects to hosts other than their home: their status, never a project's own. */
   scopes: {
     statuses(): Promise<ScopeStatusEvent[]>;
     onStatus(handler: (e: ScopeStatusEvent) => void): () => void;

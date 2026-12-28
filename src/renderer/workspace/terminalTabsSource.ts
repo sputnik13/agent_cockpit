@@ -1,43 +1,29 @@
 /**
- * `TerminalTabsSource`: one adapter per terminal backend that exposes that
- * backend's tabs to the unified strip (docs/design/unified-tabs.md
- * "Tab model and strip composition"). Every adapter reads a per-project STORE,
- * never a mounted panel:
+ * `TerminalTabsSource`: the adapter that exposes the project's home terminal
+ * tabs to the unified strip (docs/design/unified-tabs.md "Tab model and strip
+ * composition"). It reads a per-project STORE, never a mounted panel: the
+ * cockpit-mux daemon topology in `muxTopologyStore`.
  *
- * - control-mode: `tmuxStore`'s per-project windows (label = tmux window name);
- * - cockpit-mux: `muxTopologyStore`'s per-project daemon topology;
- * - session-per-tab: `terminalsStore`'s per-project key list.
- *
- * Mux and session-per-tab labels are app-side names: the user's rename from
- * `terminalTabLabelsStore`, else the project directory's basename.
+ * Labels are app-side names: the user's rename from `terminalTabLabelsStore`,
+ * else the project directory's basename.
  *
  * `authoritative` means the list is loaded AND the project is connected; only
  * then may the strip prune a saved key against it.
  */
 import type { HarnessTerminalSpec } from '@shared/agent/terminalCommand';
-import { escapeFormat, killWindow, renameWindow } from '@shared/tmux';
-import type { TerminalBackend } from '@shared/settings';
 import { agentCockpit, useProjectsStore, useSessionStore } from '../providerClient';
-import { useTmuxStore } from '../tmux/tmuxStore';
-import {
-  createTerminalWindow,
-  filterVisibleTabs,
-  isControlSessionInitialized,
-  subscribeControlInitialized,
-} from '../tmux/controlSession';
-import { terminalsSliceOf, useTerminalsStore } from '../terminal/terminalsStore';
 import { muxSliceOf, useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { isAgentPane, shownTerminalWindow, terminalMuxWindows } from '../terminal/muxTopologyModel';
-import { controlTabActionsFor } from '../tmux/controlTabActions';
 import { muxTabActionsFor, type MuxTabActions } from '../terminal/muxTabActions';
-import * as terminalRegistry from '../terminal/terminalRegistry';
 import { tabLabelsOf, useTerminalTabLabelsStore } from './terminalTabLabelsStore';
 import {
+  DEFAULT_TERMINAL_LABEL,
   tabKeyId,
   type TabKey,
   type TabSourceList,
   type TerminalBackendId,
 } from './workspaceTabsStore';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 export interface TerminalTab {
   key: TabKey & { kind: 'terminal' };
@@ -60,8 +46,6 @@ export interface TerminalTabsList extends TabSourceList {
 export interface TerminalHealth {
   state: 'starting' | 'running' | 'failed' | 'gone';
   detail?: string;
-  /** Identifies this tab among tabs that reuse its key (session-per-tab): a different value later means another tab. */
-  token?: number;
 }
 
 /** A harness create made a window (it may be running) but its key could not be read back: it cannot be ended by key. */
@@ -92,12 +76,6 @@ export interface TerminalTabsSource {
   tabIdFor?(keyId: string): string;
   /** How a just-opened harness terminal is doing (see {@link TerminalHealth}); absent where the backend cannot tell. */
   health?(keyId: string): TerminalHealth;
-  /**
-   * The tab's current directory, where the backend exposes it (control-mode tmux asks the
-   * pane; the mux and session-per-tab backends do not report a live directory to the
-   * renderer, so they omit this and the caller falls back to the project directory).
-   */
-  currentDirectory?(tabId: string): Promise<string | null>;
   rename(tabId: string, name: string): Promise<void>;
   close(tabId: string): Promise<void>;
   /** Called on any change that can alter `list()`. Returns an unsubscribe. */
@@ -115,24 +93,8 @@ export class NotWiredError extends Error {
 const isConnected = (projectId: string): boolean =>
   useSessionStore.getState().statuses[projectId]?.state === 'connected';
 
-/** The project directory's basename (the default app-side tab name). */
-export function projectDirBasename(projectId: string): string | null {
-  const project = useProjectsStore.getState().projects.find((p) => p.id === projectId);
-  const conn = project?.connection;
-  const path = conn ? (conn.kind === 'local' ? conn.rootPath : conn.remotePath) : '';
-  const base = path
-    .replace(/[\\/]+$/, '')
-    .split(/[\\/]/)
-    .pop();
-  return base || null;
-}
-
-function appLabel(projectId: string, id: string, fallback: string): string {
-  return (
-    tabLabelsOf(useTerminalTabLabelsStore.getState(), projectId)[id] ??
-    projectDirBasename(projectId) ??
-    fallback
-  );
+function appLabel(projectId: string, id: string): string {
+  return tabLabelsOf(useTerminalTabLabelsStore.getState(), projectId)[id] ?? DEFAULT_TERMINAL_LABEL;
 }
 
 function subscribeAll(
@@ -156,92 +118,6 @@ function termKey(
   return { kind: 'terminal', backend, epoch, id };
 }
 
-/** Control-mode: tmux windows from `tmuxStore`; the label is the tmux window name. */
-export function controlModeTabsSource(projectId: string): TerminalTabsSource {
-  const view = () => useTmuxStore.getState().byProject[projectId];
-  const loaded = (): boolean => {
-    const v = view();
-    // `sessionId` is set at attach, BEFORE `list-windows` was read, so it is not
-    // enough: wait for the control session's non-empty authoritative sync of the
-    // current channel epoch (the signal that marks `initializedEpoch`).
-    return Boolean(v?.isOpen && v.sessionId) && isControlSessionInitialized(projectId);
-  };
-  const cmd = async (args: string): Promise<void> => {
-    // Explicitly addressed (CLAUDE.md "tmux control commands must be explicitly addressed").
-    await useTmuxStore.getState().command(args, projectId);
-  };
-  return {
-    backend: 'control',
-    projectId,
-    get authoritative() {
-      return loaded() && isConnected(projectId);
-    },
-    list() {
-      const v = view();
-      // tmux window ids restart with the server; the session id is the epoch.
-      const epoch = v?.sessionId ?? '';
-      const ids = v ? filterVisibleTabs(v.windowOrder, v.windows) : [];
-      const tabs = ids.map((id, i) => {
-        const name = v?.windows[id]?.name;
-        const key = termKey('control', epoch, id);
-        return {
-          key,
-          id: tabKeyId(key),
-          label: name && name !== id ? name : String(i + 1),
-          active: v?.activeWindowId === id,
-        };
-      });
-      return { tabs, keys: tabs.map((t) => t.key), authoritative: this.authoritative };
-    },
-    // A mounted panel runs its own verbs (selection + afterStructural); otherwise store-only.
-    select: async (tabId) => {
-      const panel = controlTabActionsFor(projectId);
-      if (panel) panel.select(tabId);
-      else await cmd(`select-window -t ${tabId}`);
-    },
-    create: async (directory, harness) => {
-      // Control-mode has no harness window (the strip never offers one there).
-      if (harness) throw new NotWiredError('control', 'create(harness)');
-      const panel = controlTabActionsFor(projectId);
-      if (panel) {
-        panel.create(directory);
-        return null; // the new window is activated when it appears in the list
-      }
-      return createTerminalWindow(projectId, directory);
-    },
-    currentDirectory: async (tabId) => {
-      try {
-        // A window id targets that window's active pane.
-        const reply = await useTmuxStore
-          .getState()
-          .command(`display-message -p -t ${tabId} '#{pane_current_path}'`, projectId);
-        return reply.error ? null : reply.lines[0]?.trim() || null;
-      } catch {
-        return null;
-      }
-    },
-    // tmux format-expands rename-window args: a literal `#` is written `##`.
-    rename: async (tabId, name) => {
-      const panel = controlTabActionsFor(projectId);
-      if (panel) panel.rename(tabId, name);
-      else await cmd(renameWindow(tabId, escapeFormat(name.trim())));
-    },
-    // The consent dialog and last-tab respawn stay with the caller / ControlTerminalPanel.
-    // kill-window by id never changes the current window.
-    close: async (tabId) => {
-      const panel = controlTabActionsFor(projectId);
-      if (panel) panel.close(tabId);
-      else await cmd(killWindow(tabId));
-    },
-    subscribe: (listener) =>
-      subscribeAll(listener, [
-        ...commonSubs,
-        (l) => useTmuxStore.subscribe(l),
-        subscribeControlInitialized,
-      ]),
-  };
-}
-
 function mux(projectId: string, method: string): MuxTabActions {
   const actions = muxTabActionsFor(projectId);
   if (!actions) throw new NotWiredError('mux', `${method} (terminal panel not mounted)`);
@@ -263,7 +139,7 @@ async function muxWindowIdOf(projectId: string, paneKey: string): Promise<string
   const known = find(muxSliceOf(useMuxTopologyStore.getState(), projectId).snapshot);
   if (known) return known;
   const snapshot = await agentCockpit.muxSessions.topology(projectId).catch((e: unknown) => {
-    throw new WindowUnknownError(`the daemon topology could not be read: ${e instanceof Error ? e.message : String(e)}`);
+    throw new WindowUnknownError(`the daemon topology could not be read: ${ipcErrorText(e)}`);
   });
   useMuxTopologyStore.getState().commit(projectId, snapshot);
   const found = find(snapshot);
@@ -289,13 +165,13 @@ export function muxTabsSource(projectId: string): TerminalTabsSource {
       const windows = session ? terminalMuxWindows(session) : [];
       // The active terminal tab is the window the terminal body shows (the daemon's active window may be agent-only).
       const shown = shownTerminalWindow(session)?.windowId;
-      const tabs = windows.map((w, i) => {
+      const tabs = windows.map((w) => {
         const key = termKey('mux', snapshot.epoch, w.windowId);
         const id = tabKeyId(key);
         return {
           key,
           id,
-          label: appLabel(projectId, id, `Tab ${i + 1}`),
+          label: appLabel(projectId, id),
           active: w.windowId === shown,
         };
       });
@@ -356,69 +232,7 @@ export function muxTabsSource(projectId: string): TerminalTabsSource {
   };
 }
 
-/** Session-per-tab terminal keys have no backend epoch (a freed key can be reused). */
-export const SESSION_TAB_EPOCH = '';
-
-/** Session-per-tab: the key list from `terminalsStore`. */
-export function sessionTabsSource(projectId: string): TerminalTabsSource {
-  const slice = () => terminalsSliceOf(useTerminalsStore.getState(), projectId);
-  const isActiveProject = (): boolean => useProjectsStore.getState().activeId === projectId;
-  return {
-    backend: 'session',
-    projectId,
-    get authoritative() {
-      return slice().loaded && isConnected(projectId);
-    },
-    list() {
-      const s = slice();
-      const tabs = s.keys.map((k) => {
-        const key = termKey('session', SESSION_TAB_EPOCH, k);
-        const id = tabKeyId(key);
-        return { key, id, label: appLabel(projectId, id, k), active: k === s.activeKey };
-      });
-      return { tabs, keys: tabs.map((t) => t.key), authoritative: this.authoritative };
-    },
-    select: async (tabId) => useTerminalsStore.getState().setActive(tabId, projectId),
-    create: async (directory, harness) => {
-      // `add` and `close` address the visible project (as the panel's `+`/× do).
-      if (!isActiveProject()) throw new NotWiredError('session', 'create(background project)');
-      return useTerminalsStore.getState().add(undefined, directory, harness);
-    },
-    tabIdFor: (keyId) => tabKeyId(termKey('session', SESSION_TAB_EPOCH, keyId)),
-    health(keyId) {
-      const outcome = terminalRegistry.openOutcome(projectId, 'terminal', keyId);
-      const token = terminalRegistry.openGeneration(projectId, keyId);
-      const t = token === undefined ? {} : { token };
-      if (outcome?.state === 'failed') return { state: 'failed', detail: outcome.detail, ...t };
-      if (outcome?.state === 'ended') return { state: 'gone', detail: 'the process exited', ...t };
-      if (!slice().keys.includes(keyId)) return { state: 'gone', detail: 'the tab is no longer listed', ...t };
-      return { state: outcome?.state === 'open' ? 'running' : 'starting', ...t };
-    },
-    rename: async (tabId, name) => {
-      const key = termKey('session', SESSION_TAB_EPOCH, tabId);
-      useTerminalTabLabelsStore.getState().rename(projectId, tabKeyId(key), name);
-    },
-    close: async (tabId) => {
-      if (!isActiveProject()) throw new NotWiredError('session', 'close(background project)');
-      // Tear down the renderer instance; store.close kills the session.
-      terminalRegistry.dispose(projectId, 'terminal', tabId);
-      await useTerminalsStore.getState().close(tabId);
-    },
-    subscribe: (listener) =>
-      subscribeAll(listener, [
-        ...commonSubs,
-        (l) => useTerminalsStore.subscribe(l),
-        (l) => useTerminalTabLabelsStore.subscribe(l),
-      ]),
-  };
-}
-
-/** The adapter for the selected terminal backend setting. */
-export function terminalTabsSource(
-  backend: TerminalBackend,
-  projectId: string,
-): TerminalTabsSource {
-  if (backend === 'control-mode') return controlModeTabsSource(projectId);
-  if (backend === 'cockpit-mux') return muxTabsSource(projectId);
-  return sessionTabsSource(projectId);
+/** The adapter for the project's home terminal tabs (the cockpit mux, the only terminal backend). */
+export function terminalTabsSource(projectId: string): TerminalTabsSource {
+  return muxTabsSource(projectId);
 }

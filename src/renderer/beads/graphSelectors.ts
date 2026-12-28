@@ -12,13 +12,6 @@ export function statusGroup(status: string): StatusGroup {
   return KNOWN.has(status) ? (status as StatusGroup) : 'ready';
 }
 
-export const GROUP_LABEL: Record<StatusGroup, string> = {
-  ready: 'Ready',
-  in_progress: 'In progress',
-  blocked: 'Blocked',
-  closed: 'Closed',
-};
-
 /**
  * Single source for search matching across all workgraph views (Flat, Tree,
  * Graph, Columns). Matches an issue's id, its short id suffix, its title, or its

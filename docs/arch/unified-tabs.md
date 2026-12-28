@@ -17,9 +17,9 @@ Tab model and the per-project state around it (as built:
 [src/renderer/agent/harnessStore.ts:118](../../src/renderer/agent/harnessStore.ts#L118),
 [src/renderer/agent/attentionStore.ts:73](../../src/renderer/agent/attentionStore.ts#L73),
 [src/renderer/agent/draftStore.ts:25](../../src/renderer/agent/draftStore.ts#L25),
-[src/renderer/workspace/terminalTabLabelsStore.ts:28](../../src/renderer/workspace/terminalTabLabelsStore.ts#L28),
-[src/renderer/workspace/harnessTabsStore.ts:40](../../src/renderer/workspace/harnessTabsStore.ts#L40),
-[src/shared/settings.ts:253](../../src/shared/settings.ts#L253)):
+[src/renderer/workspace/terminalTabLabelsStore.ts:26](../../src/renderer/workspace/terminalTabLabelsStore.ts#L26),
+[src/renderer/workspace/harnessTabsStore.ts:39](../../src/renderer/workspace/harnessTabsStore.ts#L39),
+[src/shared/settings.ts:219](../../src/shared/settings.ts#L219)):
 
 ```mermaid
 erDiagram
@@ -70,17 +70,17 @@ erDiagram
 
 | Fact | Owner | Persistence |
 | --- | --- | --- |
-| Terminal tabs, their names (control-mode), splits, lifecycle | The backend: `tmuxStore`, `terminalsStore`, `muxTopologyStore` (per project) and the backend itself | tmux server / mux daemon |
+| Terminal tabs, splits, lifecycle | Cockpit mux: `terminalsStore`, `muxTopologyStore` (per project) and the mux daemon itself | mux daemon (catalog) |
 | Agent tab identity (one per session host, plus pending tabs) | `harnessStore` | host registry in main (pending tabs: never) |
-| Which agent sessions a project has (running or not), and what each is started again from | main `SessionRestorer` over the tab memory; the helper only lists what it still runs | `agent-pane-resume.json` in user data (per profile, project and agent id); nothing in the helper |
+| Which agent sessions a project has (running or not), and what each is started again from | main `SessionRestorer` over the tab memory; the helper only lists what it still runs | `agent-windows.json` (version 2) in user data, keyed by host id and agent id with the project a field, plus one window record per tab; the older builds' `agent-pane-resume.json` is only a legacy mirror; nothing in the helper |
 | How long a helper keeps an unattended, quiet session | settings; given to a broker when it is started | `agentIdleMinutes` in `userData/config.json` |
 | Live turn and approval state of a mounted session | `agentStore` slot | none |
 | Agent attention (needs-you, running, idle, ended, unknown) | main `AgentManager` publishes; `attentionStore` folds | none |
 | Composer drafts | `draftStore`, keyed `(projectId, agentId)` | none (kept across a disconnect) |
 | Tab order and the active tab | `workspaceTabsStore` | `localStorage` `agent-cockpit:tabs:<projectId>` |
-| App-side tab names (mux, session-per-tab, agent tabs) | `terminalTabLabelsStore` | `localStorage` `agent-cockpit:tab-labels:<projectId>` |
+| App-side tab names (terminal and agent tabs) | `terminalTabLabelsStore` | `localStorage` `agent-cockpit:tab-labels:<projectId>` |
 | Agent pane placement (window, split position, active pane, zoom) on the Cockpit mux | the mux daemon; read through `muxTopologyStore` | mux catalog |
-| Whether a placed agent is live or ended, and its resume facts | main `MuxAgentPanes` publishes `evt:agent-panes`; `agentPanesStore` holds it | resume facts: `agent-pane-resume.json` in user data (per profile and project) |
+| Whether a placed agent is live or ended, and its resume facts | main `MuxAgentPanes` publishes `evt:agent-panes`; `agentPanesStore` holds it | resume facts: `agent-windows.json` in user data (per profile, host and agent id; `agent-pane-resume.json` is only the legacy mirror) |
 | Harness terminal tab to session link | `harnessTabsStore` | none (the mux re-learns it from the daemon's stored spec) |
 | Consent record | main `consent.ts` only | `agentConsent` in `userData/config.json` |
 | Notification preference | settings | `agentNotify` in `userData/config.json` |
@@ -93,7 +93,7 @@ Pending agent tab (as built:
 
 ```mermaid
 stateDiagram-v2
-  [*] --> checking: + menu / shortcut (openPendingAgent)
+  [*] --> checking: a no-dialog agent entry (openPendingAgent)
   checking --> asking: main says not consented
   checking --> starting: consented (launchPending)
   checking --> error: check failed
@@ -133,9 +133,9 @@ stateDiagram-v2
 ```
 
 Local session connection as reported by `SessionManager` (as built:
-[electron/main/providers/sessionManager.ts:178](../../electron/main/providers/sessionManager.ts#L178),
-[electron/main/providers/sessionManager.ts:518](../../electron/main/providers/sessionManager.ts#L518),
-[electron/main/providers/sessionManager.ts:703](../../electron/main/providers/sessionManager.ts#L703)):
+[electron/main/providers/sessionManager.ts:184](../../electron/main/providers/sessionManager.ts#L184),
+[electron/main/providers/sessionManager.ts:525](../../electron/main/providers/sessionManager.ts#L525),
+[electron/main/providers/sessionManager.ts:720](../../electron/main/providers/sessionManager.ts#L720)):
 
 ```mermaid
 stateDiagram-v2
@@ -151,8 +151,8 @@ stateDiagram-v2
 
 Consent-gated start (as built:
 [src/renderer/agent/pendingAgent.ts:44](../../src/renderer/agent/pendingAgent.ts#L44),
-[electron/main/agent/ipc.ts:261](../../electron/main/agent/ipc.ts#L261),
-[electron/main/agent/ipc.ts:357](../../electron/main/agent/ipc.ts#L357),
+[electron/main/agent/ipc.ts:264](../../electron/main/agent/ipc.ts#L264),
+[electron/main/agent/ipc.ts:376](../../electron/main/agent/ipc.ts#L376),
 [electron/main/agent/consent.ts:71](../../electron/main/agent/consent.ts#L71)):
 
 ```mermaid
@@ -179,9 +179,9 @@ sequenceDiagram
 ```
 
 Attention feed (as built:
-[electron/main/agent/ipc.ts:585](../../electron/main/agent/ipc.ts#L585),
-[electron/main/agent/brokerManager.ts:486](../../electron/main/agent/brokerManager.ts#L486),
-[electron/main/agent/brokerManager.ts:1658](../../electron/main/agent/brokerManager.ts#L1658),
+[electron/main/agent/ipc.ts:652](../../electron/main/agent/ipc.ts#L652),
+[electron/main/agent/brokerManager.ts:520](../../electron/main/agent/brokerManager.ts#L520),
+[electron/main/agent/brokerManager.ts:1792](../../electron/main/agent/brokerManager.ts#L1792),
 [src/renderer/workspace/panelDataSync.ts:118](../../src/renderer/workspace/panelDataSync.ts#L118),
 [src/renderer/workspace/attentionJump.ts:49](../../src/renderer/workspace/attentionJump.ts#L49)):
 
@@ -204,23 +204,23 @@ sequenceDiagram
 
 Command hand-off into a terminal tab (as built:
 [src/renderer/workspace/handoff.ts:108](../../src/renderer/workspace/handoff.ts#L108),
-[src/renderer/workspace/terminalInput.ts:177](../../src/renderer/workspace/terminalInput.ts#L177),
-[src/renderer/workspace/terminalInput.ts:197](../../src/renderer/workspace/terminalInput.ts#L197),
-[electron/main/ipc/index.ts:1206](../../electron/main/ipc/index.ts#L1206)):
+[src/renderer/workspace/terminalInput.ts:93](../../src/renderer/workspace/terminalInput.ts#L93),
+[src/renderer/workspace/terminalInput.ts:55](../../src/renderer/workspace/terminalInput.ts#L55),
+[electron/main/ipc/index.ts:1370](../../electron/main/ipc/index.ts#L1370)):
 
 ```mermaid
 sequenceDiagram
   participant Card as approval card
   participant H as HandoffHost (workspace)
   participant T as terminalInput
-  participant B as backend (tmux / main / mux daemon)
+  participant B as main / mux daemon
   participant PR as PaneRenderer
   Card->>Card: checkCommandForTyping (one printable line, <= 4096, no Cf)
   Card->>H: typeInTerminal(tab, text)
   H->>H: re-check text rules
   H->>T: typeAtPrompt(tab, text)
-  T->>B: read pane state (copy-mode, synchronize, broadcast)
-  alt unreadable or unsafe
+  T->>B: mux-sessions:list (the pane's input broadcast, unreadProjectIds)
+  alt unreadable, unlisted or broadcast on
     T-->>H: refused (fail closed)
   else safe
     T->>PR: paste(text), no newline
@@ -231,8 +231,8 @@ sequenceDiagram
 ```
 
 Disconnect and reconnect of a local project (as built:
-[electron/main/providers/sessionManager.ts:703](../../electron/main/providers/sessionManager.ts#L703),
-[src/renderer/workspace/panelDataSync.ts:132](../../src/renderer/workspace/panelDataSync.ts#L132),
+[electron/main/providers/sessionManager.ts:720](../../electron/main/providers/sessionManager.ts#L720),
+[src/renderer/workspace/panelDataSync.ts:130](../../src/renderer/workspace/panelDataSync.ts#L130),
 [src/renderer/terminal/terminalEpochStore.ts:28](../../src/renderer/terminal/terminalEpochStore.ts#L28)):
 
 ```mermaid
@@ -257,8 +257,8 @@ sequenceDiagram
 ## Invariants
 
 - The strip never owns terminal or agent state, and never prunes against a list that is not loaded and connected.
-- Tab keys carry the backend session epoch; per-tab caches are scoped by project because control-mode ids repeat
-  across tmux servers.
+- Tab keys carry the backend session epoch; per-tab caches are scoped by project because window and pane ids are
+  unique only within one mux daemon.
 - Bodies stay mounted; a hidden host (zero box) never produces a client size or a refresh.
 - Consent is resolved and enforced in main for every harness start, restart and harness terminal; a renderer settings
   patch can never write it.

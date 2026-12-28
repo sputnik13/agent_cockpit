@@ -2,6 +2,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { ProjectInfo } from '@shared/ipc/channels';
 import { storageKey } from './tabState';
+import { installFakeLocalStorage, removeFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 vi.mock('../providerClient', () => ({
   useProjectsStore: {
@@ -20,17 +21,11 @@ async function freshStore() {
 
 describe('content tabs persistence', () => {
   // jsdom here has no localStorage; install a Map-backed fake (see focusMemory.test.ts).
-  let backing: Map<string, string>;
   beforeEach(() => {
-    backing = new Map();
-    (globalThis as unknown as { localStorage: unknown }).localStorage = {
-      getItem: (k: string) => (backing.has(k) ? backing.get(k)! : null),
-      setItem: (k: string, v: string) => void backing.set(k, String(v)),
-      removeItem: (k: string) => void backing.delete(k),
-    };
+    installFakeLocalStorage();
   });
   afterEach(() => {
-    delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+    removeFakeLocalStorage();
   });
 
   it('persists opens, and a fresh app instance restores the tabs and active tab', async () => {

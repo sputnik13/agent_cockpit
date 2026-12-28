@@ -12,7 +12,7 @@ import { agentWindowInfo, type WindowRegistry } from './windowRegistry';
 
 export interface WindowsIpcDeps {
   registry: Pick<WindowRegistry, 'list' | 'onChanged'>;
-  /** The location a record resolves to (step 4, P4.3); absent or null leaves the info without one. */
+  /** The location a record resolves to; absent or null leaves the info without one. */
   locationOf?: (record: WindowRecord) => Location | null;
   /** Forward a change to the main window (`evt:windows-changed`). */
   send: (payload: WindowsChangedEvent) => void;

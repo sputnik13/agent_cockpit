@@ -20,18 +20,24 @@ npmRebuild: false
 afterPack: scripts/sign-macos-after-pack.mjs
 
 # Ship the compiled app + manifest. Production `dependencies` (including the
-# native better-sqlite3 / node-pty / ssh2) are bundled and rebuilt against
+# native better-sqlite3 / ssh2) are bundled and rebuilt against
 # Electron's ABI automatically; unpack their .node binaries from the asar so
 # they can be dlopen'd at runtime.
 files:
   - out/**/*
   - package.json
+  # Anthropic's Claude Agent SDK is NOT shipped (docs/BUILD.md "Claude Agent SDK"):
+  # it is a devDependency (types, tests, `npm run dev`), and the packaged app
+  # downloads it, after the user agrees, into its own profile
+  # (userData/sdk/<version>). Excluded here as well, with its per-platform packages
+  # (which carry a Claude CLI executable: the app ships NO harness CLI; every
+  # Claude session runs the `claude` on the login PATH of the host it runs on),
+  # so no dependency path can bring a file of it into the package. Never
+  # `omit=optional` (that also drops fsevents).
+  - '!**/node_modules/@anthropic-ai/claude-agent-sdk/**'
+  - '!**/node_modules/@anthropic-ai/claude-agent-sdk-*/**'
 asarUnpack:
   - '**/*.node'
-  # Agent panes (experimental): the Claude Agent SDK ships its CLI as a native
-  # executable in a per-platform package. It must be a plain file to be exec'd;
-  # the adapter host redirects its path from app.asar to app.asar.unpacked.
-  - '**/node_modules/@anthropic-ai/claude-agent-sdk-*/**'
 
 # Ship the prebuilt remote-helper binaries + manifest outside the asar so they
 # can be read as plain files at runtime (they are uploaded via SFTP to the
@@ -49,6 +55,11 @@ extraResources:
       - '**/*'
   - from: node_modules/@wterm/ghostty/wasm/ghostty-vt.wasm
     to: ghostty-wasm/ghostty-vt.wasm
+  # Third-party notices (the vendor marks' licence; that the Claude Agent SDK is
+  # downloaded by the user under Anthropic's terms) as a plain file: Contents/Resources/THIRD_PARTY_NOTICES.md (macOS)
+  # or resources/THIRD_PARTY_NOTICES.md (Linux).
+  - from: THIRD_PARTY_NOTICES.md
+    to: THIRD_PARTY_NOTICES.md
 
 mac:
   # electron-builder derives the macOS icon bundle from this square, alpha-preserving PNG.

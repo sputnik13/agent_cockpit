@@ -11,8 +11,9 @@
  *   go first (an agent split in one moves with it); a window refused `first-tab` (its session's root, while a sibling
  *   was still there) is tried again once the others moved, so a project with several tabs empties in one delete.
  *   `close` closes each as a tab close does and deletes nothing while any remains. `keep` records the project's home
- *   mux windows (so the notice can list them) and leaves every record and every session as it is. No path removes a
- *   window record or ends a session it did not name. The Run panel's own terminal is no window of the project here:
+ *   mux windows (so the notice can list them; a window that cannot be recorded, or a project with no home location,
+ *   refuses the delete) and leaves every record and every session as it is. No path removes a window record or ends
+ *   a session it did not name. The Run panel's own terminal is no window of the project here:
  *   it is left to the project's removal, as `projects:remove` leaves it.
  * - A name-only project is deleted directly, but only while no window record names it.
  * - Merge is delete with `move` into the other project.
@@ -27,6 +28,7 @@ import type {
   OrphanWindowsList,
   ProjectCreateResult,
   ProjectDeleteDisposition,
+  ProjectRenameResult,
   ProjectDeleteResult,
   WindowMoveRequest,
   WindowMoveResult,
@@ -47,6 +49,11 @@ export interface ProjectLifecycleDeps {
   listNameOnly: () => NameOnlyProjectInfo[];
   /** Remove a name-only project (it has no windows). */
   removeNameOnly: (projectId: string) => void;
+  /**
+   * Change only a project's name (listed or name-only); false when there is no such project. Never closes or
+   * reconnects anything: a name is not a connection.
+   */
+  rename: (projectId: string, label: string) => boolean;
   /** How many open window records name the project (any kind). */
   openRecordCount: (projectId: string) => number;
   /** Remove a listed project as `projects:remove` does (sessions closed in the app, records kept). */
@@ -60,7 +67,10 @@ export interface ProjectLifecycleDeps {
   move: (req: WindowMoveRequest) => Promise<WindowMoveResult>;
   /** Close one window as its tab's close does; throws when it could not be closed. */
   close: (projectId: string, window: ProjectWindow) => Promise<void>;
-  /** `keep`: record the project's home mux windows, so they are listed as orphans once it is gone. */
+  /**
+   * `keep`: record the project's home mux windows, so they are listed as orphans once it is gone. Throws when they
+   * cannot all be recorded or the project has no home location: the delete then refuses and nothing is removed.
+   */
   recordHomeWindows: (projectId: string, windows: ProjectWindow[]) => void;
   /** Every window record whose project is gone (`orphanWindowsOn`), as stored. */
   orphanRecords: () => WindowRecord[];
@@ -87,13 +97,31 @@ const text = (v: unknown, max = 1024): string | null =>
 const hasControl = (v: string): boolean => [...v].some((c) => c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f);
 
 export function createNameOnlyProject(deps: ProjectLifecycleDeps, raw: unknown): ProjectCreateResult {
-  const label = (raw as { label?: unknown } | null)?.label;
-  if (typeof label !== 'string' || label.trim().length === 0 || label.length > MAX_LABEL || hasControl(label)) {
+  const label = projectName((raw as { label?: unknown } | null)?.label);
+  if (!label) {
     return { ok: false, reason: 'invalid', message: 'A project needs a name (one line, at most 200 characters).' };
   }
-  const project = deps.createNameOnly(label.trim());
+  const project = deps.createNameOnly(label);
   deps.projectsChanged();
   return { ok: true, project };
+}
+
+/** The name a request asks for, trimmed; null when it is not one line of 1 to 200 characters. */
+function projectName(v: unknown): string | null {
+  if (typeof v !== 'string' || v.trim().length === 0 || v.length > MAX_LABEL || hasControl(v)) return null;
+  return v.trim();
+}
+
+/** `projects:rename {projectId, label}`: a located or name-only project's name; nothing else changes. */
+export function renameProject(deps: ProjectLifecycleDeps, raw: unknown): ProjectRenameResult {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  const projectId = text(r['projectId']);
+  const label = projectName(r['label']);
+  if (!projectId) return { ok: false, reason: 'invalid', message: 'The rename names no project.' };
+  if (!label) return { ok: false, reason: 'invalid', message: 'A project needs a name (one line, at most 200 characters).' };
+  if (!deps.rename(projectId, label)) return { ok: false, reason: 'unknown-project', message: 'That project does not exist.' };
+  deps.projectsChanged();
+  return { ok: true, label };
 }
 
 function parseDisposition(v: unknown): ProjectDeleteDisposition | null {

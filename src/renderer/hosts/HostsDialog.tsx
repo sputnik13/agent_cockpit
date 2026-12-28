@@ -7,6 +7,7 @@ import { HostChip, hostStateText } from './HostChip';
 import { HostDisconnectNote, HostProjectsLine, hostProjectNames, useHostConnectAction } from './HostConnectAction';
 import { useHostsStore } from './hostsStore';
 import { RemoveHostConfirm } from './RemoveHostConfirm';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 /** What a row can open: its rename, its address edit, or the confirm of its removal. */
 type RowField = 'rename' | 'address' | 'remove';
@@ -362,7 +363,7 @@ function RenameField({
       const renamed = await rename(host.hostId, value);
       onDone(renamed.name);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(ipcErrorText(err));
     } finally {
       setSaving(false);
     }

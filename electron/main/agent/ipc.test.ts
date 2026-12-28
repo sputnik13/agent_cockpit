@@ -8,8 +8,11 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Channels } from '@shared/ipc/channels';
-import { AGENT_TEXT_LIMIT, isConsentRequired } from '@shared/agent/types';
+import { AGENT_TEXT_LIMIT, isConsentRequired, type AgentAvailability } from '@shared/agent/types';
+import type { ClaudeSdkState } from '@shared/agent/claudeSdk';
 import { DEFAULT_SETTINGS, normalizeSettings, type AppSettings } from '@shared/settings';
+import { DEFAULT_AGENT_PERMISSIONS, type AgentPermissions } from '@shared/agent/permissions';
+import type { AgentStartChoices } from '@shared/agent/startOptions';
 
 const handlers = vi.hoisted(() => new Map<string, (e: unknown, req: unknown) => unknown>());
 /** Main's native delete dialog, and the window an IPC request came from. */
@@ -23,8 +26,10 @@ vi.mock('electron', () => ({
   BrowserWindow: { fromWebContents: native.fromWebContents },
 }));
 
-import { MUX_STOPPED_CAVEAT, registerAgentIpc, TERMINAL_STANDING_CAVEAT, TERMINAL_TAB_CAVEAT } from './ipc';
+import { MUX_STOPPED_CAVEAT, registerAgentIpc, TERMINAL_STANDING_CAVEAT } from './ipc';
 import { ForkFailed } from './fork';
+import { checkFolder } from '../windows/folderCheck';
+import { localFolderReads } from '../windows/hostFolders';
 import { LOCAL_SCOPE, recordConsent, type ConsentScope, type ConsentStore } from './consent';
 
 let base: string;
@@ -33,7 +38,20 @@ const store: ConsentStore = {
   load: () => settings,
   save: (patch) => (settings = normalizeSettings({ ...settings, ...patch })),
 };
-const starts: Array<{ root: string; harness: string }> = [];
+const starts: Array<{ root: string; harness: string; permissions?: unknown; model?: string; effort?: string }> = [];
+let startUnapplied: string[] = [];
+let startAttached = false;
+let startChoices: AgentStartChoices = { models: [], efforts: [] };
+/** The per-harness Preferences default a start's approval is compared with. */
+let permissionDefaults: AgentPermissions = DEFAULT_AGENT_PERMISSIONS;
+/** The host of each project's own folder. */
+const homeHosts = new Map<string, string>([
+  ['p1', 'local'],
+  ['r1', 'host-1'],
+]);
+/** The folders main reported as used to start something. */
+const foldersUsed: Array<{ projectId: string; root: string }> = [];
+let folderUsedFails = false;
 const restarts: Array<{ harness: string; root: string }> = [];
 let sessionListener: ((ref: { projectId: string; agentId: string }, sessionId: string) => void) | null = null;
 const listed: Array<{ harness: string; cwd: string }> = [];
@@ -60,6 +78,14 @@ const manager = {
     starts.push(req);
     return 'agent-1';
   }),
+  /** The start main calls: the same start, answering with what could not be applied. */
+  startWith: vi.fn(async (req: { root: string; harness: string }): Promise<{ agentId: string; unapplied: string[]; attached?: true }> => ({
+    agentId: await manager.start(req),
+    unapplied: startUnapplied,
+    ...(startAttached ? { attached: true as const } : {}),
+  })),
+  /** What a harness reported on the project's host in this run. */
+  startChoices: vi.fn((_projectId: string, _harness: string) => startChoices),
   setSetting: vi.fn(async () => ({ ok: true })),
   shell: vi.fn(async (_ref: unknown, command: string): Promise<{ ok: boolean; error?: string }> =>
     command === 'busy' ? { ok: false, error: 'A turn is running: run the command when it has ended' } : { ok: true },
@@ -92,6 +118,12 @@ const manager = {
   setAgyLevel: vi.fn(async (_ref: unknown, _value: string, authorize: (h: string, r: string) => Promise<string>) => {
     toolAccessRoots.push(await authorize('agy', snapshotCwd));
     return { ok: true };
+  }),
+  /** A `/cd`: the manager authorizes the directory main resolved, as the real one does inside its start lock. */
+  changeDirectory: vi.fn(async (_ref: unknown, target: string, authorize: (h: string, r: string) => Promise<string>) => {
+    cdBeforeAuthorize?.();
+    const root = await authorize(cdHarness, target);
+    return { root, changed: root !== snapshotCwd };
   }),
   snapshot: vi.fn((): { harness: string; cwd: string } | null => ({ harness: 'claude', cwd: snapshotCwd })),
   cancelQueued: vi.fn(async (_ref: unknown, queueId: string) =>
@@ -126,7 +158,7 @@ const heldSessions = vi.fn((): Array<{ harness: string; sessionId: string; agent
 const confirmSessionDelete = vi.fn(async (_h: string, _s: { id: string; title: string }) => true);
 /** Every cockpit-mux harness window of the profile (any project), and what the delete dialog must say. */
 const terminalSessions = vi.fn(async (): Promise<Array<{ harness: string; sessionId: string }>> => []);
-const terminalCaveats = vi.fn(async () => ({ sessionPerTab: true, muxStopped: false }));
+const terminalCaveats = vi.fn(async () => ({ muxStopped: true }));
 const connected = new Set<string>(['p1']);
 const live = new Set<string>(['p1', 'r1']);
 /** A host's directories: only these exist there. */
@@ -144,6 +176,9 @@ let forkHarness = 'claude';
 let forkFails = false;
 let forkDone: (() => void) | null = null;
 let restartMetaHarness = 'claude';
+let cdHarness = 'claude';
+/** What changes on disk between main's first look and the manager's check in its lock. */
+let cdBeforeAuthorize: (() => void) | null = null;
 
 const call = (ch: string, req: unknown): Promise<unknown> =>
   Promise.resolve().then(() => handlers.get(ch)!(null, req));
@@ -152,6 +187,14 @@ beforeEach(() => {
   base = realpathSync(mkdtempSync(join(tmpdir(), 'agent-ipc-')));
   settings = DEFAULT_SETTINGS;
   starts.length = 0;
+  startUnapplied = [];
+  startAttached = false;
+  startChoices = { models: [], efforts: [] };
+  permissionDefaults = DEFAULT_AGENT_PERMISSIONS;
+  foldersUsed.length = 0;
+  folderUsedFails = false;
+  manager.startWith.mockClear();
+  manager.startChoices.mockClear();
   restarts.length = 0;
   restartMetaHarness = 'claude';
   manager.start.mockClear();
@@ -202,6 +245,14 @@ function ipcDeps(): Parameters<typeof registerAgentIpc>[0] {
     isConnected: (id) => connected.has(id),
     notifier,
     consentStore: store,
+    permissionDefaults: () => permissionDefaults,
+    homeHostOf: (id: string) => homeHosts.get(id) ?? null,
+    // The project folder's own host is the only presence here (the block on another host wires more).
+    namedHost: (id: string, hostId: string) => (hostId === homeHosts.get(id) ? undefined : null),
+    folderUsed: (projectId: string, root: string) => {
+      if (folderUsedFails) throw new Error('database is locked');
+      foldersUsed.push({ projectId, root });
+    },
   };
 }
 afterEach(() => rmSync(base, { recursive: true, force: true }));
@@ -268,6 +319,600 @@ describe('agent:start consent enforcement in main', () => {
     const err = await start(join(base, 'gone')).catch((e: unknown) => e);
     expect(String(err)).toMatch(/not a directory/);
     expect(isConsentRequired(err)).toBe(false);
+  });
+});
+
+/**
+ * T-CH15: a folder that passed `folders:check` (and was approved) and is then removed or swapped is refused by main
+ * at the start, from its own real-path check: nothing spawns, no approval is written, no recent folder is noted.
+ */
+describe('T-CH15: a folder changed after the check is refused by main at the start', () => {
+  const checked = async (dir: string) => {
+    const deps = {
+      homeOf: () => ({ hostId: 'local', root: base }),
+      hostKnown: () => true,
+      hostName: () => 'this computer',
+      reads: () => localFolderReads(),
+    };
+    await expect(checkFolder(deps, { projectId: 'p1', hostId: 'local', path: dir })).resolves.toMatchObject({ ok: true });
+  };
+  const nothingHappened = (consentBefore: AppSettings['agentConsent']) => {
+    expect(manager.start).not.toHaveBeenCalled();
+    expect(manager.startWith).not.toHaveBeenCalled();
+    expect(panes.bind).not.toHaveBeenCalled();
+    expect(foldersUsed).toEqual([]);
+    expect(settings.agentConsent).toEqual(consentBefore);
+  };
+
+  it('a folder removed after the check and the approval is refused as not a directory, not as consent', async () => {
+    const dir = join(base, 'proj');
+    mkdirSync(dir);
+    await checked(dir);
+    await recordConsent(store, 'claude', dir);
+    const consentBefore = settings.agentConsent;
+    rmSync(dir, { recursive: true });
+    const err = await start(dir).catch((e: unknown) => e);
+    expect(String(err)).toMatch(/not a directory/);
+    expect(isConsentRequired(err)).toBe(false);
+    nothingHappened(consentBefore);
+  });
+
+  it('a folder replaced by a link to another directory after the check is refused: consent is per real path, nothing is written', async () => {
+    const dir = join(base, 'proj');
+    const elsewhere = join(base, 'elsewhere');
+    mkdirSync(dir);
+    mkdirSync(elsewhere);
+    await checked(dir);
+    await recordConsent(store, 'claude', dir);
+    const consentBefore = settings.agentConsent;
+    rmSync(dir, { recursive: true });
+    symlinkSync(elsewhere, dir);
+    const err = await start(dir).catch((e: unknown) => e);
+    expect(isConsentRequired(err)).toBe(true);
+    expect(String(err)).toContain(elsewhere);
+    nothingHappened(consentBefore);
+  });
+});
+
+/**
+ * An agent on a host OTHER than the project folder's (docs/ARCHITECTURE.md "Agents on Any Host"): a request with no
+ * agent names its host and main checks it against the project's live presences; a request that names an agent never
+ * chooses a host, main reads it from its own record of that agent. Everything after (liveness, the choices, the
+ * consent record, the manager) is that presence's. Project `p1` (folder on this computer) has a live presence on
+ * `h-b` and none on `h-c` (listed, not connected); agent `a-away` is recorded on `h-b`, `a1` on the home.
+ */
+describe('agent calls on a host other than the project folder’s', () => {
+  const presences = new Set<string>();
+  const agentHosts = new Map<string, string>([['a-away', 'h-b']]);
+  const hostBDirs = new Set<string>(['/srv/b', '/srv/b2']);
+  const scopeB: ConsentScope = { prefix: 'remote:me@host-b:22:', resolve: async (dir) => (hostBDirs.has(dir) ? dir : null) };
+  /** Which presence each step asked about, in order. */
+  let asked: string[] = [];
+  let usedOn: string[] = [];
+  const consentKeys = (): string[] => Object.values(settings.agentConsent).flat();
+  beforeEach(() => {
+    presences.clear();
+    presences.add('p1 h-b');
+    asked = [];
+    usedOn = [];
+    handlers.clear();
+    manager.restart.mockClear();
+    manager.send.mockClear();
+    manager.attach.mockClear();
+    manager.listed.mockClear();
+    manager.watchProject.mockClear();
+    registerAgentIpc({
+      ...ipcDeps(),
+      namedHost: (id, hostId) => (hostId === homeHosts.get(id) ? undefined : presences.has(`${id} ${hostId}`) ? hostId : null),
+      agentHost: (ref) => agentHosts.get(ref.agentId),
+      assertLiveProject: (id, hostId) => {
+        asked.push(`live ${id} ${hostId ?? 'home'}`);
+        if (hostId ? !presences.has(`${id} ${hostId}`) : !live.has(id)) throw new Error(`no live session for project ${id}`);
+      },
+      isRemote: (id, hostId) => (hostId ? hostId !== 'local' : id === 'r1'),
+      consentScope: (id, hostId) => {
+        asked.push(`consent ${id} ${hostId ?? 'home'}`);
+        return hostId === 'h-b' ? scopeB : id === 'r1' ? hostScope : LOCAL_SCOPE;
+      },
+      isConnected: (id, hostId) => (hostId ? presences.has(`${id} ${hostId}`) : connected.has(id)),
+      folderUsed: (id, root, hostId) => usedOn.push(`${id} ${root} ${hostId ?? 'home'}`),
+    });
+  });
+  const startOn = (over: Record<string, unknown> = {}): Promise<unknown> =>
+    call(Channels.agentStart, { projectId: 'p1', hostId: 'h-b', cwd: '/srv/b', harness: 'claude', title: 't', ...over });
+
+  it('T-CH3: a start there is refused without that host’s approval and spawns nothing; the approval is recorded under that host’s prefix only', async () => {
+    const err = await startOn().catch((e: unknown) => e);
+    expect(isConsentRequired(err)).toBe(true);
+    expect(manager.startWith).not.toHaveBeenCalled();
+    expect(panes.bind).not.toHaveBeenCalled();
+    expect(consentKeys()).toEqual([]);
+    // The check and the record name the host: the record is that host's, never this computer's.
+    await expect(call(Channels.agentConsentCheck, { harness: 'claude', dir: '/srv/b', projectId: 'p1', hostId: 'h-b' })).resolves.toMatchObject({ consented: false });
+    await call(Channels.agentConsentRecord, { harness: 'claude', dir: '/srv/b', projectId: 'p1', hostId: 'h-b' });
+    expect(consentKeys()).toEqual(['remote:me@host-b:22:/srv/b']);
+    await expect(call(Channels.agentConsentCheck, { harness: 'claude', dir: '/srv/b', projectId: 'p1', hostId: 'h-b' })).resolves.toMatchObject({ consented: true });
+    // The same path asked for the project folder's host is not approved by it.
+    await expect(call(Channels.agentConsentCheck, { harness: 'claude', dir: '/srv/b', projectId: 'p1' })).resolves.toMatchObject({ consented: false });
+    // Another harness on that host is not approved by it either.
+    expect(isConsentRequired(await startOn({ harness: 'codex' }).catch((e: unknown) => e))).toBe(true);
+    expect(manager.startWith).not.toHaveBeenCalled();
+    // Now it starts, on that host, in the path that host resolved.
+    await expect(startOn()).resolves.toEqual({ agentId: 'agent-1' });
+    expect(manager.startWith.mock.calls[0]![0]).toEqual({ projectId: 'p1', hostId: 'h-b', harness: 'claude', root: '/srv/b', title: 't' });
+    // The tab is on that host: a pane is asked for with the host named (it places none there).
+    expect(panes.bind).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'agent-1', hostId: 'h-b' }, undefined, expect.objectContaining({ harness: 'claude', cwd: '/srv/b' }));
+    // The folder is a recent folder of THAT host.
+    expect(usedOn).toEqual(['p1 /srv/b h-b']);
+    // Every step asked that presence, never the project folder's.
+    expect(asked.filter((a) => a.endsWith(' home'))).toEqual(['live p1 home', 'consent p1 home']);
+    // A folder that does not exist on that host is refused by its own resolve, before anything starts.
+    manager.startWith.mockClear();
+    await expect(startOn({ cwd: '/srv/missing' })).rejects.toThrow();
+    expect(manager.startWith).not.toHaveBeenCalled();
+  });
+
+  it('T-CH10: a host the project has no live presence on (unlisted, or listed and not connected) is refused with nothing read or changed', async () => {
+    await call(Channels.agentConsentRecord, { harness: 'claude', dir: '/srv/b', projectId: 'p1', hostId: 'h-b' });
+    const before = JSON.stringify(settings.agentConsent);
+    asked = [];
+    restorer.restore.mockClear();
+    for (const hostId of ['h-nope', 'h-c']) {
+      for (const [channel, req] of [
+        [Channels.agentStart, { projectId: 'p1', hostId, cwd: '/srv/b', harness: 'claude' }],
+        [Channels.agentConsentCheck, { harness: 'claude', dir: '/srv/b', projectId: 'p1', hostId }],
+        [Channels.agentConsentRecord, { harness: 'claude', dir: '/srv/b', projectId: 'p1', hostId }],
+        [Channels.agentList, { projectId: 'p1', hostId }],
+        [Channels.agentStatusWatch, { projectId: 'p1', hostId }],
+        [Channels.agentStartChoices, { projectId: 'p1', hostId, harness: 'claude' }],
+        [Channels.agentAvailability, { projectId: 'p1', hostId }],
+        [Channels.agentListSessions, { projectId: 'p1', harness: 'claude', cwd: '/srv/b', hostId }],
+      ] as const) {
+        const err = await call(channel, req).catch((e: unknown) => e);
+        expect(String(err), `${channel} ${hostId}`).toMatch(/agent-host-not-available/);
+        expect(isConsentRequired(err)).toBe(false);
+      }
+    }
+    // Nothing was asked of any presence, nothing started, listed, restored or recorded.
+    expect(asked).toEqual([]);
+    expect(manager.startWith).not.toHaveBeenCalled();
+    expect(manager.listed).not.toHaveBeenCalled();
+    expect(manager.watchProject).not.toHaveBeenCalled();
+    expect(manager.startChoices).not.toHaveBeenCalled();
+    expect(manager.hostSessions).not.toHaveBeenCalled();
+    expect(restorer.restore).not.toHaveBeenCalled();
+    expect(JSON.stringify(settings.agentConsent)).toBe(before);
+    // A presence that went down since: the same refusal for the host that was accepted a moment ago.
+    presences.delete('p1 h-b');
+    await expect(startOn()).rejects.toThrow(/agent-host-not-available/);
+    // A host id that is not a plain short string is refused by its shape.
+    for (const hostId of [7, '', 'a\nb', 'x'.repeat(201), {}]) await expect(startOn({ hostId })).rejects.toThrow(/invalid hostId/);
+    expect(manager.startWith).not.toHaveBeenCalled();
+  });
+
+  it('T-CH10: a request that names an agent never chooses its host: main reads it from its own record, and a host that differs is refused', async () => {
+    restartMetaRoot = '/srv/b';
+    await call(Channels.agentConsentRecord, { harness: 'claude', dir: '/srv/b', projectId: 'p1', hostId: 'h-b' });
+    asked = [];
+    // No host named: the record's host is used for every step.
+    await call(Channels.agentRestart, { projectId: 'p1', agentId: 'a-away' });
+    expect(manager.restart.mock.calls[0]![0]).toEqual({ projectId: 'p1', agentId: 'a-away', hostId: 'h-b' });
+    expect(restarts).toEqual([{ harness: 'claude', root: '/srv/b' }]);
+    expect(asked).toEqual(['live p1 h-b', 'consent p1 h-b']);
+    await call(Channels.agentAttach, { projectId: 'p1', agentId: 'a-away' });
+    expect(manager.attach).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'a-away', hostId: 'h-b' });
+    // Naming the record's own host changes nothing.
+    manager.restart.mockClear();
+    await call(Channels.agentRestart, { projectId: 'p1', agentId: 'a-away', hostId: 'h-b' });
+    expect(manager.restart.mock.calls[0]![0]).toEqual({ projectId: 'p1', agentId: 'a-away', hostId: 'h-b' });
+    // Naming another host (the project folder's, an unlisted one) for it, or another host for a home agent, is
+    // refused before anything is read or changed.
+    manager.restart.mockClear();
+    manager.attach.mockClear();
+    asked = [];
+    for (const req of [
+      { projectId: 'p1', agentId: 'a-away', hostId: 'local' },
+      { projectId: 'p1', agentId: 'a-away', hostId: 'h-nope' },
+      { projectId: 'p1', agentId: 'a1', hostId: 'h-b' },
+    ]) {
+      await expect(call(Channels.agentRestart, req)).rejects.toThrow(/agent-host-not-available/);
+      await expect(call(Channels.agentAttach, req)).rejects.toThrow(/agent-host-not-available/);
+      await expect(call(Channels.agentSend, { ...req, text: 'hi' })).rejects.toThrow(/agent-host-not-available/);
+      await expect(call(Channels.agentClose, req)).rejects.toThrow(/agent-host-not-available/);
+    }
+    expect(manager.restart).not.toHaveBeenCalled();
+    expect(manager.attach).not.toHaveBeenCalled();
+    expect(manager.send).not.toHaveBeenCalled();
+    expect(panes.close).not.toHaveBeenCalled();
+    expect(asked).toEqual([]);
+    // A home agent keeps the ref it always had (no host on it), and its consent is the project folder's.
+    restartMetaRoot = join(base, 'home');
+    mkdirSync(restartMetaRoot);
+    await recordConsent(store, 'claude', restartMetaRoot);
+    await call(Channels.agentRestart, { projectId: 'p1', agentId: 'a1' });
+    expect(manager.restart.mock.calls[0]![0]).toEqual({ projectId: 'p1', agentId: 'a1' });
+    expect(asked).toEqual(['live p1 home', 'consent p1 home']);
+  });
+
+  it('a restart there whose directory lost that host’s approval is refused and restarts nothing', async () => {
+    restartMetaRoot = '/srv/b2';
+    const err = await call(Channels.agentRestart, { projectId: 'p1', agentId: 'a-away' }).catch((e: unknown) => e);
+    expect(isConsentRequired(err)).toBe(true);
+    expect(restarts).toEqual([]);
+    // An approval of the same path on this computer does not count for it.
+    expect(consentKeys()).toEqual([]);
+  });
+
+  it('T-CH14: the start carries the host with its options; the model and effort accepted are the ones the harness reported on THAT host', async () => {
+    await call(Channels.agentConsentRecord, { harness: 'claude', dir: '/srv/b', projectId: 'p1', hostId: 'h-b' });
+    manager.startChoices.mockImplementation((_p: string, _h: string, hostId?: string) =>
+      hostId === 'h-b' ? { models: [{ id: 'm-b', label: 'B' }], efforts: [{ id: 'high', label: 'High' }] } : { models: [{ id: 'm-home', label: 'Home' }], efforts: [] },
+    );
+    try {
+      await expect(call(Channels.agentStartChoices, { projectId: 'p1', hostId: 'h-b', harness: 'claude' })).resolves.toEqual({
+        choices: { models: [{ id: 'm-b', label: 'B' }], efforts: [{ id: 'high', label: 'High' }] },
+      });
+      // A model only the project folder's host reported is not offered there, and is refused before consent.
+      asked = [];
+      await expect(startOn({ model: 'm-home' })).rejects.toThrow();
+      expect(asked.some((a) => a.startsWith('consent'))).toBe(false);
+      expect(manager.startWith).not.toHaveBeenCalled();
+      await startOn({ model: 'm-b', effort: 'high', approval: 'plan', resume: 'sess-0001-aaaa' });
+      expect(manager.startWith.mock.calls[0]![0]).toEqual({
+        projectId: 'p1',
+        hostId: 'h-b',
+        harness: 'claude',
+        root: '/srv/b',
+        title: 't',
+        resume: 'sess-0001-aaaa',
+        permissions: { permissionMode: 'plan' },
+        model: 'm-b',
+        effort: 'high',
+      });
+      // A start naming no model or effort hands the manager none (the harness's own).
+      manager.startWith.mockClear();
+      await startOn();
+      expect(manager.startWith.mock.calls[0]![0]).toEqual({ projectId: 'p1', hostId: 'h-b', harness: 'claude', root: '/srv/b', title: 't' });
+      // The same checks as on the project folder's host: an approval the harness does not offer, an unconfirmed
+      // dangerous one, a tool level from the renderer for Pi.
+      manager.startWith.mockClear();
+      await expect(startOn({ approval: 'nope' })).rejects.toThrow();
+      await expect(startOn({ approval: 'bypassPermissions' })).rejects.toThrow(/explicit confirmation/);
+      await expect(startOn({ harness: 'pi', approval: 'read-only' })).rejects.toThrow();
+      expect(manager.startWith).not.toHaveBeenCalled();
+    } finally {
+      manager.startChoices.mockImplementation(() => startChoices);
+    }
+  });
+
+  it('the session-hold gates ask THAT host’s helper: earlier sessions, archive and delete there go through it, and a session it holds is refused', async () => {
+    await call(Channels.agentConsentRecord, { harness: 'codex', dir: '/srv/b', projectId: 'p1', hostId: 'h-b' });
+    const thread = [{ id: 'thread-0001', title: 'the thread', updatedAt: 5 }];
+    manager.hostSessions.mockResolvedValue(thread);
+    try {
+      // The list is that host's (its helper reads it), marked and gated with that host's brokers.
+      await expect(call(Channels.agentListSessions, { projectId: 'p1', hostId: 'h-b', harness: 'codex', cwd: '/srv/b' })).resolves.toMatchObject({
+        sessions: [{ id: 'thread-0001' }],
+      });
+      expect(manager.hostSessions).toHaveBeenLastCalledWith('p1', 'codex', '/srv/b', { archived: false }, 'h-b');
+      expect(manager.markCockpit).toHaveBeenLastCalledWith('p1', 'codex', thread, 'h-b');
+      // Nothing was read from this computer's files for a session of another host.
+      expect(listed).toEqual([]);
+      const req = { projectId: 'p1', hostId: 'h-b', harness: 'codex', cwd: '/srv/b', sessionId: 'thread-0001', archived: false };
+      await expect(call(Channels.agentSessionAction, { ...req, action: 'archive' })).resolves.toEqual({ ok: true });
+      expect(manager.hostSessionAction).toHaveBeenLastCalledWith('p1', { harness: 'codex', cwd: '/srv/b', sessionId: 'thread-0001', action: 'archive', archived: false }, 'h-b');
+      expect(localActions).not.toHaveBeenCalled();
+      // The holders were read from that host's helper, never the project folder's.
+      expect(manager.brokerSessions.mock.calls).toEqual([['p1', 'h-b']]);
+      // Held by a broker THAT host's helper lists: refused, nothing done.
+      manager.hostSessionAction.mockClear();
+      manager.brokerSessions.mockImplementation(async (_p: string, hostId?: string) => (hostId === 'h-b' ? [{ harness: 'codex', sessionId: 'thread-0001' }] : []));
+      await expect(call(Channels.agentSessionAction, { ...req, action: 'archive' })).rejects.toThrow(/open in a tab/);
+      await expect(call(Channels.agentSessionAction, { ...req, action: 'delete' })).rejects.toThrow(/open in a tab/);
+      expect(manager.hostSessionAction).not.toHaveBeenCalled();
+      expect(confirmSessionDelete).not.toHaveBeenCalled();
+      // A broker only the project folder's helper lists is another host's session: it does not hold this one.
+      manager.brokerSessions.mockImplementation(async (_p: string, hostId?: string) => (hostId === 'h-b' ? [] : [{ harness: 'codex', sessionId: 'thread-0001' }]));
+      await expect(call(Channels.agentSessionAction, { ...req, action: 'archive' })).resolves.toEqual({ ok: true });
+      // That host's helper cannot be asked: everything is refused (fail closed).
+      manager.hostSessionAction.mockClear();
+      manager.brokerSessions.mockImplementation(async (_p: string, hostId?: string) => {
+        if (hostId === 'h-b') throw new Error('helper unavailable');
+        return [];
+      });
+      await expect(call(Channels.agentSessionAction, { ...req, action: 'archive' })).rejects.toThrow();
+      expect(manager.hostSessionAction).not.toHaveBeenCalled();
+      // The host is not connected: refused before any gate is read.
+      presences.delete('p1 h-b');
+      manager.brokerSessions.mockClear();
+      await expect(call(Channels.agentSessionAction, { ...req, action: 'archive' })).rejects.toThrow(/agent-host-not-available/);
+      expect(manager.brokerSessions).not.toHaveBeenCalled();
+    } finally {
+      manager.brokerSessions.mockImplementation(async () => []);
+      manager.hostSessions.mockImplementation(async () => [{ id: 'host-1', title: 'on the host', updatedAt: 5 }]);
+    }
+  });
+
+  it('a rewind of a session there is checked on THAT host: its approval, and the holders its helper and manager count', async () => {
+    const awayRef = { projectId: 'p1', agentId: 'a-away', hostId: 'h-b' };
+    manager.snapshot.mockReturnValue({
+      state: 'idle',
+      link: 'attached',
+      harness: 'claude',
+      cwd: '/srv/b',
+      pending: [],
+      queue: [],
+      entries: [{ key: 'u:1', type: 'user', text: 'fix it', point: 'P1' }],
+      session: { type: 'session', sessionId: 'S', harness: 'claude', capabilities: { rewind: 'files' }, setup: {} },
+    } as never);
+    manager.rewind.mockClear();
+    try {
+      // No approval on that host: refused before anything is sent; an approval on this computer does not count.
+      expect(isConsentRequired(await call(Channels.agentRewind, { projectId: 'p1', agentId: 'a-away', point: 'P1' }).catch((e: unknown) => e))).toBe(true);
+      expect(manager.rewind).not.toHaveBeenCalled();
+      expect(asked).toEqual(['live p1 h-b', 'consent p1 h-b']);
+      await call(Channels.agentConsentRecord, { harness: 'claude', dir: '/srv/b', projectId: 'p1', hostId: 'h-b' });
+      // A holder counted for the session on its host refuses; the manager is asked with the host main read from its record.
+      manager.otherHolders.mockResolvedValue(1);
+      await expect(call(Channels.agentRewind, { projectId: 'p1', agentId: 'a-away', point: 'P1' })).rejects.toThrow(/Another tab holds this session/);
+      expect(manager.otherHolders).toHaveBeenCalledWith(awayRef, 'claude', 'S');
+      expect(manager.rewind).not.toHaveBeenCalled();
+    } finally {
+      manager.otherHolders.mockReset();
+      manager.otherHolders.mockResolvedValue(0);
+      manager.snapshot.mockReset();
+      manager.snapshot.mockImplementation(() => ({ harness: 'claude', cwd: snapshotCwd }));
+    }
+  });
+
+  it('every later approval check of a session there is THAT host’s: a dangerous mode, a shell command, a Pi tool level, an agy level and /cd', async () => {
+    const away = { projectId: 'p1', agentId: 'a-away' };
+    const awayRef = { ...away, hostId: 'h-b' };
+    const consentAsked = (): string[] => asked.filter((a) => a.startsWith('consent'));
+    const refusedWithoutApproval = async (run: () => Promise<unknown>): Promise<void> => {
+      asked = [];
+      expect(isConsentRequired(await run().catch((e: unknown) => e))).toBe(true);
+      // The approval asked for is that host's, never the project folder's host's.
+      expect(consentAsked().length).toBeGreaterThan(0);
+      expect(new Set(consentAsked())).toEqual(new Set(['consent p1 h-b']));
+    };
+    const cwdBefore = snapshotCwd;
+    snapshotCwd = '/srv/b';
+    manager.setSetting.mockClear();
+    manager.shell.mockClear();
+    manager.setToolAccess.mockClear();
+    manager.setAgyLevel.mockClear();
+    manager.changeDirectory.mockClear();
+    toolAccessRoots.length = 0;
+    try {
+      // A dangerous permission mode (Claude).
+      manager.snapshot.mockReturnValue({ harness: 'claude', cwd: '/srv/b' });
+      const dangerous = (): Promise<unknown> => call(Channels.agentSetSetting, { ...away, setting: 'permissionMode', value: 'bypassPermissions', confirmed: true });
+      await refusedWithoutApproval(dangerous);
+      expect(manager.setSetting).not.toHaveBeenCalled();
+      await recordConsent(store, 'claude', '/srv/b', scopeB);
+      await dangerous();
+      expect(manager.setSetting).toHaveBeenCalledWith(awayRef, 'permissionMode', 'bypassPermissions');
+
+      // The user's own shell command and the tool level (Pi): a restart checks the directory again.
+      manager.snapshot.mockReturnValue({ harness: 'pi', cwd: '/srv/b' });
+      const shell = (): Promise<unknown> => call(Channels.agentShell, { ...away, command: 'ls', confirmed: true });
+      const level = (): Promise<unknown> => call(Channels.agentSetSetting, { ...away, setting: 'toolAccess', value: 'tools-read-only' });
+      await refusedWithoutApproval(shell);
+      expect(manager.shell).not.toHaveBeenCalled();
+      await refusedWithoutApproval(level);
+      expect(toolAccessRoots).toEqual([]);
+      await recordConsent(store, 'pi', '/srv/b', scopeB);
+      await shell();
+      expect(manager.shell).toHaveBeenCalledWith(awayRef, 'ls', false);
+      await level();
+      expect(manager.setToolAccess).toHaveBeenCalledWith(awayRef, 'tools-read-only', expect.any(Function));
+      expect(toolAccessRoots).toEqual(['/srv/b']);
+
+      // An agy level.
+      manager.snapshot.mockReturnValue({ harness: 'agy', cwd: '/srv/b' });
+      const agy = (): Promise<unknown> => call(Channels.agentSetSetting, { ...away, setting: 'agyLevel', value: 'plan' });
+      await refusedWithoutApproval(agy);
+      expect(toolAccessRoots).toEqual(['/srv/b']);
+      await recordConsent(store, 'agy', '/srv/b', scopeB);
+      await agy();
+      expect(manager.setAgyLevel).toHaveBeenCalledWith(awayRef, 'plan', expect.any(Function));
+      expect(toolAccessRoots).toEqual(['/srv/b', '/srv/b']);
+
+      // `/cd`: the directory is resolved on that host and its approval is that host's.
+      manager.snapshot.mockReturnValue({ harness: 'claude', cwd: '/srv/b' });
+      asked = [];
+      await expect(call(Channels.agentChangeDirectory, { ...away, path: '/srv/b2' })).resolves.toEqual({ consent: '/srv/b2' });
+      expect(new Set(consentAsked())).toEqual(new Set(['consent p1 h-b']));
+      expect(manager.changeDirectory).not.toHaveBeenCalled();
+      // A directory that host does not have is no directory, whatever this computer has.
+      await expect(call(Channels.agentChangeDirectory, { ...away, path: '/srv/missing' })).rejects.toThrow(/not a directory/);
+      await recordConsent(store, 'claude', '/srv/b2', scopeB);
+      await expect(call(Channels.agentChangeDirectory, { ...away, path: '/srv/b2' })).resolves.toEqual({ cwd: '/srv/b2', changed: true });
+      expect(manager.changeDirectory).toHaveBeenCalledWith(awayRef, '/srv/b2', expect.any(Function));
+
+      // Every approval is recorded under that host's prefix; none counts on this computer.
+      expect(consentKeys().sort()).toEqual(['remote:me@host-b:22:/srv/b', 'remote:me@host-b:22:/srv/b', 'remote:me@host-b:22:/srv/b', 'remote:me@host-b:22:/srv/b2']);
+      expect(asked.filter((a) => a.endsWith(' home'))).toEqual([]);
+    } finally {
+      snapshotCwd = cwdBefore;
+      manager.snapshot.mockReset();
+      manager.snapshot.mockImplementation(() => ({ harness: 'claude', cwd: snapshotCwd }));
+    }
+  });
+
+  it('a listing and the status feed of that presence ask only its helper and restore only its tabs; no pane is reconciled for it', async () => {
+    await call(Channels.agentList, { projectId: 'p1', hostId: 'h-b' });
+    expect(restorer.restore).toHaveBeenCalledWith('p1', 'h-b');
+    expect(manager.listed).toHaveBeenCalledWith('p1', undefined, 'h-b');
+    expect(restorer.tabs).toHaveBeenCalledWith('p1', expect.anything(), 'h-b');
+    await call(Channels.agentStatusWatch, { projectId: 'p1', hostId: 'h-b' });
+    expect(manager.watchProject).toHaveBeenCalledWith('p1', 'h-b');
+    expect(panes.reconcile).not.toHaveBeenCalled();
+    // The project folder's own listing is the call it always was.
+    manager.listed.mockClear();
+    restorer.restore.mockClear();
+    await call(Channels.agentList, { projectId: 'p1' });
+    expect(restorer.restore).toHaveBeenCalledWith('p1');
+    expect(manager.listed).toHaveBeenCalledWith('p1');
+  });
+});
+
+/**
+ * The New agent dialog's start: main checks the host, the approval and the model and effort BEFORE consent is read
+ * and before anything spawns, hands the manager only what it accepted, and reports the folder as used.
+ */
+describe('agent:start with the dialog\'s options', () => {
+  let dir: string;
+  const startWith = (over: Record<string, unknown>, harness = 'claude'): Promise<unknown> =>
+    call(Channels.agentStart, { projectId: 'p1', cwd: dir, harness, title: 't', ...over });
+  beforeEach(async () => {
+    dir = join(base, 'proj');
+    mkdirSync(dir);
+    for (const h of ['claude', 'codex', 'pi', 'agy'] as const) await recordConsent(store, h, dir);
+  });
+
+  it('a start that names nothing starts exactly as before: no permissions, model or effort reach the manager', async () => {
+    await expect(startWith({})).resolves.toEqual({ agentId: 'agent-1' });
+    expect(manager.startWith.mock.calls[0]![0]).toEqual({ projectId: 'p1', harness: 'claude', root: dir, title: 't' });
+  });
+
+  it("takes the project folder's host and refuses a host the project has no presence on, before consent is read and before anything spawns", async () => {
+    await expect(startWith({ hostId: 'local' })).resolves.toEqual({ agentId: 'agent-1' });
+    manager.startWith.mockClear();
+    // An unapproved folder: the refusal is the host's, so consent was never read.
+    const fresh = join(base, 'fresh');
+    mkdirSync(fresh);
+    const err = await startWith({ hostId: 'host-1', cwd: fresh }).catch((e: unknown) => e);
+    expect(String(err)).toMatch(/agent-host-not-available/);
+    expect(isConsentRequired(err)).toBe(false);
+    await expect(startWith({ hostId: 7 })).rejects.toThrow(/invalid hostId/);
+    await expect(startWith({ hostId: '' })).rejects.toThrow(/invalid hostId/);
+    expect(manager.startWith).not.toHaveBeenCalled();
+    // A remote project's own host is its host id, never `local`.
+    await expect(call(Channels.agentStart, { projectId: 'r1', hostId: 'local', cwd: '/srv/app', harness: 'claude' })).rejects.toThrow(/agent-host-not-available/);
+  });
+
+  it('hands the manager the start values of a chosen approval, and none for the Preferences default', async () => {
+    await startWith({ approval: 'plan' });
+    expect(manager.startWith.mock.calls[0]![0]).toEqual({ projectId: 'p1', harness: 'claude', root: dir, title: 't', permissions: { permissionMode: 'plan' } });
+    manager.startWith.mockClear();
+    await startWith({ approval: 'auto' });
+    expect(manager.startWith.mock.calls[0]![0]).not.toHaveProperty('permissions');
+    manager.startWith.mockClear();
+    await startWith({ approval: 'read-only' }, 'codex');
+    expect(manager.startWith.mock.calls[0]![0]).toMatchObject({ harness: 'codex', permissions: { approvalPolicy: 'on-request', sandbox: 'read-only' } });
+  });
+
+  it('refuses a dangerous approval that is not the default unless it was confirmed with `true`', async () => {
+    await expect(startWith({ approval: 'bypassPermissions' })).rejects.toThrow(/explicit confirmation/);
+    await expect(startWith({ approval: 'bypassPermissions', approvalConfirmed: 'true' })).rejects.toThrow(/explicit confirmation/);
+    await expect(startWith({ approval: 'full-access', approvalConfirmed: 1 }, 'codex')).rejects.toThrow(/explicit confirmation/);
+    expect(manager.startWith).not.toHaveBeenCalled();
+    await startWith({ approval: 'bypassPermissions', approvalConfirmed: true });
+    expect(manager.startWith.mock.calls[0]![0]).toMatchObject({ permissions: { permissionMode: 'bypassPermissions' } });
+  });
+
+  it('compares with the Preferences default of this profile, not the shipped one', async () => {
+    permissionDefaults = { ...DEFAULT_AGENT_PERMISSIONS, claude: { permissionMode: 'bypassPermissions' } };
+    await startWith({ approval: 'bypassPermissions' });
+    expect(manager.startWith.mock.calls[0]![0]).not.toHaveProperty('permissions');
+  });
+
+  it("a Claude or Codex resume that names no approval hands the manager none: the level is main's record of the session, never the request's", async () => {
+    await startWith({ resume: 'abcdefgh12' });
+    expect(manager.startWith.mock.calls[0]![0]).toEqual({ projectId: 'p1', harness: 'claude', root: dir, title: 't', resume: 'abcdefgh12' });
+    manager.startWith.mockClear();
+    // Nothing the renderer could add names a level: unknown fields are not passed on, and a level sent as an object is refused.
+    await startWith({ resume: 'abcdefgh12', permissions: { permissionMode: 'bypassPermissions' }, permissionMode: 'bypassPermissions' });
+    expect(manager.startWith.mock.calls[0]![0]).toEqual({ projectId: 'p1', harness: 'claude', root: dir, title: 't', resume: 'abcdefgh12' });
+    await expect(startWith({ resume: 'abcdefgh12', approval: { permissionMode: 'plan' } })).rejects.toThrow(/invalid approval/);
+  });
+
+  it('a resume that names the Preferences default hands its values over (chosen over the record); a dangerous other one still needs the confirm', async () => {
+    await startWith({ resume: 'abcdefgh12', approval: 'auto' });
+    expect(manager.startWith.mock.calls[0]![0]).toMatchObject({ resume: 'abcdefgh12', permissions: { permissionMode: 'auto' } });
+    manager.startWith.mockClear();
+    await startWith({ resume: 'abcdefgh12', approval: 'auto-review' }, 'codex');
+    expect(manager.startWith.mock.calls[0]![0]).toMatchObject({
+      permissions: { approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'auto_review' },
+    });
+    manager.startWith.mockClear();
+    await expect(startWith({ resume: 'abcdefgh12', approval: 'bypassPermissions' })).rejects.toThrow(/explicit confirmation/);
+    await expect(startWith({ resume: 'abcdefgh12', approval: 'full-access' }, 'codex')).rejects.toThrow(/explicit confirmation/);
+    expect(manager.startWith).not.toHaveBeenCalled();
+  });
+
+  it('refuses an approval the harness does not offer, any approval for Pi, and anything but Ask for an agy resume', async () => {
+    await expect(startWith({ approval: 'full-access', approvalConfirmed: true })).rejects.toThrow(/not one this agent offers/);
+    await expect(startWith({ approval: { permissionMode: 'plan' } })).rejects.toThrow(/invalid approval/);
+    await expect(startWith({ approval: 'tools-read-only' }, 'pi')).rejects.toThrow(/Pi has no approval step/);
+    await expect(startWith({ approval: 'auto', resume: 'abcdefgh12' }, 'agy')).rejects.toThrow(/resumed at Ask/);
+    expect(manager.startWith).not.toHaveBeenCalled();
+    await startWith({ approval: 'default', resume: 'abcdefgh12' }, 'agy');
+    expect(manager.startWith.mock.calls[0]![0]).not.toHaveProperty('permissions');
+  });
+
+  it('checks the approval before consent: a refused approval in an unapproved folder is not a consent error', async () => {
+    const fresh = join(base, 'fresh');
+    mkdirSync(fresh);
+    const err = await startWith({ cwd: fresh, approval: 'bypassPermissions' }).catch((e: unknown) => e);
+    expect(isConsentRequired(err)).toBe(false);
+    expect(String(err)).toMatch(/explicit confirmation/);
+    // With an acceptable approval the same folder still needs its approval: the options never bypass consent.
+    expect(isConsentRequired(await startWith({ cwd: fresh, approval: 'plan' }).catch((e: unknown) => e))).toBe(true);
+    expect(manager.startWith).not.toHaveBeenCalled();
+  });
+
+  it('takes a model and an effort only from what the harness reported on this host in this run', async () => {
+    await expect(startWith({ model: 'opus' })).rejects.toThrow(/model is not one/);
+    await expect(startWith({ effort: 'high' })).rejects.toThrow(/effort is not one/);
+    expect(manager.startWith).not.toHaveBeenCalled();
+    startChoices = { models: [{ id: 'opus', label: 'Opus' }], efforts: [{ id: 'high', label: 'High' }] };
+    await expect(startWith({ model: 'sonnet' })).rejects.toThrow(/model is not one/);
+    await expect(startWith({ model: 'opus\n' })).rejects.toThrow(/invalid model/);
+    await startWith({ model: 'opus', effort: 'high' });
+    expect(manager.startChoices).toHaveBeenLastCalledWith('p1', 'claude');
+    expect(manager.startWith.mock.calls[0]![0]).toEqual({ projectId: 'p1', harness: 'claude', root: dir, title: 't', model: 'opus', effort: 'high' });
+  });
+
+  it('answers with the options the started session did not take', async () => {
+    startChoices = { models: [{ id: 'opus', label: 'Opus' }], efforts: [] };
+    startUnapplied = ['model'];
+    await expect(startWith({ model: 'opus' })).resolves.toEqual({ agentId: 'agent-1', unapplied: ['model'] });
+  });
+
+  it('answers that a resume only joined the session already running, with what that session did not take', async () => {
+    startAttached = true;
+    await expect(startWith({})).resolves.toEqual({ agentId: 'agent-1', attached: true });
+    startUnapplied = ['approval'];
+    await expect(startWith({})).resolves.toEqual({ agentId: 'agent-1', unapplied: ['approval'], attached: true });
+  });
+
+  it('reports the RESOLVED folder as used, only for a start that happened, and a failed report never fails the start', async () => {
+    const link = join(base, 'link');
+    symlinkSync(dir, link);
+    await startWith({ cwd: link });
+    expect(foldersUsed).toEqual([{ projectId: 'p1', root: dir }]);
+    foldersUsed.length = 0;
+    await expect(startWith({ approval: 'bypassPermissions' })).rejects.toThrow();
+    const fresh = join(base, 'fresh');
+    mkdirSync(fresh);
+    await expect(startWith({ cwd: fresh })).rejects.toThrow();
+    expect(foldersUsed).toEqual([]);
+    folderUsedFails = true;
+    await expect(startWith({})).resolves.toEqual({ agentId: 'agent-1' });
+  });
+});
+
+describe('agent:start-choices', () => {
+  it("answers what the harness reported on the project's host, for a live project only", async () => {
+    startChoices = { models: [{ id: 'opus', label: 'Opus' }], efforts: [{ id: 'high', label: 'High' }] };
+    await expect(call(Channels.agentStartChoices, { projectId: 'p1', harness: 'claude' })).resolves.toEqual({ choices: startChoices });
+    expect(manager.startChoices).toHaveBeenCalledWith('p1', 'claude');
+    await expect(call(Channels.agentStartChoices, { projectId: 'gone', harness: 'claude' })).rejects.toThrow(/no live session/);
+    await expect(call(Channels.agentStartChoices, { harness: 'claude' })).rejects.toThrow();
+    await expect(call(Channels.agentStartChoices, { projectId: 'p1', harness: 'nope' })).rejects.toThrow();
   });
 });
 
@@ -464,7 +1109,7 @@ describe('a remote project (its host)', () => {
     // The title, with every control, bidi and invisible format character removed; the id and the directory named.
     expect(options.message).toBe('Delete "Fix it now" permanently?');
     expect(options.detail).toContain('Codex session thread-0001 in /srv/app.');
-    expect(options.detail).toContain(TERMINAL_TAB_CAVEAT);
+    expect(options.detail).toContain(MUX_STOPPED_CAVEAT);
     // Only the Delete button deletes, and the dialog is attached to the window the request came from.
     native.fromWebContents.mockReturnValueOnce(sender);
     await expect(ask(1, { sender: { id: 7 } })).resolves.toEqual({ ok: true });
@@ -474,7 +1119,7 @@ describe('a remote project (its host)', () => {
     expect(manager.hostSessionAction).toHaveBeenCalledWith('r1', { harness: 'codex', cwd: '/srv/app', sessionId: 'thread-0001', action: 'delete', archived: false });
   });
 
-  it('carries a terminal-tab caveat only for tabs main did not read, and both when that cannot be told', async () => {
+  it('carries the stopped-daemon caveat only for tabs main did not read, and when that cannot be told', async () => {
     native.showMessageBox.mockClear();
     handlers.clear();
     const { confirmSessionDelete: _injected, ...production } = ipcDeps();
@@ -487,23 +1132,20 @@ describe('a remote project (its host)', () => {
       await expect(call(Channels.agentSessionAction, req)).resolves.toEqual({ ok: true, cancelled: true });
       return (native.showMessageBox.mock.calls.at(-1)![0] as Electron.MessageBoxOptions).detail ?? '';
     };
-    // Every terminal tab main reads (cockpit-mux, running): only the standing line, for what no backend shows.
-    terminalCaveats.mockResolvedValueOnce({ sessionPerTab: false, muxStopped: false });
+    // Every terminal tab main reads (the daemon runs): only the standing line, for what main cannot see of a tab.
+    terminalCaveats.mockResolvedValueOnce({ muxStopped: false });
     const none = await detail();
     expect(none).toContain(TERMINAL_STANDING_CAVEAT);
     expect(none).toMatch(/shell prompt.*new Codex window.*\/resume or \/clear/);
-    expect(none).not.toContain(TERMINAL_TAB_CAVEAT);
     expect(none).not.toContain(MUX_STOPPED_CAVEAT);
-    terminalCaveats.mockResolvedValueOnce({ sessionPerTab: false, muxStopped: true });
+    terminalCaveats.mockResolvedValueOnce({ muxStopped: true });
     const stopped = await detail();
     expect(stopped).toContain(MUX_STOPPED_CAVEAT);
     expect(stopped).toMatch(/may still be running/);
     expect(stopped).toContain(TERMINAL_STANDING_CAVEAT);
-    expect(stopped).not.toContain(TERMINAL_TAB_CAVEAT);
-    terminalCaveats.mockRejectedValueOnce(new Error('tmux hung'));
+    terminalCaveats.mockRejectedValueOnce(new Error('the daemon did not answer'));
     const unknown = await detail();
     expect(unknown).toContain(TERMINAL_STANDING_CAVEAT);
-    expect(unknown).toContain(TERMINAL_TAB_CAVEAT);
     expect(unknown).toContain(MUX_STOPPED_CAVEAT);
     expect(manager.hostSessionAction).not.toHaveBeenCalled();
   });
@@ -908,9 +1550,12 @@ describe("agent:set-setting for an agy session's level (AT13, AT28)", () => {
     expect(manager.setSetting).not.toHaveBeenCalled();
   });
 
-  it('Auto (withheld) and an unknown value are held to the dangerous gate', async () => {
-    for (const v of ['auto', 'bypassPermissions', 'everything']) await expect(set(v)).rejects.toThrow(/explicit confirmation/);
+  it('an unknown value is held to the dangerous gate; Auto is a mode like the others (no confirm)', async () => {
+    for (const v of ['bypassPermissions', 'everything']) await expect(set(v)).rejects.toThrow(/explicit confirmation/);
     expect(manager.setAgyLevel).not.toHaveBeenCalled();
+    await recordConsent(store, 'agy', snapshotCwd, LOCAL_SCOPE);
+    await set('auto');
+    expect(manager.setAgyLevel).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'a1' }, 'auto', expect.any(Function));
   });
 
   it('a mode needs no confirm; the manager still gets the consent check for a restart out of Skip permissions', async () => {
@@ -938,6 +1583,20 @@ describe('agent:start for agy consent (AT12)', () => {
     await recordConsent(store, 'agy', real);
     await start(link, 'agy');
     expect(starts).toEqual([expect.objectContaining({ root: real, harness: 'agy' })]);
+  });
+});
+
+describe('the one-time notice of the converted permission defaults', () => {
+  it('hands out what main holds and forgets it on dismiss; with nothing wired there is no notice', async () => {
+    await expect(call(Channels.agentPermissionDefaultsNotice, {})).resolves.toEqual({ notice: null });
+    await expect(call(Channels.agentPermissionDefaultsNoticeDismiss, {})).resolves.toEqual({ ok: true });
+    const notice = { converted: ['claude' as const], backup: 'config.json.pre-auto-default.bak', folder: '/profile' };
+    let held: typeof notice | null = notice;
+    handlers.clear();
+    registerAgentIpc({ ...ipcDeps(), defaultsNotice: { take: () => held, dismiss: () => void (held = null) } });
+    await expect(call(Channels.agentPermissionDefaultsNotice, {})).resolves.toEqual({ notice });
+    await expect(call(Channels.agentPermissionDefaultsNoticeDismiss, {})).resolves.toEqual({ ok: true });
+    await expect(call(Channels.agentPermissionDefaultsNotice, {})).resolves.toEqual({ notice: null });
   });
 });
 
@@ -982,7 +1641,27 @@ describe('agent:set-permission-defaults', () => {
     expect(settings.agentPermissions).toEqual(autoReview);
   });
 
-  it('an agy Skip permissions default needs the confirm and is reported newly dangerous; Auto is never a default (AT28)', async () => {
+  it('the shipped default (Codex Auto-review) is in force with no confirm; other changes on a fresh profile ask for none; going back to it from Ask asks', async () => {
+    const shipped = DEFAULT_SETTINGS.agentPermissions;
+    expect(shipped.codex.approvalsReviewer).toBe('auto_review');
+    settings = { ...settings, agentPermissions: shipped };
+    // A fresh profile: a change that keeps the shipped Auto-review is not a new dangerous value.
+    await set({ ...shipped, claude: { permissionMode: 'plan' } });
+    expect(settings.agentPermissions).toEqual({ ...shipped, claude: { permissionMode: 'plan' } });
+    await set(shipped);
+    expect(settings.agentPermissions).toEqual(shipped);
+    // The user moves to Ask (no confirm), then back to the shipped default (the row's Reset): a user-chosen change
+    // to a dangerous value, which needs the confirm like any other.
+    const ask = { claude: { permissionMode: 'default' }, codex: { approvalPolicy: 'on-request', sandbox: 'workspace-write' }, agy: { agyLevel: 'default' } };
+    await set(ask);
+    expect(settings.agentPermissions).toEqual(ask);
+    await expect(set(shipped)).rejects.toThrow(/explicit confirmation/);
+    expect(settings.agentPermissions).toEqual(ask);
+    await set(shipped, true);
+    expect(settings.agentPermissions).toEqual(shipped);
+  });
+
+  it('an agy Skip permissions default needs the confirm and is reported newly dangerous; Auto is a default with no confirm (AT28)', async () => {
     await set(safe);
     const skip = { ...safe, agy: { agyLevel: 'skip-permissions' } };
     await expect(set(skip)).rejects.toThrow(/explicit confirmation/);
@@ -994,8 +1673,10 @@ describe('agent:set-permission-defaults', () => {
     expect(settings.agentPermissions.agy.agyLevel).toBe('skip-permissions');
     await set({ ...safe, agy: { agyLevel: 'accept-edits' } });
     expect(settings.agentPermissions.agy.agyLevel).toBe('accept-edits');
-    await expect(set({ ...safe, agy: { agyLevel: 'auto' } }, true)).rejects.toThrow(/invalid/);
-    expect(settings.agentPermissions.agy.agyLevel).toBe('accept-edits');
+    await set({ ...safe, agy: { agyLevel: 'auto' } });
+    expect(settings.agentPermissions.agy.agyLevel).toBe('auto');
+    await expect(set({ ...safe, agy: { agyLevel: 'yolo' } }, true)).rejects.toThrow(/invalid/);
+    expect(settings.agentPermissions.agy.agyLevel).toBe('auto');
   });
 });
 
@@ -1278,7 +1959,7 @@ describe('agent:rewind', () => {
       terminalSessions.mockReset();
       terminalSessions.mockResolvedValue([]);
       terminalCaveats.mockReset();
-      terminalCaveats.mockResolvedValue({ sessionPerTab: true, muxStopped: false });
+      terminalCaveats.mockResolvedValue({ muxStopped: true });
       manager.rewind.mockReset();
       manager.rewind.mockImplementation(async (_ref: unknown, _point: string, mode: string) => ({
         ok: true,
@@ -1325,8 +2006,7 @@ describe('agent:rewind', () => {
       await expect(call(Channels.agentRewind, { ...ref, point: 'P1' })).resolves.toMatchObject({ status: 'done' });
       const detail = (native.showMessageBox.mock.calls[0]!.at(-1) as Electron.MessageBoxOptions).detail!;
       expect(detail).toContain(`\n\n${TERMINAL_STANDING_CAVEAT}`);
-      expect(detail).toContain(TERMINAL_TAB_CAVEAT);
-      expect(detail).not.toContain(MUX_STOPPED_CAVEAT);
+      expect(detail).toContain(MUX_STOPPED_CAVEAT);
     });
 
     it("a file of a project on this machine behind a link out of the root refuses (its real path is checked, not only its name)", async () => {
@@ -1337,5 +2017,124 @@ describe('agent:rewind', () => {
       await refused(/outside the session's directory \(.*\/out\/x\.ts\)/);
       expect(manager.rewind.mock.calls.map((c) => c[2])).toEqual(['preview']);
     });
+  });
+});
+
+describe('agent:change-directory (/cd)', () => {
+  const cd = (path: unknown, projectId = 'p1'): Promise<unknown> => call(Channels.agentChangeDirectory, { projectId, agentId: 'a1', path });
+  let other = '';
+  beforeEach(() => {
+    manager.changeDirectory.mockClear();
+    snapshotCwd = join(base, 'proj');
+    other = join(base, 'other');
+    mkdirSync(snapshotCwd);
+    mkdirSync(other);
+    manager.snapshot.mockReturnValue({ harness: 'claude', cwd: snapshotCwd });
+  });
+  afterEach(() => manager.snapshot.mockReturnValue({ harness: 'claude', cwd: snapshotCwd }));
+
+  it('answers with the resolved directory to approve, and moves nothing, when it is not approved for the harness', async () => {
+    await recordConsent(store, 'codex', other, LOCAL_SCOPE);
+    expect(await cd('../other')).toEqual({ consent: other });
+    expect(manager.changeDirectory).not.toHaveBeenCalled();
+  });
+
+  it("moves to the real path of an approved directory, resolved from the session's own directory", async () => {
+    await recordConsent(store, 'claude', other, LOCAL_SCOPE);
+    symlinkSync(other, join(base, 'link'));
+    expect(await cd('../link')).toEqual({ cwd: other, changed: true });
+    expect(manager.changeDirectory).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'a1' }, other, expect.any(Function));
+    await recordConsent(store, 'claude', snapshotCwd, LOCAL_SCOPE);
+    expect(await cd('.')).toEqual({ cwd: snapshotCwd, changed: false });
+  });
+
+  it('refuses a directory that is not there, a path that fails the check, and a session not attached', async () => {
+    await expect(cd('../missing')).rejects.toThrow(/not a directory/);
+    await expect(cd('../other\nrm')).rejects.toThrow(/one line/);
+    await expect(cd('')).rejects.toThrow(/Give a directory/);
+    manager.snapshot.mockReturnValue(null as never);
+    await expect(cd('../other')).rejects.toThrow(/not attached/);
+    expect(manager.changeDirectory).not.toHaveBeenCalled();
+  });
+
+  it('refuses a directory whose real path the host would refuse, before an approval is asked for or a move made', async () => {
+    // A plain name that resolves to one holding a no-break space (the host's `cd` refuses it: "invalid command").
+    const odd = join(base, 'odd\u00a0dir');
+    mkdirSync(odd);
+    symlinkSync(odd, join(base, 'plain'));
+    await expect(cd('../plain')).rejects.toThrow(/real path cannot be used/);
+    await recordConsent(store, 'claude', odd, LOCAL_SCOPE);
+    await expect(cd('../plain')).rejects.toThrow(/real path cannot be used/);
+    expect(manager.changeDirectory).not.toHaveBeenCalled();
+  });
+
+  it("the manager's own check refuses an approval removed after main's first look", async () => {
+    await recordConsent(store, 'claude', other, LOCAL_SCOPE);
+    cdHarness = 'codex'; // the session's harness as the manager sees it differs: its approval is not there
+    try {
+      expect(isConsentRequired(await cd('../other').catch((e: unknown) => e))).toBe(true);
+    } finally {
+      cdHarness = 'claude';
+    }
+  });
+
+  it("the manager's check in its lock refuses a real path the host would refuse, when the directory changed after main's first look", async () => {
+    // Both approved: the consent check alone passes after the swap.
+    const odd = join(base, 'odd dir');
+    mkdirSync(odd);
+    await recordConsent(store, 'claude', other, LOCAL_SCOPE);
+    await recordConsent(store, 'claude', odd, LOCAL_SCOPE);
+    // Main resolved `other` (a plain name); before the manager's check it became a link to the odd name.
+    cdBeforeAuthorize = () => {
+      rmSync(other, { recursive: true });
+      symlinkSync(odd, other);
+    };
+    try {
+      await expect(cd('../other')).rejects.toThrow(/real path cannot be used/);
+    } finally {
+      cdBeforeAuthorize = null;
+    }
+    expect(manager.changeDirectory).toHaveBeenCalledTimes(1);
+  });
+
+  it("resolves a remote session's directory on its host, under the host's approvals; its ~ is never guessed", async () => {
+    manager.snapshot.mockReturnValue({ harness: 'claude', cwd: '/srv/app' });
+    expect(await cd('../other', 'r1')).toEqual({ consent: '/srv/other' });
+    await recordConsent(store, 'claude', '/srv/other', hostScope);
+    expect(await cd('../other', 'r1')).toEqual({ cwd: '/srv/other', changed: true });
+    await expect(cd('~/other', 'r1')).rejects.toThrow(/remote host/);
+    await expect(cd('/srv/missing', 'r1')).rejects.toThrow(/not a directory/);
+  });
+});
+
+describe("Anthropic's Claude Agent SDK: availability and Install", () => {
+  const all = { codex: { available: true }, pi: { available: true }, agy: { available: true } };
+
+  it('a presence on another host reports Claude unavailable with the SDK state while it is not installed', async () => {
+    let state: ClaudeSdkState = { status: 'missing' };
+    handlers.clear();
+    registerAgentIpc({ ...ipcDeps(), claudeSdk: { state: () => state, install: async () => state } });
+    await expect(call(Channels.agentAvailability, { projectId: 'r1' })).resolves.toEqual({
+      availability: { claude: { available: false, reason: 'SDK not installed', sdk: { status: 'missing' } }, ...all },
+    });
+    state = { status: 'failed', kind: 'offline', detail: 'x' };
+    const failed = (await call(Channels.agentAvailability, { projectId: 'r1' })) as { availability: AgentAvailability };
+    expect(failed.availability.claude).toMatchObject({ available: false, sdk: state });
+    expect(failed.availability.claude.reason).toContain('could not be reached');
+    state = { status: 'installed' };
+    await expect(call(Channels.agentAvailability, { projectId: 'r1' })).resolves.toEqual({ availability: { claude: { available: true }, ...all } });
+  });
+
+  it('Install runs main\'s own install (which asks itself) and answers the state; nothing from the request is passed on', async () => {
+    const install = vi.fn(async (..._args: unknown[]) => ({ status: 'declined' }) as ClaudeSdkState);
+    handlers.clear();
+    registerAgentIpc({ ...ipcDeps(), claudeSdk: { state: () => ({ status: 'missing' }), install } });
+    await expect(call(Channels.agentClaudeSdkInstall, { confirmed: true })).resolves.toEqual({ state: { status: 'declined' } });
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(install.mock.calls[0]).toEqual([]);
+  });
+
+  it('development (no SDK dependency): Install answers installed and nothing is asked', async () => {
+    await expect(call(Channels.agentClaudeSdkInstall, {})).resolves.toEqual({ state: { status: 'installed' } });
   });
 });

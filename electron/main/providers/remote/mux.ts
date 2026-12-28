@@ -8,15 +8,47 @@ import {
   verifyMuxArtifact,
   type MuxArtifactManifest,
 } from '../muxArtifacts';
+import { shellQuote } from '@shared/shell/quote';
 import { logger } from '../../logger';
-import { MUX_DAEMON_PGREP, MUX_REMOTE_HOME, MUX_REMOTE_SOCKET } from './hostBackend';
-import { MuxClient, MuxClientError } from './muxClient';
+import { MUX_IDLE_HANDOFF_REFUSAL, MuxClient, MuxClientError } from './muxClient';
 import type { DuplexChannel, ProvisionSession, RemoteTransport } from './transportTypes';
+
+/** Mux home relative to the remote $HOME. */
+export const MUX_REMOTE_HOME = '.agent-cockpit/mux';
+export const MUX_REMOTE_SOCKET = `${MUX_REMOTE_HOME}/mux.sock`;
+
+/**
+ * `$HOME` as an ERE, expanded by the remote shell: a backslash and every ERE
+ * metacharacter escaped (`[` last in the bracket: `[.` would open a collating
+ * symbol), trailing slashes dropped (the regex follows it with `/+`,
+ * so a daemon started under `HOME=/h/` and a probe under `HOME=/h` still agree).
+ */
+const HOME_ERE =
+  `$(printf '%s' "$HOME" | sed -e 's#/*$##' -e 's/\\\\/\\\\\\\\/g' ` +
+  `-e 's/[]*.^$+?(){}|[]/\\\\&/g')`;
+
+/**
+ * ERE matching the mux DAEMON (and its handoff child, which appends
+ * `--persist-scrollback=…`), never a short-lived `… bridge` client. The leading
+ * `[c]` keeps the probing shell's own command line (which contains this text)
+ * from matching itself under `pgrep -f`.
+ */
+const MUX_DAEMON_REGEX =
+  `[c]ockpit-mux[^ ]* --home ${HOME_ERE}/+${MUX_REMOTE_HOME.replace(/\./g, '\\.')}` +
+  `( --persist-scrollback.*)?\\$`;
+
+/**
+ * The ONE shell test for "a mux daemon of this user and home is running": exit 0
+ * when one is, 1 when none is, any other status when `pgrep` itself failed (the
+ * caller must then not act as if no daemon ran). Shared by the launcher's
+ * stale-socket check (`ensureDaemonCommand`) and the dev-env scope check
+ * (envLauncher.ts).
+ */
+export const MUX_DAEMON_PGREP = `pgrep -u "$(id -u)" -f "${MUX_DAEMON_REGEX}"`;
 
 const REMOTE_HOME = MUX_REMOTE_HOME;
 const REMOTE_SOCKET = MUX_REMOTE_SOCKET;
 const UPGRADE_TIMEOUT_MS = 12_000;
-const IDLE_HANDOFF_ERROR = 'mux handoff requires at least one live pane';
 /** Printed by `ensureDaemonCommand` when it removed a stale socket. */
 export const MUX_STALE_SOCKET_MARKER = 'cockpit-mux-stale-socket-removed';
 /** Printed (with the recorded machine name) by `ensureDaemonCommand` before exit 44. */
@@ -60,10 +92,6 @@ function remoteBinaryPath(filename: string): string {
     throw new MuxLaunchError('select', `invalid mux artifact filename: ${filename}`);
   }
   return `./.agent-cockpit/${filename}`;
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 export class RemoteMuxLauncher {
@@ -189,7 +217,7 @@ export class RemoteMuxLauncher {
       // live panes; restart it below instead of turning a harmless stale binary
       // into a remote connection failure. Every other upgrade rejection leaves
       // the old daemon serving and remains visible to the caller.
-      if (cause instanceof MuxClientError && cause.message === IDLE_HANDOFF_ERROR) {
+      if (cause instanceof MuxClientError && cause.message === MUX_IDLE_HANDOFF_REFUSAL) {
         return 'idle-restart';
       }
       throw new MuxLaunchError('upgrade', 'remote Cockpit mux rejected live handoff', cause);
@@ -395,7 +423,7 @@ export class RemoteMuxLauncher {
  * 44: the socket is left by a daemon of ANOTHER machine sharing this `$HOME`
  * (prints `MUX_FOREIGN_HOST_MARKER <name>`); anything else: not ready. Each case
  * keys on whether a daemon PROCESS of this user and home runs
- * (`MUX_DAEMON_PGREP`, the backend probe's own definition, bounded to ~1 s; a
+ * (`MUX_DAEMON_PGREP`, bounded to ~1 s; a
  * failure or timeout counts as unknown), not only on the socket file, which a
  * host crash or reboot leaves behind:
  *

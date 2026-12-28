@@ -10,7 +10,7 @@ window, or in a split of a terminal window. The daemon owns where the pane is (w
 position, active pane, zoom, window order) and keeps that placement across a daemon crash; the app
 owns whether the session exists, is live or has ended, and what it is doing. The daemon stores only an
 identity and an opaque reference to the session, never a process or any content. The daemon itself is
-resident like a tmux server: quitting the app or disconnecting a project leaves it running.
+resident: quitting the app or disconnecting a project leaves it running.
 
 This breakout holds the numbered requirements (MP1 to MP13). The master entry is FR-17 in
 [docs/REQUIREMENTS.md](../REQUIREMENTS.md). The structure is in
@@ -40,8 +40,8 @@ pane), reconcile, the app-first close, the ended state with its resume path, the
 the mux backend, hand-off refusals in a mixed split, the Sessions dialog's handling of agent panes, and
 the daemon's residency across app quit, project disconnect and explicit shutdown.
 
-Out of scope: making the mux the default backend, migrating tmux projects or removing the tmux
-backends; moving the harness process into the daemon; daemon-side storage of transcript or screen
+Out of scope: the choice of terminal backend (Cockpit mux has since become the only one, by its own
+change); moving the harness process into the daemon; daemon-side storage of transcript or screen
 content; agent panes on a remote project's mux (a remote project's agent sessions stay agent tabs; its
 daemon is shared with other machines' installs).
 
@@ -98,8 +98,7 @@ daemon is shared with other machines' installs).
 - **MP13. The daemon is resident.** Quitting the app or disconnecting a project closes only the
   channel; the daemon and its panes keep running (an isolated, ephemeral development run stops the
   daemon it started, and no other). Only the explicit shutdown in Settings ("Shut down Cockpit mux")
-  stops it, and the daemon refuses while live sessions exist; a confirmed terminal backend switch on a
-  remote host is the existing exception that ends the other backend there. The shutdown never starts a
+  stops it, and the daemon refuses while live sessions exist. The shutdown never starts a
   daemon just to stop it. After a shutdown that stopped a daemon, nothing the app does on its own (a
   topology read, a reconcile, a retry, a terminal) starts that daemon again for any project that uses
   it until the project is explicitly connected again. A shutdown that stopped nothing (no daemon was

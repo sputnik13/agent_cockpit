@@ -1,24 +1,25 @@
 /**
- * The app's location service (step 4, P4.2): which locations main owns (every project's home, every window record's
- * location and, from P4.3, every explicit panel pin) and how one is read (this computer's files, or a remote host's
- * helper RPC). Built once in `electron/main/index.ts` after the store is open and handed to `registerIpc`.
+ * The app's location service: which locations main owns (every project's home, every window record's
+ * location, every stored terminal folder on a project folder's host and every explicit panel pin) and how one is
+ * read (this computer's files, or a remote host's helper RPC). Built once in `electron/main/index.ts` after the store is open and handed to `registerIpc`.
  */
 import { LOCAL_HOST_ID } from '@shared/hostProject/keys';
 import { hostConnections, sessionManager } from '../providers';
 import { LocalLocationReads } from '../providers/local/locationReads';
 import { RemoteLocationReads, type LocationSftp } from '../providers/remote/locationReads';
 import { RemoteProvider } from '../providers/remote';
+import { listTerminalFolderPlacesOn } from '../store/folders';
 import { listHostRecords } from '../store/hosts';
 import { listProjectMetaOn } from '../store/projectMeta';
 import { listProjects } from '../store/projects';
 import { getDb } from '../store/sqlite';
 import { listWindowsOn } from '../store/windows';
 import { HostNotConnectedError } from './errors';
-import { sftpOnHostOf } from './sftpBorrow';
+import { lenderOrder, sftpOnHostOf } from './sftpBorrow';
 import { homeLocationOfSpec } from './hostIds';
 import { LocationService, ownedLocationsOf, type OwnedLocation } from './service';
 
-/** The explicit panel pins stored in the project meta table (P4.3). */
+/** The explicit panel pins stored in the project meta table. */
 function panelPins(): OwnedLocation[] {
   const pins: OwnedLocation[] = [];
   for (const meta of listProjectMetaOn(getDb())) {
@@ -28,14 +29,23 @@ function panelPins(): OwnedLocation[] {
   return pins;
 }
 
-/** Every location a record main owns names (the store's projects, window records and panel pins). */
+/** Every location a record main owns names (the store's projects, window records, terminal folders and panel pins). */
 export function ownedLocations(): OwnedLocation[] {
-  return ownedLocationsOf(listProjects(), listWindowsOn(getDb()).records, homeLocationOfSpec, panelPins());
+  const db = getDb();
+  return ownedLocationsOf(
+    listProjects(),
+    listWindowsOn(db).records,
+    homeLocationOfSpec,
+    panelPins(),
+    listTerminalFolderPlacesOn(db),
+  );
 }
 
 export function sftpOnHost(hostKey: string): LocationSftp | null {
   return sftpOnHostOf(
-    sessionManager.listOpen().map((id) => sessionManager.get(id)).filter((p) => p instanceof RemoteProvider),
+    lenderOrder(sessionManager.listOpen(), sessionManager.listScopes())
+      .map((id) => sessionManager.get(id))
+      .filter((p) => p instanceof RemoteProvider),
     hostKey,
   );
 }

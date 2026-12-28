@@ -10,7 +10,8 @@
  * most {@link CHOICES_MAX} entries are kept, the oldest dropped first. A file that cannot be read is never overwritten
  * in this run; a write that fails keeps the choice in memory for this run.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { writeFileAtomicSync } from '../../../atomicWrite';
 import { dirname } from 'node:path';
 
 export const CHOICES_MAX = 500;
@@ -94,13 +95,9 @@ export function fileAgyChoices(where: () => string, now: () => number = Date.now
   };
   const save = (): void => {
     if (unreadable) return;
-    const tmp = `${path}.tmp`;
     try {
       mkdirSync(dirname(path), { recursive: true });
-      // A temp file left by an earlier run keeps its own mode through a plain write: it is made fresh (0600).
-      rmSync(tmp, { force: true });
-      writeFileSync(tmp, JSON.stringify(Object.fromEntries(load())), { mode: 0o600, flag: 'wx' });
-      renameSync(tmp, path);
+      writeFileAtomicSync(path, JSON.stringify(Object.fromEntries(load())), { mode: 0o600 });
     } catch {
       /* kept in memory for this run */
     }

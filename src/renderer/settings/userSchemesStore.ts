@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { setUserSchemes, userSchemeList, type SchemeRecord } from '@shared/schemes';
 import type { UserSchemeInfo, UserSchemeProblem, UserSchemesState } from '@shared/userSchemes';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 /**
  * This window's copy of the user-made schemes main loaded from `<profile>/themes` (package 18). Main reads and checks
@@ -33,7 +34,6 @@ export function applyUserSchemesState(state: UserSchemesState): void {
   });
 }
 
-const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 export const useUserSchemesStore = create<UserSchemesStoreState>((set, get) => ({
   dir: null,
@@ -47,7 +47,7 @@ export const useUserSchemesStore = create<UserSchemesStoreState>((set, get) => (
     try {
       applyUserSchemesState(await window.api.userSchemes.reload());
     } catch (err) {
-      set({ error: message(err) });
+      set({ error: ipcErrorText(err) });
     } finally {
       set({ reloading: false });
     }
@@ -62,6 +62,6 @@ export function initUserSchemes(): () => void {
   void api.userSchemes
     .list()
     .then(applyUserSchemesState)
-    .catch((err: unknown) => useUserSchemesStore.setState({ error: message(err) }));
+    .catch((err: unknown) => useUserSchemesStore.setState({ error: ipcErrorText(err) }));
   return off;
 }

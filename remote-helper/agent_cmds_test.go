@@ -103,13 +103,7 @@ func (e cmdEnv) list(t *testing.T, profile string) []listedBroker {
 
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(8 * time.Second)
-	for !ok() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out: %s", what)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	pollUntil(t, 8*time.Second, 25*time.Millisecond, "timed out: "+what, ok)
 }
 
 const otherProfile = "fedcba9876543210"

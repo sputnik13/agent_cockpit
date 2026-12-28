@@ -1,8 +1,8 @@
 // @vitest-environment node
 /**
- * Opt-in checks against the INSTALLED Pi (docs/proposals/pi-harness.md PT25, PT26). Skipped unless asked for:
+ * Opt-in checks against the INSTALLED Pi (docs/design/agent-pane-controls.md PT25, PT26). Skipped unless asked for:
  *
- *   PT25 (no quota): `AC_PI_PT25=1 env -u TMUX -u TMUX_PANE npx vitest run electron/main/agent/pi.optin.test.ts`
+ *   PT25 (no quota): `AC_PI_PT25=1 npx vitest run electron/main/agent/pi.optin.test.ts`
  *     The installed `pi` (on this PATH) runs against a stand-in OpenAI-compatible endpoint on 127.0.0.1, with a
  *     throwaway HOME and Pi agent directory (`PI_CODING_AGENT_DIR`) under the repository's tmp/: the user's own Pi
  *     configuration, sessions and trust are never read or written, and no request leaves the machine
@@ -10,7 +10,7 @@
  *     directory, an extension enabling a tool in a read-only session, and a SIGKILL mid-turn followed by a reopen.
  *
  *   PT26 (uses quota; only with the owner's go-ahead):
- *     `AC_PI_PT26=1 env -u TMUX -u TMUX_PANE npx vitest run electron/main/agent/pi.optin.test.ts -t PT26`
+ *     `AC_PI_PT26=1 npx vitest run electron/main/agent/pi.optin.test.ts -t PT26`
  *     One real model turn with the user's own Pi setup, in a throwaway directory under tmp/. Pi writes that
  *     session's file into the user's Pi session store, as it does for any session.
  *     The remote half is manual (no script connects to a host):
@@ -32,18 +32,13 @@ import { BrokerClient, LocalBrokerSpawn } from './host/broker';
 import { PiAdapter, toolWatchMessage } from './host/pi/adapter';
 import { BrokerAgentManager } from './brokerManager';
 import { memoryPermissionRecord } from './permissionRecord';
+import { buildHelper, removeBrokerState, stopBrokers, until as untilRig } from './testing/brokerRig';
 
 const REPO = resolve(__dirname, '../../..');
 const PT25 = process.env.AC_PI_PT25 === '1';
 const PT26 = process.env.AC_PI_PT26 === '1';
 
-const until = async (pred: () => boolean | Promise<boolean>, what: string, ms = 30_000): Promise<void> => {
-  const end = Date.now() + ms;
-  while (!(await pred())) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 50));
-  }
-};
+const until = (pred: () => boolean | Promise<boolean>, what: string, ms = 30_000): Promise<void> => untilRig(pred, what, ms, 50);
 
 /**
  * A stand-in OpenAI chat-completions endpoint. The last user text decides the answer: `WRITE` asks for the `write`
@@ -115,7 +110,7 @@ describe.skipIf(!PT25)('PT25: the installed Pi against a stand-in endpoint (no q
     );
     const pi = execFileSync('/bin/sh', ['-c', 'command -v pi'], { encoding: 'utf8' }).trim();
     const helper = join(base, 'helper');
-    execFileSync('go', ['build', '-o', helper, '.'], { cwd: join(REPO, 'remote-helper'), env: { ...process.env, GOCACHE: '/tmp/gocache-broker' } });
+    buildHelper(helper);
     env = {
       PATH: `${dirname(pi)}:${dirname(process.execPath)}:/usr/bin:/bin`,
       HOME: base,
@@ -128,10 +123,10 @@ describe.skipIf(!PT25)('PT25: the installed Pi against a stand-in endpoint (no q
 
   afterAll(async () => {
     for (const m of managers) m.detachAll();
-    for (const b of await client.list().catch(() => [])) await client.stop(b.id).catch(() => undefined);
+    await stopBrokers(client);
     for (const c of children) c.kill('SIGKILL');
     endpoint?.server.close();
-    rmSync(join(`/tmp/cockpit-agent-${process.getuid?.()}`, hash.slice(0, 16)), { recursive: true, force: true });
+    removeBrokerState(hash);
     rmSync(base, { recursive: true, force: true });
   });
 
@@ -246,7 +241,7 @@ describe.skipIf(!PT26)("PT26: one real model turn with the user's own Pi setup (
     mkdirSync(join(REPO, 'tmp'), { recursive: true });
     const dir = mkdtempSync(join(REPO, 'tmp', 'pt26-'));
     const helper = join(dir, 'helper');
-    execFileSync('go', ['build', '-o', helper, '.'], { cwd: join(REPO, 'remote-helper'), env: { ...process.env, GOCACHE: '/tmp/gocache-broker' } });
+    buildHelper(helper);
     const hash = randomBytes(32).toString('hex');
     const client = new BrokerClient(new LocalBrokerSpawn(helper, process.env), hash);
     const m = new BrokerAgentManager({
@@ -271,7 +266,7 @@ describe.skipIf(!PT26)("PT26: one real model turn with the user's own Pi setup (
       await m.close(r(id));
     } finally {
       m.detachAll();
-      rmSync(join(`/tmp/cockpit-agent-${process.getuid?.()}`, hash.slice(0, 16)), { recursive: true, force: true });
+      removeBrokerState(hash);
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -40,6 +40,10 @@ interface Fake {
   notify(): void;
   canStart: boolean;
   dirs: Record<string, string | null>;
+  /** The source each terminal listing was asked for. */
+  sources: ({ agentId: string } | undefined)[];
+  /** What the host says about terminal tabs it does not list. */
+  note: string | null;
 }
 
 function fakeHost(): Fake {
@@ -48,8 +52,8 @@ function fakeHost(): Fake {
   const attachToAgent = vi.fn<HandoffHost['attachToAgent']>(async () => ({ ok: true }));
   const fake: Fake = {
     tabs: [
-      { id: 'term:control:e:@1', label: 'server', active: true },
-      { id: 'term:control:e:@2', label: 'logs', active: false },
+      { id: 'term:mux:e:w1', label: 'server', active: true },
+      { id: 'term:mux:e:w2', label: 'logs', active: false },
     ],
     agents: [
       { agentId: 'a1', label: 'Fix login', harness: 'claude' },
@@ -57,11 +61,20 @@ function fakeHost(): Fake {
     ],
     canStart: true,
     dirs: { a1: '/repo/sub' },
+    sources: [],
+    note: null,
     typeInTerminal,
     attachToAgent,
     notify: () => listeners.forEach((l) => l()),
     host: {
-      terminalTabs: () => fake.tabs,
+      terminalTabs: (source) => {
+        fake.sources.push(source);
+        return fake.tabs;
+      },
+      terminalHostNote: (source) => {
+        fake.sources.push(source);
+        return fake.note;
+      },
       agentTabs: () => fake.agents,
       activeTerminalLabel: () => 'server',
       agentDirectory: (id) => fake.dirs[id] ?? null,
@@ -128,6 +141,24 @@ describe('UT8: Type in terminal tab on an approval card', () => {
     expect(dialog.querySelector('[data-handoff-directory]')).toHaveTextContent('/repo/sub');
   });
 
+  it('lists the terminal tabs of the AGENT the command comes from, and says which host they are on when others are left out', async () => {
+    fake.note = 'Only terminal tabs on host-b are listed: the agent runs there, and the paths in its command are paths on that host.';
+    render(card(approval()));
+    fireEvent.click(typeBtn());
+    const dialog = await screen.findByRole('dialog', { name: 'Type in terminal tab' });
+    // The host is asked for the tabs of this card's agent, never for every terminal tab of the project.
+    expect(fake.sources.length).toBeGreaterThan(0);
+    expect(fake.sources.every((source) => source?.agentId === 'a1')).toBe(true);
+    expect(dialog.querySelector('[data-handoff-host-note]')).toHaveTextContent('Only terminal tabs on host-b are listed');
+  });
+
+  it('says nothing about hosts when every terminal tab is listed', async () => {
+    render(card(approval()));
+    fireEvent.click(typeBtn());
+    const dialog = await screen.findByRole('dialog', { name: 'Type in terminal tab' });
+    expect(dialog.querySelector('[data-handoff-host-note]')).toBeNull();
+  });
+
   it('says so when the agent\'s directory is unknown (and New terminal does not claim one)', async () => {
     fake.dirs = {};
     render(card(approval()));
@@ -142,7 +173,7 @@ describe('UT8: Type in terminal tab on an approval card', () => {
     fireEvent.click(typeBtn());
     fireEvent.click(await screen.findByRole('option', { name: /^logs/ }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(fake.typeInTerminal).toHaveBeenCalledExactlyOnceWith({ tabId: 'term:control:e:@2' }, 'echo "a  b" && ls', { agentId: 'a1' });
+    expect(fake.typeInTerminal).toHaveBeenCalledExactlyOnceWith({ tabId: 'term:mux:e:w2' }, 'echo "a  b" && ls', { agentId: 'a1' });
     expect(api.approve).not.toHaveBeenCalled();
     expect(api.decline).not.toHaveBeenCalled();
     // The card still waits: its answer buttons are live.
@@ -174,13 +205,13 @@ describe('UT8: Type in terminal tab on an approval card', () => {
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     // The list follows the host: the closed tab is gone, and a second choice goes through.
     act(() => {
-      fake.tabs = fake.tabs.filter((t) => !t.id.endsWith('@2'));
+      fake.tabs = fake.tabs.filter((t) => !t.id.endsWith('w2'));
       fake.notify();
     });
     expect(screen.queryByRole('option', { name: /^logs/ })).toBeNull();
     fireEvent.click(screen.getByRole('option', { name: /^server/ }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(fake.typeInTerminal).toHaveBeenLastCalledWith({ tabId: 'term:control:e:@1' }, 'git status', { agentId: 'a1' });
+    expect(fake.typeInTerminal).toHaveBeenLastCalledWith({ tabId: 'term:mux:e:w1' }, 'git status', { agentId: 'a1' });
   });
 
   it('the chooser re-checks the command when it sends, whatever the card checked', async () => {
@@ -225,7 +256,7 @@ describe('C: chooser keyboard and focus (Radix dialog + listbox)', () => {
     fireEvent.keyDown(opts[0]!, { key: 'ArrowDown' });
     // A button's own Enter/Space activation is a click.
     fireEvent.click(opts[1]!);
-    await waitFor(() => expect(fake.typeInTerminal).toHaveBeenCalledWith({ tabId: 'term:control:e:@2' }, 'git status', { agentId: 'a1' }));
+    await waitFor(() => expect(fake.typeInTerminal).toHaveBeenCalledWith({ tabId: 'term:mux:e:w2' }, 'git status', { agentId: 'a1' }));
   });
 
   it('Escape closes without sending and returns focus to the button that opened it', async () => {

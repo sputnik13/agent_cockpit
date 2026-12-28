@@ -47,6 +47,7 @@ vi.mock('@renderer/providerClient', () => ({
   },
   logDiagnostic: (...args: unknown[]) => mockLogDiagnostic(...args),
   projectLogScope: (id: string | null) => (id ? { project: id } : undefined),
+  locationLogScope: (id: string | null, hostId?: string | null) => (id ? { project: id, ...(hostId ? { hostId } : {}) } : undefined),
   useProjectsStore: Object.assign(
     (selector: (s: { activeId: string | null }) => unknown) => selector({ activeId: _activeId }),
     {
@@ -58,6 +59,7 @@ vi.mock('@renderer/providerClient', () => ({
 import { useBeadsStore } from './beadsStore';
 import { useWorktreeStore } from '@renderer/worktree/worktreeStore';
 import { keyAt, localProject, seedProjects } from '@renderer/testing/locationFixtures';
+import { installFakeLocalStorage, removeFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 const KA = keyAt('/repo');
 const KB = keyAt('/repo-b');
@@ -156,7 +158,7 @@ describe('beadsStore byLocation slices (T4)', () => {
       'error',
       'workgraph',
       expect.stringContaining('connect failed'),
-      expect.objectContaining({ event: 'workgraph.read.failed', scope: { project: 'project-a' } }),
+      expect.objectContaining({ event: 'workgraph.read.failed', scope: { project: 'project-a', hostId: 'local' } }),
     );
     mockDetectBeads.mockRejectedValue(new Error('another reason'));
     await useBeadsStore.getState().load(KA);
@@ -180,18 +182,11 @@ describe('beadsStore byLocation slices (T4)', () => {
 });
 
 describe('beadsStore per-project selection memory (focus)', () => {
-  let storage: Map<string, string>;
   beforeEach(() => {
-    storage = new Map<string, string>();
-    (globalThis as unknown as { localStorage: unknown }).localStorage = {
-      getItem: (k: string) => (storage.has(k) ? storage.get(k)! : null),
-      setItem: (k: string, v: string) => void storage.set(k, String(v)),
-      removeItem: (k: string) => void storage.delete(k),
-      clear: () => storage.clear(),
-    };
+    installFakeLocalStorage();
   });
   afterEach(() => {
-    delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+    removeFakeLocalStorage();
   });
 
   it('does not bleed the selected task across projects', async () => {
@@ -251,18 +246,11 @@ describe('beadsStore per-project selection memory (focus)', () => {
 });
 
 describe('beadsStore side-by-side focus set (columns)', () => {
-  let storage: Map<string, string>;
   beforeEach(() => {
-    storage = new Map<string, string>();
-    (globalThis as unknown as { localStorage: unknown }).localStorage = {
-      getItem: (k: string) => (storage.has(k) ? storage.get(k)! : null),
-      setItem: (k: string, v: string) => void storage.set(k, String(v)),
-      removeItem: (k: string) => void storage.delete(k),
-      clear: () => storage.clear(),
-    };
+    installFakeLocalStorage();
   });
   afterEach(() => {
-    delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+    removeFakeLocalStorage();
   });
 
   // A graph with two epics + a task, so reconcile (epic-only) is observable.

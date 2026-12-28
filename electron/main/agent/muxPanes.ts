@@ -28,6 +28,10 @@
  * Everything for one project runs one at a time, so a bind racing a reconcile cannot place two panes for one
  * session. A project whose terminal backend is not the local mux, or whose daemon predates agent panes, gets
  * today's behaviour: no pane, no failure.
+ *
+ * Agent panes are of the project folder's host only. An agent that runs on another host the project is present on
+ * (`awayFacts`) is a tab with no pane: it is never placed, its facts are kept in that host's tab memory, and its
+ * close stops the session and removes its entry there. A reconcile lists and prunes the project folder's host only.
  */
 import {
   agentPaneKey,
@@ -60,12 +64,17 @@ export interface MuxPanesDeps {
   /** Resume facts of placed agents (kept across an app restart); in memory when absent. */
   resume?: ResumeFactsStore;
   /**
+   * The tab memory of an agent that runs on another host than the project folder's; null for one on the project
+   * folder's host. Absent: every agent is on the project folder's host.
+   */
+  awayFacts?: (ref: PaneRef) => ResumeFactsStore | null;
+  /**
    * Main is starting this agent's session again (`restore.ts`): its pane is reported `live`, never `ended`, so no
    * Resume is offered that would race that start. The restore reconciles again once its pass settled.
    */
   restoring?: (ref: PaneRef) => boolean;
   /**
-   * The agent's window record is in another project (step 4, P4.6: it moved): its pane here is the old view of a moved
+   * The agent's window record is in another project (it moved): its pane here is the old view of a moved
    * window, never reported and destroyed by the next reconcile (the session keeps running; the target places its own).
    */
   movedAway?: (projectId: string, agentId: string) => boolean;
@@ -112,6 +121,8 @@ export class MuxAgentPanes {
    * A split target that is gone (closed meanwhile) places the session in a new window instead.
    */
   async bind(ref: PaneRef, place?: AgentPanePlace, facts?: AgentPaneResume): Promise<void> {
+    // An agent on another host is a tab only: nothing of it is placed on the project's mux.
+    if (this.away(ref)) return;
     await this.serial(ref.projectId, async () => {
       const mux = this.deps.mux(ref.projectId);
       if (!mux || !mux.supported()) return;
@@ -173,15 +184,16 @@ export class MuxAgentPanes {
 
   /** The harness reported its own session id (Codex only knows it once the thread exists): keep it for a resume. */
   noteSession(ref: PaneRef, sessionId: string): void {
-    const cur = this.resume.get(ref.projectId, ref.agentId);
+    const store = this.away(ref) ?? this.resume;
+    const cur = store.get(ref.projectId, ref.agentId);
     // Only an agent that has an entry (a pane, or a remembered tab); nothing else is recorded.
-    if (cur) this.remember(ref.projectId, ref.agentId, { ...cur, sessionId });
+    if (cur) this.remember(ref.projectId, ref.agentId, { ...cur, sessionId }, false, store);
   }
 
   /** A turn was sent to the session from the app: its harness has a conversation a resume can find. */
   noteTurn(ref: PaneRef): void {
     try {
-      this.resume.noteTurn(ref.projectId, ref.agentId);
+      (this.away(ref) ?? this.resume).noteTurn(ref.projectId, ref.agentId);
     } catch (err) {
       this.warn(`agent pane resume facts not saved: ${errorText(err)}`);
     }
@@ -313,7 +325,18 @@ export class MuxAgentPanes {
    */
   close(ref: PaneRef): Promise<void> {
     return this.serial(ref.projectId, async () => {
+      // Read before the stop: the close removes the record that says where the agent runs.
+      const away = this.away(ref);
       await this.deps.closeHost(ref);
+      if (away) {
+        // It never had a pane: its entry (and with it its tab) goes from its own host's memory.
+        try {
+          away.forget(ref.projectId, ref.agentId);
+        } catch (err) {
+          this.warn(`agent pane resume facts not removed: ${errorText(err)}`);
+        }
+        return;
+      }
       const mux = this.deps.mux(ref.projectId);
       if (!mux || !mux.supported()) {
         // A pane it may still have on the mux is destroyed by the next reconcile there; an agent that never had one
@@ -458,11 +481,11 @@ export class MuxAgentPanes {
   }
 
   /** Resume bookkeeping never fails a placement, a report or a close: a write that fails is only logged. */
-  private remember(projectId: string, agentId: string, facts: AgentPaneResume, placed = false): void {
+  private remember(projectId: string, agentId: string, facts: AgentPaneResume, placed = false, store: ResumeFactsStore = this.resume): void {
     try {
-      this.resume.record(projectId, agentId, facts);
+      store.record(projectId, agentId, facts);
       // Known to have a pane: a close off the mux must leave its mark for the reconcile that destroys the pane.
-      if (placed) this.resume.mark(projectId, agentId, { placed: true });
+      if (placed) store.mark(projectId, agentId, { placed: true });
     } catch (err) {
       this.warn(`agent pane resume facts not saved: ${errorText(err)}`);
     }
@@ -474,6 +497,11 @@ export class MuxAgentPanes {
     } catch (err) {
       this.warn(`agent pane close not recorded: ${errorText(err)}`);
     }
+  }
+
+  /** The tab memory of an agent on another host than the project folder's; null on the project folder's host. */
+  private away(ref: PaneRef): ResumeFactsStore | null {
+    return this.deps.awayFacts?.(ref) ?? null;
   }
 
   private isRestoring(ref: PaneRef): boolean {

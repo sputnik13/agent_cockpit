@@ -17,6 +17,8 @@ export interface FileFetchResult {
   truncated: boolean;
   isBinary: boolean;
   sizeBytes: number;
+  /** The path exists but is not a regular file: never opened (see `getFile`). */
+  notRegular?: boolean;
 }
 
 export async function getFile(
@@ -43,6 +45,9 @@ export async function getFile(
   } catch {
     return { content: null, truncated: false, isBinary: false, sizeBytes: 0 };
   }
+  // Decided from the stat alone (it follows links and never opens): a FIFO or a device reports size 0, passes the
+  // cap below and its read never ends (`/dev/zero` grows without bound), so only a regular file is ever read.
+  if (!st.isFile()) return { content: null, truncated: false, isBinary: false, sizeBytes: 0, notRegular: true };
   const sizeBytes = st.size;
   if (sizeBytes > maxBytes) {
     return { content: null, truncated: true, isBinary: false, sizeBytes };

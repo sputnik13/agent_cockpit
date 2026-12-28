@@ -59,6 +59,31 @@ describe('SharedListing', () => {
     expect(calls).toEqual(['a', 'b', 'x']);
   });
 
+  it("a project's presences on two hosts are two helpers: the listing of one is never handed to the other", async () => {
+    const calls: string[] = [];
+    const answers: Array<ReturnType<typeof deferred<string[]>>> = [];
+    const shared = new SharedListing<string[]>({
+      // The project folder's host (no host named) and the project's presence on host-b.
+      scope: (projectId, hostId) => (hostId === undefined ? `home of ${projectId}` : `${hostId}#1`),
+      list: (projectId, hostId) => {
+        calls.push(`${projectId} ${hostId ?? 'home'}`);
+        const d = deferred<string[]>();
+        answers.push(d);
+        return d.promise;
+      },
+    });
+    const home = shared.list('p');
+    const away = shared.list('p', 'h-b');
+    // Another project present on the same host shares that host's listing.
+    const other = shared.list('q', 'h-b');
+    expect(calls).toEqual(['p home', 'p h-b']);
+    answers[0]!.resolve(['home-session']);
+    answers[1]!.resolve(['host-b-session']);
+    await expect(home).resolves.toEqual(['home-session']);
+    await expect(away).resolves.toEqual(['host-b-session']);
+    await expect(other).resolves.toEqual(['host-b-session']);
+  });
+
   it('a pass that asks after a listing was answered lists again (it sees the helper as of its own connect)', async () => {
     const { shared, calls, answers } = listing({ a: 'host-1#1', b: 'host-1#1' });
     const first = shared.list('a');

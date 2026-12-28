@@ -163,7 +163,7 @@ describe.skipIf(!RUNNABLE)(
 
     it('opens a file inside the project as a worktree-relative selection, silently, exit 0', async () => {
       writeFileSync(join(project, 'README.md'), '# hi');
-      const result = await runCli(cli, ['open', 'README.md'], env({ TMUX_PANE: '%2' }), project);
+      const result = await runCli(cli, ['open', 'README.md'], env({ COCKPIT_CALLBACK_MUX_KEY: 'term-2' }), project);
       expect(result).toEqual({ code: 0, stdout: '', stderr: '' });
       await vi.waitFor(() => expect(opens).toHaveLength(1));
       expect(opens[0]).toEqual({
@@ -171,7 +171,7 @@ describe.skipIf(!RUNNABLE)(
         // The CLI sent the logical path (through the /tmp symlink on macOS) AND the
         // canonical one; classification matched the canonical worktree root.
         selection: { kind: 'file', path: 'README.md', worktreePath: realpathSync(project) },
-        pane: { kind: 'tmux', id: '%2' },
+        pane: { kind: 'mux', id: 'term-2' },
       });
     });
 

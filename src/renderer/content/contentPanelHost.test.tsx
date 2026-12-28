@@ -3,7 +3,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 import { act, fireEvent, render, screen, waitFor, cleanup, within } from '@testing-library/react';
 import type { ProjectInfo } from '@shared/ipc/channels';
-import { useContentSelection } from './selectionStore';
+import { useContentSelection, type ContentSelection } from './selectionStore';
+import { registerPanelFocus } from '../workspace/panelFocus';
+import { PanelHeaderSlotProvider } from '../ui';
 import { useProjectsStore } from '../providerClient';
 
 // Mirror content.test.tsx: the ContentViewer subtree resolves its reads through
@@ -36,6 +38,7 @@ vi.mock('../providerClient', async (importOriginal) => {
 
 // Import the real host (renders the real ContentViewer subtree) after the shims.
 import { ContentPanelHost } from '../workspace/panels';
+import { createFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 const SAMPLE_DIFF = [
   '--- a/file.ts',
@@ -325,21 +328,7 @@ describe('content tab context menu (bulk close)', () => {
   function stubStorage(): { mem: Map<string, string>; writes: string[] } {
     const mem = new Map<string, string>();
     const writes: string[] = [];
-    vi.stubGlobal('localStorage', {
-      getItem: (k: string) => mem.get(k) ?? null,
-      setItem: (k: string, v: string) => {
-        writes.push(k);
-        mem.set(k, String(v));
-      },
-      removeItem: (k: string) => {
-        writes.push(k);
-        mem.delete(k);
-      },
-      key: (i: number) => [...mem.keys()][i] ?? null,
-      get length() {
-        return mem.size;
-      },
-    });
+    vi.stubGlobal('localStorage', createFakeLocalStorage(mem, { onWrite: (k) => writes.push(k) }));
     return { mem, writes };
   }
 
@@ -387,5 +376,276 @@ describe('content tab context menu (bulk close)', () => {
     await screen.findByRole('menuitem', { name: 'Close' });
     choose('Close');
     expect(names()).toEqual(['b.ts', 'c.ts', 'd.ts']);
+  });
+});
+
+describe('content tab context menu (copy path)', () => {
+  const installClipboard = (): ReturnType<typeof vi.fn> => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    return writeText;
+  };
+  const openSelections = (selections: ContentSelection[]): void => {
+    // One update: only the last becomes active (and mounts its viewer).
+    act(() => {
+      for (const s of selections) useContentSelection.getState().select('p1', s);
+    });
+  };
+  const menuLabels = (): string[] => screen.getAllByRole('menuitem').map((m) => m.textContent ?? '');
+  async function rightClickTab(i: number): Promise<void> {
+    act(() => {
+      fireEvent.contextMenu(fileTabs()[i]!);
+    });
+    await screen.findByRole('menuitem', { name: 'Close' });
+  }
+  async function copyFrom(i: number, label: string, writeText: ReturnType<typeof vi.fn>): Promise<string> {
+    await rightClickTab(i);
+    act(() => {
+      fireEvent.click(screen.getByRole('menuitem', { name: label }));
+    });
+    await waitFor(() => expect(writeText).toHaveBeenCalled());
+    const text = writeText.mock.calls.at(-1)![0] as string;
+    writeText.mockClear();
+    return text;
+  }
+
+  it('a project file copies its absolute path under the project folder and its relative path', async () => {
+    const writeText = installClipboard();
+    setActive('p1');
+    render(<ContentPanelHost />);
+    openSelections([{ path: 'src/a.ts', worktreePath: '', kind: 'file' }]);
+    await rightClickTab(0);
+    expect(menuLabels().slice(-2)).toEqual(['Copy path', 'Copy relative path']);
+    act(() => {
+      fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+    });
+    expect(await copyFrom(0, 'Copy path', writeText)).toBe('/repo/p1/src/a.ts');
+    expect(await copyFrom(0, 'Copy relative path', writeText)).toBe('src/a.ts');
+  });
+
+  it('a change (diff) tab copies its file, under the selected worktree', async () => {
+    const writeText = installClipboard();
+    setActive('p1');
+    render(<ContentPanelHost />);
+    openSelections([{ path: 'lib/b.ts', worktreePath: '/wt/feature', kind: 'change', baseline: 'HEAD' }]);
+    expect(await copyFrom(0, 'Copy path', writeText)).toBe('/wt/feature/lib/b.ts');
+    expect(await copyFrom(0, 'Copy relative path', writeText)).toBe('lib/b.ts');
+  });
+
+  it('a tab at a location on another host copies the path on that host, under its root', async () => {
+    const writeText = installClipboard();
+    setActive('p1');
+    render(<ContentPanelHost />);
+    openSelections([
+      { path: 'notes/c.md', worktreePath: '', kind: 'file', location: { hostId: 'host-b', root: '/srv/work' } },
+      { path: 'z.ts', worktreePath: '', kind: 'file' },
+    ]);
+    expect(await copyFrom(0, 'Copy path', writeText)).toBe('/srv/work/notes/c.md');
+  });
+
+  it('a tab at a location with a selected worktree copies under the worktree, as its identity resolves', async () => {
+    const writeText = installClipboard();
+    setActive('p1');
+    render(<ContentPanelHost />);
+    const at = {
+      path: 'notes/c.md',
+      worktreePath: '/srv/work-feature',
+      kind: 'file' as const,
+      location: { hostId: 'host-b', root: '/srv/work' },
+    };
+    openSelections([at, { path: 'z.ts', worktreePath: '', kind: 'file' }]);
+    // The same order as the tab's id (tabIdFor): worktree first, then the location's root.
+    expect(useContentSelection.getState().slices.p1!.tabs[0]!.id).toBe('host-b|/srv/work-feature/notes/c.md');
+    expect(await copyFrom(0, 'Copy path', writeText)).toBe('/srv/work-feature/notes/c.md');
+    expect(await copyFrom(0, 'Copy relative path', writeText)).toBe('notes/c.md');
+  });
+
+  it("a remote project's file copies the path on its host", async () => {
+    const writeText = installClipboard();
+    act(() => {
+      useProjectsStore.setState({
+        activeId: 'p1',
+        projects: [
+          { id: 'p1', connection: { kind: 'remote', host: 'host-a', user: 'u', port: 22, remotePath: '/home/u/repo' } },
+        ] as unknown as ProjectInfo[],
+      });
+    });
+    render(<ContentPanelHost />);
+    openSelections([{ path: 'a.ts', worktreePath: '', kind: 'file' }]);
+    expect(await copyFrom(0, 'Copy path', writeText)).toBe('/home/u/repo/a.ts');
+  });
+
+  it('an external file copies its absolute path and has no relative path', async () => {
+    const writeText = installClipboard();
+    setActive('p1');
+    render(<ContentPanelHost />);
+    openSelections([{ path: '/etc/hosts.txt', worktreePath: '', kind: 'external-file' }]);
+    await rightClickTab(0);
+    expect(menuLabels()).toContain('Copy path');
+    expect(menuLabels()).not.toContain('Copy relative path');
+    act(() => {
+      fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+    });
+    expect(await copyFrom(0, 'Copy path', writeText)).toBe('/etc/hosts.txt');
+  });
+
+  it('a relative path with no root to put it under offers only the relative path', async () => {
+    act(() => {
+      useProjectsStore.setState({
+        activeId: 'p1',
+        projects: [{ id: 'p1', connection: { kind: 'local', rootPath: '' } }] as unknown as ProjectInfo[],
+      });
+    });
+    render(<ContentPanelHost />);
+    openSelections([{ path: 'a.ts', worktreePath: '', kind: 'file' }]);
+    await rightClickTab(0);
+    expect(menuLabels()).not.toContain('Copy path');
+    expect(menuLabels().at(-1)).toBe('Copy relative path');
+  });
+});
+
+describe('primary+W in the Content panel', () => {
+  const setMac = (mac: boolean): void => {
+    Object.defineProperty(navigator, 'platform', { value: mac ? 'MacIntel' : 'Linux x86_64', configurable: true });
+  };
+  const closeKey = (target: Element, mac: boolean, extra: KeyboardEventInit = {}): boolean => {
+    let notPrevented = true;
+    act(() => {
+      notPrevented = fireEvent.keyDown(target, { key: 'w', code: 'KeyW', ...(mac ? { metaKey: true } : { ctrlKey: true }), ...extra });
+    });
+    return !notPrevented;
+  };
+  async function workbench(): Promise<{ panel: HTMLElement; outside: HTMLElement }> {
+    setActive('p1');
+    render(
+      <div>
+        <div data-panel-id="terminal">
+          <button type="button">terminal pane</button>
+        </div>
+        <div data-panel-id="content" tabIndex={-1} data-testid="content-panel">
+          <ContentPanelHost />
+        </div>
+      </div>,
+    );
+    for (const f of ['a.ts', 'b.ts', 'c.ts']) select('p1', f, 'file');
+    act(() => useContentSelection.getState().activate('p1', '/repo/p1/b.ts'));
+    await waitFor(() => expect(fileTabs()).toHaveLength(3));
+    return { panel: screen.getByTestId('content-panel'), outside: screen.getByRole('button', { name: 'terminal pane' }) };
+  }
+  const names = (): string[] => fileTabs().map((t) => t.textContent ?? '');
+  const original = Object.getOwnPropertyDescriptor(navigator, 'platform');
+  afterEach(() => {
+    if (original) Object.defineProperty(navigator, 'platform', original);
+    else delete (navigator as unknown as { platform?: string }).platform;
+  });
+
+  for (const mac of [true, false]) {
+    it(`${mac ? 'Cmd' : 'Ctrl'}+W with the keyboard in the panel closes the active tab and keeps the keyboard there`, async () => {
+      setMac(mac);
+      await workbench();
+      const active = fileTabs()[1]!;
+      active.focus();
+      expect(closeKey(active, mac)).toBe(true);
+      expect(names()).toEqual(['a.ts', 'c.ts']);
+      // The closed tab's button is gone; the tab now in front has the keyboard, so the next press closes it too.
+      await waitFor(() => expect(document.activeElement).toBe(fileTabs()[1]));
+      expect(closeKey(document.activeElement!, mac)).toBe(true);
+      expect(names()).toEqual(['a.ts']);
+    });
+  }
+
+  it('the other platform modifier, a held key, Shift or Alt do not close', async () => {
+    setMac(true);
+    const { panel } = await workbench();
+    expect(closeKey(panel, false)).toBe(false); // Ctrl+W on macOS
+    expect(closeKey(panel, true, { repeat: true })).toBe(false);
+    expect(closeKey(panel, true, { shiftKey: true })).toBe(false);
+    expect(closeKey(panel, true, { altKey: true })).toBe(false);
+    // IME composition: the key belongs to the input method.
+    expect(closeKey(panel, true, { isComposing: true })).toBe(false);
+    expect(names()).toEqual(['a.ts', 'b.ts', 'c.ts']);
+  });
+
+  it('works from the panel itself (focus on the panel root, outside the strip)', async () => {
+    setMac(true);
+    const { panel } = await workbench();
+    panel.focus();
+    expect(closeKey(panel, true)).toBe(true);
+    expect(names()).toEqual(['a.ts', 'c.ts']);
+  });
+
+  it("works from the panel's actions in the group header (its header slot)", async () => {
+    setMac(true);
+    const slot = document.createElement('div');
+    const viewMenu = document.createElement('button');
+    slot.appendChild(viewMenu);
+    document.body.appendChild(slot);
+    try {
+      setActive('p1');
+      render(
+        <PanelHeaderSlotProvider value={slot}>
+          <ContentPanelHost />
+        </PanelHeaderSlotProvider>,
+      );
+      select('p1', 'a.ts', 'file');
+      select('p1', 'b.ts', 'file');
+      await waitFor(() => expect(fileTabs()).toHaveLength(2));
+      viewMenu.focus();
+      expect(closeKey(viewMenu, true)).toBe(true);
+      expect(names()).toEqual(['a.ts']);
+      // The header's button is still there: the keyboard stays on it.
+      expect(document.activeElement).toBe(viewMenu);
+      expect(closeKey(viewMenu, true)).toBe(true);
+      expect(screen.getByText('No file selected')).toBeInTheDocument();
+      // With nothing open the key is not taken, from the header either.
+      expect(closeKey(viewMenu, true)).toBe(false);
+    } finally {
+      slot.remove();
+    }
+  });
+
+  it('with the keyboard in another panel (a terminal) the key is not taken and no tab closes', async () => {
+    setMac(true);
+    const { outside } = await workbench();
+    outside.focus();
+    expect(closeKey(outside, true)).toBe(false);
+    expect(names()).toEqual(['a.ts', 'b.ts', 'c.ts']);
+  });
+
+  it('a text field holding the user words, or an open dialog, leaves the key alone', async () => {
+    setMac(true);
+    const { panel } = await workbench();
+    const note = document.createElement('textarea');
+    panel.appendChild(note);
+    expect(closeKey(note, true)).toBe(false);
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('data-state', 'open');
+    document.body.appendChild(dialog);
+    try {
+      expect(closeKey(panel, true)).toBe(false);
+    } finally {
+      dialog.remove();
+      note.remove();
+    }
+    expect(names()).toEqual(['a.ts', 'b.ts', 'c.ts']);
+  });
+
+  it('closing the last tab leaves the empty state and moves the keyboard to the panel through the focus seam', async () => {
+    setMac(true);
+    const focusContent = vi.fn();
+    const unregister = registerPanelFocus('content', focusContent);
+    try {
+      const { panel } = await workbench();
+      act(() => useContentSelection.getState().closeMany('p1', new Set(['/repo/p1/a.ts', '/repo/p1/c.ts'])));
+      fileTabs()[0]!.focus();
+      expect(closeKey(fileTabs()[0]!, true)).toBe(true);
+      expect(screen.getByText('No file selected')).toBeInTheDocument();
+      await waitFor(() => expect(focusContent).toHaveBeenCalled());
+      // With nothing open the key is not taken.
+      expect(closeKey(panel, true)).toBe(false);
+    } finally {
+      unregister();
+    }
   });
 });

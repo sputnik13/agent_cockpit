@@ -1,6 +1,5 @@
-import { useEffect } from 'react';
-import { isModalDialogOpen } from '../terminal/keyboardScope';
-import { isMacPlatform, matchGlobalAreaShortcut } from '../workspace/tabShortcuts';
+import { matchGlobalAreaShortcut } from '../workspace/tabShortcuts';
+import { useAppChord } from '../workspace/useAppChord';
 import { toggleGlobalArea } from './globalAreaStore';
 
 /**
@@ -10,16 +9,5 @@ import { toggleGlobalArea } from './globalAreaStore';
  * text input or while a modal dialog is open (the same scope as the inbox chord). Key repeat is ignored.
  */
 export function useGlobalAreaShortcut(): void {
-  useEffect(() => {
-    const isMac = isMacPlatform();
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.defaultPrevented || e.isComposing || !matchGlobalAreaShortcut(e, isMac)) return;
-      if (e.target instanceof HTMLInputElement || isModalDialogOpen()) return;
-      e.preventDefault();
-      e.stopPropagation();
-      toggleGlobalArea({ focus: true });
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, []);
+  useAppChord(matchGlobalAreaShortcut, () => toggleGlobalArea({ focus: true }));
 }

@@ -1,52 +1,18 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, within } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { emptyAgentView, foldAgentEvent, type AgentSnapshot } from '@shared/agent/fold';
+import { agentApi as api, flush, mountAgentPane, setupAgentPaneTest } from '../testing/agentPaneHarness';
+import type { AgentSnapshot } from '@shared/agent/fold';
 import type { AgentEvent, AgentItem } from '@shared/agent/types';
 
-// `agentCockpit` captures `window.api` at import time: install the fake first.
-const api = vi.hoisted(() => {
-  const fake = {
-    provider: { listDir: vi.fn().mockResolvedValue([]) },
-    agent: {
-      attach: vi.fn(),
-      snapshot: vi.fn(),
-      harnessStatus: vi.fn(),
-      send: vi.fn(),
-      approve: vi.fn(),
-      decline: vi.fn(),
-      answer: vi.fn(),
-      interrupt: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
-
-import { useProjectsStore } from '../providerClient';
 import { applyAgentPush, resetAgentStoreForTest } from './agentStore';
-import { AgentPane } from './AgentPane';
 import { useHarnessStore } from './harnessStore';
-import { useHarnessStatusStore } from './harnessStatusStore';
 import { selectSubagentsArea, useSubagentsAreaStore } from './subagentsAreaStore';
 
 const P = 'p-local';
 const A = 'a-sub';
 const ref = { projectId: P, agentId: A };
-
-const flush = async (): Promise<void> => {
-  await act(async () => {
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-  });
-};
 
 const item = (over: Partial<AgentItem> & { id: string }): AgentEvent => ({
   type: 'item',
@@ -66,19 +32,13 @@ const approval = (requestId: string, itemId: string): AgentEvent => ({
   choices: [{ id: 'yes', label: 'Allow', scope: 'once' }],
 });
 
+const IDLE_FIRST: AgentEvent = { type: 'status', state: 'idle' };
 let seq = 0;
-const mount = async (events: AgentEvent[], over: Partial<AgentSnapshot> = {}) => {
-  let view = emptyAgentView('e');
-  seq = 0;
-  for (const event of [{ type: 'status', state: 'idle' } as AgentEvent, ...events]) {
-    seq += 1;
-    view = foldAgentEvent(view, { epoch: 'e', seq, event });
-  }
-  api.agent.snapshot.mockResolvedValue({ ...view, agentId: A, cwd: '/repo', harness: 'claude', link: 'attached', linkDetail: null, ...over });
-  const got = render(<AgentPane projectId={P} agentId={A} active />);
-  await flush();
-  return got;
+const mount = (events: AgentEvent[], over: Partial<AgentSnapshot> = {}) => {
+  seq = events.length + 1;
+  return mountAgentPane([IDLE_FIRST, ...events], { agentId: A, projectId: P, over });
 };
+
 const push = (event: AgentEvent): void => {
   seq += 1;
   act(() => applyAgentPush({ ...ref, epoch: 'e', seq, event }));
@@ -95,24 +55,7 @@ const key = (target: Element, k: string, more: KeyboardEventInit = {}): void => 
 };
 const chord = (target: Element): void => key(target, 'B', { ctrlKey: true, shiftKey: true });
 
-beforeEach(() => {
-  for (const fn of Object.values(api.agent)) {
-    fn.mockReset();
-    fn.mockResolvedValue(undefined);
-  }
-  resetAgentStoreForTest();
-  useSubagentsAreaStore.setState({ byKey: {} });
-  useHarnessStatusStore.setState({ byProject: {} });
-  useProjectsStore.setState({
-    projects: [{ id: P, label: P, kind: 'local', connection: { kind: 'local', rootPath: '/repo' } }] as never,
-    activeId: P,
-  });
-});
-
-afterEach(() => {
-  cleanup();
-  vi.useRealTimers();
-});
+setupAgentPaneTest({ reset: () => useSubagentsAreaStore.setState({ byKey: {} }), after: () => vi.useRealTimers() });
 
 describe('subagents in the transcript', () => {
   it('keeps a subagent and its steps out of the cards: one marker per run, and the run is not broken', async () => {

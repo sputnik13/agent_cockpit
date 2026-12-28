@@ -1,6 +1,6 @@
 /**
  * What the app knows of Pi that main, the terminal command builder and the renderer share
- * (docs/proposals/pi-harness.md "Launch"). The helper holds the same rules in Go; the fixture
+ * (docs/design/agent-pane-controls.md "Launch"). The helper holds the same rules in Go; the fixture
  * `fixtures/pi-broker-argv.json` is checked against both, so the two cannot drift apart.
  */
 

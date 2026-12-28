@@ -129,11 +129,12 @@ a smoke-test rendering demo.
 
 ## Electron evidence retained from the lab
 
-The isolated Cockpit Electron suite uses a fresh user-data directory, unique
-tmux socket, serial Playwright execution, and live raw PTY probes. Its seven
-tests pass:
+The isolated Cockpit Electron suite of the lab used a fresh user-data directory,
+a unique multiplexer socket, serial Playwright execution, and live raw PTY probes.
+It was run before Cockpit mux became the only terminal backend. Its seven tests
+passed:
 
-- current wterm control-mode baseline delivers `abcde` as bytes
+- the wterm baseline on the terminal backend of that time delivers `abcde` as bytes
   `61 62 63 64 65` to the real PTY;
 - Canvas Ghostty-WASM experiment renders and sends printable input plus
   `ArrowUp` as `ESC [ A`;

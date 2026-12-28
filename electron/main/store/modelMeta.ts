@@ -21,11 +21,20 @@ export const MODEL_META_KEYS = {
    * canonical form (agent/agentWindowFacts.ts): different at a start means an older build wrote the file.
    */
   agentResumeMirror: 'compat.agent-resume-mirror',
-  /** The orphan windows whose notice the user acknowledged (P4.6): a JSON array of window ids. */
+  /** The orphan windows whose notice the user acknowledged: a JSON array of window ids. */
   orphansAcknowledged: 'windows.orphans-acknowledged',
+  /**
+   * Set once the profile's stored agent permission defaults were converted from the earlier Ask default to Auto, or
+   * found to need no conversion (agent/permissionDefaultsMigration.ts): a JSON record of when and what. Here, not in
+   * `config.json`: an older build's settings save would drop it and the conversion would run again over a later choice.
+   */
+  agentPermissionsAutoDefault: 'agent_permissions_auto_default_v1',
+  /**
+   * Set once the notice of that conversion was handed to a window (agent/permissionDefaultsNotice.ts): a JSON record
+   * of when. Here for the same reason: dropped from `config.json` by an older build, the notice would show again.
+   */
+  agentPermissionsAutoDefaultNotice: 'agent_permissions_auto_default_notice_v1',
 } as const;
-
-export type ModelMetaKey = (typeof MODEL_META_KEYS)[keyof typeof MODEL_META_KEYS];
 
 /** The stored value of `key`, or null when there is none. */
 export function getModelMetaOn(db: DB, key: string): string | null {

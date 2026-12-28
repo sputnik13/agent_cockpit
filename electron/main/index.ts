@@ -16,7 +16,7 @@ import { homeLocationOfSpec } from './locations/hostIds';
 import { getProject } from './store/projects';
 import { windowLocationOf } from '@shared/hostProject/panelLocation';
 import { Channels } from '@shared/ipc/channels';
-import { agentManager, agentWindows, attentionLedger } from './agent';
+import { agentManager, agentWindows, attentionLedger, setAgentHostAddresses, setAgentHostNames } from './agent';
 import { registerWindowsIpc } from './agent/windowsIpc';
 import { createTerminalWindows, registerWindowsCreateIpc } from './windows';
 import { registerWindowMoveIpc } from './windows/moveIpc';
@@ -24,7 +24,8 @@ import { createWindowMoveDeps } from './windows/moveWiring';
 import { callbackBroker, sessionManager } from './providers';
 import { stopLocalMuxOwners } from './providers/local/mux';
 import { startSessionReaper, type SessionReaperHandle } from './providers/sessionReaper';
-import { loadSettings } from './config';
+import { configPath, loadSettings, readStoredSettings, saveSettings } from './config';
+import { autoDefaultMarkerOn, migrateAgentPermissionDefaults } from './agent/permissionDefaultsMigration';
 import { installApplicationMenu, isMainWindowPredicate } from './menu';
 import { bootstrapPath } from './pathBootstrap';
 import { developmentAppIcon } from './appIcon';
@@ -34,11 +35,9 @@ import { setLogFileLocation } from './logFiles';
 import { createLogsWindowController } from './logsWindow';
 import { loadUserSchemes, userSchemesDir } from './userSchemes';
 import { registerUserSchemesIpc } from './userSchemesIpc';
-import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { registerGhosttyWasmHandler, registerGhosttyWasmScheme } from './ghosttyWasm';
-import { tmuxSocket } from './instanceConfig';
+import { applyRunLogsDir, createIsolatedQuitGate, readIsolatedRun } from './isolatedRun';
 import { abandonStartup, claimSingleInstance } from './singleInstance';
 
 registerGhosttyWasmScheme();
@@ -82,7 +81,7 @@ if (devAppExitFile) {
   });
 }
 
-// Defense in depth: a late async emit (e.g. a node-pty chunk arriving during
+// Defense in depth: a late async emit (e.g. a terminal chunk arriving during
 // window teardown) must never take down the whole process. Route through the
 // logger (so it lands in the persisted on-disk log, not just the invisible
 // unified log on a Dock launch) in ADDITION to console for dev. Note: this
@@ -117,15 +116,16 @@ app.on('child-process-gone', (_e, details) => {
   console.error('[main:child-process-gone]', details);
 });
 
-// Resolve where the persisted log file lives. Prefer Electron's per-app 'logs'
-// dir; fall back to userData/logs if 'logs' is somehow unavailable. Called only
-// inside whenReady (app paths are ready by then).
+/** An isolated development or test run (isolatedRun.ts): it stops the agent hosts it started when it quits. Read
+ *  once, here, before anything is spawned: the marker is then removed from this process's environment. */
+const isolatedRun = readIsolatedRun({ env: process.env });
+
+// Resolve where the persisted log file lives. An isolated run, or one given its
+// own profile with --user-data-dir, keeps its logs under that profile (and tells
+// Electron, so every 'logs' path follows): a test launch never appends to the
+// real app's logs. Called only inside whenReady (app paths are ready by then).
 function resolveLogsDir(): string {
-  try {
-    return app.getPath('logs');
-  } catch {
-    return join(app.getPath('userData'), 'logs');
-  }
+  return applyRunLogsDir(app, isolatedRun);
 }
 
 // The Logs window (one at a time; "Show in Logs" opens it already filtered).
@@ -133,9 +133,9 @@ const logsWindow = createLogsWindowController(createLogsWindow);
 
 app.whenReady().then(() => {
   if (!primaryInstance) return;
-  // Restore a realistic PATH BEFORE anything spawns tmux/br by bare name. A
+  // Restore a realistic PATH BEFORE anything spawns br or a harness by bare name. A
   // Dock/Finder launch inherits launchd's minimal PATH (no Homebrew / ~/.local/bin),
-  // so without this the terminal (tmux) and task detail pane (br) fail to find
+  // so without this the task detail pane (br) and agent tabs fail to find
   // their tools even though they are installed. See pathBootstrap.ts.
   bootstrapPath();
   // BrowserWindow's icon is ignored by macOS. Set the Dock icon explicitly in
@@ -162,8 +162,7 @@ app.whenReady().then(() => {
   logger.info(`crash dumps: ${app.getPath('crashDumps')}`, 'crash');
   // Power-transition breadcrumbs. The v0.1.15 crash correlated with a sleep/wake
   // cycle after ~35h uptime; a persisted wake marker lets the next crash's
-  // timeline be tested against the control-mode-reattach-after-wake hypothesis
-  // (see CLAUDE.md "Control-mode reconnect is epoch-driven"). powerMonitor is
+  // timeline be tested against a reattach-after-wake hypothesis. powerMonitor is
   // only valid after the app is ready, hence registered here in whenReady.
   powerMonitor.on('suspend', () => logger.info('system suspend', 'power'));
   powerMonitor.on('resume', () => logger.info('system resume', 'power'));
@@ -174,12 +173,19 @@ app.whenReady().then(() => {
   const schemesDir = userSchemesDir(app.getPath('userData'));
   const userSchemes = loadUserSchemes(schemesDir);
   // Resolve whether this is a fresh or established profile before getDb()
-  // creates store.db. Missing config + an older store.db means legacy tmux;
-  // a truly fresh profile persists its chosen default in config.json.
+  // creates store.db (it decides the renderer default); a truly fresh profile
+  // persists its defaults in config.json.
   loadSettings();
   // Open + migrate the app-local store. The first start of a build with the host/project model backs the
   // store up first; a failed backup asks Retry or Quit and migrates nothing (store/backup.ts).
   openStoreWithRetry(getDb, backupFailureDialog((options) => dialog.showMessageBoxSync(options)));
+  // Once per profile: a stored Ask default of an earlier build becomes Auto, backed up first. Here because it needs
+  // the store (its marker) and the single-instance lock, and before anything can start an agent session.
+  migrateAgentPermissionDefaults({
+    marker: autoDefaultMarkerOn(getDb()),
+    config: { path: configPath, readStored: readStoredSettings, save: saveSettings },
+    log: (level, message) => logger[level](message, 'settings'),
+  });
   // First-class hosts (Hosts dialog, host chips): derived from the projects and their windows on other hosts. An
   // address edit rewrites projects: the windows re-read them, and the inbox's coverage line names them anew.
   const hostsService = createHostsService(() => {
@@ -189,11 +195,26 @@ app.whenReady().then(() => {
     }
     attentionLedger.refresh();
   });
-  // Windows on other hosts (P4.5): terminal records and the New window request; a change goes to the main window.
-  const terminalWindows = createTerminalWindows(hostsService, (projectId) => {
-    const win = mainWindow;
-    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(Channels.evtWindowsChanged, { projectId });
-  });
+  // A project's agents on a host other than its folder's are remembered under that host's listed address.
+  setAgentHostAddresses((hostId) => hostsService.list().find((h) => h.hostId === hostId)?.addressFields ?? null);
+  // A refused start names the host it was refused on (a Claude CLI that is missing or too old there).
+  setAgentHostNames((hostId) => hostsService.list().find((h) => h.hostId === hostId)?.name ?? null);
+  const projectsChanged = (): void => {
+    const at = new Date().toISOString();
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(Channels.evtProjectsChanged, { at });
+    }
+    attentionLedger.refresh();
+  };
+  // Windows on other hosts: terminal records and the New window request; a change goes to the main window.
+  const terminalWindows = createTerminalWindows(
+    hostsService,
+    (projectId) => {
+      const win = mainWindow;
+      if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(Channels.evtWindowsChanged, { projectId });
+    },
+    projectsChanged,
+  );
   registerIpc(
     () => mainWindow,
     logsWindow,
@@ -205,8 +226,13 @@ app.whenReady().then(() => {
     },
     terminalWindows.recorder,
   );
-  registerWindowsCreateIpc({ ...terminalWindows.deps, recorder: terminalWindows.recorder });
-  // Moving windows between projects, projects as names, orphans (P4.6).
+  registerWindowsCreateIpc({
+    ...terminalWindows.deps,
+    recorder: terminalWindows.recorder,
+    folderCheck: terminalWindows.folderCheck,
+    recentFolders: terminalWindows.recentFolders,
+  });
+  // Moving windows between projects, projects as names, orphans.
   registerWindowMoveIpc(
     createWindowMoveDeps({
       hosts: hostsService,
@@ -215,13 +241,7 @@ app.whenReady().then(() => {
         const win = mainWindow;
         if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(Channels.evtWindowsChanged, { projectId });
       },
-      projectsChanged: () => {
-        const at = new Date().toISOString();
-        for (const win of BrowserWindow.getAllWindows()) {
-          if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(Channels.evtProjectsChanged, { at });
-        }
-        attentionLedger.refresh();
-      },
+      projectsChanged,
     }),
   );
   registerUserSchemesIpc({
@@ -246,7 +266,7 @@ app.whenReady().then(() => {
   // Window records (agent windows): main's memory of each project's tabs; a change goes to the main window.
   registerWindowsIpc({
     registry: agentWindows,
-    // The location each agent window resolves to (P4.3), so the panels can follow to exactly what main serves.
+    // The location each agent window resolves to, so the panels can follow to exactly what main serves.
     locationOf: (record) => {
       const spec = getProject(record.projectId)?.connection;
       let home = null;
@@ -263,11 +283,8 @@ app.whenReady().then(() => {
     },
   });
   // Native window colours follow the colour scheme: after a settings change and a
-  // system light/dark switch. Only the main window has a title-bar overlay (Windows).
-  watchWindowScheme(
-    () => BrowserWindow.getAllWindows(),
-    (win) => process.platform === 'win32' && win === mainWindow,
-  );
+  // system light/dark switch.
+  watchWindowScheme(() => BrowserWindow.getAllWindows());
   // Harness panels: an ended session stays a tab (it can be restarted or closed), so nothing is
   // collected at startup; closing the tab is what removes a session from the helper.
   // Start the idle session reaper (the single periodic main-process timer). It
@@ -307,19 +324,17 @@ app.on('window-all-closed', () => {
   }
 });
 
-/** An isolated, non-persistent run (`dev:isolated`): it owns a throwaway tmux socket. */
-const ephemeralRun = (): boolean => process.env['AC_TMUX_EPHEMERAL'] === '1' && tmuxSocket() !== 'agent-cockpit';
-
 // An isolated run stops the session hosts IT started before it quits, and no
 // other; a normal quit never stops one (a host outlives the app).
-let agentHostsStopped = false;
+const isolatedQuitGate = createIsolatedQuitGate({
+  isolated: () => isolatedRun,
+  ownHostCount: () => agentManager.ownCount(),
+  stopOwnHosts: () => agentManager.stopAllOwn(),
+  quit: () => app.quit(),
+});
 app.on('before-quit', (e) => {
   if (!primaryInstance) return;
-  if (agentHostsStopped || !ephemeralRun() || agentManager.ownCount() === 0) return;
-  agentHostsStopped = true;
-  e.preventDefault();
-  const bounded = new Promise<void>((r) => setTimeout(r, 20_000));
-  void Promise.race([agentManager.stopAllOwn(), bounded]).finally(() => app.quit());
+  isolatedQuitGate(e);
 });
 
 app.on('will-quit', () => {
@@ -330,9 +345,6 @@ app.on('will-quit', () => {
   sessionReaper?.stop();
   sessionReaper = null;
   stopLocalMuxOwners();
-  if (ephemeralRun()) {
-    spawnSync('tmux', ['-L', tmuxSocket(), 'kill-server'], { stdio: 'ignore', timeout: 2_000 });
-  }
   // Harness panels (experimental): only detach. The session hosts are detached and keep running.
   agentManager.detachAll();
   disposeIpcResources();

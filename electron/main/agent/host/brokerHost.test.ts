@@ -5,14 +5,14 @@
  * dropping it and attaching a new one must find the same process, and an approval that
  * was waiting must still be waiting.
  */
-import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { HelloFrame, HostFrame } from '@shared/agent/hostProtocol';
 import { BrokerClient, LocalBrokerSpawn, type BrokerSpec } from './broker';
+import { buildHelper, installFake, removeBrokerState, until as untilRig } from '../testing/brokerRig';
 import { CodexAdapter } from './codex/adapter';
 import { BrokerHost } from './brokerHost';
 
@@ -71,19 +71,15 @@ beforeAll(() => {
   const bin = join(work, 'bin');
   mkdirSync(bin);
   helper = join(bin, 'helper');
-  execFileSync('go', ['build', '-o', helper, '.'], {
-    cwd: resolve(__dirname, '../../../../remote-helper'),
-    env: { ...process.env, GOCACHE: '/tmp/gocache-broker' },
-  });
-  writeFileSync(join(bin, 'codex'), FAKE);
-  chmodSync(join(bin, 'codex'), 0o755);
+  buildHelper(helper);
+  installFake(bin, 'codex', FAKE);
   env = { PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, HOME: work };
   hash = randomBytes(32).toString('hex');
 });
 
 afterAll(async () => {
   for (const c of clients) for (const b of await c.list().catch(() => [])) await c.stop(b.id).catch(() => undefined);
-  rmSync(join(`/tmp/cockpit-agent-${process.getuid?.()}`, hash.slice(0, 16)), { recursive: true, force: true });
+  removeBrokerState(hash);
   rmSync(work, { recursive: true, force: true });
 });
 
@@ -138,13 +134,7 @@ function host(client: BrokerClient, id: string, from: number, onViewEnded?: () =
     r.connection.onFrame((f) => frames.push(f));
     return r.connection;
   };
-  const until = async (pred: () => boolean, what: string): Promise<void> => {
-    const end = Date.now() + 8000;
-    while (!pred()) {
-      if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-      await new Promise((r) => setTimeout(r, 20));
-    }
-  };
+  const until = (pred: () => boolean, what: string): Promise<void> => untilRig(pred, what, 8000, 20);
   const types = (): string[] => frames.flatMap((f) => (f.type === 'event' ? [f.event.type] : []));
   const reply = (id2: number) => frames.find((f) => f.type === 'reply' && f.id === id2) as (HostFrame & { type: 'reply' }) | undefined;
   return { h, frames, open, until, types, reply };

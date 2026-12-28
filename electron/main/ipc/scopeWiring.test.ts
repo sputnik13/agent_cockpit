@@ -1,26 +1,36 @@
 /**
- * Terminal scopes through the real `registerIpc` over a REAL SessionManager of fake providers (step 4, P4.5):
+ * Terminal scopes through the real `registerIpc` over a REAL SessionManager of fake providers:
  * - terminal and mux calls addressed by a scope id reach the project's attachment to that host, and their events
  *   carry the scope id (so a home and an attachment with the same terminal key never cross);
- * - every other call (reads, tmux control) refuses a scope id: no non-home attachment ever gets a tmux control session;
+ * - every other call (reads, project actions) refuses a scope id: an attachment serves terminals only;
  * - an attachment's status goes on `evt:scope-status`, never `evt:status`, and its eviction tears down only its own
  *   terminal subscriptions;
- * - a harness terminal is refused off the home;
- * - `nav:set` answers before the project connects, and under Cockpit mux attaches the hosts of its records;
+ * - a harness terminal off the home answers to the same gate as at home; a presence's status edge ends only the
+ *   agents on its host;
+ * - `nav:set` answers before the project connects, and attaches the hosts of its records;
  * - a project call (`projects:*`) refuses a scope id; removing a project or changing its connection closes its
  *   attachments;
  * - the Settings mux shutdown holds and latches attachments like home sessions;
- * - a listing of an attachment's mux topology records its windows, and a confirmed destroy removes the record.
+ * - a listing of an attachment's mux topology records its windows, and a confirmed destroy removes the record;
+ * - the mux session inventory names a project whose listing failed (`unreadProjectIds`) instead of passing its
+ *   absence off as an empty, readable inventory.
  */
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Channels } from '@shared/ipc/channels';
 
 const h = vi.hoisted(() => ({
   handlers: new Map<string, (e: unknown, req?: unknown) => Promise<unknown>>(),
-  settings: { deterministicSessionNames: false, tmuxPauseMode: false, terminalBackend: 'cockpit-mux' },
+  settings: {},
   sent: [] as Array<[string, unknown]>,
   /** Resolves the home connect of `slow` (nav:set). */
   release: null as null | (() => void),
+  /** Each Pi tool level asked for a terminal: `[projectId, the presence's host (undefined: the project folder's), sessionId]`. */
+  piAsked: [] as Array<[string, string | undefined, string | undefined]>,
+  /** Each time the OS-notification owner was told to close a project's notifications: `[projectId, which agents]`. */
+  notifierForgot: [] as Array<[string, ((agentId: string) => boolean) | undefined]>,
 }));
 
 vi.mock('electron', () => ({
@@ -60,7 +70,6 @@ vi.mock('../providers', async () => {
     localCallbackEnvironment: () => () => undefined,
   };
 });
-vi.mock('../providers/local/controlManager', () => ({ createLocalControlManager: () => ({}) }));
 vi.mock('../store/projects', () => ({
   addProject: () => undefined,
   getProject: (id: string) => ({ id, connection: { kind: 'local', rootPath: `/repo/${id}` } }),
@@ -80,16 +89,41 @@ vi.mock('../config', () => ({
   saveSettings: () => h.settings,
 }));
 vi.mock('../fonts', () => ({ listSystemFonts: async () => [] }));
-vi.mock('../sessions', () => ({
-  killCockpitSession: () => undefined,
-  killDetachedCockpitSessions: () => undefined,
-  listCockpitSessions: () => [],
-}));
-
+// The agent wiring is the real one but for the Pi tool level of a terminal view, whose own rule (the record of the
+// tab that runs the session on THAT host) is held over the real store in agent/presenceWiring.test.ts. Here: a Pi
+// session that is read-only on `h-other` and has no tab on the project folder's host (so full tools there).
+// The real notification owner, with its `forgetProject` recorded (an eviction is the one teardown that calls it).
+vi.mock('../agent/notify', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../agent/notify')>();
+  return {
+    ...actual,
+    createNeedNotifier: (deps: Parameters<typeof actual.createNeedNotifier>[0]) => {
+      const notifier = actual.createNeedNotifier(deps);
+      return {
+        ...notifier,
+        forgetProject: (projectId: string, only?: (agentId: string) => boolean) => {
+          h.notifierForgot.push([projectId, only]);
+          notifier.forgetProject(projectId, only);
+        },
+      };
+    },
+  };
+});
+vi.mock('../agent', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../agent')>();
+  return {
+    ...actual,
+    piLevelFor: (projectId: string, hostId?: string) => (sessionId: string | undefined) => {
+      h.piAsked.push([projectId, hostId, sessionId]);
+      return hostId === 'h-other' ? 'tools-read-only' : 'tools-configured';
+    },
+  };
+});
 import { sessionManager } from '../providers';
 import type { FakeProvider } from '@shared/providers/fakeProvider';
 import type { MuxTopologySnapshot } from '../providers/types';
 import { registerIpc } from './index';
+import { agentManager, agentRestorer, agentWindows } from '../agent';
 
 const call = (channel: string, req?: unknown): Promise<unknown> => {
   const handler = h.handlers.get(channel);
@@ -121,7 +155,7 @@ registerIpc(
   recorder as never,
 );
 
-describe('terminal scopes through the IPC (P4.5)', () => {
+describe('terminal scopes through the IPC', () => {
   it('a terminal addressed by a scope id runs on the attachment, and its data carries the scope id', async () => {
     await sessionManager.activate('p');
     await sessionManager.attach('p', 'h-other', '/work/p');
@@ -142,34 +176,80 @@ describe('terminal scopes through the IPC (P4.5)', () => {
     expect(other.projectId).toBe('p'); // the provider is the project's own, on that host
   });
 
-  it('every non-terminal call refuses a scope id: no tmux control session and no read off the home', async () => {
+  it('every non-terminal call refuses a scope id: no read off the home', async () => {
     await sessionManager.activate('p');
     await sessionManager.attach('p', 'h-other', '/work/p');
-    h.settings.terminalBackend = 'control-mode'; // the backend under which a control session could exist at all
-    try {
-      await expect(call(Channels.tmuxControlOpen, { projectId: SCOPE })).rejects.toThrow(/not a project/);
-      await expect(call(Channels.tmuxControlCommand, { projectId: SCOPE, args: 'list-windows' })).rejects.toThrow(/not a project/);
-      await expect(call(Channels.tmuxControlCapturePane, { projectId: SCOPE, paneId: '%1' })).rejects.toThrow(/not a project/);
-    } finally {
-      h.settings.terminalBackend = 'cockpit-mux';
-    }
+    const other = sessionManager.get(SCOPE) as FakeProvider;
+    const reads = [vi.spyOn(other, 'readFile'), vi.spyOn(other, 'listDir'), vi.spyOn(other, 'getChangeset')];
+    await expect(call(Channels.providerReadFile, { projectId: SCOPE, path: 'a.txt' })).rejects.toThrow(/not a project/);
+    await expect(call(Channels.providerListDir, { projectId: SCOPE, dirPath: '' })).rejects.toThrow(/not a project/);
+    await expect(call(Channels.providerGetChangeset, { projectId: SCOPE })).rejects.toThrow(/not a project/);
+    for (const read of reads) expect(read).not.toHaveBeenCalled();
   });
 
-  it('a harness terminal is refused off the home before anything spawns', async () => {
+  it('a harness terminal off the home answers to the same gate as at home: a backend that can run one and an approved directory, before anything spawns', async () => {
     await sessionManager.activate('p');
     await sessionManager.attach('p', 'h-other', '/work/p');
     const other = sessionManager.get(SCOPE) as FakeProvider;
     const open = vi.spyOn(other, 'openTerminal');
-    await expect(
-      call(Channels.terminalOpen, { projectId: SCOPE, opts: { key: 'h1', cols: 80, rows: 24, harness: { harness: 'claude', cwd: '/w' } } }),
-    ).rejects.toThrow(/agent-other-host/);
-    await expect(call(Channels.terminalHarnessResume, { projectId: SCOPE, terminalId: 'h1' })).rejects.toThrow(/agent-other-host/);
     const newWindow = vi.spyOn(other, 'newMuxWindow');
+    const harness = { harness: 'claude', cwd: '/nonexistent-dir-for-this-test/w' };
+    // A backend that cannot run a harness window refuses (never a refusal by host alone).
+    const support = vi.spyOn(other, 'harnessTerminalSupport').mockResolvedValue({ open: false } as never);
     await expect(
-      call(Channels.terminalNewWindow, { projectId: SCOPE, sourceId: 't0', terminalId: 'h2', harness: { harness: 'claude', cwd: '/w' } }),
-    ).rejects.toThrow(/agent-other-host/);
+      call(Channels.terminalOpen, { projectId: SCOPE, opts: { key: 'h1', cols: 80, rows: 24, harness } }),
+    ).rejects.toThrow(/cannot run a harness/);
+    // One that can still needs the directory approved for that harness: nothing spawns without it.
+    support.mockResolvedValue({ open: true } as never);
+    await expect(
+      call(Channels.terminalOpen, { projectId: SCOPE, opts: { key: 'h1', cols: 80, rows: 24, harness } }),
+    ).rejects.toThrow();
+    await expect(
+      call(Channels.terminalNewWindow, { projectId: SCOPE, sourceId: 't0', terminalId: 'h2', harness }),
+    ).rejects.toThrow();
     expect(open).not.toHaveBeenCalled();
     expect(newWindow).not.toHaveBeenCalled();
+  });
+
+  it('a Pi terminal on a presence starts with the tool level of THAT host’s tabs: a session read-only there never gets full tools', async () => {
+    await sessionManager.activate('p');
+    await sessionManager.attach('p', 'h-other', '/work/p');
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'scope-pi-')));
+    const session = '0b6f4d2e-1a3c-4e5f-8a9b-0c1d2e3f4a5b';
+    const settingsBefore = h.settings;
+    h.settings = { agentConsent: { claude: [], codex: [], pi: [dir], agy: [] } };
+    h.piAsked.length = 0;
+    try {
+      const other = sessionManager.get(SCOPE) as FakeProvider;
+      const home = sessionManager.get('p') as FakeProvider;
+      for (const provider of [other, home]) vi.spyOn(provider, 'harnessTerminalSupport').mockResolvedValue({ open: true, resume: true });
+      const openOther = vi.spyOn(other, 'openTerminal');
+      const newWindowOther = vi.spyOn(other, 'newMuxWindow');
+      const openHome = vi.spyOn(home, 'openTerminal');
+      const harness = { harness: 'pi', cwd: dir, resume: session };
+      await call(Channels.terminalOpen, { projectId: SCOPE, opts: { key: 'pi1', cols: 80, rows: 24, harness } });
+      await call(Channels.terminalNewWindow, { projectId: SCOPE, sourceId: 'pi1', terminalId: 'pi2', harness });
+      await call(Channels.terminalOpen, { projectId: 'p', opts: { key: 'pi1', cols: 80, rows: 24, harness } });
+      // The level was asked of the host each terminal runs on, and is the one that reaches the terminal.
+      expect(h.piAsked).toEqual([
+        ['p', 'h-other', session],
+        ['p', 'h-other', session],
+        ['p', undefined, session],
+      ]);
+      expect(openOther.mock.calls[0]![0]).toMatchObject({ harness: { harness: 'pi', resume: session, toolAccess: 'tools-read-only' } });
+      expect(JSON.stringify(newWindowOther.mock.calls[0])).toContain('"toolAccess":"tools-read-only"');
+      expect(openHome.mock.calls[0]![0]).toMatchObject({ harness: { harness: 'pi', toolAccess: 'tools-configured' } });
+      // Resume of a recovered Pi window there: the same host's level, again.
+      vi.spyOn(other, 'harnessTerminalInfo').mockResolvedValue({ harness: 'pi', sessionId: session, cwd: dir } as never);
+      const resume = vi.spyOn(other, 'resumeHarnessTerminal').mockResolvedValue(undefined);
+      h.piAsked.length = 0;
+      await call(Channels.terminalHarnessResume, { projectId: SCOPE, terminalId: 'pi1' });
+      expect(h.piAsked).toEqual([['p', 'h-other', session]]);
+      expect(resume.mock.calls[0]![1]).toMatchObject({ harness: 'pi', sessionId: session, toolAccess: 'tools-read-only' });
+    } finally {
+      h.settings = settingsBefore;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('an attachment\'s status goes on evt:scope-status only, and its eviction leaves the home\'s terminals live', async () => {
@@ -208,7 +288,7 @@ describe('terminal scopes through the IPC (P4.5)', () => {
     await expect(call(Channels.navSet, { projectId: 'p\0h-other' })).rejects.toThrow(/not a project session: p on host h-other/);
   });
 
-  it('nav:set attaches each host its terminal records are on, under Cockpit mux only, never the home host', async () => {
+  it('nav:set attaches each host its terminal records are on, never the home host', async () => {
     const attach = vi.spyOn(sessionManager, 'attach');
     recorder.records.mockReturnValue([
       { hostId: 'h-other', directory: '/work/a', closedAt: null },
@@ -219,14 +299,92 @@ describe('terminal scopes through the IPC (P4.5)', () => {
       await call(Channels.navSet, { projectId: 'q' });
       expect(attach.mock.calls).toEqual([['q', 'h-other', '/work/a']]);
       await vi.waitFor(() => expect(sessionManager.get('q\0h-other')?.status().state).toBe('connected'));
-      attach.mockClear();
-      h.settings.terminalBackend = 'control-mode';
-      await call(Channels.navSet, { projectId: 'q' });
-      expect(attach).not.toHaveBeenCalled();
     } finally {
-      h.settings.terminalBackend = 'cockpit-mux';
       recorder.records.mockReturnValue([]);
       attach.mockRestore();
+    }
+  });
+
+  it('nav:set attaches the hosts its agent windows are recorded on too (their sessions are restored on that host’s connect), never the home host', async () => {
+    const attach = vi.spyOn(sessionManager, 'attach');
+    const agents = vi.spyOn(agentWindows, 'list').mockReturnValue([
+      { hostId: 'h-agents', directory: '/srv/agent' },
+      { hostId: 'local', directory: '/repo/q' }, // on the home host of q: no other host to attach
+      { hostId: 'h-other', directory: '/srv/second' }, // a host a terminal record already asked for
+    ] as never);
+    recorder.records.mockReturnValue([{ hostId: 'h-other', directory: '/work/a', closedAt: null }]);
+    try {
+      await call(Channels.navSet, { projectId: 'q' });
+      expect(agents).toHaveBeenCalledWith('q');
+      expect(attach.mock.calls).toEqual([
+        ['q', 'h-other', '/work/a'],
+        ['q', 'h-agents', '/srv/agent'],
+      ]);
+    } finally {
+      recorder.records.mockReturnValue([]);
+      agents.mockRestore();
+      attach.mockRestore();
+    }
+  });
+
+  it('a presence going down tears down only ITS agents: the attachment’s edge names its host, the home’s edge leaves the attachment’s agents', async () => {
+    await sessionManager.activate('p');
+    await sessionManager.attach('p', 'h-other', '/work/p');
+    const detach = vi.spyOn(agentManager, 'detachProject').mockImplementation(() => undefined);
+    const forget = vi.spyOn(agentRestorer, 'forgetProject').mockImplementation(() => undefined);
+    const HOSTS = ['local', 'h-other'];
+    const detachedHosts = (): string[][] => detach.mock.calls.map(([, accepts]) => HOSTS.filter((host) => accepts!(host)));
+    try {
+      // The presence on the other host goes: only the sessions on that host are detached and forgotten.
+      await sessionManager.disconnect(SCOPE);
+      expect(detach.mock.calls.map(([projectId]) => projectId)).toEqual(['p']);
+      expect(detachedHosts()).toEqual([['h-other']]);
+      expect(forget.mock.calls).toEqual([['p', 'h-other']]);
+      // It comes back (its old session is replaced), and now the project folder's host goes: the sessions on the
+      // other host stay attached.
+      await sessionManager.attach('p', 'h-other', '/work/p');
+      expect(sessionManager.statusOf(SCOPE)?.state).toBe('connected');
+      detach.mockClear();
+      forget.mockClear();
+      await sessionManager.disconnect('p');
+      expect(sessionManager.statusOf(SCOPE)?.state).toBe('connected');
+      expect(detachedHosts()).toEqual([['local']]);
+      expect(forget.mock.calls).toEqual([['p', undefined]]);
+    } finally {
+      detach.mockRestore();
+      forget.mockRestore();
+    }
+  });
+
+  it('an evicted attachment ends the agents on ITS host as its status edge does, and closes the OS notifications of exactly those agents', async () => {
+    await sessionManager.activate('p');
+    await sessionManager.attach('p', 'h-other', '/work/p');
+    const detach = vi.spyOn(agentManager, 'detachProject').mockImplementation(() => undefined);
+    const forget = vi.spyOn(agentRestorer, 'forgetProject').mockImplementation(() => undefined);
+    // Main's records: one agent of the project on the other host, one on the project folder's.
+    const records = vi
+      .spyOn(agentWindows, 'get')
+      .mockImplementation((agentId) => (agentId === 'agent-there' ? ({ id: agentId, kind: 'agent', projectId: 'p', hostId: 'h-other' } as never) : null));
+    const HOSTS = ['local', 'h-other'];
+    try {
+      await sessionManager.disconnect(SCOPE);
+      detach.mockClear();
+      forget.mockClear();
+      h.notifierForgot.length = 0;
+      // The disconnected session is still held; the next attach replaces it, which evicts it.
+      await sessionManager.attach('p', 'h-other', '/work/p');
+      expect(detach.mock.calls.length).toBeGreaterThan(0);
+      for (const [projectId, accepts] of detach.mock.calls) expect([projectId, HOSTS.filter((host) => accepts!(host))]).toEqual(['p', ['h-other']]);
+      for (const c of forget.mock.calls) expect(c).toEqual(['p', 'h-other']);
+      // The eviction, and only it, closes notifications: those of the agents on that host, never the others'.
+      expect(h.notifierForgot.map(([projectId]) => projectId)).toEqual(['p']);
+      const only = h.notifierForgot[0]![1]!;
+      expect(only('agent-there')).toBe(true);
+      expect(only('agent-here')).toBe(false);
+    } finally {
+      detach.mockRestore();
+      forget.mockRestore();
+      records.mockRestore();
     }
   });
 
@@ -284,6 +442,7 @@ describe('terminal scopes through the IPC (P4.5)', () => {
     const otherLatch = vi.spyOn(other, 'latchMuxShutdown');
     await expect(call(Channels.muxSessionsShutdown)).resolves.toEqual({
       failedProjectIds: ['p'],
+      refusedProjectIds: [],
       stopped: true,
       unreached: false,
     });
@@ -344,5 +503,69 @@ describe('terminal scopes through the IPC (P4.5)', () => {
     expect(recorder.closed).not.toHaveBeenCalled();
     await call(Channels.muxTopologyDestroyWindow, { projectId: SCOPE, sessionId: 's', windowId: 'w' });
     expect(recorder.closed).toHaveBeenCalledWith(SCOPE, ['k1']);
+  });
+});
+
+describe('mux-sessions:list', () => {
+  it('names a project whose inventory could not be read, keeps the others\' rows, and lists nothing for it', async () => {
+    await sessionManager.activate('p');
+    await sessionManager.activate('q');
+    const p = sessionManager.get('p') as FakeProvider;
+    const q = sessionManager.get('q') as FakeProvider;
+    vi.spyOn(p, 'listMuxSessions').mockRejectedValue(new Error('daemon down'));
+    vi.spyOn(q, 'listMuxSessions').mockResolvedValue([{ sessionId: 's1', key: 'k1', broadcast: false } as never]);
+    const answer = (await call(Channels.muxSessionsList)) as { sessions: Array<{ projectId: string }>; unreadProjectIds: string[] };
+    expect(answer.unreadProjectIds).toEqual(['p']);
+    expect(answer.sessions).toEqual([expect.objectContaining({ projectId: 'q', key: 'k1' })]);
+  });
+
+  it('a readable empty inventory is not unread', async () => {
+    await sessionManager.activate('p');
+    await expect(call(Channels.muxSessionsList)).resolves.toEqual({ sessions: [], unreadProjectIds: [] });
+  });
+
+  it('the hand-off inventory (no flag) never holds another host\'s rows: pane ids repeat across daemons', async () => {
+    await sessionManager.activate('p');
+    await sessionManager.attach('p', 'h-other', '/work/p');
+    vi.spyOn(sessionManager.get('p') as FakeProvider, 'listMuxSessions').mockResolvedValue([{ sessionId: 's1', key: 'home', broadcast: false } as never]);
+    const other = vi.spyOn(sessionManager.get(SCOPE) as FakeProvider, 'listMuxSessions').mockResolvedValue([{ sessionId: 's1', key: 'away', broadcast: true } as never]);
+    const answer = (await call(Channels.muxSessionsList)) as { sessions: Array<{ projectId: string; key: string }>; unreadProjectIds: string[] };
+    expect(answer.sessions).toEqual([expect.objectContaining({ projectId: 'p', key: 'home' })]);
+    expect(other).not.toHaveBeenCalled();
+    // Anything but the literal flag is the hand-off form.
+    for (const req of [{}, { presences: 'true' }, { presences: 1 }, null]) {
+      const again = (await call(Channels.muxSessionsList, req)) as { sessions: Array<{ key: string }> };
+      expect(again.sessions.map((r) => r.key)).toEqual(['home']);
+    }
+  });
+
+  it('with `presences` every presence is listed: a row on another host names its project, its host and the scope it is addressed by', async () => {
+    await sessionManager.activate('p');
+    await sessionManager.attach('p', 'h-other', '/work/p');
+    vi.spyOn(sessionManager.get('p') as FakeProvider, 'listMuxSessions').mockResolvedValue([{ sessionId: 's1', key: 'home', broadcast: false } as never]);
+    vi.spyOn(sessionManager.get(SCOPE) as FakeProvider, 'listMuxSessions').mockResolvedValue([{ sessionId: 's1', key: 'away', broadcast: false } as never]);
+    const answer = (await call(Channels.muxSessionsList, { presences: true })) as {
+      sessions: Array<{ projectId: string; key: string; hostId?: string; scopeId?: string }>;
+      unreadProjectIds: string[];
+    };
+    const home = answer.sessions.find((r) => r.key === 'home')!;
+    const away = answer.sessions.find((r) => r.key === 'away')!;
+    expect(answer.sessions).toHaveLength(2);
+    // The project folder's row is what it always was: no host, no scope.
+    expect(home.projectId).toBe('p');
+    expect('hostId' in home || 'scopeId' in home).toBe(false);
+    // The other host's row carries the REAL project id (never the scope id as a project) beside its address.
+    expect(away).toMatchObject({ projectId: 'p', hostId: 'h-other', scopeId: SCOPE });
+    expect(answer.unreadProjectIds).toEqual([]);
+  });
+
+  it('with `presences`, another host\'s inventory that cannot be read lists nothing for it and never marks its PROJECT unread', async () => {
+    await sessionManager.activate('p');
+    await sessionManager.attach('p', 'h-other', '/work/p');
+    vi.spyOn(sessionManager.get('p') as FakeProvider, 'listMuxSessions').mockResolvedValue([{ sessionId: 's1', key: 'home', broadcast: false } as never]);
+    vi.spyOn(sessionManager.get(SCOPE) as FakeProvider, 'listMuxSessions').mockRejectedValue(new Error('daemon down'));
+    const answer = (await call(Channels.muxSessionsList, { presences: true })) as { sessions: Array<{ key: string }>; unreadProjectIds: string[] };
+    expect(answer.sessions.map((r) => r.key)).toEqual(['home']);
+    expect(answer.unreadProjectIds).toEqual([]);
   });
 });

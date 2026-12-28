@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { agentCockpit, useProjectsStore, useSessionStore } from '../providerClient';
+import { agentCockpit, useProjectsStore, usePresenceStore } from '../providerClient';
 import { ipcErrorText } from '../providerClient/ipcError';
 import { terminalsSliceOf, useTerminalsStore } from './terminalsStore';
 import {
@@ -14,7 +14,6 @@ import { reduceMuxKeyboard } from './muxKeyboard';
 import { isTerminalKeyboardTarget } from './keyboardScope';
 import { shouldRetainTerminalAfterExit } from './terminalExitPolicy';
 import { SessionsDialog } from '../sessions';
-import { ControlTerminalPanel } from '../tmux/ControlTerminalPanel';
 import { useSettingsStore } from '../settings';
 import type {
   MuxTopologyLayoutNode,
@@ -52,8 +51,7 @@ import { AgentPaneSlot } from '../agent/agentPaneHosts';
 import { isOrphanAgentPane } from '../agent/orphanAgentPanes';
 import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
 import { isOffHomeScope, projectOfScope } from '../windows/scopes';
-import { offHomeScopeStatus, useScopeStatusStore } from '../windows/scopeStatusStore';
-import { CloseIcon, PlusIcon, RefreshIcon } from '../ui/icons';
+import { CloseIcon, RefreshIcon } from '../ui/icons';
 
 export { orderedMuxWindows };
 
@@ -73,17 +71,16 @@ function recordMuxLoadFailure(projectId: string, error: unknown): void {
 }
 
 /**
- * Whether terminal scope `scopeId` (a project id at its home, `projectId NUL hostId` elsewhere; step 4, P4.5) belongs
+ * Whether terminal scope `scopeId` (a project id at its home, `projectId NUL hostId` elsewhere) belongs
  * to the project on screen. For a home scope this is exactly "the project is the active one".
  */
 function isShownScope(scopeId: string): boolean {
   return useProjectsStore.getState().activeId === projectOfScope(scopeId);
 }
 
-/** A scope's connection: a home scope's is its project's status, an attachment's is its own (`evt:scope-status`). */
+/** Whether the presence a scope id names is connected (one store for every presence, keyed by scope id). */
 function scopeConnected(scopeId: string): boolean {
-  if (isOffHomeScope(scopeId)) return offHomeScopeStatus(scopeId)?.state === 'connected';
-  return useSessionStore.getState().statuses[scopeId]?.state === 'connected';
+  return usePresenceStore.getState().statuses[scopeId]?.state === 'connected';
 }
 
 /** The newest accepted mux topology for a project (synchronous store read). */
@@ -136,10 +133,7 @@ function focusPaneUnlessOverlayOpen(projectId: string, key: string, allowed = tr
 }
 
 /**
- * Terminal dock panel. Switches between the session-per-tab backend and the
- * tmux control-mode (-CC) backend based on the persisted setting. Only the
- * selected backend's component mounts, so the other's sessions/effects stay
- * inert.
+ * Terminal dock panel: the cockpit-mux body of the active project's home.
  */
 export function TerminalPanel({
   hideTabStrip = false,
@@ -148,57 +142,48 @@ export function TerminalPanel({
   /** Hosted by the unified workspace: its strip replaces this panel's own tab headers. */
   hideTabStrip?: boolean;
   /**
-   * False while the unified workspace shows a window of the project on another host (step 4, P4.5): the home body
+   * False while the unified workspace shows a window of the project on another host: the home body
    * is hidden then and must not take the keyboard (the terminal focus event goes to the shown window's body).
-   * Cockpit mux and session-per-tab only; control mode has no windows on other hosts.
    */
   active?: boolean;
 } = {}): JSX.Element {
-  const backend = useSettingsStore((s) => s.settings.terminalBackend);
-  // Activating the Terminal panel focuses the active xterm pane, reusing the
-  // proven FOCUS_TERMINAL_EVENT path that both backends already listen for.
+  // Activating the Terminal panel focuses the active pane through the FOCUS_TERMINAL_EVENT path the body listens for.
   usePanelFocusOverride(() => window.dispatchEvent(new Event(registry.FOCUS_TERMINAL_EVENT)));
-  return backend === 'control-mode' ? (
-    <ControlTerminalPanel hideTabStrip={hideTabStrip} />
-  ) : (
-    <SessionTerminalPanel hideTabStrip={hideTabStrip} active={active} />
-  );
+  return <MuxTerminalPanel hideTabStrip={hideTabStrip} active={active} />;
 }
 
 /**
- * The cockpit-mux body of one of the active project's attachments to a host other than its home (step 4, P4.5): the
+ * The cockpit-mux body of one of the active project's attachments to a host other than its home: the
  * same panel, addressed by the attachment's terminal scope id for every terminal and mux call and store, with no pane
  * actions and no Sessions dialog of its own. `active`: its window is the shown tab (it takes focus and the terminal
  * focus event only then). Keys typed in it are its own; the home panel never acts on them.
  */
 export function ScopedTerminalPanel({ scopeId, active }: { scopeId: string; active: boolean }): JSX.Element {
-  return <SessionTerminalPanel hideTabStrip scopeId={scopeId} active={active} />;
+  return <MuxTerminalPanel hideTabStrip scopeId={scopeId} active={active} />;
 }
 
 /**
- * Embedded terminal surface: a tab strip of independent terminals (each its own
- * persistent tmux session) plus the active terminal's xterm. Switching tabs is
- * client-side only; the other IDE panels do not follow terminal focus.
+ * Embedded terminal surface: the project's cockpit-mux windows (each window's pane tree of persistent daemon panes).
+ * Switching tabs selects a daemon window; the other IDE panels do not follow terminal focus.
  */
-function SessionTerminalPanel({
+function MuxTerminalPanel({
   hideTabStrip,
   scopeId,
   active = true,
 }: {
   hideTabStrip: boolean;
-  /** An attachment's terminal scope (P4.5); absent: the active project's home, as before. */
+  /** An attachment's terminal scope; absent: the active project's home, as before. */
   scopeId?: string;
   active?: boolean;
 }): JSX.Element {
-  const backend = useSettingsStore((s) => s.settings.terminalBackend);
   const shownProjectId = useProjectsStore((s) => s.activeId);
   // The terminal scope this panel addresses: the active project (its home scope id is its project id), or the
   // attachment it was mounted for. Every terminal/mux IPC and terminal store below is keyed by it.
   const activeId = scopeId ?? shownProjectId;
-  // An attachment's body polls its daemon only while the attachment is connected (P4.5): a host that is down answers
+  // An attachment's body polls its daemon only while the attachment is connected: a host that is down answers
   // nothing. Polling resumes on the next connect, which reads the topology again.
-  const pollPaused = useScopeStatusStore(
-    (s) => !!scopeId && isOffHomeScope(scopeId) && s.byScope[scopeId]?.status.state !== 'connected',
+  const pollPaused = usePresenceStore(
+    (s) => !!scopeId && isOffHomeScope(scopeId) && s.statuses[scopeId]?.state !== 'connected',
   );
   // A body takes the keyboard only while it is shown: an attachment's while its window is the shown tab, the home
   // body unless the workspace shows a window on another host.
@@ -243,10 +228,8 @@ function SessionTerminalPanel({
   // Per-key reset counter; bumping it re-acquires that terminal's xterm.
   const [resetTokens, setResetTokens] = useState<Record<string, number>>({});
   const [sessionsOpen, setSessionsOpen] = useState(false);
-  // The visible project's own topology slice; the mux model is shown only on the mux backend.
-  const topologySnapshot = useMuxTopologyStore((s) =>
-    backend === 'cockpit-mux' ? muxSliceOf(s, activeId).snapshot : EMPTY_MUX_TOPOLOGY,
-  );
+  // The visible project's own topology slice.
+  const topologySnapshot = useMuxTopologyStore((s) => muxSliceOf(s, activeId).snapshot);
   const topology = topologySnapshot.sessions;
   /** Commit daemon topology to its project's own slice; true only while that project is visible
    *  (callers gate UI side effects on it). */
@@ -258,31 +241,25 @@ function SessionTerminalPanel({
     [],
   );
   useEffect(() => {
-    // An attachment lists its own scope (mux only: no initial terminal is invented for it).
-    void (scopeId ? init(false, scopeId) : init(backend !== 'cockpit-mux'));
-  }, [activeId, backend, init, scopeId]);
+    // An attachment lists its own scope. No initial terminal is invented: the mux needs none to stay alive.
+    void init(scopeId);
+  }, [activeId, init, scopeId]);
 
   useEffect(() => {
-    if (backend !== 'cockpit-mux') {
-      // Another backend owns the terminal: no project keeps a mux model or a
-      // pending root create. Issued keys survive (never reused).
-      useMuxTopologyStore.getState().resetAll();
-      return;
-    }
     if (!activeId) return;
     let cancelled = false;
     void agentCockpit.muxSessions
       .topology(activeId)
       .then((sessions) => {
         if (cancelled) return;
-        // The cockpit mux needs no terminal to stay alive (tmux does, so only tmux respawns one): a project with no
-        // terminal window shows the unified strip's empty start state, and an agent-only project stays agent-only.
+        // The cockpit mux needs no terminal to stay alive: a project with no terminal window shows the unified
+        // strip's empty start state, and an agent-only project stays agent-only.
         // A reply that arrives after a switch away commits nothing.
         if (!isShownScope(activeId)) return;
         commitTopology(activeId, sessions);
       })
       // A refresh failure has no authoritative topology content. Preserve the
-      // current model; only an explicit backend/project transition may clear it.
+      // current model; only an explicit project transition may clear it.
       // With no model yet the backend could not start: record why for the terminal's error state.
       .catch((error: unknown) => {
         if (!cancelled) recordMuxLoadFailure(activeId, error);
@@ -290,7 +267,7 @@ function SessionTerminalPanel({
     return () => {
       cancelled = true;
     };
-  }, [activeId, backend, commitTopology, keys]);
+  }, [activeId, commitTopology, keys]);
 
   // Ctrl+` (handled in CockpitWorkspace) asks us to focus the active terminal.
   useEffect(() => {
@@ -338,7 +315,7 @@ function SessionTerminalPanel({
     .find((pane) => pane.key === activeKey);
   const activePaneId = activeWindow?.activePaneId ?? activeWindow?.panes[0]?.paneId ?? null;
   useEffect(() => {
-    if (backend !== 'cockpit-mux' || !activeWindow) return;
+    if (!activeWindow) return;
     const daemonActivePane =
       activeWindow.panes.find((pane) => pane.paneId === activeWindow.activePaneId) ??
       activeWindow.panes[0];
@@ -348,22 +325,32 @@ function SessionTerminalPanel({
     // visible pane with a stale tab key and disabled structural controls.
     if (daemonActivePane && !isAgentPane(daemonActivePane) && daemonActivePane.key !== activeKey)
       setActive(daemonActivePane.key, scopeId);
-  }, [activeKey, activeWindow, backend, setActive, scopeId]);
+  }, [activeKey, activeWindow, setActive, scopeId]);
   // A restored topology can already agree with Zustand's active key on the
   // first render, so XtermView never observes a visible=false → true edge and
   // its local focus-on-visible hook has nothing to do. Reassert the daemon's
   // selected pane after the host has committed: reload/relaunch must restore
   // real keyboard ownership, not merely the highlighted pane metadata.
+  //
+  // Keyed on WHICH pane is selected (window id and pane key), never on the
+  // window object: a read whose only change is geometry (a resize after a
+  // maximized group is left, a window resize) replaces the window object, and
+  // re-running then took the keyboard from whatever panel the user had just
+  // focused (Show in Content after a declined `cockpit open`).
+  const selectedPane = activeWindow
+    ? (activeWindow.panes.find((candidate) => candidate.paneId === activeWindow.activePaneId) ??
+      activeWindow.panes[0])
+    : undefined;
+  // An agent pane has no terminal to focus; its own composer takes focus when it is used.
+  const selectedPaneKey = selectedPane && !isAgentPane(selectedPane) ? selectedPane.key : null;
+  const selectedWindowId = activeWindow?.windowId ?? null;
   useEffect(() => {
-    if (backend !== 'cockpit-mux' || !activeId || !activeWindow) return;
-    const pane =
-      activeWindow.panes.find((candidate) => candidate.paneId === activeWindow.activePaneId) ??
-      activeWindow.panes[0];
-    // An agent pane has no terminal to focus; its own composer takes focus when it is used.
-    if (!pane || isAgentPane(pane) || muxBookkeeping(activeId).retiredKeys.has(pane.key)) return;
+    if (!activeId || !selectedWindowId || !selectedPaneKey) return;
+    if (muxBookkeeping(activeId).retiredKeys.has(selectedPaneKey)) return;
     // Never from the All projects area (checked when each fires): a project switch leaves the keyboard there.
     const take = (): void => {
-      if (focusAllowedRef.current && mayTakeFocusAutomatically()) registry.focusEntry(activeId, 'terminal', pane.key);
+      if (focusAllowedRef.current && mayTakeFocusAutomatically())
+        registry.focusEntry(activeId, 'terminal', selectedPaneKey);
     };
     const frame = requestAnimationFrame(take);
     // Dockview's tab click completes after the child panel commits. Reassert
@@ -374,7 +361,7 @@ function SessionTerminalPanel({
       cancelAnimationFrame(frame);
       window.clearTimeout(settle);
     };
-  }, [activeId, activeKey, activeWindow, backend]);
+  }, [activeId, activeKey, selectedWindowId, selectedPaneKey]);
   const muxSessionRef = useRef(muxSession);
   const activeWindowRef = useRef(activeWindow);
   const activePaneIdRef = useRef(activePaneId);
@@ -414,14 +401,14 @@ function SessionTerminalPanel({
     if (activeMuxKey) activeMuxKeyRef.current = activeMuxKey;
   }
   const refreshTopology = useCallback((): void => {
-    if (!activeId || backend !== 'cockpit-mux') return;
+    if (!activeId) return;
     void agentCockpit.muxSessions
       .topology(activeId)
       .then((sessions) => void commitTopology(activeId, sessions))
       .catch(() => {});
-  }, [activeId, backend, commitTopology]);
+  }, [activeId, commitTopology]);
   useEffect(() => {
-    if (backend !== 'cockpit-mux' || !activeId || pollPaused) return;
+    if (!activeId || pollPaused) return;
     let cancelled = false;
     const refreshExternalTopology = (): void => {
       void agentCockpit.muxSessions
@@ -438,9 +425,9 @@ function SessionTerminalPanel({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeId, backend, commitTopology, pollPaused]);
+  }, [activeId, commitTopology, pollPaused]);
   useEffect(() => {
-    if (backend !== 'cockpit-mux' || !activeId) return;
+    if (!activeId) return;
     const onTerminalOpened = (event: Event): void => {
       const detail = (event as CustomEvent<registry.TerminalOpenedDetail>).detail;
       if (detail.projectId !== activeId || detail.kind !== 'terminal') return;
@@ -477,9 +464,9 @@ function SessionTerminalPanel({
     };
     window.addEventListener(registry.TERMINAL_OPENED_EVENT, onTerminalOpened);
     return () => window.removeEventListener(registry.TERMINAL_OPENED_EVENT, onTerminalOpened);
-  }, [activeId, backend, commitTopology]);
+  }, [activeId, commitTopology]);
   useEffect(() => {
-    if (backend !== 'cockpit-mux' || !activeId || !activeKey) return;
+    if (!activeId || !activeKey) return;
     let cancelled = false;
     let attempts = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -507,7 +494,7 @@ function SessionTerminalPanel({
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [activeId, activeKey, backend, commitTopology]);
+  }, [activeId, activeKey, commitTopology]);
   const selectPane = useCallback(
     (window: MuxTopologyWindow, pane: MuxTopologyPane): void => {
       const session =
@@ -974,14 +961,14 @@ function SessionTerminalPanel({
     (targetWindow?: MuxTopologyWindow): void => {
       const projectId = activeId;
       void endMuxWindow(targetWindow).catch((error: unknown) => {
-        if (projectId) reportMuxActionFailure(projectOfScope(projectId), error instanceof Error ? error.message : String(error));
+        if (projectId) reportMuxActionFailure(projectOfScope(projectId), ipcErrorText(error));
       });
     },
     [activeId, endMuxWindow],
   );
 
   useEffect(() => {
-    if (backend !== 'cockpit-mux' || !activeId) return;
+    if (!activeId) return;
     return agentCockpit.events.onTerminalExit((event) => {
       if (event.projectId !== activeId) return;
       if (closingMuxKeysRef.current.has(event.terminalId)) return;
@@ -1015,7 +1002,7 @@ function SessionTerminalPanel({
           remove(event.terminalId, activeId);
         });
     });
-  }, [activeId, backend, commitTopology, remove]);
+  }, [activeId, commitTopology, remove]);
 
   const toggleMuxZoom = useCallback((): void => {
     const projectId = activeId;
@@ -1052,7 +1039,7 @@ function SessionTerminalPanel({
   );
 
   useEffect(() => {
-    if (backend !== 'cockpit-mux' || !activeId) return;
+    if (!activeId) return;
     const consume = (event: KeyboardEvent): void => {
       event.preventDefault();
       // WTerm also observes capture-phase events. Stop sibling listeners here,
@@ -1098,7 +1085,7 @@ function SessionTerminalPanel({
       if (target) selectWindow(target);
     };
     // A key belongs to the body it was typed in: an attachment's panel acts only on keys inside its own root, and the
-    // home panel never on keys inside an attachment's body (P4.5). With no attachment body mounted nothing changes.
+    // home panel never on keys inside an attachment's body. With no attachment body mounted nothing changes.
     const ownsTarget = (target: EventTarget | null): boolean =>
       scopeId
         ? target instanceof Node && !!rootRef.current?.contains(target)
@@ -1140,7 +1127,7 @@ function SessionTerminalPanel({
         case 'window.close': {
           // A harness window asks first, exactly like closing its strip tab (the workspace owns that dialog). Only the
           // home body asks: the workspace's tabs are matched by daemon window id, and an attachment's daemon numbers
-          // its windows on its own (P4.5), so its window-2 is not the home's window-2. An attachment closes its own.
+          // its windows on its own, so its window-2 is not the home's window-2. An attachment closes its own.
           const target = activeWindowRef.current;
           if (!(target && !scopeId && closeUnifiedHarnessTerminal(projectOfScope(activeId), target.windowId))) closeMuxWindow();
           break;
@@ -1169,7 +1156,6 @@ function SessionTerminalPanel({
     };
   }, [
     activeId,
-    backend,
     scopeId,
     closeMuxWindow,
     createMuxSplit,
@@ -1210,21 +1196,21 @@ function SessionTerminalPanel({
     },
   };
   useEffect(() => {
-    if (!activeId || backend !== 'cockpit-mux') return;
+    if (!activeId) return;
     return registerMuxTabActions(activeId, {
       select: (id) => muxActionsRef.current.select(id),
       create: (directory, harness) => muxActionsRef.current.create(directory, harness),
       close: (id) => muxActionsRef.current.close(id),
     });
-  }, [activeId, backend]);
+  }, [activeId]);
 
   if (!activeId) {
     return <NoProjectState detail="Open a project to start a terminal." />;
   }
 
-  // Reset the active tab: detach the host PTY, then re-acquire to reattach the
-  // tmux session fresh (token bump must follow the await so re-open happens after
-  // the old node-pty is gone, not alongside it).
+  // Reset the active tab: detach the terminal, then re-acquire to reattach the
+  // daemon pane fresh (token bump must follow the await so the re-open happens after
+  // the old attachment is gone, not alongside it).
   const resetActive = async (): Promise<void> => {
     if (!activeKey) return;
     await registry.reset(activeId, 'terminal', activeKey);
@@ -1262,7 +1248,7 @@ function SessionTerminalPanel({
           tabs={
             hideTabStrip ? null : (
               <>
-                {backend === 'cockpit-mux' && muxSession
+                {muxSession
                   ? muxWindows.map((window, index) => (
                       <div
                         key={window.windowId}
@@ -1306,11 +1292,6 @@ function SessionTerminalPanel({
                         )}
                       </div>
                     ))}
-                {backend !== 'cockpit-mux' && (
-                  <IconButton label="New terminal" size="sm" onClick={() => add()}>
-                    <PlusIcon />
-                  </IconButton>
-                )}
               </>
             )
           }
@@ -1319,7 +1300,7 @@ function SessionTerminalPanel({
       )}
       {scopeId ? null : <SessionsDialog open={sessionsOpen} onOpenChange={setSessionsOpen} />}
       <div className="relative min-h-0 flex-1">
-        {backend === 'cockpit-mux' && muxSession ? (
+        {muxSession ? (
           <div className="relative h-full min-h-0">
             {muxWindows.map((window) => {
               const visible = window.windowId === activeWindow?.windowId;
@@ -1377,7 +1358,7 @@ function SessionTerminalPanel({
               );
             })}
           </div>
-        ) : backend === 'cockpit-mux' && pendingMuxKey && activeKey ? (
+        ) : pendingMuxKey && activeKey ? (
           // A newly added mux key must mount once even when another logical
           // session already exists. Its open creates that new daemon session;
           // mounting an unrelated key (especially a retained Run TTY) here

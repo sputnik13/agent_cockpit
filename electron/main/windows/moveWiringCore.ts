@@ -1,12 +1,14 @@
 /**
- * The decisions of the P4.6 production wiring (`moveWiring.ts`), over injected seams so each is tested on its own:
- * which project a `cockpit open` from a moved window's shell belongs to, which windows a delete disposes of, and how
- * one of them is closed.
+ * The decisions of the production wiring (`moveWiring.ts`), over injected seams so each is tested on its own:
+ * which project a `cockpit open` from a moved window's shell belongs to, which windows a delete disposes of, how one of
+ * them is closed, and how a delete with "Keep windows" records them.
  */
-import type { MuxTopologySnapshot } from '../providers/types';
+import type { Location } from '@shared/hostProject/keys';
+import type { ConnectionSpec, MuxTopologySnapshot } from '../providers/types';
 import type { WindowRecord } from '../store/windows';
 import { MUX_RUN_KEY } from '../providers/remote/muxTerminal';
 import type { ProjectWindow } from './projectLifecycle';
+import type { TerminalRecorder } from './terminalRecords';
 
 /**
  * The project a `cockpit open` from a mux pane is attributed to: the project whose terminal record now holds the
@@ -32,13 +34,11 @@ const isRunWindow = (w: { panes: Array<{ key: string }> }): boolean => w.panes.s
 /**
  * The windows a delete disposes of: the project's agent windows, then its cockpit-mux terminal windows at its home
  * (from the live topology) and its recorded terminal windows elsewhere. The Run panel's terminal is not one (it is
- * left to the project's removal, never moved, closed or kept as an orphan). Under a tmux backend only the agent
- * windows are listed (tmux windows stay as `projects:remove` leaves them).
+ * left to the project's removal, never moved, closed or kept as an orphan).
  */
 export async function listProjectWindows(
   deps: {
     agentWindowIds: (projectId: string) => string[];
-    muxBackend: () => boolean;
     /** The home's live topology (connecting it first); throws when it cannot be read. */
     homeTopology: (projectId: string) => Promise<MuxTopologySnapshot>;
     /** The project's recorded terminal windows off its home: record id, scope and pane key. */
@@ -47,7 +47,6 @@ export async function listProjectWindows(
   projectId: string,
 ): Promise<ProjectWindow[]> {
   const out: ProjectWindow[] = deps.agentWindowIds(projectId).map((id) => ({ kind: 'agent' as const, windowId: id, agentId: id }));
-  if (!deps.muxBackend()) return out;
   const seen = new Set<string>();
   for (const session of (await deps.homeTopology(projectId)).sessions) {
     for (const w of session.windows) {
@@ -115,5 +114,26 @@ export function forgetOrphanRecord(deps: {
       }
     }
     return deps.deleteRecord(record.id) ? 'forgotten' : 'not-found';
+  };
+}
+
+/**
+ * A delete with "Keep windows": record the project's home mux terminal windows (those `windowsOf` listed at the home
+ * scope) so they are listed as orphans once it is gone. THROWS, and so refuses the delete, when the project has no home
+ * location or any window cannot be recorded (`TerminalRecorder.keptAtHome` writes all or nothing). Never through
+ * `movedIn`, which only logs a failure: a delete that went ahead would leave shells running with no record of them.
+ */
+export function recordKeptHomeWindows(deps: {
+  homeOf: (projectId: string) => Location | null;
+  specOf: (projectId: string) => ConnectionSpec | null;
+  recorder: Pick<TerminalRecorder, 'keptAtHome'>;
+}): (projectId: string, windows: ProjectWindow[]) => void {
+  return (projectId, windows) => {
+    const home = deps.homeOf(projectId);
+    if (!home) throw new Error('the project has no home location');
+    const spec = deps.specOf(projectId);
+    const directory = !spec ? home.root : spec.kind === 'local' ? spec.rootPath : spec.remotePath;
+    const keys = windows.flatMap((w) => (w.kind === 'terminal' && w.scopeId === projectId ? [w.paneKey] : []));
+    deps.recorder.keptAtHome(projectId, home.hostId, spec, directory, keys);
   };
 }

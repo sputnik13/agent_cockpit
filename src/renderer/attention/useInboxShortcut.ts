@@ -1,6 +1,5 @@
-import { useEffect } from 'react';
-import { isModalDialogOpen } from '../terminal/keyboardScope';
-import { isMacPlatform, matchInboxShortcut } from '../workspace/tabShortcuts';
+import { matchInboxShortcut } from '../workspace/tabShortcuts';
+import { useAppChord } from '../workspace/useAppChord';
 import { toggleDockedInboxFocus } from '../globalArea/globalAreaStore';
 import { useInboxOpenStore } from './inboxOpenStore';
 
@@ -11,18 +10,9 @@ import { useInboxOpenStore } from './inboxOpenStore';
  * While the All projects area shows the docked list, the chord moves the keyboard into it (and back out) instead.
  */
 export function useInboxShortcut(): void {
-  useEffect(() => {
-    const isMac = isMacPlatform();
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.defaultPrevented || e.isComposing || !matchInboxShortcut(e, isMac)) return;
-      if (e.target instanceof HTMLInputElement || isModalDialogOpen()) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const inbox = useInboxOpenStore.getState();
-      if (inbox.open) inbox.setOpen(false);
-      else if (!toggleDockedInboxFocus()) inbox.setOpen(true);
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, []);
+  useAppChord(matchInboxShortcut, () => {
+    const inbox = useInboxOpenStore.getState();
+    if (inbox.open) inbox.setOpen(false);
+    else if (!toggleDockedInboxFocus()) inbox.setOpen(true);
+  });
 }

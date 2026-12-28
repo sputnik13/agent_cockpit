@@ -17,7 +17,7 @@ import (
 // acpProto is what a broker needs of the Agent Client Protocol (`agy acp`: JSON-RPC 2.0, one
 // message per line) so views can attach to a running agy one after another, and so the session
 // state agy never reports is kept where every request and answer passes
-// (docs/proposals/_active_agy-harness.md "The broker's ACP proxy"). It is the Codex proxy's
+// (docs/design/agent-pane-controls.md "The broker's ACP proxy"). It is the Codex proxy's
 // sibling, with these differences:
 //
 //   - every line, from agy and from a view, is read with its keys matched exactly (acpDecode): a
@@ -164,9 +164,11 @@ var acpConfigIDList = []string{"model", "thought_level"}
 // maxConfigValueBytes bounds a config option value a view may send (agy's ids are short).
 const maxConfigValueBytes = 256
 
-// acpModes are the modes a view may set (proposal "Permissions, consent and trust"). `auto` is
-// withheld: it was never entered with a real model and needs agy's terminal sandbox.
-var acpModes = map[string]bool{"plan": true, "default": true, "accept-edits": true}
+// acpModes are the modes a view may set with session/set_mode (docs/design/agent-pane-controls.md
+// "Antigravity (agy) levels"): agy's four own modes. `auto` is agy's classifier mode, the level a
+// new session starts at by default; the adapter offers it only when the session lists it. Any
+// other id is refused, and the mode is never set through session/set_config_option.
+var acpModes = map[string]bool{"plan": true, "default": true, "accept-edits": true, "auto": true}
 
 // acpLine is a JSON-RPC 2.0 message as the proxy writes it.
 type acpLine struct {

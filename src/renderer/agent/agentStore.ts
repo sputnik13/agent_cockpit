@@ -9,6 +9,7 @@ import { create } from 'zustand';
 import { emptyAgentView, foldAgentEvent, type AgentSnapshot, type AgentView } from '@shared/agent/fold';
 import type { AgentEventPush, AgentLink, AgentPushEvent, HarnessId } from '@shared/agent/types';
 import { agentCockpit } from '../providerClient';
+import { keysWithPrefix, withoutKey, withoutKeys } from '../lib/recordOps';
 
 export interface AgentPaneSlice {
   agentId: string;
@@ -134,24 +135,20 @@ export function closeAgentSlot(projectId: string, agentId: string): void {
   slotRefs.delete(key);
   useAgentStore.setState((s) => {
     if (!(key in s.bySlot)) return s;
-    const next = { ...s.bySlot };
-    delete next[key];
+    const next = withoutKey(s.bySlot, key);
     return { bySlot: next };
   });
 }
 
 /** Drop every slice of a project (disconnect or eviction). */
-export function clearAgentProject(projectId: string): void {
+export function clearAgentProject(projectId: string, only?: (agentId: string) => boolean): void {
   const prefix = `${projectId} `;
   useAgentStore.setState((s) => {
-    const keys = Object.keys(s.bySlot).filter((k) => k.startsWith(prefix));
+    // `only`: the sessions of one presence (a project's sessions on its other hosts are torn down on those hosts' own edges).
+    const keys = keysWithPrefix(s.bySlot, prefix).filter((k) => !only || only(k.slice(prefix.length)));
     if (keys.length === 0) return s;
-    const next = { ...s.bySlot };
-    for (const k of keys) {
-      delete next[k];
-      slotRefs.delete(k);
-    }
-    return { bySlot: next };
+    for (const k of keys) slotRefs.delete(k);
+    return { bySlot: withoutKeys(s.bySlot, keys) };
   });
 }
 

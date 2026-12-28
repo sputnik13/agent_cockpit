@@ -4,12 +4,11 @@ import type { ConnectionStatus } from '@shared/providers/types';
 
 /**
  * Regression coverage for local_repo_explorer-j4p3: a BACKGROUNDED project's
- * control-mode terminal session must be torn down the moment ITS OWN
- * connection status goes disconnected/failed, not deferred until it's next
- * activated. The prior mechanism (a `ControlTerminalPanel` effect gated on
- * `activeId`) could never observe that transition for a project that wasn't
- * active at the time, because `projectsStore.activate()` only updates
- * `activeId` after the reconnect already fully succeeded.
+ * terminal and panel data must be torn down the moment ITS OWN connection
+ * status goes disconnected/failed, not deferred until it's next activated. A
+ * mechanism gated on `activeId` could never observe that transition for a
+ * project that wasn't active at the time, because `projectsStore.activate()`
+ * only updates `activeId` after the reconnect already fully succeeded.
  */
 
 interface FakeStore<T> {
@@ -44,7 +43,6 @@ const {
   mockChangesEvict,
   mockBeadsClear,
   mockBeadsEvict,
-  mockTeardown,
   mockAgentList,
   mockStatusWatch,
   mockDisposeProject,
@@ -56,7 +54,10 @@ const {
   watchListener,
   mockSetActiveWorktreeAt,
   mockHoldPanelLocation,
+  worktreeSlices,
 } = vi.hoisted(() => ({
+  /** What the (mocked) worktree store holds slices for, by location key. */
+  worktreeSlices: { current: {} as Record<string, unknown> },
   sessionStore: makeStore<{ statuses: Record<string, ConnectionStatus> }>({ statuses: {} }),
   mockWorktreeClear: vi.fn(),
   mockWorktreeEvict: vi.fn(),
@@ -65,7 +66,6 @@ const {
   mockChangesEvict: vi.fn(),
   mockBeadsClear: vi.fn(),
   mockBeadsEvict: vi.fn(),
-  mockTeardown: vi.fn(),
   mockAgentList: vi.fn(),
   mockStatusWatch: vi.fn(),
   mockDisposeProject: vi.fn(),
@@ -99,7 +99,7 @@ vi.mock('@renderer/worktree/worktreeStore', () => ({
   selectionBase: () => null,
   useWorktreeStore: {
     getState: () => ({
-      byLocation: {},
+      byLocation: worktreeSlices.current,
       clearForDisconnect: mockWorktreeClear,
       evict: mockWorktreeEvict,
       loadWorktrees: mockLoadWorktrees,
@@ -135,12 +135,13 @@ vi.mock('@renderer/watch/hub', () => ({
   }),
 }));
 
-vi.mock('@renderer/tmux/controlSession', () => ({ teardownControlSession: mockTeardown }));
 vi.mock('@renderer/terminal/terminalRegistry', () => ({ disposeProject: mockDisposeProject }));
 
 import { initPanelDataSync } from './panelDataSync';
 import { useProjectsStore as projectsStore } from '@renderer/providerClient/projectsStore';
-import { keyAt, localProject } from '@renderer/testing/locationFixtures';
+import { keyAt, localProject, muxSnapshot, terminalOn } from '@renderer/testing/locationFixtures';
+import { useTerminalWindowsStore } from '@renderer/windows/terminalWindowsStore';
+import { useTerminalFoldersStore } from '@renderer/windows/terminalFoldersStore';
 import { useWorkspaceTabsStore } from './workspaceTabsStore';
 import { useAgentWindowsStore } from '@renderer/agent/agentWindowsStore';
 import { useHarnessStore } from '@renderer/agent/harnessStore';
@@ -151,6 +152,7 @@ import { registerUnifiedSelect, requestUnifiedSelect, resetUnifiedSelectForTest 
 import type { AgentHostInfo } from '@shared/agent/types';
 import type { AgentPanesReport } from '@shared/agent/panes';
 import { useAgentPanesStore } from '@renderer/agent/agentPanesStore';
+import { usePanelWatchStore } from './panelWatchStore';
 
 function status(state: ConnectionStatus['state']): ConnectionStatus {
   return { state, since: new Date(0).toISOString() };
@@ -158,6 +160,7 @@ function status(state: ConnectionStatus['state']): ConnectionStatus {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  worktreeSlices.current = {};
   mockAgentList.mockResolvedValue([]);
   mockStatusWatch.mockResolvedValue([]);
   mockReconcilePanes.mockResolvedValue(null);
@@ -170,16 +173,16 @@ beforeEach(() => {
   projectsStore.setState({ projects: [{ id: 'active-project' }, { id: 'bg-project' }] });
 });
 
-describe('panelDataSync: control-session teardown on disconnect', () => {
-  it("tears down a backgrounded project's control session on its OWN disconnect, independent of which project is active", () => {
+describe('panelDataSync: terminal teardown on disconnect', () => {
+  it("retires a backgrounded project's terminals on its OWN disconnect, independent of which project is active", () => {
     const off = initPanelDataSync();
     try {
       sessionStore.setState({ statuses: { 'bg-project': status('connected') } });
-      expect(mockTeardown).not.toHaveBeenCalled();
+      expect(mockDisposeProject).not.toHaveBeenCalled();
 
       sessionStore.setState({ statuses: { 'bg-project': status('disconnected') } });
-      expect(mockTeardown).toHaveBeenCalledWith('bg-project');
-      expect(mockTeardown).toHaveBeenCalledTimes(1);
+      expect(mockDisposeProject).toHaveBeenCalledWith('bg-project');
+      expect(mockDisposeProject).toHaveBeenCalledTimes(1);
     } finally {
       off();
     }
@@ -190,7 +193,7 @@ describe('panelDataSync: control-session teardown on disconnect', () => {
     try {
       sessionStore.setState({ statuses: { p: status('connected') } });
       sessionStore.setState({ statuses: { p: status('failed') } });
-      expect(mockTeardown).toHaveBeenCalledWith('p');
+      expect(mockDisposeProject).toHaveBeenCalledWith('p');
     } finally {
       off();
     }
@@ -201,21 +204,70 @@ describe('panelDataSync: control-session teardown on disconnect', () => {
     try {
       projectsStore.setState({ projects: [localProject('p', '/p')] });
       sessionStore.setState({ statuses: { p: status('connected') } });
-      expect(mockTeardown).not.toHaveBeenCalled();
+      expect(mockDisposeProject).not.toHaveBeenCalled();
       expect(mockLoadWorktrees).toHaveBeenCalledWith(keyAt('/p'));
 
       sessionStore.setState({ statuses: { p: status('disconnected') } });
       expect(mockWorktreeClear).toHaveBeenCalledWith(keyAt('/p'));
       expect(mockChangesClear).toHaveBeenCalledWith(keyAt('/p'));
       expect(mockBeadsClear).toHaveBeenCalledWith(keyAt('/p'));
-      expect(mockTeardown).toHaveBeenCalledWith('p');
+      expect(mockDisposeProject).toHaveBeenCalledWith('p');
     } finally {
       off();
     }
   });
 });
 
-describe('panelDataSync: session-per-tab and mux terminals are retired by a disconnect and re-acquired on reconnect (UT17)', () => {
+describe('panelDataSync: the one presence store also holds presences on other hosts, which are not projects', () => {
+  const OTHER = 'p\u0000h2';
+
+  it('a presence on another host connecting loads nothing and its drop tears nothing down (its teardown is its own feed’s)', () => {
+    const off = initPanelDataSync();
+    try {
+      projectsStore.setState({ projects: [localProject('p', '/p')] });
+      sessionStore.setState({ statuses: { p: status('connected') } });
+      vi.clearAllMocks();
+      mockAgentList.mockResolvedValue([]);
+      mockStatusWatch.mockResolvedValue([]);
+      mockReconcilePanes.mockResolvedValue(null);
+
+      sessionStore.setState({ statuses: { p: status('connected'), [OTHER]: status('connected') } });
+      // Nothing is loaded for a scope id: no agent listing, no attention feed, no pane reconcile, no worktrees.
+      expect(mockAgentList).not.toHaveBeenCalled();
+      expect(mockStatusWatch).not.toHaveBeenCalled();
+      expect(mockReconcilePanes).not.toHaveBeenCalled();
+      expect(mockLoadWorktrees).not.toHaveBeenCalled();
+      expect(selectTerminalEpoch(OTHER)(useTerminalEpochStore.getState())).toBe(selectTerminalEpoch('never')(useTerminalEpochStore.getState()));
+
+      sessionStore.setState({ statuses: { p: status('connected'), [OTHER]: status('failed') } });
+      // The project's own terminals, panels and agent tabs are untouched, and nothing is disposed under the scope id.
+      expect(mockDisposeProject).not.toHaveBeenCalled();
+      expect(mockWorktreeClear).not.toHaveBeenCalled();
+      expect(mockChangesClear).not.toHaveBeenCalled();
+      expect(mockBeadsClear).not.toHaveBeenCalled();
+      expect(useTerminalEpochStore.getState().retired).toEqual({});
+    } finally {
+      off();
+    }
+  });
+
+  it('the project folder’s own drop tears down that project only, and leaves the other host’s status as main reported it', () => {
+    const off = initPanelDataSync();
+    try {
+      projectsStore.setState({ projects: [localProject('p', '/p')] });
+      sessionStore.setState({ statuses: { p: status('connected'), [OTHER]: status('connected') } });
+      sessionStore.setState({ statuses: { p: status('disconnected'), [OTHER]: status('connected') } });
+      expect(mockDisposeProject).toHaveBeenCalledTimes(1);
+      expect(mockDisposeProject).toHaveBeenCalledWith('p');
+      expect(sessionStore.getState().statuses[OTHER]?.state).toBe('connected');
+      expect(useTerminalEpochStore.getState().retired[OTHER]).toBeUndefined();
+    } finally {
+      off();
+    }
+  });
+});
+
+describe('panelDataSync: mux terminals are retired by a disconnect and re-acquired on reconnect (UT17)', () => {
   it('disposes the project\'s terminals on ITS disconnect edge and bumps the epoch only once it is connected again', () => {
     const off = initPanelDataSync();
     try {
@@ -439,6 +491,29 @@ describe('panelDataSync: harness tabs follow the registry and the connection', (
 describe('panelDataSync: the per-host attention feed', () => {
   const att = (rev: number) => ({ state: 'needs-you' as const, pending: 1, title: 'Run', rev, link: 'attached' as const });
 
+  it("the project folder's host going down leaves the project's agent on another host: its tab and its status stay", async () => {
+    const P = 'bg-project';
+    mockAgentList.mockResolvedValue([host('a-home')]);
+    const off = initPanelDataSync();
+    try {
+      sessionStore.setState({ statuses: { [P]: status('connected') } });
+      await flush();
+      // An agent of the same project that runs on another host (its tab names that host).
+      useHarnessStore.getState().addTab(P, { agentId: 'a-far', title: 'Far', harness: 'codex', sessionId: null, cwd: '/srv/app', hostId: 'h-b' }, false);
+      useAttentionStore.getState().apply(P, 'a-home', att(1));
+      useAttentionStore.getState().apply(P, 'a-far', att(1));
+      expect(tabs(P)).toEqual(['a-home', 'a-far']);
+
+      sessionStore.setState({ statuses: { [P]: status('disconnected') } });
+      expect(tabs(P)).toEqual(['a-far']);
+      expect(Object.keys(useAttentionStore.getState().byProject[P]?.byAgent ?? {})).toEqual(['a-far']);
+    } finally {
+      off();
+      useHarnessStore.setState({ byProject: {} });
+      useAttentionStore.setState({ byProject: {} });
+    }
+  });
+
   it('starts the feed on a connect, local or remote', () => {
     projectsStore.setState({
       projects: [{ id: 'bg-project', connection: { kind: 'local' } }, { id: 'rem', connection: { kind: 'remote' } }],
@@ -534,7 +609,7 @@ describe('panelDataSync: agent panes in the cockpit mux follow the connection', 
   });
 });
 
-describe('panelDataSync: panel data by location (step 4, P4.3)', () => {
+describe('panelDataSync: panel data by location', () => {
   const HOME = keyAt('/shared');
   const X = { hostId: 'local', root: '/elsewhere/agent' };
   const KX = keyAt('/elsewhere/agent');
@@ -597,14 +672,18 @@ describe('panelDataSync: panel data by location (step 4, P4.3)', () => {
     }
   });
 
-  it('does not follow a window on another host, and never holds the home', () => {
+  it('never holds the home, and a location on the project folder\'s host is not reached through another host\'s presence', () => {
     projectsStore.setState({ projects: [localProject('a', '/shared', { mode: 'follow' })] });
-    useAgentWindowsStore.setState({ byProject: { a: new Set(['w1']) }, locations: { a: { w1: { hostId: 'host-b', root: '/far' } } } });
+    useAgentWindowsStore.setState({ byProject: { a: new Set(['w1']) }, locations: { a: { w1: X } } });
     const off = initPanelDataSync();
     try {
       sessionStore.setState({ statuses: { a: status('connected') } });
+      expect(mockHoldPanelLocation).not.toHaveBeenCalled();
+      // Only a presence on another host is up: nothing on this computer is loaded or held through it.
+      sessionStore.setState({ statuses: { a: status('disconnected'), 'a\u0000host-b': status('connected') } });
+      mockLoadWorktrees.mockClear();
       showWindow('a', 'w1');
-      expect(mockLoadWorktrees).not.toHaveBeenCalledWith(keyAt('/far', 'host-b'));
+      expect(mockLoadWorktrees).not.toHaveBeenCalled();
       expect(mockHoldPanelLocation).not.toHaveBeenCalled();
     } finally {
       off();
@@ -690,6 +769,344 @@ describe('panelDataSync: panel data by location (step 4, P4.3)', () => {
       expect(mockChangesRefresh).toHaveBeenCalledTimes(1);
     } finally {
       off();
+    }
+  });
+});
+
+describe('panelDataSync: a location on another host is live only through the presence there', () => {
+  const HOME = keyAt('/shared');
+  const FAR = { hostId: 'host-b', root: '/far' };
+  const KFAR = keyAt('/far', 'host-b');
+  const THERE = 'a\u0000host-b';
+  const X = { hostId: 'local', root: '/elsewhere/agent' };
+  const KX = keyAt('/elsewhere/agent');
+
+  const showTab = (projectId: string, tabId: string | null): void => {
+    useWorkspaceTabsStore.setState((s) => ({
+      byProject: { ...s.byProject, [projectId]: { order: tabId ? [tabId] : [], active: tabId } },
+    }));
+  };
+  const loads = (key: string): number => mockLoadWorktrees.mock.calls.filter(([k]) => k === key).length;
+  const holds = (): unknown[][] => mockHoldPanelLocation.mock.calls;
+
+  beforeEach(() => {
+    useWorkspaceTabsStore.setState({ byProject: {} });
+    useAgentWindowsStore.setState({ byProject: {}, locations: {} });
+    useTerminalWindowsStore.setState({ byProject: {}, opened: {} });
+    useTerminalFoldersStore.setState({ byProject: {} });
+    useMuxTopologyStore.setState({ byProject: {}, loadError: {} });
+  });
+
+  /** Project `a` follows its agent tab `w1`, which runs on host-b. */
+  function followFar(): void {
+    projectsStore.setState({ projects: [localProject('a', '/shared', { mode: 'follow' })] });
+    useAgentWindowsStore.setState({ byProject: { a: new Set(['w1']) }, locations: { a: { w1: FAR } } });
+    showTab('a', 'agent:w1');
+  }
+
+  it('nothing there is loaded or held until that presence is connected, whatever the project folder\'s host does', () => {
+    followFar();
+    const off = initPanelDataSync();
+    try {
+      sessionStore.setState({ statuses: { a: status('connected') } });
+      expect(loads(HOME)).toBe(1);
+      expect(loads(KFAR)).toBe(0);
+      expect(holds()).toEqual([]);
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connecting') } });
+      expect(loads(KFAR)).toBe(0);
+      expect(holds()).toEqual([]);
+
+      mockAgentList.mockClear();
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      expect(loads(KFAR)).toBe(1);
+      expect(mockBeadsLoad).toHaveBeenCalledWith(KFAR);
+      expect(holds()).toEqual([['a', FAR]]);
+      // The presence is no project: nothing of the project's own is loaded for it, and the home is not read again.
+      expect(mockAgentList).not.toHaveBeenCalled();
+      expect(loads(HOME)).toBe(1);
+    } finally {
+      off();
+    }
+  });
+
+  it('that presence going down clears only its location and tears nothing of the project down; back up, it is read and held again', () => {
+    followFar();
+    const off = initPanelDataSync();
+    try {
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      expect(holds()).toEqual([['a', FAR]]);
+
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('disconnected') } });
+      expect(mockWorktreeClear).toHaveBeenCalledWith(KFAR);
+      expect(mockChangesClear).toHaveBeenCalledWith(KFAR);
+      expect(mockBeadsClear).toHaveBeenCalledWith(KFAR);
+      expect(mockWorktreeClear).not.toHaveBeenCalledWith(HOME);
+      expect(mockDisposeProject).not.toHaveBeenCalled();
+      // Main released the hold on that presence's own edge: the renderer sends no release.
+      expect(holds()).toHaveLength(1);
+
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      expect(loads(KFAR)).toBe(2);
+      expect(holds()).toEqual([['a', FAR], ['a', FAR]]);
+
+      // A failed presence is the same edge.
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('failed') } });
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      expect(loads(KFAR)).toBe(3);
+      expect(holds()).toHaveLength(3);
+    } finally {
+      off();
+    }
+  });
+
+  it('a presence that is only on its way (connecting, reconnecting) sends no release, and its connect edge holds again', () => {
+    followFar();
+    const off = initPanelDataSync();
+    try {
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('reconnecting') } });
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connecting') } });
+      expect(holds()).toEqual([['a', FAR]]);
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      expect(holds()).toEqual([['a', FAR], ['a', FAR]]);
+    } finally {
+      off();
+    }
+  });
+
+  it('the project folder\'s host going down leaves the other host\'s location loaded and held; its return reads only the home again', () => {
+    followFar();
+    const off = initPanelDataSync();
+    try {
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      mockLoadWorktrees.mockClear();
+
+      sessionStore.setState({ statuses: { a: status('disconnected'), [THERE]: status('connected') } });
+      expect(mockDisposeProject).toHaveBeenCalledWith('a'); // the project's own terminals and agent tabs
+      expect(mockWorktreeClear).toHaveBeenCalledWith(HOME);
+      expect(mockWorktreeClear).not.toHaveBeenCalledWith(KFAR);
+      expect(mockWorktreeEvict).not.toHaveBeenCalledWith(KFAR);
+      expect(holds()).toHaveLength(1);
+
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      expect(loads(HOME)).toBe(1);
+      expect(loads(KFAR)).toBe(0);
+      expect(holds()).toHaveLength(1);
+    } finally {
+      off();
+    }
+  });
+
+  it('moving to a tab on the project folder\'s host releases the hold; moving to an unreachable location releases the old one and holds nothing', () => {
+    projectsStore.setState({ projects: [localProject('a', '/shared', { mode: 'follow' })] });
+    useAgentWindowsStore.setState({ byProject: { a: new Set(['w1', 'w2']) }, locations: { a: { w1: FAR, w2: X } } });
+    showTab('a', 'agent:w1');
+    const off = initPanelDataSync();
+    try {
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      expect(holds()).toEqual([['a', FAR]]);
+      showTab('a', null);
+      expect(holds()).toEqual([['a', FAR], ['a', null]]);
+      // Still a window's location whose presence is up: its data stays for the way back.
+      expect(mockWorktreeClear).not.toHaveBeenCalledWith(KFAR);
+      expect(mockWorktreeEvict).not.toHaveBeenCalledWith(KFAR);
+
+      showTab('a', 'agent:w2');
+      expect(holds()).toHaveLength(3);
+      expect(holds()[2]).toEqual(['a', X]);
+      // The other host went down while the panels were elsewhere; then the panels move to its tab.
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('disconnected') } });
+      expect(holds()).toHaveLength(3);
+      mockLoadWorktrees.mockClear();
+      showTab('a', 'agent:w1');
+      expect(holds()).toHaveLength(4);
+      expect(holds()[3]).toEqual(['a', null]); // the hold on X is released; nothing reaches /far
+      expect(loads(KFAR)).toBe(0);
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      expect(holds()[4]).toEqual(['a', FAR]);
+      expect(loads(KFAR)).toBe(1);
+    } finally {
+      off();
+    }
+  });
+
+  it('a pin on another host is loaded and held through that presence, with no tab there and with the project folder\'s host down', () => {
+    projectsStore.setState({ projects: [localProject('a', '/shared', { mode: 'pinned', ...FAR })] });
+    const off = initPanelDataSync();
+    try {
+      sessionStore.setState({ statuses: { a: status('connected') } });
+      expect(loads(HOME)).toBe(1); // the home is loaded (the project is at it), not shown
+      expect(loads(KFAR)).toBe(0);
+      expect(holds()).toEqual([]);
+      sessionStore.setState({ statuses: { a: status('disconnected'), [THERE]: status('connected') } });
+      expect(loads(KFAR)).toBe(1);
+      expect(holds()).toEqual([['a', FAR]]);
+    } finally {
+      off();
+    }
+  });
+
+  it('a terminal tab on another host: its record\'s location is followed, and kept while the record and its presence stay', () => {
+    projectsStore.setState({ projects: [localProject('a', '/shared', { mode: 'follow' })] });
+    const off = initPanelDataSync();
+    try {
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      showTab('a', 'term:host:host-b:r1');
+      expect(loads(KFAR)).toBe(0); // a tab that waits for its host: no record, the home
+      useTerminalWindowsStore.getState().set('a', [terminalOn('a', 'host-b', '/far', 'r1')]);
+      expect(loads(KFAR)).toBe(1);
+      expect(holds()).toEqual([['a', FAR]]);
+
+      showTab('a', null);
+      expect(holds()[1]).toEqual(['a', null]);
+      expect(mockWorktreeClear).not.toHaveBeenCalledWith(KFAR);
+      expect(mockWorktreeEvict).not.toHaveBeenCalledWith(KFAR);
+    } finally {
+      off();
+    }
+  });
+
+  it('a terminal window closed while its location is not shown: the data kept for it is evicted (records and kept folders both)', () => {
+    projectsStore.setState({ projects: [localProject('a', '/shared', { mode: 'follow' })] });
+    useTerminalWindowsStore.getState().set('a', [terminalOn('a', 'host-b', '/far', 'r1')]);
+    useTerminalFoldersStore.getState().set('a', { k1: X.root });
+    const off = initPanelDataSync();
+    try {
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      // Both were shown once and are kept (a window is there); nothing is shown at them now.
+      worktreeSlices.current = { [KFAR]: {}, [KX]: {} };
+      expect(mockWorktreeEvict).not.toHaveBeenCalled();
+      useTerminalWindowsStore.getState().set('a', []);
+      expect(mockWorktreeEvict).toHaveBeenCalledWith(KFAR);
+      expect(mockChangesEvict).toHaveBeenCalledWith(KFAR);
+      expect(mockBeadsEvict).toHaveBeenCalledWith(KFAR);
+      expect(mockWorktreeEvict).not.toHaveBeenCalledWith(KX);
+      useTerminalFoldersStore.getState().set('a', {});
+      expect(mockWorktreeEvict).toHaveBeenCalledWith(KX);
+    } finally {
+      off();
+    }
+  });
+
+  it('a terminal tab on the project folder\'s host: the folder it was started in is followed through the project\'s own presence', () => {
+    projectsStore.setState({ projects: [localProject('a', '/shared', { mode: 'follow' })] });
+    useMuxTopologyStore.setState({ byProject: { a: { snapshot: muxSnapshot([['w1', 'k1']]), loaded: true } } });
+    showTab('a', 'term:mux:e1:w1');
+    const off = initPanelDataSync();
+    try {
+      sessionStore.setState({ statuses: { a: status('connected') } });
+      expect(loads(KX)).toBe(0); // no folder kept for it: the home
+      useTerminalFoldersStore.getState().set('a', { k1: X.root });
+      expect(loads(KX)).toBe(1);
+      expect(holds()).toEqual([['a', X]]);
+      sessionStore.setState({ statuses: { a: status('disconnected') } });
+      expect(mockWorktreeClear).toHaveBeenCalledWith(KX);
+    } finally {
+      off();
+    }
+  });
+
+  it('a presence already connected when the sync starts loads its location and nothing of a project', () => {
+    followFar();
+    sessionStore.setState({ statuses: { [THERE]: status('connected') } });
+    const off = initPanelDataSync();
+    try {
+      expect(loads(KFAR)).toBe(1);
+      expect(holds()).toEqual([['a', FAR]]);
+      expect(mockAgentList).not.toHaveBeenCalled();
+      expect(mockStatusWatch).not.toHaveBeenCalled();
+      expect(mockReconcilePanes).not.toHaveBeenCalled();
+      expect(useTerminalEpochStore.getState().epochs[THERE]).toBeUndefined();
+    } finally {
+      off();
+    }
+  });
+});
+
+describe('panelDataSync: a panel location main holds with no watch (too broad a directory)', () => {
+  const FAR = { hostId: 'host-b', root: '/home/u' };
+  const KFAR = keyAt('/home/u', 'host-b');
+  const THERE = 'a\u0000host-b';
+  const X = { hostId: 'local', root: '/elsewhere/agent' };
+  const unwatched = (): Record<string, string> => usePanelWatchStore.getState().unwatched;
+  const settle = async (): Promise<void> => {
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+  const showTab = (tabId: string | null): void => {
+    useWorkspaceTabsStore.setState((s) => ({
+      byProject: { ...s.byProject, a: { order: tabId ? [tabId] : [], active: tabId } },
+    }));
+  };
+
+  beforeEach(() => {
+    usePanelWatchStore.setState({ unwatched: {} });
+    useWorkspaceTabsStore.setState({ byProject: {} });
+    useTerminalWindowsStore.setState({ byProject: {}, opened: {} });
+    useTerminalFoldersStore.setState({ byProject: {} });
+    useMuxTopologyStore.setState({ byProject: {}, loadError: {} });
+    projectsStore.setState({ projects: [localProject('a', '/shared', { mode: 'follow' })] });
+    useAgentWindowsStore.setState({ byProject: { a: new Set(['w1', 'w2']) }, locations: { a: { w1: FAR, w2: X } } });
+    showTab('agent:w1');
+  });
+
+  it("main's answer is recorded for the location held, and dropped when the panels move off it or its presence goes down", async () => {
+    mockHoldPanelLocation.mockResolvedValue({ unwatched: true });
+    const off = initPanelDataSync();
+    try {
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      expect(unwatched()).toEqual({}); // nothing is said before main answered
+      await settle();
+      expect(unwatched()).toEqual({ a: KFAR });
+
+      // The presence goes down: main released the hold, so nothing is known until it is sent again.
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('disconnected') } });
+      expect(unwatched()).toEqual({});
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      await settle();
+      expect(unwatched()).toEqual({ a: KFAR });
+
+      // Back to the project folder: no panel location is held.
+      showTab(null);
+      expect(unwatched()).toEqual({});
+      await settle();
+      expect(unwatched()).toEqual({});
+    } finally {
+      off();
+      mockHoldPanelLocation.mockResolvedValue(undefined);
+    }
+  });
+
+  it('a watched location, and a main that answers nothing about it, record nothing', async () => {
+    const off = initPanelDataSync();
+    try {
+      mockHoldPanelLocation.mockResolvedValueOnce({ unwatched: false });
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      await settle();
+      expect(unwatched()).toEqual({});
+      showTab('agent:w2'); // answered with nothing (the default mock)
+      await settle();
+      expect(unwatched()).toEqual({});
+    } finally {
+      off();
+    }
+  });
+
+  it("an earlier hold's answer that arrives after the panels moved on is not recorded", async () => {
+    let answerFar: (answer: { unwatched: boolean }) => void = () => undefined;
+    mockHoldPanelLocation.mockImplementationOnce(() => new Promise((resolve) => (answerFar = resolve)));
+    const off = initPanelDataSync();
+    try {
+      sessionStore.setState({ statuses: { a: status('connected'), [THERE]: status('connected') } });
+      mockHoldPanelLocation.mockResolvedValueOnce({ unwatched: false });
+      showTab('agent:w2');
+      await settle();
+      answerFar({ unwatched: true }); // the answer for /home/u on host-b, now that X is held
+      await settle();
+      expect(unwatched()).toEqual({});
+    } finally {
+      off();
+      mockHoldPanelLocation.mockResolvedValue(undefined);
     }
   });
 });

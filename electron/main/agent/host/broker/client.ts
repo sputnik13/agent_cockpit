@@ -32,7 +32,7 @@ export interface BrokerSpec {
   idleMinutes?: number;
   /** Pi only: the tools it is started with (the helper adds the read-only flags for `tools-read-only`). */
   toolAccess?: string;
-  /** Pi only: the oldest `pi --version` the helper starts. */
+  /** Pi and Claude (and required for both): the oldest `pi --version` / `claude --version` the helper starts. */
   minVersion?: string;
   /**
    * Claude only: the session this new one is a fork of (`--resume` of it with `--fork-session`; `sessionId` is the

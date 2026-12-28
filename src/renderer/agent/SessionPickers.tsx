@@ -9,12 +9,13 @@
  */
 import type { AgentModel, AgentSetting } from '@shared/agent/types';
 import { PERMISSION_SETTING } from '@shared/agent/permissions';
+import { restartBlockedText, settingChangeRestarts, type RestartBlocker } from '@shared/agent/restartGate';
 import { forwardRef, type ButtonHTMLAttributes } from 'react';
 import { cn, DropdownMenu, type MenuEntry } from '../ui';
 import { ChevronIcon, ShieldIcon } from '../ui/icons';
 
-/** Settings whose default for new sessions is chosen in Preferences (Pi's tools have none). */
-const PREFERENCES_DEFAULT: readonly string[] = [PERMISSION_SETTING.claude, PERMISSION_SETTING.codex];
+/** Settings whose default for new sessions is chosen in Preferences (Pi's tools have none: Pi never asks). */
+const PREFERENCES_DEFAULT: readonly string[] = [PERMISSION_SETTING.claude, PERMISSION_SETTING.codex, PERMISSION_SETTING.agy];
 
 /** Settings shown by their value behind a shield rather than by name. */
 const PERMISSION_IDS: readonly string[] = Object.values(PERMISSION_SETTING);
@@ -43,22 +44,29 @@ export function sessionOnlyNote(harness: string, settingId?: string): string {
  * current choice is checked. A dangerous pick is reported as confirmed: the selection is the confirm. Picking the
  * choice already in force sends nothing (Radix fires onSelect on a checked item too, and a resent Pi level would
  * restart Pi).
+ *
+ * A choice that restarts the harness (agy's Skip permissions, entered or left; Pi's tools) is disabled while
+ * `blocker` names something the restart would cut (a turn, a pending request, a queue, the view's own start, a
+ * restore, no attached view), with main's own words as the reason: main refuses it then too (`restartGate.ts`).
  */
 export function settingMenuEntries(
   setting: AgentSetting,
   harness: string,
   onPick: (value: string, confirmed: boolean) => void,
+  blocker: RestartBlocker | null = null,
 ): MenuEntry[] {
   const item = (ch: AgentSetting['choices'][number]): MenuEntry => {
     const danger = ch.tone === 'danger';
     const description = danger ? (ch.description ? `${DANGER_DESCRIPTION} ${ch.description}` : DANGER_DESCRIPTION) : ch.description;
+    const blocked = blocker !== null && settingChangeRestarts(setting.id, setting.current, ch.id);
     return {
       label: ch.label,
       checked: ch.id === setting.current,
       ...(description ? { description } : {}),
       ...(danger ? { danger: true } : {}),
+      ...(blocked ? { disabled: true, title: restartBlockedText(setting.id, setting.current, ch.id, blocker) } : {}),
       onSelect: () => {
-        if (ch.id !== setting.current) onPick(ch.id, danger);
+        if (ch.id !== setting.current && !blocked) onPick(ch.id, danger);
       },
     };
   };
@@ -141,10 +149,13 @@ export function SettingPicker({
   setting,
   harness,
   onPick,
+  blocker = null,
 }: {
   setting: AgentSetting;
   harness: string;
   onPick: (value: string, confirmed: boolean) => void;
+  /** What keeps the session from being restarted now (`restartBlocker`), or null. */
+  blocker?: RestartBlocker | null;
 }): JSX.Element {
   const value = setting.choices.find((c) => c.id === setting.current)?.label ?? setting.current;
   const title = setting.note ? `${setting.label} for this session: ${setting.note}` : `${setting.label} for this session`;
@@ -152,7 +163,7 @@ export function SettingPicker({
     <DropdownMenu
       returnFocus
       label={`${setting.label} for this session`}
-      items={settingMenuEntries(setting, harness, onPick)}
+      items={settingMenuEntries(setting, harness, onPick, blocker)}
       trigger={
         <PickerButton
           name={setting.label}

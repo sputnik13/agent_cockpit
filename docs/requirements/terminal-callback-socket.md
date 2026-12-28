@@ -6,8 +6,8 @@
 
 A process running in a cockpit terminal pane — a user, or an agent — runs
 `"$COCKPIT_CLI" open <path>` and that file opens as a tab in the Content panel of
-the pane's own project. It works for local and remote projects on every terminal
-backend that is in scope. The channel behind it is a general, versioned **callback
+the pane's own project. It works for local and remote projects on Cockpit mux, the
+only terminal backend. The channel behind it is a general, versioned **callback
 socket** (terminal → app) with a default-deny operation allowlist, not an "open"
 socket, so later operations reuse it; `open` is the only operation.
 
@@ -21,7 +21,7 @@ and the verification in [docs/test/terminal-callback-socket.md](../test/terminal
 ## Objective
 
 Let a user (or an agent) run `"$COCKPIT_CLI" open <path>` inside a cockpit terminal
-pane — local or remote, on both the tmux and the cockpit-mux backends — and have
+pane — local or remote, on the cockpit-mux backend — and have
 the file open as a tab in the Content panel of the pane's own project, reusing the
 existing tab identity (the fully-qualified path, including the worktree).
 
@@ -37,8 +37,8 @@ Decisions that frame everything below:
 - Identity is the project (the socket path) plus the pane (a `pane` field). It is an
   **identity, not a secret**: access control is the socket's filesystem
   permissions alone. This removes secret machinery (HMAC, install secrets,
-  rotation) and makes per-pane identity cheap: tmux already puts `TMUX_PANE` in
-  every pane's environment, and the mux uses an app-chosen key.
+  rotation) and makes per-pane identity cheap: the mux uses the app-chosen
+  terminal key of the pane.
 
 ## Scope
 
@@ -49,10 +49,9 @@ In scope:
   event.
 - Environment injection (`COCKPIT_CALLBACK_SOCK`, `COCKPIT_CALLBACK_VERSION` = the
   callback protocol version, `COCKPIT_CLI` = the absolute path of the CLI, and for
-  the mux `COCKPIT_CALLBACK_MUX_KEY`) on every terminal-creation path of the
-  in-scope backends: control-mode tmux (local and remote), local session-per-tab
-  tmux, and cockpit-mux (local and remote), including window and pane splits and
-  the reserved windows.
+  `COCKPIT_CALLBACK_MUX_KEY`, the pane's key) on every terminal-creation path of
+  the cockpit mux (local and remote): a new session, a new window and a pane
+  split.
 - The `cockpit` CLI with one subcommand, `open <path>`.
 - One versioned request/reply envelope with an allowlisted operation set (`open`
   only) and typed errors.
@@ -72,22 +71,13 @@ Out of scope, and documented limitations:
 - Verifying that the file exists before replying (the viewer shows its own
   not-found state).
 - Retrofitting variables into shells that are already running.
-- **Remote session-per-tab** terminals: that backend types `tmux … new-session -A`
-  into an interactive shell, so every app-created pane is either the first pane of a
-  new session or an existing pane, and a post-hoc `set-environment` has no ordering
-  point. `COCKPIT_CLI` is absent there, so `"$COCKPIT_CLI" open …` fails in the shell
-  with "command not found" (the CLI never runs, so no exit-3 message);
-  `"${COCKPIT_CLI:?cockpit callback unavailable}" open …` is the documented form that
-  prints an explanation.
 - **Panes created by the in-pane cockpit-mux commands** (`window new`, `pane split`
   of the `cockpit-mux` binary): the daemon spawns them with the daemon's own
   environment, shared by every project on the host, with no app-chosen key. They lack
-  the variables.
-- **The first pane of a brand-new remote control-mode session**: it exists before
-  main can set the session environment, so it lacks the variables until a new tab is
-  opened (requirement 6).
-- **Installs that use shared session names** (`deterministicSessionNames`): see
-  requirement 12.
+  the variables, so `"$COCKPIT_CLI" open …` there fails in the shell (the CLI is not
+  named); `"${COCKPIT_CLI:?cockpit callback unavailable}" open …` is the documented
+  form that prints an explanation, and a CLI started by its path exits 3
+  (`COCKPIT_CALLBACK_SOCK is not set`).
 - A bare `cockpit` command: the app does not inject `PATH`; the guaranteed handle is
   `COCKPIT_CLI`, which locally contains a space (the default macOS profile path does),
   so the documented and tested form is the quoted `"$COCKPIT_CLI" open <path>`.
@@ -108,19 +98,17 @@ Out of scope, and documented limitations:
    secrets and are not protected from any process of the same user, who could equally
    drive the app another way. This is the stated trust boundary.
 
-3. **Identity.** A request carries `pane: {kind, id}` read by the CLI from the pane's
-   environment: `{kind:'tmux', id: $TMUX_PANE}` (tmux sets it in every pane, including
-   windows and splits created later) or `{kind:'mux', id: $COCKPIT_CALLBACK_MUX_KEY}`,
-   which **wins when present** (an app launched from a tmux pane makes its mux daemon
-   inherit a stale `TMUX_PANE`; the key is the app-chosen terminal key the mux manager
-   already passes to `session.create`, injected as an `env` operand at all three
-   creation sites). The **project** is the one that owns the socket the request
+3. **Identity.** A request carries `pane: {kind:'mux', id: $COCKPIT_CALLBACK_MUX_KEY}`,
+   read by the CLI from the pane's environment (no other variable is read; the key is
+   the app-chosen terminal key the mux manager already passes to `session.create`,
+   injected as an `env` operand at all three creation sites). A request naming a pane
+   of any other kind (one an older build's CLI sent included) is treated as carrying no
+   pane, on both the Node and the Go side, never refused. The **project** is the one that owns the socket the request
    arrived on; a request can never name another project. Main treats `pane` as
    attribution metadata (recorded for diagnostics and for later operations); `open`
    needs only the project. A missing `pane` is accepted. Main cannot verify `pane`, so
-   a future operation that depends on it must first check that a tmux `%N` belongs to
-   one of the receiving project's sessions and that a mux key belongs to that project's
-   manager. Main also refuses requests while the project's `ConnectionMachine` status
+   a future operation that depends on it must first check that the mux key belongs to
+   that project's manager. Main also refuses requests while the project's `ConnectionMachine` status
    is not `connected`.
 
 4. **Stable, short per-project socket path.** `<h>` is the first 12 hex characters of
@@ -164,35 +152,25 @@ Out of scope, and documented limitations:
 
 6. **Injection reaches the pane on every in-scope path, never through a typed shell
    command.** Variables are applied by a mechanism that actually reaches the pane process
-   (design: "Environment injection"): a tmux pane inherits its **session** environment,
-   never the attaching client's. Values are passed as argv or tmux command arguments with
-   proper quoting, never restricted by charset (spaces are legal), and are rejected only
-   if they contain NUL or a line break. Every tmux command used to apply them is issued
-   with an explicit target project: main resolves that exact live session (and fails if it
-   is gone) instead of whichever project is ambiently active at the moment the command runs.
-   The first pane of a **brand-new** remote control-mode session exists before main can set
-   the session environment; the shipped behavior is to accept that limitation until a new
-   tab is opened (the choice is one swappable function; see the design breakout).
+   (design: "Environment injection"): `NAME=value` operands of the `/usr/bin/env`
+   trampoline the daemon runs as the new pane's command, at all three creation sites
+   (`session.create`, `window.new`, `pane.split`) and on the `pane.respawn` that resumes a
+   recovered harness window. Values are passed as argv, never
+   restricted by charset (spaces are legal), and are rejected only if they contain NUL or
+   a line break. Every creation request names its project: main resolves that exact live
+   session (and fails if it is gone) instead of whichever project is ambiently active at
+   the moment the request runs. A local creation waits for the project's listener bind
+   before anything is created.
 
 7. **No ambient contamination.** At startup, before any spawn and **unconditionally**,
    main removes `COCKPIT_CALLBACK_*` and `COCKPIT_CLI` from `process.env` (the app is
    routinely launched from inside a cockpit pane; without this its panes and its persistent
-   mux daemon would point at the outer app, including when `deterministicSessionNames` is
-   on). It does **not** touch `COCKPIT_MUX_HOME`, `COCKPIT_MUX_BIN` or
+   mux daemon would point at the outer app). It does **not** touch `COCKPIT_MUX_HOME`, `COCKPIT_MUX_BIN` or
    `COCKPIT_MUX_EPHEMERAL`, which are deliberate isolation overrides. Values for a project
-   are added explicitly to each spawn's environment, never to `process.env`. The process
-   that starts a shared tmux server (`start-server`) is spawned without them — the local
-   session-per-tab opener starts the server in its own spawn, as the local control-mode
-   opener does — **and also in isolated/ephemeral runs** (`AC_TMUX_EPHEMERAL=1`). An
-   ephemeral server must not exit when its last session goes: under `exit-empty on` a
-   variable-free server exits at once and the next client, which carries one project's
-   variables, would start the server and stamp them into every project's panes. There is no
-   safe synchronization point for turning `exit-empty on` later (the `-CC`/node-pty client
-   attaches asynchronously, and `exit-empty on` with zero sessions kills the server
-   immediately), so **`exit-empty` is `off` in every opener**; an ephemeral run is cleaned up
-   by an explicit `kill-server` at quit (a crash leaves the server alive either way, because
-   live panes keep sessions). Shadowing by `update-environment` is the second line of
-   defense, not the primary one.
+   are added explicitly to each pane's operands, never to `process.env`. The local mux
+   daemon, shared by every local project of the profile and outliving the app, is spawned
+   without them (even ones put into `process.env` after the scrub), keeping everything
+   else, so no project's values reach another project's panes through the daemon.
 
 8. **Remote reply path.** The helper forwards a request to main as a `callback` event and
    main answers with a `callback.reply` helper RPC; the helper replies to the CLI. The
@@ -222,43 +200,16 @@ Out of scope, and documented limitations:
 11. **Persisted-data continuity.** The persisted tab format is unchanged. The feature adds
     no persisted secret and no migration.
 
-12. **Shared session names disable the feature.** `deterministicSessionNames` exists so
-    different machines and installs share one tmux session, so the socket written by
-    whichever client attached last would make panes open files in another install's app.
-    The decision uses the value that **named the session being attached**, stored with the
-    object that names it, never a later live settings read. Remote and local session-per-tab
-    resolve the name once at provider construction; the local control-mode manager is
-    created lazily from a settings read and is discarded and rebuilt on close and on
-    eviction while the provider stays alive, so the gate for control-mode is the value
-    captured on each manager at its creation (the same read that chose its session name). If
-    the setting is off now but a shared session is live, that session is still never written
-    to, including after a toggle followed by a control-mode close and reopen. While
-    disabled, the install does no injection, sets no `update-environment` entry of its own
-    (so it enables no stripping) and records a diagnostics note; the variable is absent and
-    the documented `"${COCKPIT_CLI:?…}"` form explains why. With the setting off, session
-    names embed the project id, so installs do not share sessions unless they share a
-    project id (a copied `store.db`, or dev and packaged builds on the default local
-    socket); that residual case is the same-user risk accepted in requirement 2. Mux
-    sessions are namespaced by the raw project id, not by the session-name setting, so mux
-    injection stays on regardless of this gate. The startup scrub (requirement 7) is not
-    affected by the gate. (`update-environment` is a server-global option: an entry that a
-    non-gated object set earlier on the same server, this install's own or another's, still
-    applies to a gated object's attaches, whose variable-less client then strips the
-    callback variables of the session it attaches, leaving tmux's `-COCKPIT_*` removal
-    markers. That is accepted: this app never puts values into a shared session, so at most
-    a stale value that something else set there is removed.)
+12. **Retired: no setting gates injection.** The shared-session-name setting this
+    requirement gated on is retired: a stored value is ignored and dropped by the next
+    settings save, and injection is never turned off by a setting. Mux sessions are
+    namespaced by the raw project id, so installs share a session only if they share a
+    project id (a copied `store.db`), the same-user risk accepted in requirement 2. (The
+    number is kept so citations stay stable.)
 
 13. **Desktop behavior unchanged when unused.** With no `cockpit` invocation the only
-    observable changes are the extra environment variables, a local-only
-    `update-environment` entry, and one idle listener per live project. The
-    `update-environment` entry preserves tmux's defaults (`SSH_AUTH_SOCK`, `DISPLAY`, …) and
-    does not grow across opens: it is applied as **one indexed element per variable name**
-    (`set -g 'update-environment[100]' COCKPIT_CALLBACK_SOCK`, `[101]`
-    `COCKPIT_CALLBACK_VERSION`, `[102]` `COCKPIT_CLI` — an element holds exactly one name; a
-    space-separated value would be stored as one literal name and match nothing), all last in
-    the option chain (a failing command stops the rest of a tmux `;` chain on old tmux),
-    never as a plain `set -g` and never as repeated `-ga`. (`COCKPIT_CALLBACK_MUX_KEY` is
-    mux-only and does not go through tmux.)
+    observable changes are the extra environment variables in each pane and one idle
+    listener per live project.
 
 14. **Path classification is canonical and uses no remote realpath.** The CLI runs on the
     provider's host and sends both the logical absolute path and its canonical form
@@ -290,15 +241,13 @@ Out of scope, and documented limitations:
 
 ## Acceptance Criteria
 
-- In a local pane on each in-scope backend, `"$COCKPIT_CLI" open ./README.md` opens or
+- In a local mux pane, `"$COCKPIT_CLI" open ./README.md` opens or
   activates the tab for that file in the pane's project; running it again activates the same
   tab rather than adding one. The tab label is the file name and its hover shows the full path
   including the worktree.
-- The same holds in a remote control-mode or mux pane, with the project's own helper serving
-  the socket (the first pane of a brand-new remote control-mode session is a documented
-  exception).
+- The same holds in a remote mux pane, with the project's own helper serving the socket.
 - With two projects on one host (local or remote), `cockpit open` in project A's pane never
-  opens a tab in project B, and the reverse, including when the tmux server was started by the
+  opens a tab in project B, and the reverse, including when the mux daemon was started by the
   other project and in the isolated/ephemeral harness.
 - A path inside a linked worktree opens with that worktree in its tab identity, including when
   reached through a symlinked path; a path outside the project opens as an external file.
@@ -306,7 +255,7 @@ Out of scope, and documented limitations:
   a clear message, including after a half-open ssh drop and helper reconnect.
 - A request whose environment names a stale or missing socket fails with not-connected and
   produces no UI change.
-- After an app restart with the tmux server and mux daemon alive, a pane of a project whose
+- After an app restart with the mux daemon alive, a pane of a project whose
   session has been re-activated still works; a not-yet-activated background project reports
   not-connected until activated.
 - Launching the app from inside a cockpit pane does not make its own panes call back into the
@@ -324,7 +273,5 @@ Out of scope, and documented limitations:
   cannot be added without resizing the terminal. A closed Content panel is re-added inactive
   under Changes, else at the right edge, with the terminal group pinned so it is never resized.
   The options not adopted are recorded in [docs/ARCHITECTURE.md](../ARCHITECTURE.md).
-- The first pane of a brand-new remote control-mode session lacks the variables (the shipped
-  default). Adopting the initial window as the reserved `persistent` window, or a
-  `respawn-pane -k` of the fresh pane, are the recorded alternatives; either is a one-function
-  change.
+- Panes made by the in-pane `cockpit-mux` commands lack the variables (the daemon has no
+  app-chosen key for them); this is a documented limitation, not a fallback.

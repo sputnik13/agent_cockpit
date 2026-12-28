@@ -15,18 +15,13 @@ import { useHarnessStore } from './harnessStore';
 import { useDraftStore } from './draftStore';
 import { useWorkspaceTabsStore } from '../workspace/workspaceTabsStore';
 import { cancelPending, openPendingAgent, resolvePending } from './pendingAgent';
+import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 const P = 'p1';
 const tabs = () => useHarnessStore.getState().byProject[P]?.tabs ?? [];
 
 beforeEach(() => {
-  const store = new Map<string, string>();
-  (globalThis as unknown as { localStorage: Storage }).localStorage = {
-    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-    setItem: (k: string, v: string) => void store.set(k, String(v)),
-    removeItem: (k: string) => void store.delete(k),
-    clear: () => store.clear(),
-  } as unknown as Storage;
+    installFakeLocalStorage();
   useHarnessStore.setState({ byProject: {} });
   useWorkspaceTabsStore.setState({ byProject: {} });
   api.consentCheck.mockReset().mockResolvedValue({ consented: true, path: '/r' });

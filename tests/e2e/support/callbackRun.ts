@@ -6,21 +6,19 @@
  * unix socket path is limited to ~104 bytes), except the profile of the runs that force
  * the /tmp socket fallback:
  *
- *   home/      HOME for the app (so no ~/.tmux.conf, ~/Library/Logs or ~/.ssh is read)
+ *   home/      HOME for the app (so no ~/Library/Logs or ~/.ssh is read)
  *   App Support/ac   the Electron user-data dir of a `spaced` run: a path with a space
  *              like the real macOS profile, short enough for the primary socket location.
  *              A `long` run instead puts it in its own directory under os.tmpdir(), too
  *              long for that location, which forces the /tmp socket fallback; teardown
  *              removes and scans that directory too.
- *   tmux/      TMUX_TMPDIR, so the run's tmux socket lives (and dies) inside the directory
  *   mux/       COCKPIT_MUX_HOME
  *   reports/   files written by commands typed into panes (the exact environment and CLI
  *              output of a pane, read back by the test instead of scraped off the screen)
  *   projects/  throwaway git projects
  *
- * Nothing here touches the user's profile, the default `agent-cockpit` tmux socket or
- * their mux home. `teardown()` closes the app, kills this run's tmux server and mux
- * daemon, removes its fallback socket files (never the shared `/tmp/ac-cb-<uid>/`
+ * Nothing here touches the user's profile or their mux home. `teardown()` closes the app,
+ * stops this run's mux daemon, removes its fallback socket files (never the shared `/tmp/ac-cb-<uid>/`
  * directory) and its directories, then FAILS if any process, socket, directory or pane
  * shell named for the run is still there. Every cleanup step runs even if an earlier one
  * throws; the failures are reported together at the end.
@@ -60,15 +58,22 @@ export const ROOT = join(__dirname, '..', '..', '..');
 const MAIN = join(ROOT, 'out', 'main', 'index.js');
 const UID = process.getuid?.() ?? 0;
 
-export type Backend = 'control-mode' | 'session-per-tab' | 'cockpit-mux';
+export type Backend = 'cockpit-mux';
 
 export interface RunOptions {
   /** Short label, used in directory and socket names. */
   name: string;
-  backend: Backend;
   /**
-   * The tmux server and the mux daemon outlive the app (scenario 19). Default: both are
-   * ephemeral (`AC_TMUX_EPHEMERAL=1` / `COCKPIT_MUX_EPHEMERAL=1`) and die with the app.
+   * The terminal backend pinned in the profile before the first launch. Absent: the run
+   * writes no backend and no `config.json` at all before the first launch, so the app
+   * records its fresh-profile defaults (Cockpit mux) itself; {@link CallbackRun.launch} then
+   * selects the xterm DOM renderer and applies `settings` through the app's own settings
+   * call, before any project (and so any terminal) exists.
+   */
+  backend?: Backend;
+  /**
+   * The mux daemon outlives the app (scenario 19). Default: it is ephemeral
+   * (`AC_ISOLATED_RUN=1` / `COCKPIT_MUX_EPHEMERAL=1`) and dies with the app.
    */
   persistent?: boolean;
   /**
@@ -79,11 +84,6 @@ export interface RunOptions {
   profile?: 'spaced' | 'long';
   /** Extra settings written to the profile's `config.json` before the first launch. */
   settings?: Record<string, unknown>;
-  /**
-   * Use another run's tmux server (same socket and `TMUX_TMPDIR`), as a second install on
-   * the same host does. The other run owns its directory; this one only attaches.
-   */
-  tmuxFrom?: CallbackRun;
 }
 
 export interface Project {
@@ -96,7 +96,7 @@ export interface Project {
 export interface PaneEnv {
   /** The shell's pid. */
   pid: number;
-  /** Every `COCKPIT_*` variable plus `TMUX_PANE`. */
+  /** Every `COCKPIT_*` variable. */
   vars: Record<string, string>;
 }
 
@@ -125,9 +125,10 @@ type PaneApi = {
   };
   muxSessions: {
     topology(projectId?: string): Promise<MuxTopologySnapshot>;
-    shutdown(): Promise<string[]>;
+    shutdown(): Promise<{ failedProjectIds: string[]; refusedProjectIds: string[]; stopped: boolean; unreached: boolean }>;
   };
   logs: { get(): Promise<Array<{ level: string; context?: string; message: string }>> };
+  settings: { set(patch: Record<string, unknown>): Promise<unknown> };
 };
 type ApiWindow = { api: PaneApi };
 
@@ -181,14 +182,14 @@ export class CallbackRun {
   readonly base: string;
   readonly homeDir: string;
   readonly userDataDir: string;
-  readonly tmuxTmpDir: string;
-  readonly tmuxSocket: string;
   readonly muxHome: string;
   readonly reportsDir: string;
   readonly projectsDir: string;
-  readonly backend: Backend;
+  readonly backend: Backend | undefined;
   readonly persistent: boolean;
-  /** What marks a process as this run's: its directory, and its tmux socket when it owns one. */
+  /** Settings still to apply through the app after the first launch (a run with no pinned backend). */
+  private pendingSettings: Record<string, unknown> | null = null;
+  /** What marks a process as this run's: its directory and its profile. */
   private readonly needles: string[];
   readonly profile: 'spaced' | 'long';
   app!: ElectronApplication;
@@ -206,7 +207,6 @@ export class CallbackRun {
     this.profile = opts.profile ?? 'spaced';
     this.base = mkdtempSync(join('/tmp', `ac-e2e-cb-${opts.name}-`));
     this.homeDir = join(this.base, 'home');
-    this.tmuxTmpDir = opts.tmuxFrom?.tmuxTmpDir ?? join(this.base, 'tmux');
     this.muxHome = join(this.base, 'mux');
     this.reportsDir = join(this.base, 'reports');
     this.projectsDir = join(this.base, 'projects');
@@ -219,26 +219,25 @@ export class CallbackRun {
         : join(tmpdir(), `agent-cockpit-callback-e2e-profile-${randomBytes(4).toString('hex')}`);
     mkdirSync(this.userDataDir, { recursive: true });
     // A fresh profile defaults to the cockpit-mux backend with the WTerm renderer; the specs
-    // drive the xterm DOM renderer on every backend (an existing config pins both), whose
-    // DOM they query.
-    writeFileSync(
-      join(this.userDataDir, 'config.json'),
-      JSON.stringify({
-        terminalBackend: opts.backend,
-        terminalRenderer: 'dom',
-        ...opts.settings,
-      }),
-    );
-    mkdirSync(this.tmuxTmpDir, { recursive: true });
-    this.tmuxSocket =
-      opts.tmuxFrom?.tmuxSocket ?? `ac-e2e-cb-${process.pid}-${randomBytes(3).toString('hex')}`;
-    // A run that only attaches to another run's tmux server leaves the processes naming
-    // that socket (the other install's app, the server) to their owner's teardown.
+    // drive the xterm DOM renderer on every backend, whose DOM they query. A pinned backend
+    // goes into the profile with the renderer (an existing config pins both); with none, the
+    // profile stays fresh and the renderer is selected after the first launch (any file
+    // written here would make the profile an established one, with a legacy default).
+    if (opts.backend) {
+      writeFileSync(
+        join(this.userDataDir, 'config.json'),
+        JSON.stringify({
+          terminalBackend: opts.backend,
+          terminalRenderer: 'dom',
+          ...opts.settings,
+        }),
+      );
+    } else {
+      this.pendingSettings = { terminalRenderer: 'dom', ...opts.settings };
+    }
     // The profile is a needle too: a `long` run keeps it outside `base`, and the Electron
     // processes name it on their command line.
-    this.needles = opts.tmuxFrom
-      ? [this.base, this.userDataDir]
-      : [this.base, this.tmuxSocket, this.userDataDir];
+    this.needles = [this.base, this.userDataDir];
   }
 
   // ---- the app -----------------------------------------------------------------------
@@ -248,7 +247,7 @@ export class CallbackRun {
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
       if (value === undefined) continue;
-      if (/^(ELECTRON_|AC_|COCKPIT_|NODE_ENV_ELECTRON_VITE$|TMUX|TMUX_PANE$)/.test(key)) continue;
+      if (/^(ELECTRON_|AC_|COCKPIT_|NODE_ENV_ELECTRON_VITE$)/.test(key)) continue;
       // `/bin/sh` reads $ENV when interactive; no startup file may change what a pane prints.
       if (/^(ENV|BASH_ENV|ZDOTDIR|PROMPT_COMMAND)$/.test(key)) continue;
       env[key] = value;
@@ -257,16 +256,14 @@ export class CallbackRun {
       ...env,
       // The app is routinely launched from inside a cockpit pane: simulate the OUTER app's
       // variables. The startup scrub must remove them before any spawn, so no pane (and
-      // no tmux server or mux daemon) of this run may ever carry them (`isOuter`).
+      // mux daemon) of this run may ever carry them (`isOuter`).
       COCKPIT_CALLBACK_SOCK: join(this.base, 'outer', 'outer.sock'),
       COCKPIT_CALLBACK_VERSION: '1',
       COCKPIT_CLI: join(this.base, 'outer', 'cockpit'),
       COCKPIT_CALLBACK_MUX_KEY: 'outer-pane',
       HOME: this.homeDir,
-      AC_TMUX_SOCKET: this.tmuxSocket,
-      TMUX_TMPDIR: this.tmuxTmpDir,
       COCKPIT_MUX_HOME: this.muxHome,
-      ...(this.persistent ? {} : { AC_TMUX_EPHEMERAL: '1', COCKPIT_MUX_EPHEMERAL: '1' }),
+      ...(this.persistent ? {} : { AC_ISOLATED_RUN: '1', COCKPIT_MUX_EPHEMERAL: '1' }),
       COCKPIT_PLAYWRIGHT_HEADLESS: '1',
       SHELL: '/bin/sh',
     };
@@ -275,26 +272,34 @@ export class CallbackRun {
   async launch(): Promise<void> {
     expect(existsSync(MAIN), `build the app first (npm run build): ${MAIN} is missing`).toBe(true);
     this.app = await electron.launch({
-      args: [MAIN, `--user-data-dir=${this.userDataDir}`, `--tmux-socket=${this.tmuxSocket}`],
+      args: [MAIN, `--user-data-dir=${this.userDataDir}`],
       env: this.appEnv(),
     });
     this.running = true;
     this.page = await this.app.firstWindow();
     this.page.setDefaultTimeout(30_000);
     await this.page.waitForLoadState('domcontentloaded');
+    const pending = this.pendingSettings;
+    if (pending) {
+      this.pendingSettings = null;
+      await this.page.evaluate(
+        (patch) => (window as unknown as ApiWindow).api.settings.set(patch),
+        pending,
+      );
+    }
   }
 
   /**
    * Quit the app the way a user does. `closed` when the Electron main process exited by
    * itself, `killed` when it had to be killed after 15 s (a hung Electron would outlive the
-   * run, holding its profile, tmux server and window).
+   * run, holding its profile and window).
    *
    * Playwright's own `close()` promise is deliberately not awaited: it settles only when
    * every process that inherited the app's stdio is gone, and macOS keeps Electron's
    * `chrome_crashpad_handler` alive for as long as a process that inherited the app's crash
-   * port is (the tmux server and shells of a persistent run). The exit of the main process
+   * port is (the shells of a persistent run). The exit of the main process
    * is what "the app quit" means; `teardown()` waits for the helpers after it has taken
-   * the tmux server and the mux daemon down.
+   * the mux daemon down.
    */
   async quit(): Promise<'closed' | 'killed' | 'none'> {
     const app = this.app;
@@ -379,17 +384,7 @@ export class CallbackRun {
 
   // ---- panes -------------------------------------------------------------------------
 
-  /** The pane of tmux control-mode's current window (one pane is rendered at a time). */
-  controlPane(): Pane {
-    const host = this.page.locator('[data-panel-id="terminal"]');
-    return {
-      name: 'control',
-      rows: host.locator('.xterm-rows'),
-      input: host.locator('.xterm-helper-textarea'),
-    };
-  }
-
-  /** A pane identified by its terminal key (session-per-tab `t1`..., a mux pane's key). */
+  /** A pane identified by its terminal key (a mux pane's key). */
   keyedPane(key: string): Pane {
     const host = this.page.locator(`[data-panel-id="terminal"] [data-terminal-key="${key}"]`);
     return {
@@ -417,12 +412,12 @@ export class CallbackRun {
     await expect(pane.rows).toContainText(`${tag}:${cwdName}`, { timeout: 30_000 });
   }
 
-  /** The `COCKPIT_*` variables and `TMUX_PANE` the shell in `pane` really has. */
+  /** The `COCKPIT_*` variables the shell in `pane` really has. */
   async env(pane: Pane, label: string): Promise<PaneEnv> {
     const file = join(this.reportsDir, `${label}-${++this.counter}.env`);
     await this.shell(
       pane,
-      `{ echo "PID=$$"; env | grep -E '^(COCKPIT_|TMUX_PANE=)'; } > ${file}.tmp; mv ${file}.tmp ${file}`,
+      `{ echo "PID=$$"; env | grep -E '^COCKPIT_'; } > ${file}.tmp; mv ${file}.tmp ${file}`,
     );
     await expect.poll(() => existsSync(file), { timeout: 20_000 }).toBe(true);
     const vars: Record<string, string> = {};
@@ -464,32 +459,6 @@ export class CallbackRun {
       seconds: Number(match[2]),
       stderr: existsSync(err) ? readFileSync(err, 'utf8') : '',
     };
-  }
-
-  /**
-   * Run a command in a surviving tmux pane WITHOUT the app, by typing it through tmux itself
-   * (`send-keys`), exactly what the user's keyboard would do. The pane is found by its
-   * shell's pid; the exit code, whole seconds taken and stderr come back through files.
-   */
-  async cliViaTmux(shellPid: number, args: string[], bin = '"$COCKPIT_CLI"'): Promise<CliResult> {
-    const panes = this.tmux('list-panes', '-a', '-F', '#{pane_id} #{pane_pid}')
-      .split('\n')
-      .map((line) => line.split(' '));
-    const pane = panes.find(([, pid]) => Number(pid) === shellPid)?.[0];
-    expect(pane, `a tmux pane whose shell is ${shellPid}`).toBeTruthy();
-    const out = join(this.reportsDir, `tmux-cli${++this.counter}`);
-    this.tmux(
-      'send-keys',
-      '-t',
-      pane!,
-      '-l',
-      `s=$(date +%s); ${bin} ${args.map(shellQuote).join(' ')} 2> ${out}.err; ` +
-        `echo "$? $(( $(date +%s) - s ))" > ${out}.tmp; mv ${out}.tmp ${out}`,
-    );
-    this.tmux('send-keys', '-t', pane!, 'Enter');
-    await expect.poll(() => existsSync(out), { timeout: 30_000 }).toBe(true);
-    const [rc, seconds] = readFileSync(out, 'utf8').trim().split(' ').map(Number);
-    return { rc: rc!, seconds: seconds!, stderr: readFileSync(`${out}.err`, 'utf8') };
   }
 
   /**
@@ -552,45 +521,6 @@ export class CallbackRun {
     return entries.filter((e) => e.message.includes(text)).map((e) => e.message);
   }
 
-  // ---- tmux --------------------------------------------------------------------------
-
-  /** Run tmux against THIS run's server (the same TMUX_TMPDIR the app was launched with). */
-  tmux(...args: string[]): string {
-    const env = { ...process.env, TMUX_TMPDIR: this.tmuxTmpDir };
-    delete env['TMUX'];
-    delete env['TMUX_PANE'];
-    return execFileSync('tmux', ['-L', this.tmuxSocket, ...args], {
-      encoding: 'utf8',
-      // stderr is captured (it is on the thrown error), not echoed: "no server running" is
-      // the expected answer during cleanup.
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env,
-    });
-  }
-
-  /**
-   * A tmux session's own value of `name` (what its panes inherit), or null when the session
-   * has none (unset, or tmux's `-NAME` removal marker).
-   */
-  tmuxSessionEnv(session: string, name: string): string | null {
-    let line: string;
-    try {
-      line = this.tmux('show-environment', '-t', `=${session}`, name).trim();
-    } catch {
-      return null; // tmux: "unknown variable"
-    }
-    return line.startsWith(`${name}=`) ? line.slice(name.length + 1) : null;
-  }
-
-  tmuxServerUp(): boolean {
-    try {
-      this.tmux('list-sessions');
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   // ---- mux ---------------------------------------------------------------------------
 
   /** The cockpit-mux binary the app launches (the dev build's `cockpit-mux/dist`). */
@@ -632,6 +562,55 @@ export class CallbackRun {
           })),
       ),
     );
+  }
+
+  /**
+   * The keys of `project`'s non-reserved mux panes once there are exactly `count` of them
+   * (the mux topology, not the DOM: a key is known before its pane is rendered).
+   */
+  async muxPaneKeys(project: Project, count: number): Promise<string[]> {
+    let keys: string[] = [];
+    await expect
+      .poll(
+        async () => {
+          keys = (await this.muxPanes(project)).map((pane) => pane.key);
+          return keys.length;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(count);
+    return keys;
+  }
+
+  /**
+   * Start `project`'s first terminal the way a user does: a project with no tab shows an
+   * empty strip offering "New terminal" (the active project must be `project`). Returns its
+   * pane once the mux reports it.
+   */
+  async firstTerminalPane(project: Project): Promise<Pane> {
+    await this.page
+      .locator('[data-panel-id="terminal"] [data-empty-strip]')
+      .getByRole('button', { name: 'New terminal', exact: true })
+      .click();
+    return this.onlyMuxPane(project);
+  }
+
+  /**
+   * The `n`th tab (1-based) of the active project's terminal strip. A mux window's tab is
+   * labelled "shell" (or its own name), not with its number, so windows are told apart by position (the
+   * strip appends a new window's tab after the existing ones).
+   */
+  terminalTab(n: number): Locator {
+    return this.page
+      .getByRole('tablist', { name: 'Terminal and agent tabs' })
+      .getByRole('tab')
+      .nth(n - 1);
+  }
+
+  /** The only mux pane of `project` (its first terminal), once the mux reports it. */
+  async onlyMuxPane(project: Project): Promise<Pane> {
+    const [key] = await this.muxPaneKeys(project, 1);
+    return this.keyedPane(key!);
   }
 
   /** Pids of daemons started with this run's mux home. */
@@ -712,7 +691,7 @@ export class CallbackRun {
   // ---- cleanup -----------------------------------------------------------------------
 
   /**
-   * Close the app, take down this run's tmux server and mux daemon, remove its socket
+   * Close the app, stop this run's mux daemon, remove its socket
    * files and directory, and fail on any residue named for the run.
    */
   async teardown(): Promise<void> {
@@ -741,19 +720,6 @@ export class CallbackRun {
         }
       });
       await step('stop the mux daemon', () => this.stopMuxDaemon(problems));
-      await step('take the tmux server down', async () => {
-        try {
-          this.tmux('kill-server');
-        } catch {
-          /* no server (the app's own will-quit already took the ephemeral one down) */
-        }
-        await expect
-          .poll(() => this.tmuxServerUp(), {
-            message: 'the run tmux server is gone',
-            timeout: 10_000,
-          })
-          .toBe(false);
-      });
       await step('remove the callback sockets', () => {
         for (const sock of this.sockets) {
           if (existsSync(sock)) {
@@ -807,9 +773,6 @@ export class CallbackRun {
     }
     if (existsSync(this.base)) problems.push(`directory still present: ${this.base}`);
     if (existsSync(this.userDataDir)) problems.push(`profile still present: ${this.userDataDir}`);
-    if (existsSync(join('/tmp', `tmux-${UID}`, this.tmuxSocket))) {
-      problems.push(`tmux socket in the default directory: /tmp/tmux-${UID}/${this.tmuxSocket}`);
-    }
     expect(problems, 'no residue left by the run').toEqual([]);
   }
 

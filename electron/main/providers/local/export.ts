@@ -7,7 +7,7 @@
  * which is the whole reason Download bypasses `readFile`/`getFile` (see the
  * issue's Contract for why that read path is not the byte source here).
  */
-import { createReadStream } from 'node:fs';
+import { createReadStream, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { writeStreamToDest } from '../exportWrite';
 
@@ -21,5 +21,7 @@ export async function localExportFile(
   // root (mirrors localReadFile's base resolution).
   const base = opts?.worktreePath || rootPath;
   const abs = isAbsolute(path) ? path : join(base, path);
+  // Stat first (never an open): a FIFO or device would hang the copy.
+  if (!statSync(abs).isFile()) throw new Error(`not a regular file: ${abs}`);
   await writeStreamToDest(createReadStream(abs), destAbsPath);
 }

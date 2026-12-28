@@ -17,6 +17,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { create } from 'zustand';
 import { AgentPaneLeaf } from './AgentPaneLeaf';
+import { withoutKey } from '../lib/recordOps';
 
 interface AgentPaneHostsState {
   /** The host element of each in-split agent body, by {@link agentHostKey}. */
@@ -30,21 +31,14 @@ interface AgentPaneHostsState {
 
 export const agentHostKey = (projectId: string, agentId: string): string => `${projectId}\u0000${agentId}`;
 
-const omit = <T,>(m: Record<string, T>, key: string): Record<string, T> => {
-  if (!(key in m)) return m;
-  const next = { ...m };
-  delete next[key];
-  return next;
-};
-
 export const useAgentPaneHosts = create<AgentPaneHostsState>((set) => ({
   hosts: {},
   active: {},
   register: (key, el) => set((s) => (s.hosts[key] === el ? s : { hosts: { ...s.hosts, [key]: el } })),
   unregister: (key, el) =>
-    set((s) => (s.hosts[key] === el ? { hosts: omit(s.hosts, key), active: omit(s.active, key) } : s)),
+    set((s) => (s.hosts[key] === el ? { hosts: withoutKey(s.hosts, key), active: withoutKey(s.active, key) } : s)),
   setActive: (key, active) =>
-    set((s) => (!!s.active[key] === active ? s : { active: active ? { ...s.active, [key]: true } : omit(s.active, key) })),
+    set((s) => (!!s.active[key] === active ? s : { active: active ? { ...s.active, [key]: true } : withoutKey(s.active, key) })),
 }));
 
 /**

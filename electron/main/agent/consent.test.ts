@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULT_SETTINGS, normalizeSettings, type AppSettings } from '@shared/settings';
+import { DEFAULT_AGENT_PERMISSIONS } from '@shared/agent/permissions';
 import {
   checkConsent,
   listConsent,
@@ -102,6 +103,10 @@ describe('agent consent record', () => {
     ).toThrow(/explicit confirmation/);
     // agy's Skip permissions default (AT28): never through a plain settings patch.
     expect(() => withoutConsent({ agentPermissions: { ...ok, agy: { agyLevel: 'skip-permissions' } } })).toThrow(/explicit confirmation/);
-    expect(() => withoutConsent({ agentPermissions: { ...ok, agy: { agyLevel: 'auto' } } as never })).toThrow(/invalid agent permission/);
+    // agy Auto is a level Preferences stores and is not dangerous: a plain patch may carry it.
+    expect(withoutConsent({ agentPermissions: { ...ok, agy: { agyLevel: 'auto' } } })).toEqual({ agentPermissions: { ...ok, agy: { agyLevel: 'auto' } } });
+    expect(() => withoutConsent({ agentPermissions: { ...ok, agy: { agyLevel: 'yolo' } } as never })).toThrow(/invalid agent permission/);
+    // The shipped default holds Codex Auto-review: a plain patch cannot write even that, whatever is in force.
+    expect(() => withoutConsent({ agentPermissions: DEFAULT_AGENT_PERMISSIONS })).toThrow(/explicit confirmation/);
   });
 });

@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
 } from 'react';
 import { useProjectsStore, useSessionStore, selectStatus } from '../providerClient';
 import type { ProjectInfo } from '@shared/ipc/channels';
@@ -35,10 +36,23 @@ import { isFocusInGlobalArea, returnFocusToArea } from '../globalArea/areaFocus'
 import { addLocalProject, basename, openAddRemote, useAddProjectStore } from './addProject';
 import { fitProjectTabs } from './projectTabsFit';
 import { useWelcomeStore } from './welcomeStore';
-import { DeleteProjectDialog, MergeProjectDialog, NewProjectDialog, type LifecycleProject } from './ProjectLifecycleDialogs';
+import {
+  DeleteProjectDialog,
+  MergeProjectDialog,
+  RenameProjectDialog,
+  type LifecycleProject,
+} from './ProjectLifecycleDialogs';
+import { EditLocalProjectFolderDialog, PROJECT_FOLDER_CHANGE_NOTE, ProjectFolderDialog, uniqueProjectLabel } from './ProjectFolderDialog';
+import { ProjectFolders } from './ProjectFolders';
+import { LOCAL_HOST_ID, LOCAL_HOST_NAME } from '@shared/hosts';
+import { summarizePresences } from '../presence/presence';
+import { useProjectPresences } from '../presence/usePresences';
 import { useNameOnlyProjectsStore, useOrphansStore } from '../windows/projectsAsNames';
 import { currentWindowDrag, dropWindowOnProject, subscribeWindowDrag } from '../windows/windowDrag';
 import { useGoToStore } from '../goto/useGoTo';
+import { AddressFields, addressFieldClass, addressFrom, addressReady, type AddressState } from '../hosts/AddressFields';
+
+const EMPTY_ADDRESS: AddressState = { host: '', user: '', port: '22' };
 
 // Maps each connection state to a semantic color tone using the theme CSS-var
 // tokens defined in styles.css (--color-added/removed/warn, redefined per theme).
@@ -56,49 +70,35 @@ const STATE_TONE: Record<ConnectionState, 'neutral' | 'accent' | 'added' | 'remo
   failed: 'removed',
 };
 
-/** The top bar's height; electron/main/window.ts centres the OS window controls in it (TITLE_BAR_HEIGHT). */
+/** The top bar's height; electron/main/window.ts centres the macOS traffic lights in it. */
 export const TOP_BAR_HEIGHT = 36;
 
 /**
  * How the OS draws this window's controls, which decides where the top bar leaves room for them
- * (electron/main/window.ts): macOS insets its traffic lights at the bar's left end; Windows overlays its caption
- * buttons at the right end; Linux keeps a native frame above the page, so the bar needs no room.
+ * (electron/main/window.ts): macOS insets its traffic lights at the bar's left end; Linux keeps a native frame above
+ * the page, so the bar needs no room.
  */
-export type WindowChrome = 'mac' | 'windows' | 'frame';
+export type WindowChrome = 'mac' | 'frame';
 
 export function windowChrome(userAgent: string = typeof navigator === 'undefined' ? '' : navigator.userAgent): WindowChrome {
-  if (/Mac/i.test(userAgent)) return 'mac';
-  if (/Windows/i.test(userAgent)) return 'windows';
-  return 'frame';
+  return /Mac/i.test(userAgent) ? 'mac' : 'frame';
 }
 
 /** Room for the traffic lights (x 19, three 12px buttons 8px apart) and a gap. */
 const MAC_LIGHTS_ROOM = 80;
 
 function chromeStyle(chrome: WindowChrome): CSSProperties {
-  if (chrome === 'mac') return { paddingLeft: MAC_LIGHTS_ROOM };
-  // The Windows caption overlay's area, from the Window Controls Overlay variables Electron sets with
-  // `titleBarOverlay` (8px when they are absent).
-  if (chrome === 'windows') {
-    return { paddingRight: 'calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 8px)' };
-  }
-  return {};
+  return chrome === 'mac' ? { paddingLeft: MAC_LIGHTS_ROOM } : {};
 }
 
 /**
  * Compute a unique label for a new remote project given the desired base name and
  * the existing project list. If the base name is already taken, disambiguate
- * with a counter: `name (2)`, `name (3)`, … A project is a named group whose home
- * host is only a default, so the label never carries `user@host`. Only new labels
+ * with a counter: `name (2)`, `name (3)`, … A project is a named group whose project
+ * folder is only a default, so the label never carries `user@host`. Only new labels
  * use this; a label already saved (including an older `name (user@host)`) is kept.
  */
-export function remoteProjectLabel(base: string, existingProjects: readonly Pick<ProjectInfo, 'label'>[]): string {
-  const labels = new Set(existingProjects.map((p) => p.label));
-  if (!labels.has(base)) return base;
-  let n = 2;
-  while (labels.has(`${base} (${n})`)) n++;
-  return `${base} (${n})`;
-}
+export const remoteProjectLabel: (base: string, existingProjects: readonly Pick<ProjectInfo, 'label'>[]) => string = uniqueProjectLabel;
 
 /** The shortcut that activates the project at 1-based position `n` (1 to 9), as shown. */
 const projectShortcut = (n: number, mac: boolean): string | undefined =>
@@ -114,7 +114,7 @@ const projectShortcut = (n: number, mac: boolean): string | undefined =>
 export function ProjectTabs(): JSX.Element {
   const projects = useProjectsStore((s) => s.projects);
   const activeId = useProjectsStore((s) => s.activeId);
-  // Non-blocking (step 4, P4.5): the project shows at once and connects in the background.
+  // Non-blocking: the project shows at once and connects in the background.
   const activate = useProjectsStore((s) => s.navigate);
   const add = useProjectsStore((s) => s.add);
   const update = useProjectsStore((s) => s.update);
@@ -124,8 +124,12 @@ export function ProjectTabs(): JSX.Element {
   const remoteOpen = useAddProjectStore((s) => s.remoteOpen);
   const setRemoteOpen = useAddProjectStore((s) => s.setRemoteOpen);
   const [manageOpen, setManageOpen] = useState(false);
-  /** The remote project currently being edited (null = no edit open). */
+  /** The project whose project folder is being edited (null = no edit open). */
   const [editProject, setEditProject] = useState<ProjectInfo | null>(null);
+  const editRemote = editProject?.connection.kind === 'remote' ? editProject : null;
+  const editLocal = editProject?.connection.kind === 'local' ? editProject : null;
+  /** The project whose tab was double-clicked to rename it (null = no rename open). */
+  const [renaming, setRenaming] = useState<Pick<LifecycleProject, 'id' | 'label'> | null>(null);
   const mac = isMacPlatform();
   const chrome = windowChrome();
 
@@ -145,14 +149,18 @@ export function ProjectTabs(): JSX.Element {
   }, []);
 
   const addMenuItems: MenuEntry[] = [
-    { label: 'Local folder…', onSelect: () => void addLocalProject().catch(() => {}) },
-    { label: 'Remote (SSH)…', onSelect: openAddRemote },
-    { type: 'separator' },
     {
       label: 'New project…',
-      description: 'A name only; move windows into it',
+      description: 'A name and a folder on any listed host',
       onSelect: () => setNewProjectOpen(true),
     },
+    {
+      label: 'New project from folder…',
+      description: 'Choose a folder on this computer',
+      onSelect: () => void addLocalProject().catch(() => {}),
+    },
+    { type: 'separator' },
+    { label: 'Remote (SSH)…', description: 'A project on a host that is not listed yet', onSelect: openAddRemote },
   ];
 
   return (
@@ -173,6 +181,7 @@ export function ProjectTabs(): JSX.Element {
           void activate(id).catch(() => {});
         }}
         onReorder={(ids) => void reorder(ids)}
+        onRename={(p) => setRenaming({ id: p.id, label: p.label })}
       />
       <div className="app-no-drag flex shrink-0 items-center gap-[4px]">
         <DropdownMenu
@@ -246,18 +255,20 @@ export function ProjectTabs(): JSX.Element {
           });
         }}
       />
-      {/* Edit dialog: reuses RemoteAddDialog in edit mode, prefilled from editProject. */}
+      {/* Editing a project folder is the existing connection edit. On a host over SSH: RemoteAddDialog in edit mode,
+          prefilled from the project. On this computer: another folder here. */}
       <RemoteAddDialog
-        open={editProject != null}
+        open={editRemote != null}
         onOpenChange={(o) => { if (!o) setEditProject(null); }}
         projects={projects}
-        editTarget={editProject ?? undefined}
+        editTarget={editRemote ?? undefined}
         onAdd={async (spec, label) => {
-          if (!editProject) return;
-          await update(editProject.id, { connection: spec, label });
+          if (!editRemote) return;
+          await update(editRemote.id, { connection: spec, label });
           setEditProject(null);
         }}
       />
+      <EditLocalProjectFolderDialog project={editLocal} onOpenChange={(o) => { if (!o) setEditProject(null); }} />
       {/* Keep Manage open behind the edit dialog (onEdit only sets editProject)
           so saving/cancelling the edit returns to the Manage list instead of
           dismissing everything. */}
@@ -268,7 +279,9 @@ export function ProjectTabs(): JSX.Element {
         onEdit={(p) => setEditProject(p)}
         onNewProject={() => setNewProjectOpen(true)}
       />
-      <NewProjectDialog open={newProjectOpen} onOpenChange={setNewProjectOpen} />
+      {/* The new project is shown once main placed it: Manage projects, when it was open behind, closes. */}
+      <ProjectFolderDialog open={newProjectOpen} onOpenChange={setNewProjectOpen} onPlaced={() => setManageOpen(false)} />
+      <RenameProjectDialog project={renaming} onOpenChange={(o) => !o && setRenaming(null)} />
     </header>
   );
 }
@@ -293,12 +306,15 @@ function ProjectTabList({
   mac,
   onActivate,
   onReorder,
+  onRename,
 }: {
   projects: ProjectInfo[];
   activeId: string | null;
   mac: boolean;
   onActivate: (id: string) => void;
   onReorder: (ids: string[]) => void;
+  /** A double-click (or F2) on a tab: rename that project. */
+  onRename: (project: ProjectInfo) => void;
 }): JSX.Element {
   const rowRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef(new Map<string, HTMLDivElement>());
@@ -422,10 +438,14 @@ function ProjectTabList({
               tabStop={isShown && p.id === tabStop}
               dragging={dragId === p.id}
               onActivate={() => onActivate(p.id)}
+              onRename={() => onRename(p)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
                   onActivate(p.id);
+                } else if (e.key === 'F2') {
+                  e.preventDefault();
+                  onRename(p);
                 } else if (moveFocus(p.id, e.key)) {
                   e.preventDefault();
                 }
@@ -482,6 +502,28 @@ function ProjectAttentionMarks({ projectId }: { projectId: string }): JSX.Elemen
   );
 }
 
+/**
+ * The `! host` badge of a project tab (docs/design/ui-host-project-model.md "Project tabs and switching"): a host
+ * one of the project's windows uses is not connected while the project is otherwise in use, or its connection
+ * failed. Words and a mark, never colour alone; the tooltip and the accessible name say which host.
+ */
+function ProjectHostBadge({ hostIds, total }: { hostIds: readonly string[]; total: number }): JSX.Element | null {
+  const hosts = useHostsStore((s) => s.hosts);
+  if (hostIds.length === 0) return null;
+  const names = hostIds.map((id) => hosts.find((h) => h.hostId === id)?.name ?? (id === LOCAL_HOST_ID ? LOCAL_HOST_NAME : 'a host'));
+  const said = `${names.join(', ')} not connected (${hostIds.length} of ${total} ${total === 1 ? 'host' : 'hosts'})`;
+  return (
+    <span
+      className="rounded-sm border border-removed px-[3px] text-[10px] font-semibold leading-[14px] text-removed"
+      title={said}
+      data-project-host-badge={hostIds.length}
+    >
+      <span aria-hidden="true">{hostIds.length === 1 ? '! host' : `! ${hostIds.length} hosts`}</span>
+      <span className="sr-only">{said}</span>
+    </span>
+  );
+}
+
 interface ProjectTabProps {
   project: ProjectInfo;
   index: number;
@@ -493,6 +535,8 @@ interface ProjectTabProps {
   tabStop: boolean;
   dragging: boolean;
   onActivate: () => void;
+  /** Double-click: rename the project. */
+  onRename: () => void;
   onKeyDown: (e: ReactKeyboardEvent<HTMLDivElement>) => void;
   onFocus: () => void;
   onDragStart: () => void;
@@ -501,29 +545,24 @@ interface ProjectTabProps {
 }
 
 const ProjectTab = forwardRef<HTMLDivElement, ProjectTabProps>(function ProjectTab(
-  { project, index, mac, active, shown, tabStop, dragging, onActivate, onKeyDown, onFocus, onDragStart, onDragEnd, onDrop },
+  { project, index, mac, active, shown, tabStop, dragging, onActivate, onRename, onKeyDown, onFocus, onDragStart, onDragEnd, onDrop },
   ref,
 ) {
-  const status = useSessionStore(selectStatus(project.id));
+  // Every presence of THIS project (its own folder's host and each other host it uses), by its own id.
+  const presences = useProjectPresences(project.id);
+  const summary = summarizePresences(presences, { active });
   /** The element in the All projects area that had the keyboard when this tab was pressed, if any. */
   const areaFocusAtPress = useRef<HTMLElement | null>(null);
-  // A strip tab of another project being dragged (P4.6): this tab takes it as a drop ("move the window here").
+  // A strip tab of another project being dragged: this tab takes it as a drop ("move the window here").
   const windowDrag = useSyncExternalStore(subscribeWindowDrag, currentWindowDrag);
   const takesWindow = windowDrag !== null && windowDrag.projectId !== project.id;
   const [windowOver, setWindowOver] = useState(false);
   useEffect(() => {
     if (!takesWindow) setWindowOver(false);
   }, [takesWindow]);
-  // Color encodes the project's own connection state via theme-aware tokens.
-  // Local tabs use 'added' (local is always connected after j49w fix) or
-  // 'accent' while the active tab hasn't received a status event yet. The tab
-  // names no host: a project's home host is only a default.
-  const tone: 'neutral' | 'accent' | 'added' | 'removed' | 'warn' = status
-    ? STATE_TONE[status.state]
-    : active
-      ? 'accent'
-      : 'neutral';
-  const inFlight = status?.state === 'connecting' || status?.state === 'reconnecting';
+  // The dot is every presence of the project together (`summarizePresences`), via theme-aware tokens; the
+  // `! host` badge names a host that is down while the project is otherwise in use. The tab names no host itself.
+  const { tone, pulse: inFlight } = summary;
   const shortcut = projectShortcut(index + 1, mac);
   const keys = shortcut ? `  (${shortcut})` : '';
   // Full connection detail only in the tab tooltip, never in the visible text.
@@ -570,9 +609,14 @@ const ProjectTab = forwardRef<HTMLDivElement, ProjectTabProps>(function ProjectT
         onActivate();
         if (back) returnFocusToArea(back);
       }}
+      onDoubleClick={(e) => {
+        e.preventDefault();
+        onRename();
+      }}
       onKeyDown={onKeyDown}
       onFocus={onFocus}
       title={tooltipLabel}
+      aria-keyshortcuts="F2"
       className={[
         'app-no-drag flex h-[28px] shrink-0 cursor-pointer select-none items-center gap-[6px] whitespace-nowrap rounded border px-[8px] text-[13px] outline-none focus-ring-inset',
         active
@@ -588,6 +632,7 @@ const ProjectTab = forwardRef<HTMLDivElement, ProjectTabProps>(function ProjectT
       <StatusDot tone={tone} pulse={inFlight} />
       <span className="max-w-[180px] truncate">{project.label}</span>
       <ProjectAttentionMarks projectId={project.id} />
+      <ProjectHostBadge hostIds={summary.downHostIds} total={summary.total} />
     </div>
   );
 });
@@ -617,55 +662,48 @@ export function RemoteAddDialog({
   const existingConn =
     isEdit && editTarget.connection.kind === 'remote' ? editTarget.connection : null;
 
-  const [host, setHost] = useState('');
-  const [user, setUser] = useState('');
-  const [port, setPort] = useState('22');
+  const [address, setAddress] = useState<AddressState>(EMPTY_ADDRESS);
   const [remotePath, setRemotePath] = useState('');
+  /** Add only: the project's name (empty: named after the directory). Renaming is Manage projects' Rename. */
+  const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
 
   // Populate (or reset) form fields when the dialog opens or the edit target changes.
   useEffect(() => {
     if (open) {
-      setHost(existingConn?.host ?? '');
-      setUser(existingConn?.user ?? '');
-      setPort(String(existingConn?.port ?? 22));
+      setAddress({
+        host: existingConn?.host ?? '',
+        user: existingConn?.user ?? '',
+        port: String(existingConn?.port ?? 22),
+      });
       setRemotePath(existingConn?.remotePath ?? '');
-      setBusy(false);
+      setName('');
     } else {
-      setHost('');
-      setUser('');
-      setPort('22');
+      setAddress(EMPTY_ADDRESS);
       setRemotePath('');
-      setBusy(false);
+      setName('');
     }
+    setBusy(false);
   // existingConn is derived from editTarget which is stable while the dialog
   // is open; we intentionally only refetch when `open` changes, not on each
   // render tick.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  const field =
-    'h-[28px] w-full rounded border border-control-edge bg-bg px-[8px] text-[13px] text-fg outline-none focus-ring aria-[invalid=true]:border-removed';
-  // A port is a whole number from 1 to 65535; an empty field means the default, 22.
-  const portNumber = port.trim() === '' ? 22 : Number(port);
-  const portError =
-    Number.isInteger(portNumber) && portNumber >= 1 && portNumber <= 65535 ? null : 'Use a number, 1 to 65535.';
-  const valid = host.trim() && user.trim() && remotePath.trim() && portError === null;
+  // The folder is an absolute path on the host (main refuses any other: records and locations are keyed from it).
+  const pathError = remotePath.trim() === '' || remotePath.startsWith('/') ? null : 'Use the full path: it starts with /.';
+  const valid = addressReady(address) && remotePath.trim() !== '' && pathError === null;
 
   async function handleSubmit(): Promise<void> {
     if (!valid || busy) return;
     setBusy(true);
     try {
-      // Edit: keep the existing label (already name-first). Add: compute fresh.
-      const label = isEdit
-        ? editTarget.label
-        : remoteProjectLabel(basename(remotePath), projects);
+      // Edit: keep the existing label (a rename is its own action). Add: the name typed, else the directory's.
+      const label = isEdit ? editTarget.label : name.trim() || remoteProjectLabel(basename(remotePath), projects);
       await onAdd(
         {
           kind: 'remote',
-          host,
-          user,
-          port: portNumber,
+          ...addressFrom(address),
           remotePath,
           identityPath: existingConn?.identityPath,
         },
@@ -680,12 +718,12 @@ export function RemoteAddDialog({
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
-      // A project is a named group with a home host, not a kind: the edit names the project and what it changes.
-      title={isEdit ? `Edit the connection of ${editTarget.label}` : 'Add remote project'}
+      // A project is a named group with a project folder, not a kind: the edit names the project and what it changes.
+      title={isEdit ? `Edit the project folder of ${editTarget.label}` : 'Add remote project'}
       description={
         isEdit
-          ? 'Where this project opens: a host over SSH and a directory on it. Only this project changes; to move every project on a host, use Edit address in Hosts.'
-          : 'Connect over SSH. The host needs SSH + tmux.'
+          ? `The project folder: a host over SSH and a folder on it, where a new tab opens when nothing else decides. ${PROJECT_FOLDER_CHANGE_NOTE} Only this project changes; to move every project on a host, use Edit address in Hosts.`
+          : 'Connect over SSH. The app installs what the host needs to run its terminals.'
       }
       footer={
         <>
@@ -704,49 +742,12 @@ export function RemoteAddDialog({
     >
       {/* Labelled fields: the label above, help below, an error in place of the help. Placeholders are examples. */}
       <div className="flex flex-col gap-[12px]">
-        <Field label="Host" help="A host name, or an alias from your SSH config.">
+        <AddressFields value={address} onChange={setAddress} />
+        <Field label="Folder" help="The folder on the host where the project opens: its project folder." error={pathError}>
           {(control) => (
             <input
               {...control}
-              className={field}
-              placeholder="build-box.example.com"
-              autoComplete="off"
-              spellCheck={false}
-              value={host}
-              onChange={(e) => setHost(e.target.value)}
-            />
-          )}
-        </Field>
-        <Field label="User" help="The account to sign in as on that host.">
-          {(control) => (
-            <input
-              {...control}
-              className={field}
-              placeholder="me"
-              autoComplete="off"
-              spellCheck={false}
-              value={user}
-              onChange={(e) => setUser(e.target.value)}
-            />
-          )}
-        </Field>
-        <Field label="Port" hint="optional" help="Leave empty to use 22." error={portError}>
-          {(control) => (
-            <input
-              {...control}
-              className={field}
-              inputMode="numeric"
-              placeholder="22"
-              value={port}
-              onChange={(e) => setPort(e.target.value)}
-            />
-          )}
-        </Field>
-        <Field label="Repository path" help="The directory on the host that holds the repository.">
-          {(control) => (
-            <input
-              {...control}
-              className={field}
+              className={addressFieldClass}
               placeholder="/home/me/project"
               autoComplete="off"
               spellCheck={false}
@@ -755,17 +756,33 @@ export function RemoteAddDialog({
             />
           )}
         </Field>
+        {isEdit ? null : (
+          <Field label="Name" hint="optional" help="Leave empty to name the project after the folder. You can rename it later.">
+            {(control) => (
+              <input
+                {...control}
+                className={addressFieldClass}
+                placeholder={basename(remotePath) || 'project'}
+                autoComplete="off"
+                maxLength={200}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+              />
+            )}
+          </Field>
+        )}
       </div>
     </Dialog>
   );
 }
 
 /**
- * Project management modal (step 4, P4.6; docs/design/ui-host-project-model.md "Project tabs and switching"). Deleting
+ * Project management modal (step 4; docs/design/ui-host-project-model.md "Project tabs and switching"). Deleting
  * and merging live here (not on the tabs) so a stray click cannot drop a project; each opens a dialog that says what
- * happens to the project's windows and has no default. A project with an SSH connection also gets Edit. Projects that
- * are a name only (no windows yet, so no tab) are listed after the others; New project… and the windows left by
- * deleted projects are reached from the footer.
+ * happens to the project's windows and has no default. Under each project are the folders it uses on every host
+ * ({@link ProjectFolders}); its project folder has Change…, the existing connection edit. Projects that have a name
+ * and no tab yet are listed after the others, each with Choose folder… (its first tab opens there); New project… and
+ * the windows left by deleted projects are reached from the footer.
  */
 function ManageProjectsDialog({
   open,
@@ -777,7 +794,7 @@ function ManageProjectsDialog({
   open: boolean;
   onOpenChange: (o: boolean) => void;
   projects: ProjectInfo[];
-  /** Called when the user clicks Edit on a row with a connection to edit; receives the project. */
+  /** Called when the user asks to change a project's project folder; receives the project. */
   onEdit: (project: ProjectInfo) => void;
   onNewProject: () => void;
 }): JSX.Element {
@@ -785,6 +802,9 @@ function ManageProjectsDialog({
   const orphans = useOrphansStore((s) => s.windows.length);
   const [deleting, setDeleting] = useState<LifecycleProject | null>(null);
   const [merging, setMerging] = useState<LifecycleProject | null>(null);
+  const [renaming, setRenaming] = useState<Pick<LifecycleProject, 'id' | 'label'> | null>(null);
+  /** The project with no tab yet whose folder is being chosen (Choose folder…); null while closed. */
+  const [placing, setPlacing] = useState<{ id: string; label: string } | null>(null);
   const none = projects.length === 0 && nameOnly.length === 0;
   return (
     <>
@@ -792,7 +812,7 @@ function ManageProjectsDialog({
         open={open}
         onOpenChange={onOpenChange}
         title="Manage projects"
-        description="Delete projects you're done with, or merge one into another. Deleting a project never deletes files."
+        description="Rename projects, see the folders each one uses, change a project folder, delete the ones you're done with, or merge one into another. Deleting a project never deletes files."
         footer={
           <>
             <Button onClick={onNewProject}>New project…</Button>
@@ -818,7 +838,8 @@ function ManageProjectsDialog({
                     canMerge={projects.length + nameOnly.length > 1}
                     onDelete={() => setDeleting({ id: p.id, label: p.label, nameOnly: false })}
                     onMerge={() => setMerging({ id: p.id, label: p.label, nameOnly: false })}
-                    onEdit={p.connection.kind === 'remote' ? () => onEdit(p) : undefined}
+                    onRename={() => setRenaming({ id: p.id, label: p.label })}
+                    details={<ProjectFolders project={p} onEdit={() => onEdit(p)} />}
                   />
                 ))}
               </ul>
@@ -829,8 +850,8 @@ function ManageProjectsDialog({
                   No windows yet
                 </h3>
                 <p className="text-[12px] text-dim">
-                  These projects have a name only and no tab. Move a window into one (a tab’s menu, Move to project…)
-                  to place it on that window’s host.
+                  These projects have a name and no tab. Choose a folder for one (its first tab opens there), or move a
+                  tab into it from the tab’s menu: that tab’s host and folder become its project folder.
                 </p>
                 <ul className="flex flex-col gap-1" aria-label="Projects with no windows">
                   {nameOnly.map((p) => (
@@ -840,6 +861,12 @@ function ManageProjectsDialog({
                       data-name-only-project
                     >
                       <span className="min-w-0 flex-1 truncate">{p.label}</span>
+                      <Button size="sm" variant="ghost" aria-label={`Choose a folder for ${p.label}`} onClick={() => setPlacing({ id: p.id, label: p.label })}>
+                        Choose folder…
+                      </Button>
+                      <Button size="sm" variant="ghost" aria-label={`Rename ${p.label}`} onClick={() => setRenaming({ id: p.id, label: p.label })}>
+                        Rename…
+                      </Button>
                       <Button
                         size="sm"
                         variant="ghost"
@@ -858,6 +885,17 @@ function ManageProjectsDialog({
       </Dialog>
       <DeleteProjectDialog project={deleting} onOpenChange={(o) => !o && setDeleting(null)} />
       <MergeProjectDialog project={merging} onOpenChange={(o) => !o && setMerging(null)} />
+      <RenameProjectDialog project={renaming} onOpenChange={(o) => !o && setRenaming(null)} />
+      {/* A project with no tab yet: the folder chosen becomes its project folder and its first tab, a terminal main
+          creates, opens there. The project is then shown, so Manage projects closes with the dialog. */}
+      <ProjectFolderDialog
+        open={placing !== null}
+        project={placing}
+        onOpenChange={(o) => {
+          if (!o) setPlacing(null);
+        }}
+        onPlaced={() => onOpenChange(false)}
+      />
     </>
   );
 }
@@ -867,44 +905,50 @@ export function ManageProjectRow({
   onDelete,
   onMerge,
   canMerge = true,
-  onEdit,
+  onRename,
+  details,
 }: {
   project: ProjectInfo;
+  /** Opens the rename dialog. */
+  onRename?: () => void;
   /** Opens the delete dialog (what happens to the windows is chosen there). */
   onDelete: () => void;
   /** Opens the merge dialog. */
   onMerge?: () => void;
   /** There is another project to merge into. */
   canMerge?: boolean;
-  /** Present when the project has a connection to edit; opens the edit connection dialog. */
-  onEdit?: () => void;
+  /** Shown under the row's line: the folders the project uses, where its project folder is changed. */
+  details?: ReactNode;
 }): JSX.Element {
   const status = useSessionStore(selectStatus(project.id));
   const tone = status ? STATE_TONE[status.state] : 'neutral';
   return (
-    <li className="flex items-center gap-2 rounded border border-edge bg-bg px-2 py-1.5 text-[13px]">
-      <StatusDot tone={tone} pulse={status?.state === 'connecting'} />
-      <span className="min-w-0 flex-1 truncate">{project.label}</span>
-      {onEdit && (
-        <Button size="sm" variant="ghost" aria-label={`Edit ${project.label}`} onClick={onEdit}>
-          Edit
+    <li className="flex flex-col gap-1 rounded border border-edge bg-bg px-2 py-1.5 text-[13px]" data-manage-project={project.id}>
+      <div className="flex items-center gap-2" data-manage-project-line>
+        <StatusDot tone={tone} pulse={status?.state === 'connecting'} />
+        <span className="min-w-0 flex-1 truncate">{project.label}</span>
+        {onRename && (
+          <Button size="sm" variant="ghost" aria-label={`Rename ${project.label}`} onClick={onRename}>
+            Rename…
+          </Button>
+        )}
+        {onMerge && (
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label={`Merge ${project.label} into another project`}
+            disabled={!canMerge}
+            {...(!canMerge ? { title: 'There is no other project to merge into.' } : {})}
+            onClick={onMerge}
+          >
+            Merge into…
+          </Button>
+        )}
+        <Button size="sm" variant="ghost" aria-label={`Delete ${project.label}`} onClick={onDelete}>
+          Delete…
         </Button>
-      )}
-      {onMerge && (
-        <Button
-          size="sm"
-          variant="ghost"
-          aria-label={`Merge ${project.label} into another project`}
-          disabled={!canMerge}
-          {...(!canMerge ? { title: 'There is no other project to merge into.' } : {})}
-          onClick={onMerge}
-        >
-          Merge into…
-        </Button>
-      )}
-      <Button size="sm" variant="ghost" aria-label={`Delete ${project.label}`} onClick={onDelete}>
-        Delete…
-      </Button>
+      </div>
+      {details}
     </li>
   );
 }

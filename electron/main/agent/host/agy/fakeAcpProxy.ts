@@ -58,6 +58,8 @@ export interface FakeOptions {
   availableModes?: string[];
   /** Modes `session/set_mode` refuses. */
   refuseModes?: string[];
+  /** The refusal's text (default: agy's own; the helper's allowlist refusal reads otherwise). */
+  refuseModeMessage?: string;
   /** `session/set_mode` is answered only when the test calls `answerSetMode()`. */
   holdSetMode?: boolean;
   /** Updates sent right after a `session/set_mode` answer, in the same chunk (no microtask between). */
@@ -384,7 +386,7 @@ export class FakeAcpProxy implements AcpTransport {
     const mode = String(m.params?.['modeId']);
     if (this.opts.refuseModes?.includes(mode)) {
       if (this.opts.reportBeforeRefusal) this.update({ sessionUpdate: 'current_mode_update', currentModeId: mode });
-      return this.direct({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'mode not available' } });
+      return this.direct({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: this.opts.refuseModeMessage ?? 'mode not available' } });
     }
     this.mode = mode;
     this.update({ sessionUpdate: 'current_mode_update', currentModeId: mode });

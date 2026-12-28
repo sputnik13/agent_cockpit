@@ -8,20 +8,11 @@ import { useSettingsStore } from '@renderer/settings/settingsStore';
 import { useWorktreeStore } from '@renderer/worktree/worktreeStore';
 import { DEFAULT_SETTINGS } from '@shared/settings';
 import { TooltipProvider } from '../ui';
+import { installResizeObserverStub } from '../testing/resizeObserverStub';
 
-// Radix Tooltip's Popper positioning observes element sizing via
-// ResizeObserver, which jsdom does not implement — mirrors the identical
-// stub in workspace.test.tsx (dockview-core has the same requirement).
+// Radix Tooltip's Popper positioning observes element sizing via ResizeObserver, which jsdom does not implement.
 // Only exercised once a badge's Tooltip content actually mounts (on focus).
-beforeAll(() => {
-  if (typeof globalThis.ResizeObserver === 'undefined') {
-    globalThis.ResizeObserver = class {
-      observe(): void {}
-      unobserve(): void {}
-      disconnect(): void {}
-    } as unknown as typeof ResizeObserver;
-  }
-});
+beforeAll(installResizeObserverStub);
 
 // `watchHandlers`/`onWatch` fake the preload bridge's `events.onWatch` (the
 // hub's own subscription target — src/renderer/watch/hub.ts) so tests can
@@ -347,7 +338,7 @@ afterEach(() => {
   // that seeding out of every other test's setup/teardown, mirroring the
   // useNotesStore/useSettingsStore resets above.
   useWorktreeStore.setState({ byLocation: {} });
-  // The active project's panels show its home (step 4, P4.3): FoldingView reads that location's worktrees.
+  // The active project's panels show its home: FoldingView reads that location's worktrees.
   seedProjects([localProject('p1', '/repo')], 'p1');
   __resetFoldingReadCacheForTest();
   // Defensive, in addition to any test's own try/finally around

@@ -7,8 +7,8 @@
  *  1. every pre-check that can fail without side effects: the terminal backend can run a harness window, the
  *     directory is still approved for that harness, the session id is known and valid;
  *  2. end the view being left, then open the other. "Ended" means the backend's own close RESOLVED (a native
- *     host: `agent:close`; a terminal tab: the mux daemon window destroyed / the session-per-tab tmux session
- *     killed, i.e. the process was sent SIGHUP, not that it has already exited) and a rejected close means it
+ *     host: `agent:close`; a terminal tab: the mux daemon window destroyed, i.e. the process was sent SIGHUP,
+ *     not that it has already exited) and a rejected close means it
  *     did not end: the user stays where they were and the other view is not started. The strip's listing is
  *     never the judge of that (it lags, and is gone entirely when the project is not on screen);
  *  3. a new terminal tab is watched for a short bounded time (it must reach `running` and stay): what is detected
@@ -32,7 +32,6 @@ import { isBusy } from '@shared/agent/attention';
 import { AGY_NO_TERMINAL, harnessHasTerminalView, SESSION_ID_RE, type HarnessTerminalSpec } from '@shared/agent/terminalCommand';
 import { WindowUnknownError } from './terminalTabsSource';
 import type { HarnessTerminalSupport } from '@shared/providers/types';
-import type { TerminalBackend } from '@shared/settings';
 import { agentCockpit } from '../providerClient';
 import { agentSlotKey, useAgentStore } from '../agent/agentStore';
 import { useAttentionStore } from '../agent/attentionStore';
@@ -43,10 +42,10 @@ import { muxSliceOf, useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { tabLabelsOf, useTerminalTabLabelsStore } from './terminalTabLabelsStore';
 import { useWorkspaceTabsStore } from './workspaceTabsStore';
 import type { UnifiedStrip } from './useUnifiedStrip';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 export type ToggleResult = { ok: true } | { ok: false; message: string };
 
-const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const refused = (message: string): ToggleResult => ({ ok: false, message });
 
 /**
@@ -101,7 +100,7 @@ export class HarnessOpenError extends Error {
 
 /**
  * End terminal tab `id`: returns null when the backend's close resolved (that is the confirmation: the window is
- * destroyed / the session killed), else why not. Takes the strip captured NOW, so a project switch during the
+ * destroyed), else why not. Takes the strip captured NOW, so a project switch during the
  * close does not turn a resolved close into a failure; the listing is not consulted.
  */
 export async function endTerminalTab(host: TwoViewsHost, id: string): Promise<string | null> {
@@ -113,30 +112,23 @@ export async function endTerminalTab(host: TwoViewsHost, id: string): Promise<st
     if (!(await s.close(id))) return 'that terminal tab is not known to the strip';
     return null;
   } catch (e) {
-    return msg(e);
+    return ipcErrorText(e);
   }
 }
 
 /**
  * Watch a just-listed harness terminal for a bounded time: it must be reported running and stay so for
  * `settleMs`. Returns when it started (or could not be told apart within `confirmMs`: accepted unconfirmed, or
- * the project changed and the strip cannot be read); throws why it did not. A backend that reports a creation
- * token (session-per-tab reuses keys) must keep reporting the same one: another tab under this key is not ours
- * and is never ended.
+ * the project changed and the strip cannot be read); throws why it did not.
  */
 async function confirmStarted(host: TwoViewsHost, id: string): Promise<void> {
   const began = Date.now();
   let runningSince: number | null = null;
-  let token: number | undefined;
   while (Date.now() - began < twoViewsTiming.confirmMs) {
     const s = host.strip();
     if (!s) return;
     if (!s.tabs.some((t) => t.id === id)) throw new HarnessOpenError('the harness exited right away (its terminal tab ended)', null);
     const health = s.health(id);
-    if (health?.token !== undefined) {
-      token ??= health.token;
-      if (health.token !== token) throw new HarnessOpenError('the terminal tab was replaced by another one', null);
-    }
     if (health?.state === 'failed') {
       throw new HarnessOpenError(health.detail ? `the terminal failed to start: ${health.detail}` : 'the terminal failed to start', id);
     }
@@ -194,7 +186,7 @@ export async function openHarnessTerminalTab(
   try {
     reserved = await first.create('terminal', { directory: spec.cwd, harness: spec });
   } catch (e) {
-    throw new HarnessOpenError(msg(e), null, e instanceof WindowUnknownError);
+    throw new HarnessOpenError(ipcErrorText(e), null, e instanceof WindowUnknownError);
   }
   const { projectId } = host;
   const sessionId = spec.resume ?? spec.newSessionId ?? null;
@@ -345,7 +337,7 @@ async function toTui(
     const why = await checkReady(projectId, harness, cwd, true);
     if (why) return refused(why);
   } catch (e) {
-    return refused(msg(e));
+    return refused(ipcErrorText(e));
   }
   const at = strip.tabs.findIndex((t) => t.id === `agent:${agentId}`);
   const draft = useDraftStore.getState().byKey[draftKey(projectId, agentId)] ?? '';
@@ -353,7 +345,7 @@ async function toTui(
   try {
     await agentCockpit.agent.close({ projectId, agentId });
   } catch (e) {
-    return refused(`The native session did not end, so nothing changed: ${msg(e)}`);
+    return refused(`The native session did not end, so nothing changed: ${ipcErrorText(e)}`);
   }
   useHarnessStore.getState().removeTab(projectId, agentId);
   try {
@@ -364,14 +356,14 @@ async function toTui(
     const failedTab = e instanceof HarnessOpenError ? e.tabId : null;
     if (e instanceof HarnessOpenError && e.mayExist) {
       return refused(
-        `The terminal tab may have started (${msg(e)}) but could not be located, so the native view was not restored. Look for a terminal tab running the session and close it, then resume it from the + menu’s “New session with options…”.`,
+        `The terminal tab may have started (${ipcErrorText(e)}) but could not be located, so the native view was not restored. Look for a terminal tab running the session and close it, then resume it from the + menu’s “New session with options…”.`,
       );
     }
     if (failedTab) {
       const why = await endTerminalTab(host, failedTab);
       if (why) {
         return refused(
-          `The terminal tab did not start (${msg(e)}) and could not be ended (${why}), so the native view was not restored. Close that terminal tab, then resume the session from the + menu’s “New session with options…”.`,
+          `The terminal tab did not start (${ipcErrorText(e)}) and could not be ended (${why}), so the native view was not restored. Close that terminal tab, then resume the session from the + menu’s “New session with options…”.`,
         );
       }
     }
@@ -381,10 +373,10 @@ async function toTui(
       useHarnessStore.getState().addTab(projectId, { agentId: restored, title, harness, sessionId, cwd }, true);
       if (draft) useDraftStore.getState().set(projectId, restored, draft);
       useWorkspaceTabsStore.getState().setActive(projectId, `agent:${restored}`);
-      return refused(`The terminal tab could not start (${msg(e)}); the native view was restored.`);
+      return refused(`The terminal tab could not start (${ipcErrorText(e)}); the native view was restored.`);
     } catch (e2) {
       return refused(
-        `The terminal tab could not start (${msg(e)}) and the native view could not be restarted (${msg(e2)}). The session is intact: resume it from the + menu’s “New session with options…”.`,
+        `The terminal tab could not start (${ipcErrorText(e)}) and the native view could not be restarted (${ipcErrorText(e2)}). The session is intact: resume it from the + menu’s “New session with options…”.`,
       );
     }
   }
@@ -414,10 +406,10 @@ async function toNative(host: TwoViewsHost, strip: UnifiedStrip, tabId: string, 
     const why = await checkReady(projectId, link.harness, link.cwd, false);
     if (why) return refused(why);
   } catch (e) {
-    return refused(msg(e));
+    return refused(ipcErrorText(e));
   }
   const at = strip.tabs.findIndex((t) => t.id === tabId);
-  // The native host starts once the backend's close RESOLVED (daemon destroy / session kill awaited); a failure
+  // The native host starts once the backend's close RESOLVED (daemon destroy awaited); a failure
   // keeps the TUI and the link. A project switch meanwhile does not undo a resolved close: the switch completes.
   const notEnded = await endTerminalTab(host, tabId);
   if (notEnded) return refused(`The terminal tab did not end, so nothing changed and the native view was not started: ${notEnded}`);
@@ -433,10 +425,10 @@ async function toNative(host: TwoViewsHost, strip: UnifiedStrip, tabId: string, 
   } catch (e) {
     try {
       await openHarnessTerminalTab(host, { harness, cwd, resume: sessionId }, title, { at: at < 0 ? undefined : at, draft });
-      return refused(`The native view could not start (${msg(e)}); the terminal tab was restored.`);
+      return refused(`The native view could not start (${ipcErrorText(e)}); the terminal tab was restored.`);
     } catch (e2) {
       return refused(
-        `The native view could not start (${msg(e)}) and the terminal tab could not be reopened (${msg(e2)}). The session is intact: resume it from the + menu’s “New session with options…”.`,
+        `The native view could not start (${ipcErrorText(e)}) and the terminal tab could not be reopened (${ipcErrorText(e2)}). The session is intact: resume it from the + menu’s “New session with options…”.`,
       );
     }
   }
@@ -466,16 +458,16 @@ const NONE: HarnessTerminalSupport = { open: false, resume: false };
 
 /**
  * Whether this project's terminal backend can run a harness window (and resume one): asked of main once per
- * project and backend. Never offered for control-mode tmux, a remote project, or while the answer is unknown.
+ * project. Never offered for a remote project, or while the answer is unknown.
  */
-export function useHarnessTerminalSupport(projectId: string, backend: TerminalBackend, local: boolean): HarnessTerminalSupport {
-  const key = `${projectId} ${backend}`;
+export function useHarnessTerminalSupport(projectId: string, local: boolean): HarnessTerminalSupport {
+  const key = projectId;
   const [answer, setAnswer] = useState<{ key: string; support: HarnessTerminalSupport } | null>(() => {
     const cached = supportCache.get(key);
     return cached ? { key, support: cached } : null;
   });
   useEffect(() => {
-    if (!local || backend === 'control-mode') return;
+    if (!local) return;
     let live = true;
     agentCockpit.terminal.harnessSupport(projectId).then(
       (support) => {
@@ -491,15 +483,15 @@ export function useHarnessTerminalSupport(projectId: string, backend: TerminalBa
     return () => {
       live = false;
     };
-  }, [projectId, backend, local, key]);
-  if (!local || backend === 'control-mode') return NONE;
+  }, [projectId, local, key]);
+  if (!local) return NONE;
   return answer?.key === key ? answer.support : (supportCache.get(key) ?? NONE);
 }
 
 /** Tests: whether no switch is in flight (a test must not leave one running into the next). */
 export const switchesIdleForTest = (): boolean => Object.values(toggling).every((set) => set.size === 0);
 
-/** Tests: forget what was learned about a backend, which windows were already asked about, and any switch in flight. */
+/** Tests: forget what was learned about harness support, which windows were already asked about, and any switch in flight. */
 export function resetHarnessTerminalSupportCache(): void {
   supportCache.clear();
   asked.clear();
@@ -527,14 +519,13 @@ function muxWindowPanes(projectId: string, windowId: string): Array<{ key: strin
  */
 export function useMuxHarnessRecognition(
   projectId: string,
-  backend: TerminalBackend,
   windows: ReadonlyArray<{ tabId: string; windowId: string }>,
   enabled: boolean,
 ): void {
   const slice = useMuxTopologyStore((s) => s.byProject[projectId]);
   const links = useHarnessTabsStore((s) => s.byProject[projectId]);
   useEffect(() => {
-    if (!enabled || backend !== 'cockpit-mux' || !slice?.loaded) return;
+    if (!enabled || !slice?.loaded) return;
     for (const { tabId, windowId } of windows) {
       if (links?.[tabId]) continue;
       const once = `${projectId} ${tabId}`;
@@ -567,7 +558,7 @@ export function useMuxHarnessRecognition(
         asked.set(once, found || !failed ? SETTLED : (asked.get(once) ?? 0) + 1);
       })();
     }
-  }, [projectId, backend, windows, links, enabled, slice]);
+  }, [projectId, windows, links, enabled, slice]);
 }
 
 /**
@@ -617,7 +608,7 @@ export async function resumeHarnessWindow(projectId: string, paneKey: string): P
     useMuxTopologyStore.getState().commit(projectId, snapshot);
     return { ok: true };
   } catch (e) {
-    return refused(msg(e));
+    return refused(ipcErrorText(e));
   } finally {
     release();
   }

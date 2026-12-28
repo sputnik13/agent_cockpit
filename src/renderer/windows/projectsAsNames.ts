@@ -20,8 +20,8 @@ import type {
   OrphanWindowsList,
   ProjectCreateResult,
 } from '@shared/windows';
+import { ipcErrorText } from '../providerClient/ipcError';
 
-const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 interface WindowsBridge {
   listNameOnlyProjects?: () => Promise<NameOnlyProjectInfo[]>;
@@ -70,7 +70,7 @@ export const useNameOnlyProjectsStore = create<NameOnlyState>((set, get) => ({
       const projects = await list();
       set({ projects: [...projects].sort((a, b) => a.sortOrder - b.sortOrder), loaded: true, error: null });
     } catch (e) {
-      set({ loaded: true, error: msg(e) });
+      set({ loaded: true, error: ipcErrorText(e) });
     }
   },
   create: async (label) => {
@@ -127,7 +127,7 @@ export const useOrphansStore = create<OrphansState>((set, get) => ({
       const r = await list();
       set({ windows: r.windows, notice: r.notice, loaded: true, error: null });
     } catch (e) {
-      set({ loaded: true, error: msg(e) });
+      set({ loaded: true, error: ipcErrorText(e) });
     }
   },
   acknowledge: async (ids) => {

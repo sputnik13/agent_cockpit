@@ -1,11 +1,11 @@
 /**
- * PT15 (docs/proposals/pi-harness.md): every place that branches on the harness names each one. A harness id that is
+ * PT15 (docs/design/agent-pane-controls.md): every place that branches on the harness names each one. A harness id that is
  * not known is refused there, never given another harness's behaviour. A harness added to `HarnessId` and not
  * handled is a compile error at the same places (`unknownHarness(harness: never)`).
  */
 import { describe, expect, it } from 'vitest';
 import { emptyAgentView } from '@shared/agent/fold';
-import { DEFAULT_AGENT_PERMISSIONS, startPermissionsFor } from '@shared/agent/permissions';
+import { ASK_PERMISSIONS, DEFAULT_AGENT_PERMISSIONS, startPermissionsFor } from '@shared/agent/permissions';
 import { AGY_NO_TERMINAL, harnessHasTerminalView, harnessTerminalTail } from '@shared/agent/terminalCommand';
 import { HARNESS_IDS, resumesWithoutTurn, unknownHarness, type HarnessId } from '@shared/agent/types';
 import { emptyAgentConsent, normalizeSettings } from '@shared/settings';
@@ -60,12 +60,13 @@ describe('exhaustive harness handling (PT15)', () => {
     );
   });
 
-  // AT19 (docs/proposals/_active_agy-harness.md): agy is a harness id at every exhaustive site, with its own rules.
+  // AT19 (docs/design/agent-pane-controls.md): agy is a harness id at every exhaustive site, with its own rules.
   it('agy is handled at every exhaustive site, with its own rules', () => {
     expect(HARNESS_IDS).toContain('agy');
     expect(adapterFor('agy').harness).toBe('agy');
     expect(resumesWithoutTurn('agy')).toBe(true);
-    expect(startPermissionsFor('agy', DEFAULT_AGENT_PERMISSIONS)).toEqual({ agyLevel: 'default' });
+    expect(startPermissionsFor('agy', DEFAULT_AGENT_PERMISSIONS)).toEqual({ agyLevel: 'auto' });
+    expect(startPermissionsFor('agy', ASK_PERMISSIONS)).toEqual({ agyLevel: 'default' });
     // The view never stands for the record (the live Skip state comes from the helper's listing).
     expect(viewPermissions(emptyAgentView(), 'agy')).toBeNull();
     expect(launchIdentity('agy', undefined, { agyLevel: 'default' }).sessionId).toMatch(/^pending-/);

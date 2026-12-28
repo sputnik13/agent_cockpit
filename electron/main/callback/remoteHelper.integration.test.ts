@@ -195,7 +195,7 @@ describe.skipIf(!HAVE_GO)('real Go helper, real cockpit CLI, real broker', () =>
     const result = await runCli(
       cli,
       ['open', '/srv/repo/src/a.ts'],
-      cliEnv({ TMUX_PANE: '%5' }),
+      cliEnv({ COCKPIT_CALLBACK_MUX_KEY: 'term-5' }),
       home,
     );
     expect(result).toEqual({ code: 0, stdout: '', stderr: '' }); // exit 0, silent on success
@@ -203,13 +203,13 @@ describe.skipIf(!HAVE_GO)('real Go helper, real cockpit CLI, real broker', () =>
     expect(opens[0]).toEqual({
       projectId: 'proj-int',
       selection: { kind: 'file', path: 'src/a.ts', worktreePath: '/srv/repo' },
-      pane: { kind: 'tmux', id: '%5' },
+      pane: { kind: 'mux', id: 'term-5' },
     });
     expect(handled).toHaveLength(1);
     expect(handled[0]).toMatchObject({
       v: 1,
       op: 'open',
-      pane: { kind: 'tmux', id: '%5' },
+      pane: { kind: 'mux', id: 'term-5' },
       args: { path: '/srv/repo/src/a.ts' },
     });
   });
@@ -266,7 +266,7 @@ describe.skipIf(!HAVE_GO)('real Go helper, real cockpit CLI, real broker', () =>
       v: 1,
       id: 9,
       op: 'open',
-      pane: { kind: 'tmux', id: '%1', note: 'extra' },
+      pane: { kind: 'mux', id: 'term-1', note: 'extra' },
       projectId: 'some-other-project',
       junk: { deeply: ['nested'], blob: 'x'.repeat(2_000) },
       args: { path: '/srv/repo/src/a.ts', line: 12, evil: { a: 1 } },
@@ -279,7 +279,7 @@ describe.skipIf(!HAVE_GO)('real Go helper, real cockpit CLI, real broker', () =>
         v: 1,
         id: 9,
         op: 'open',
-        pane: { kind: 'tmux', id: '%1' },
+        pane: { kind: 'mux', id: 'term-1' },
         args: { path: '/srv/repo/src/a.ts' },
       },
     ]);

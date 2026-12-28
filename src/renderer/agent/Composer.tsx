@@ -17,6 +17,7 @@ import {
 } from 'react';
 import type { AgentView } from '@shared/agent/fold';
 import type { UsageShown } from '@shared/agent/limitItems';
+import type { RestartBlocker } from '@shared/agent/restartGate';
 import type { AgentCommand, AgentModel, AgentSetting } from '@shared/agent/types';
 import { Button, cn, IconButton } from '../ui';
 import { AlertIcon, ArrowUpIcon, ImageIcon, ShieldIcon, StopIcon } from '../ui/icons';
@@ -56,6 +57,7 @@ export function Composer({
   onModel,
   settings,
   onSetting,
+  restartBlocker = null,
   usage,
   usageShown,
   limits,
@@ -93,6 +95,11 @@ export function Composer({
    * user's decision: no extra step); main still refuses a dangerous value that does not carry it.
    */
   onSetting: (id: string, value: string, confirmed?: boolean) => void;
+  /**
+   * What keeps the session from being restarted now (`restartBlocker`), or null: a choice that restarts the harness
+   * (agy's Skip permissions, Pi's tools) is shown disabled with the reason meanwhile.
+   */
+  restartBlocker?: RestartBlocker | null;
   usage: AgentView['usage'];
   /** Which parts of the usage meter the harness config asks for (both when it has none for this harness). */
   usageShown?: UsageShown;
@@ -260,7 +267,12 @@ export function Composer({
                         {tone === 'danger' ? 'unsafe' : 'changed'}
                       </span>
                     ) : null}
-                    <SettingPicker setting={st} harness={name} onPick={(value, confirmed) => onSetting(st.id, value, confirmed || undefined)} />
+                    <SettingPicker
+                      setting={st}
+                      harness={name}
+                      blocker={restartBlocker}
+                      onPick={(value, confirmed) => onSetting(st.id, value, confirmed || undefined)}
+                    />
                   </span>
                 );
               })}

@@ -26,9 +26,9 @@ describe('findExecutable', () => {
   it('returns the first executable file on the PATH, in PATH order', () => {
     const a = join(root, 'a');
     const b = join(root, 'b');
-    tool(b, 'tmux');
-    const first = tool(a, 'tmux');
-    expect(findExecutable('tmux', { PATH: `${a}:${b}` }, 'darwin')).toBe(first);
+    tool(b, 'git');
+    const first = tool(a, 'git');
+    expect(findExecutable('git', { PATH: `${a}:${b}` })).toBe(first);
   });
 
   it('skips a file that is not executable and a directory of the same name', () => {
@@ -38,13 +38,13 @@ describe('findExecutable', () => {
     tool(a, 'br', 0o644);
     mkdirSync(join(b, 'br'), { recursive: true });
     const real = tool(c, 'br');
-    expect(findExecutable('br', { PATH: `${a}:${b}:${c}` }, 'linux')).toBe(real);
+    expect(findExecutable('br', { PATH: `${a}:${b}:${c}` })).toBe(real);
   });
 
   it('is null when no PATH directory holds it, or when PATH is empty', () => {
     tool(join(root, 'a'), 'git');
-    expect(findExecutable('codex', { PATH: join(root, 'a') }, 'darwin')).toBeNull();
-    expect(findExecutable('git', {}, 'darwin')).toBeNull();
+    expect(findExecutable('codex', { PATH: join(root, 'a') })).toBeNull();
+    expect(findExecutable('git', {})).toBeNull();
   });
 });
 
@@ -53,17 +53,18 @@ describe('runSetupCheck', () => {
     const bin = join(root, 'bin');
     const git = tool(bin, 'git');
     const pi = tool(bin, 'pi');
-    const result = runSetupCheck({ PATH: `${bin}::${join(root, 'none')}` }, 'darwin');
+    const result = runSetupCheck({ PATH: `${bin}::${join(root, 'none')}` });
     expect(result.tools.map((t) => t.name)).toEqual([...SETUP_TOOLS]);
+    // Terminals need no tool of their own (Cockpit mux ships with the app): only these are checked.
+    expect([...SETUP_TOOLS]).toEqual(['git', 'br', 'claude', 'codex', 'pi']);
     expect(Object.fromEntries(result.tools.map((t) => [t.name, t.path]))).toEqual({
       git,
-      tmux: null,
       br: null,
       claude: null,
       codex: null,
       pi,
     });
     expect(result.pathDirs).toBe(2);
-    expect(pathDirs({ PATH: 'x;y' }, 'win32')).toEqual(['x', 'y']);
+    expect(pathDirs({ PATH: 'x::y:' })).toEqual(['x', 'y']);
   });
 });

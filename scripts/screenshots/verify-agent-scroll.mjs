@@ -1,23 +1,21 @@
 // End-to-end check that a native agent transcript stays at its end across a project switch, a tab switch, Ctrl+`
-// (focus the Terminal panel) and its Dockview tab being shown again, in the REAL built app (isolated profile, tmux socket and mux home; local projects only). No harness runs: main's
+// (focus the Terminal panel) and its Dockview tab being shown again, in the REAL built app (isolated profile and private mux home; local projects only). No harness runs: main's
 // agent IPC handlers are replaced with fakes that list a Claude and a Codex session per project and answer a long
 // transcript (Markdown, code, tables, Mermaid) that keeps growing for a while after the rows mount, as a real one does
 // after a project switch remounts them. jsdom has no layout or scroll anchoring, so this is the only check of it.
 //
 // Run (build first, with native modules built for Electron):
 //   npm run build && node scripts/screenshots/verify-agent-scroll.mjs
-import { _electron as electron } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRun, launchApp, closeApp, cleanup, sleep } from './driver.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const MAIN = join(ROOT, 'out', 'main', 'index.js');
 mkdirSync(join(ROOT, 'tmp'), { recursive: true });
 const RUN = mkdtempSync(join(ROOT, 'tmp', 'verify-agent-scroll-'));
-const SOCKET = `agent-cockpit-verify-agent-scroll-${process.pid}`;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const DRIVER_RUN = createRun('vas', { userDataDir: join(RUN, 'profile') });
 /** Within this many pixels of the end counts as at the end (AgentPane uses the same). */
 const NEAR = 24;
 
@@ -30,16 +28,6 @@ function repo(name) {
   git('add', '.');
   git('commit', '-qm', 'init');
   return dir;
-}
-
-// The test app must load the built bundle and touch nothing owned by another instance.
-function isolatedEnv() {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (/^(ELECTRON_|AC_|COCKPIT_|NODE_ENV_ELECTRON_VITE$|TMUX$|TMUX_PANE$)/.test(key)) delete env[key];
-  }
-  env.COCKPIT_MUX_HOME = join(RUN, 'mux');
-  return env;
 }
 
 /** Runs in main: replace the agent IPC with fakes (two sessions per project, long transcripts). */
@@ -100,18 +88,16 @@ function fakeAgents({ ipcMain }) {
 
 async function main() {
   const roots = { a: repo('proj-a'), b: repo('proj-b') };
-  const app = await electron.launch({
-    args: [MAIN, '--headless', `--user-data-dir=${join(RUN, 'profile')}`, `--tmux-socket=${SOCKET}`],
-    env: isolatedEnv(),
-  });
+  let app;
+  let win;
   const results = [];
   const record = (name, pass, detail = '') => {
     results.push({ name, pass });
     console.log(`${pass ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);
   };
   try {
-    const win = await app.firstWindow();
-    win.setDefaultTimeout(15000);
+    // Launched inside the try: a launch or load timeout still reaches the cleanup below.
+    ({ app, win } = await launchApp(DRIVER_RUN, { timeout: 15000 }));
     await win.waitForLoadState('domcontentloaded');
     await app.evaluate(fakeAgents);
     await win.evaluate(async (r) => {
@@ -266,12 +252,8 @@ async function main() {
       );
     }
   } finally {
-    await Promise.race([app.close().catch(() => {}), sleep(5000)]);
-    try {
-      execFileSync('tmux', ['-L', SOCKET, 'kill-server'], { stdio: 'ignore' });
-    } catch {
-      /* no server */
-    }
+    if (app) await closeApp(app, 5000);
+    await cleanup(DRIVER_RUN);
     rmSync(RUN, { recursive: true, force: true });
   }
   const failed = results.filter((r) => !r.pass).length;

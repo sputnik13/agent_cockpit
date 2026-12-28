@@ -1,7 +1,6 @@
 /**
  * Registry of the mounted unified workspace's tab cycling, keyed by project. The
- * terminal backends' own shortcut handlers (control-mode ⌘⇧[ / ⌘⇧], the byobu prefix
- * n/p, the mux window.move) delegate here so cycling follows the UNIFIED strip order
+ * terminal's own shortcut handlers (the byobu prefix n/p, the mux window.move) delegate here so cycling follows the UNIFIED strip order
  * (terminal and agent tabs) instead of the backend's windows only. With no entry
  * (workspace not mounted) `cycleUnifiedTab` returns false and the backend cycles its own.
  */
@@ -26,8 +25,7 @@ export function cycleUnifiedTab(projectId: string | null | undefined, dir: -1 | 
 }
 
 /**
- * Same for creating a terminal tab: the backends' own new-tab shortcuts (control-mode and mux
- * primary+T) delegate here so the tab opens in the launching tab's directory and is selected
+ * Same for creating a terminal tab: the mux panel's own new-tab shortcut (primary+T) delegates here so the tab opens in the launching tab's directory and is selected
  * through the strip. With no entry (workspace not mounted) `createUnifiedTerminal` returns
  * false and the backend creates its own, as before.
  */

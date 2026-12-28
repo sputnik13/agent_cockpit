@@ -81,22 +81,17 @@ export function createMainWindow(): BrowserWindow {
   // - macOS: `hiddenInset` hides the title bar and insets the traffic lights
   //   into the left end of the renderer's one top bar (project tabs, Layout,
   //   Attention, Hosts), whose empty space is the drag region.
-  // - Windows: `hidden` + a themed `titleBarOverlay` keeps native caption
-  //   controls but paints them to match the theme, over the top bar's right end.
   // - Linux: keep the default frame — frameless there drops window controls
   //   across desktop environments, which is worse than a plain frame.
-  // TITLE_BAR_HEIGHT must match the top bar's height (TOP_BAR_HEIGHT in
-  // src/renderer/shell/ProjectTabs.tsx, 36px) so the OS window controls
-  // vertically center within it; the bar leaves room for them on each platform.
-  const TITLE_BAR_HEIGHT = 36;
+  // The traffic-light position below centres them in the top bar (TOP_BAR_HEIGHT in
+  // src/renderer/shell/ProjectTabs.tsx, 36px); the bar leaves room for them.
   const icon = developmentAppIcon(__dirname, Boolean(DEV_SERVER_URL));
-  // The scheme in force paints the window before its page does, and the Windows
-  // overlay matches the top bar (bg-panel); windowScheme.ts keeps both on
-  // the scheme after a change.
+  // The scheme in force paints the window before its page does; windowScheme.ts
+  // keeps it on the scheme after a change.
   const colors = currentWindowColors();
   const chrome: Pick<
     Electron.BrowserWindowConstructorOptions,
-    'titleBarStyle' | 'titleBarOverlay' | 'trafficLightPosition'
+    'titleBarStyle' | 'trafficLightPosition'
   > =
     process.platform === 'darwin'
       ? {
@@ -104,16 +99,7 @@ export function createMainWindow(): BrowserWindow {
           // Center the traffic lights (about 14px tall) within the 36px top bar.
           trafficLightPosition: { x: 19, y: 11 },
         }
-      : process.platform === 'win32'
-        ? {
-            titleBarStyle: 'hidden',
-            titleBarOverlay: {
-              color: colors.titleBar,
-              symbolColor: colors.titleBarSymbol,
-              height: TITLE_BAR_HEIGHT,
-            },
-          }
-        : {};
+      : {};
 
   const window = new BrowserWindow({
     width: 1440,

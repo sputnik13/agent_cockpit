@@ -87,7 +87,7 @@ describe('the status bar', () => {
     expect(document.querySelector('[data-setup-summary]')).toBeNull();
     act(() =>
       useWelcomeStore.setState({
-        setup: { tools: [{ name: 'git', path: '/usr/bin/git' }, { name: 'tmux', path: null }], pathDirs: 3 },
+        setup: { tools: [{ name: 'git', path: '/usr/bin/git' }, { name: 'br', path: null }], pathDirs: 3 },
       }),
     );
     expect(screen.getByText('Setup check: 1 of 2 tools found')).toBeInTheDocument();

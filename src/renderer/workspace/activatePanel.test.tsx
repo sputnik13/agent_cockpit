@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { act, cleanup } from '@testing-library/react';
 import { addStubPanel, attachedPanels, mountDockview, watchActivation } from '../testing/dockviewHarness';
-import { activatePanel } from './activatePanel';
+import { activatePanel, isPanelShown, revealPanel } from './activatePanel';
 import { PanelIds } from './panelIds';
 import type { DockviewApi } from './Workspace';
 
@@ -104,5 +104,66 @@ describe('activatePanel', () => {
     await flush();
     expect(api.hasMaximizedGroup()).toBe(false);
     expect(api.activePanel?.id).toBe(PanelIds.terminal);
+  });
+});
+
+describe('revealPanel (the create chords bring the Terminal on screen)', () => {
+  const stacked = (a: DockviewApi): void => {
+    addStubPanel(a, PanelIds.changes);
+    addStubPanel(a, PanelIds.terminal, { referencePanel: PanelIds.changes, direction: 'within' });
+    a.getPanel(PanelIds.changes)!.api.setActive();
+  };
+
+  it('shows a background tab', async () => {
+    const api = await mountDockview(stacked);
+    const terminal = api.getPanel(PanelIds.terminal)!;
+    expect(isPanelShown(api, terminal)).toBe(false);
+    let moved = false;
+    act(() => {
+      moved = revealPanel(api, terminal);
+    });
+    await flush();
+    expect(moved).toBe(true);
+    expect(attachedPanels()).toContain(PanelIds.terminal);
+    expect(isPanelShown(api, terminal)).toBe(true);
+  });
+
+  it('leaves another maximized group so the panel is seen', async () => {
+    const api = await mountDockview(twoColumns);
+    act(() => api.getPanel(PanelIds.changes)!.api.maximize());
+    const terminal = api.getPanel(PanelIds.terminal)!;
+    expect(isPanelShown(api, terminal)).toBe(false);
+    act(() => void revealPanel(api, terminal));
+    await flush();
+    expect(api.hasMaximizedGroup()).toBe(false);
+    expect(isPanelShown(api, terminal)).toBe(true);
+  });
+
+  it('leaves a panel already on screen exactly as it is, in a group that is not the active one', async () => {
+    const api = await mountDockview(twoColumns);
+    const terminal = api.getPanel(PanelIds.terminal)!;
+    const activation = watchActivation(api);
+    const detach = watchDetach(PanelIds.terminal);
+    let moved = true;
+    act(() => {
+      moved = revealPanel(api, terminal);
+    });
+    await flush();
+    detach.stop();
+    expect(moved).toBe(false);
+    expect(activation.events).toEqual([]);
+    expect(detach.count).toBe(0);
+    expect(api.activePanel?.id).toBe(PanelIds.changes);
+  });
+
+  it('leaves the panel on screen when its own group is the maximized one', async () => {
+    const api = await mountDockview(twoColumns);
+    const terminal = api.getPanel(PanelIds.terminal)!;
+    act(() => terminal.api.maximize());
+    const activation = watchActivation(api);
+    act(() => void revealPanel(api, terminal));
+    await flush();
+    expect(api.hasMaximizedGroup()).toBe(true);
+    expect(activation.events).toEqual([]);
   });
 });

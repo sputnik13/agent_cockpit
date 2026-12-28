@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * `BrokerAgentManager.moveView` (step 4, P4.6): a moved agent window's view under its old project ends there (its
+ * `BrokerAgentManager.moveView`: a moved agent window's view under its old project ends there (its
  * status entry is told gone) and this run's own sessions name the new project, so an isolated run's quit still stops
  * it; nothing is sent to the helper.
  */

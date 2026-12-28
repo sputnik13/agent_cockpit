@@ -474,14 +474,14 @@ describe('LocalProvider reads (temp git repo + jsonl beads)', () => {
     expect(await p.detectBeads()).toBe(false);
   });
 
-  it('runs a keyed terminal in its own tmux session (list + kill)', async () => {
+  it('runs a keyed terminal in its own mux pane (list + kill)', async () => {
     const pid = `test-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
     const p = new LocalProvider(pid, repo);
     let handle: { id: string };
     try {
       handle = await p.openTerminal({ cols: 80, rows: 24, key: 'tA' });
     } catch {
-      // node-pty native binding unavailable in this runtime (e.g. Electron-ABI)
+      // native binding unavailable in this runtime (e.g. Electron-ABI)
       return;
     }
     expect(handle.id).toBe('tA');
@@ -491,7 +491,7 @@ describe('LocalProvider reads (temp git repo + jsonl beads)', () => {
     );
     await new Promise((r) => setTimeout(r, 400));
 
-    // The terminal is listed for this project (tmux session, or in-memory fallback).
+    // The terminal is listed for this project.
     expect(await p.listTerminals()).toContain('tA');
 
     await p.writeTerminal('tA', 'echo cockpit-ok\r');

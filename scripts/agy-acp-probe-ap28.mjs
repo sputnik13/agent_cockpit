@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// AP28 of docs/proposals/_active_agy-harness.md ("Live testing", AP28): a no-quota probe of what agy writes about
+// AP28 of docs/design/agent-pane-controls.md ("Live testing", AP28): a no-quota probe of what agy writes about
 // itself and what each mode asks. Against the fake model endpoint on loopback, under the STRICT profile only, with
 // no account, no network but TCP to that one loopback port (and a loopback listener of agy's own, which it may not
 // connect out to: L3 shape A), and no executable but agy. It never runs in an automated suite. NOT YET RUN: the package

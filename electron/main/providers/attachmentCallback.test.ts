@@ -1,5 +1,5 @@
 /**
- * The production provider factories (step 4, P4.5): a project's attachment to another host is built with no terminal
+ * The production provider factories: a project's attachment to another host is built with no terminal
  * callback, remote (no `callback.bind` handler, so nothing is bound on the host's helper or handled as the home
  * project) and local (no callback environment injected), while a home session keeps both.
  */
@@ -23,7 +23,7 @@ const LOCAL = { kind: 'local' as const, rootPath: '/tmp/w' };
 const hooksOf = (provider: unknown) =>
   provider as { handleCallback?: unknown; callbackEnvironment?: unknown };
 
-describe('provider factories and attachments (P4.5)', () => {
+describe('provider factories and attachments', () => {
   it('a remote attachment handles no callback; a remote home session does', () => {
     expect(hooksOf(providerRegistry.create({ projectId: 'p', spec: REMOTE })).handleCallback).toBeTypeOf('function');
     expect(hooksOf(providerRegistry.create({ projectId: 'p', spec: REMOTE, attachment: true })).handleCallback).toBeUndefined();

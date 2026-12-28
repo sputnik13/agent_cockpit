@@ -1,5 +1,5 @@
 /**
- * Where a Content tab's file is read (step 4, P4.3). A tab opened from panels that show a location other than the
+ * Where a Content tab's file is read. A tab opened from panels that show a location other than the
  * project's home carries that location (`ContentSelection.location`); every other tab reads at its project's home.
  * `ContentViewer` provides both here, and every reader of the tab's file (raw, rendered, folding, CSV, image, diff
  * bundle) reads through `contentReads`, which names the location by host and directory, or the tab's project. No

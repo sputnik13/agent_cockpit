@@ -33,6 +33,7 @@ function Terminal(): JSX.Element {
 
 const host: HandoffHost = {
   terminalTabs: () => [],
+  terminalHostNote: () => null,
   agentTabs: () => [],
   activeTerminalLabel: () => 'server',
   agentDirectory: () => null,

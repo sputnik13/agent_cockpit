@@ -33,9 +33,25 @@ export interface HandoffAgentTab {
 export type HandoffFailure = 'tab-gone' | 'unavailable' | 'refused' | 'failed';
 export type HandoffResult = { ok: true } | { ok: false; reason: HandoffFailure; message: string };
 
+/** Where a hand-off comes from: the agent whose command it is. */
+export interface HandoffSource {
+  agentId: string;
+}
+
 export interface HandoffHost {
-  /** Live terminal tabs in strip order. Empty while the terminal backend is not connected and loaded. */
-  terminalTabs(): HandoffTerminalTab[];
+  /**
+   * The live terminal tabs a command of `source` may be typed into, in strip order: the terminal tabs on the SAME
+   * HOST as that agent (a path in its command means nothing on any other host). With no source, the tabs on the
+   * project folder's host. A rule about hosts: which host the project folder is on never decides. A tab whose host
+   * is not connected and loaded is not listed, and a source that nothing places on a host (its tab and its record
+   * are gone) lists nothing: never the project folder's host in its place.
+   */
+  terminalTabs(source?: HandoffSource): HandoffTerminalTab[];
+  /**
+   * Said in the chooser when the project has terminal tabs that are not listed because they run on a host other
+   * than the source's: names the host the listed tabs are on. Null when every terminal tab is on that host.
+   */
+  terminalHostNote(source?: HandoffSource): string | null;
   /** Agent tabs that can take a draft, in strip order. */
   agentTabs(): HandoffAgentTab[];
   /** The terminal tab a selection is being taken from (the active one), for the quote's header. */
@@ -49,13 +65,14 @@ export interface HandoffHost {
   canStartAgent(): boolean;
   /**
    * Type `text` (already checked by {@link checkCommandForTyping}) at the prompt of a terminal tab's active
-   * pane, then select and focus that tab. `'new'` opens a terminal first, in `source.agentId`'s working
-   * directory when that is known (else the launching tab's). Never sends a newline.
+   * pane, then select and focus that tab. A tab on a host other than `source`'s is refused, whatever the chooser
+   * listed. `'new'` opens a terminal first, on `source`'s host and in its working directory when that is known
+   * (on the project folder's host: else the launching tab's). Never sends a newline.
    */
   typeInTerminal(
     target: { tabId: string } | 'new',
     text: string,
-    source?: { agentId: string },
+    source?: HandoffSource,
   ): Promise<HandoffResult>;
   /**
    * Append `block` to an agent tab's composer draft (never sends it), then activate the tab and focus its

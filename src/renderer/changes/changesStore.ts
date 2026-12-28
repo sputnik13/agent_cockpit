@@ -1,18 +1,20 @@
 import { create } from 'zustand';
 import type { BranchPoint, Changeset } from '@shared/ipc/channels';
-import { logDiagnostic, projectLogScope } from '@renderer/providerClient';
+import { locationLogScope, logDiagnostic } from '@renderer/providerClient';
+import { parseLocationKey } from '@shared/hostProject/keys';
 import { locationReads } from '@renderer/locations/reads';
 import { memoryProjectOf, readTargetOf, useActiveKey } from '@renderer/workspace/navigationStore';
 import { useWorktreeStore } from '@renderer/worktree/worktreeStore';
 import { readFocus, writeFocus } from '@renderer/workspace/focusMemory';
+import { ipcErrorText } from '@renderer/providerClient/ipcError';
+import { withoutKey } from '../lib/recordOps';
 
 /** Diff target for the Changes view. `head` = working tree vs HEAD (default);
  *  `branchPoint` = working tree vs the merge-base with the parent branch. */
 export type DiffTarget = 'head' | 'branchPoint';
 
 /**
- * Renderer store for the Changes panel, keyed per LOCATION (`byLocation`, step 4
- * P4.3; see `workspace/navigationStore.ts`). Each shown location owns an isolated
+ * Renderer store for the Changes panel, keyed per LOCATION (`byLocation`; see `workspace/navigationStore.ts`). Each shown location owns an isolated
  * slice that stays resident and warm while a connected project shows or is at it,
  * so switching projects renders the selected project's shown location instantly
  * and never bleeds another location's data (FR1–FR3). All IPC lives in
@@ -93,14 +95,6 @@ interface RefreshRun {
   requestGeneration: number;
   activeWorktree: string | null;
   target: DiffTarget;
-}
-
-/** The reason text of a failed read, without the IPC wrapper. */
-function readError(e: unknown): string {
-  return (e instanceof Error ? e.message : String(e))
-    .replace(/^Error invoking remote method '[^']*':\s*/, '')
-    .replace(/^Error:\s*/, '')
-    .trim();
 }
 
 export const useChangesStore = create<ChangesState>((set, get) => {
@@ -215,13 +209,13 @@ export const useChangesStore = create<ChangesState>((set, get) => {
       // With nothing to keep (a selection that cannot be read at all), say why.
       const prev = get().byLocation[key];
       if (prev?.changeset == null) {
-        const reason = readError(e);
+        const reason = ipcErrorText(e);
         // The panel offers "Show in Logs" for this error: write it once per distinct reason. A folder that is not
         // a git repository is shown as an empty state, not an error.
         if (prev?.error !== reason && !/not a git repository/i.test(reason)) {
           logDiagnostic('error', 'changes', `Could not read changes: ${reason}`, {
             event: 'changes.read.failed',
-            scope: projectLogScope(memoryProjectOf(key)),
+            scope: locationLogScope(memoryProjectOf(key), parseLocationKey(key)?.hostId),
           });
         }
         patch(key, { error: reason });
@@ -306,8 +300,7 @@ export const useChangesStore = create<ChangesState>((set, get) => {
       invalidateRefresh(key);
       set((s) => {
         if (!(key in s.byLocation)) return s;
-        const next = { ...s.byLocation };
-        delete next[key];
+        const next = withoutKey(s.byLocation, key);
         return { byLocation: next };
       });
     },

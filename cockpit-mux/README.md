@@ -75,13 +75,16 @@ a client reattached recovers the layout and selection the user last had.
 
 ## Lifetime
 
-The daemon is resident, like a tmux server: a client that disconnects never
+The daemon is resident: a client that disconnects never
 closes a pane or stops the daemon. It stops on `mux.shutdown` (refused with
 "mux shutdown refused while live sessions exist" while any live session
 remains), on a successful `mux.upgrade` handoff to its replacement, or when
 killed. Started with `--owner-fd`, it also stops when that owner pipe closes
 (Cockpit uses this only for isolated, ephemeral development runs). Cockpit
-starts the daemon on demand and stops it only through its explicit "Shut down
+starts the daemon on demand and stops it through its explicit "Shut down
 Cockpit mux" action, which never starts a daemon just to stop it; after that
 action stopped a daemon, Cockpit starts no daemon again for the projects that
-used it until they are connected again.
+used it until they are connected again. The one other stop Cockpit asks for:
+a daemon of another build that holds no pane refuses the handoff ("mux handoff
+requires at least one live pane"), so Cockpit sends it `mux.shutdown` and
+starts the new build's daemon in its place. Cockpit never signals a daemon to replace it.

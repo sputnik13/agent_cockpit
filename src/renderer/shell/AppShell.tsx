@@ -5,6 +5,7 @@ import { initSettingsSync, useSettingsStore, SettingsDialog } from '../settings'
 import { initPanelDataSync } from '../workspace/panelDataSync';
 import { initCallbackOpenSync } from '../workspace/callbackOpen';
 import { initAttentionNotifications } from '../agent/attentionNotifier';
+import { useAppChord } from '../workspace/useAppChord';
 import { useAttentionJumpShortcut } from '../workspace/useAttentionJumpShortcut';
 import { initInboxSync } from '../agent/inboxStore';
 import { initAttentionVisibility } from '../attention/attentionVisibility';
@@ -19,6 +20,7 @@ import { initScopeStatusSync } from '../windows/scopeStatusStore';
 import { initTerminalWindowsSync } from '../windows/terminalWindowsStore';
 import { initProjectsAsNamesSync } from '../windows/projectsAsNames';
 import { OrphanNotice, OrphansDialog } from '../windows/Orphans';
+import { PermissionDefaultsNotice } from '../settings/PermissionDefaultsNotice';
 import { GoToPalette } from '../goto/GoToPalette';
 import { useGoToShortcut } from '../goto/useGoTo';
 import { Welcome } from './Welcome';
@@ -51,10 +53,10 @@ export function AppShell({ children }: { children: ReactNode }): JSX.Element {
     const offVisibility = initAttentionVisibility();
     // First-class hosts: the list behind the host chips and the Hosts dialog.
     const offHosts = initHostsSync();
-    // Windows on other hosts (step 4, P4.5): the attachments' own statuses and main's records of their windows.
+    // Windows on other hosts: the attachments' own statuses and main's records of their windows.
     const offScopes = initScopeStatusSync();
     const offTerminalWindows = initTerminalWindowsSync();
-    // Projects as names (step 4, P4.6): the name-only projects and the windows left by deleted projects.
+    // Projects as names: the name-only projects and the windows left by deleted projects.
     const offProjectsAsNames = initProjectsAsNamesSync();
     // The status bar's problems count: warnings and errors logged from now on.
     const offProblems = initProblemsSync();
@@ -75,34 +77,26 @@ export function AppShell({ children }: { children: ReactNode }): JSX.Element {
     };
   }, []);
 
-  // macOS-standard Preferences shortcut (⌘,).
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if ((e.metaKey || e.ctrlKey) && e.key === ',') {
-        e.preventDefault();
-        // Blur whatever is focused before the dialog mounts: Radix sets
-        // aria-hidden on the background, and Chromium warns ("Blocked
-        // aria-hidden on an element because its descendant retained focus")
-        // when an xterm textarea is still focused inside it.
-        (document.activeElement as HTMLElement | null)?.blur?.();
-        useSettingsStore.getState().setOpen(true);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  // macOS-standard Preferences shortcut (⌘,): capture phase, consumed, works from a text input (no menu accelerator
+  // exists for it), and not while another modal dialog is open.
+  useAppChord(
+    (e) => (e.metaKey || e.ctrlKey) && e.key === ',',
+    () => {
+      // Blur whatever is focused before the dialog mounts: Radix sets
+      // aria-hidden on the background, and Chromium warns ("Blocked
+      // aria-hidden on an element because its descendant retained focus")
+      // when an xterm textarea is still focused inside it.
+      (document.activeElement as HTMLElement | null)?.blur?.();
+      useSettingsStore.getState().setOpen(true);
+    },
+    { inInput: true },
+  );
 
-  // ⌘⇧L (Ctrl⇧L off macOS) — open the Logs window (separate OS window).
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'L') {
-        e.preventDefault();
-        openLogs();
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  // ⌘⇧L (Ctrl⇧L off macOS) — open the Logs window (separate OS window): capture phase, consumed, from anywhere.
+  useAppChord((e) => (e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'L', openLogs, {
+    inInput: true,
+    behindModal: true,
+  });
 
   useAttentionJumpShortcut();
   useInboxShortcut();
@@ -120,6 +114,7 @@ export function AppShell({ children }: { children: ReactNode }): JSX.Element {
       <div className="flex h-full w-full flex-col bg-bg text-fg">
         <ProjectTabs />
         <OrphanNotice />
+        <PermissionDefaultsNotice />
         {/* The welcome has its own main landmark. */}
         <WindowBody projectLandmark={!welcome}>{welcome ? <Welcome /> : children}</WindowBody>
         <StatusRegion />

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * Windows from deleted projects (step 4, P4.6; proposal 2.2): the one-time notice (dismiss and review both
+ * Windows from deleted projects (step 4; proposal 2.2): the one-time notice (dismiss and review both
  * acknowledge what was listed), the list's states, moving an agent orphan into a project (named by its former
  * project), and forgetting one after a confirm.
  */
@@ -169,12 +169,12 @@ describe('the list of windows from deleted projects', () => {
     expect(within(dialog).getByRole('list', { name: 'Windows' })).toBeInTheDocument();
   });
 
-  it('moves an agent window into a project of its host, naming its former project; another host is off', async () => {
+  it('moves an agent window into a project, naming its former project; a project whose folder is on another host can take it too', async () => {
     api.windows.move.mockResolvedValue({ ok: true, kind: 'agent', windowId: 'a1', projectId: 'gone', targetProjectId: 'p1', hostId: 'local', promoted: false, scopes: [] });
     const dialog = await openList();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Move Claude in api to a project' }));
     const row = dialog.querySelector<HTMLElement>('[data-orphan="a1"]')!;
-    expect(within(row).getByRole('radio', { name: /far/ })).toBeDisabled();
+    expect(within(row).getByRole('radio', { name: /far/ })).toBeEnabled();
     expect(within(row).getByRole('button', { name: 'Move' })).toBeDisabled();
     fireEvent.click(within(row).getByRole('radio', { name: 'p1' }));
     listed = { windows: [listed.windows[1]!], notice: false };

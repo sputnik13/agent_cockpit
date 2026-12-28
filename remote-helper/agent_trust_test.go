@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -88,6 +89,20 @@ func TestFindRejectionNeverMissesAnotherSpellingOfANonASCIIName(t *testing.T) {
 				t.Fatalf("rejection of %q missed for %q", dirName[1], dirName[0])
 			}
 		}
+	}
+}
+
+// Only darwin folds case (its default file systems do); elsewhere a key spelled with other case is another path.
+func TestFindRejectionFoldsCaseOnlyOnDarwin(t *testing.T) {
+	base := realPathOf(t.TempDir())
+	// Neither path exists, so the on-disk spelling cannot settle the case: only the fold can.
+	dir := filepath.Join(base, "MyProject")
+	key := filepath.Join(base, "myproject")
+	got := findRejection(dir, repoLayoutOf(dir), map[string]codexProject{key: {TrustLevel: "untrusted"}})
+	if folds := runtime.GOOS == "darwin"; folds && got == "" {
+		t.Fatalf("a rejection spelled in other case was missed on darwin")
+	} else if !folds && got != "" {
+		t.Fatalf("a different-case key rejected on %s: %q", runtime.GOOS, got)
 	}
 }
 

@@ -561,21 +561,7 @@ func (b *broker) setSession(id string) brokerReply {
 	}
 	m := b.meta
 	m.SessionID = id
-	tmp := b.metaPath + ".tmp"
-	_ = os.Remove(tmp)
-	f, err := openPrivate(tmp, os.O_WRONLY)
-	if err != nil {
-		return brokerReply{Error: "could not record the session id"}
-	}
-	err = json.NewEncoder(f).Encode(m)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(tmp, b.metaPath)
-	}
-	if err != nil {
-		_ = os.Remove(tmp)
+	if err := writePrivateJSON(b.metaPath, m); err != nil {
 		return brokerReply{Error: "could not record the session id"}
 	}
 	b.meta = m
@@ -956,11 +942,18 @@ func (b *broker) recordKilledStop() {
 	b.metaMu.Unlock()
 	rec := stopRecord{ID: m.ID, Harness: m.Harness, ProjectID: m.ProjectID, ProfileHash: m.ProfileHash, SessionID: m.SessionID, Killed: true, StoppedAt: time.Now().UTC()}
 	path := filepath.Join(filepath.Dir(b.cfg.Dir), m.ID+stopRecordSuffix)
+	_ = writePrivateJSON(path, rec)
+}
+
+// writePrivateJSON replaces the file at path with v as one JSON line, owner-only: it is written to
+// a private sibling and renamed into place, so a reader never sees a partial file and a failure
+// leaves neither the old file damaged nor a stray temporary.
+func writePrivateJSON(path string, v any) error {
 	tmp := path + ".tmp"
 	_ = os.Remove(tmp)
 	f, err := openPrivate(tmp, os.O_WRONLY)
 	if err == nil {
-		err = json.NewEncoder(f).Encode(rec)
+		err = json.NewEncoder(f).Encode(v)
 		if cerr := f.Close(); err == nil {
 			err = cerr
 		}
@@ -971,6 +964,7 @@ func (b *broker) recordKilledStop() {
 	if err != nil {
 		_ = os.Remove(tmp)
 	}
+	return err
 }
 
 // runAgentBroker is `helper agent-broker --id <id>`: the spec arrives as one JSON

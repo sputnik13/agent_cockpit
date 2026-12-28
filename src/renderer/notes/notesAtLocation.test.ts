@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * Line notes by location (step 4, P4.3): a file at one location never shows another location's notes on the same
+ * Line notes by location: a file at one location never shows another location's notes on the same
  * path. A note with no location is the project's home's (every note an older build wrote).
  */
 import { describe, expect, it } from 'vitest';

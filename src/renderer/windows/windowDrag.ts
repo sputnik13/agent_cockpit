@@ -1,5 +1,5 @@
 /**
- * Dragging a strip tab onto a project tab moves its window there (step 4, P4.6; docs/design/ui-host-project-model.md
+ * Dragging a strip tab onto a project tab moves its window there (step 4; docs/design/ui-host-project-model.md
  * "Window strip": the pointer shortcut for "Move to project…", which stays the keyboard path).
  *
  * The drag is in-page: the strip tab records which window is being dragged here as the drag starts (an HTML5

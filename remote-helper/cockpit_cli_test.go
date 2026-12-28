@@ -111,7 +111,7 @@ func TestCLIIsSilentOnSuccess(t *testing.T) {
 
 func TestCLIRequestCarriesTheEnvelopeAndPaneIdentity(t *testing.T) {
 	f := newCLIFixture(t)
-	f.env["TMUX_PANE"] = "%3"
+	f.env[callbackMuxKeyEnv] = "term-3"
 	if code := f.run("open", "/a/b.md"); code != exitOK {
 		t.Fatalf("exit = %d", code)
 	}
@@ -119,7 +119,7 @@ func TestCLIRequestCarriesTheEnvelopeAndPaneIdentity(t *testing.T) {
 	if request["v"] != float64(1) || request["id"] != float64(1) || request["op"] != "open" {
 		t.Fatalf("envelope = %v", request)
 	}
-	if pane := request["pane"].(map[string]any); pane["kind"] != "tmux" || pane["id"] != "%3" {
+	if pane := request["pane"].(map[string]any); pane["kind"] != "mux" || pane["id"] != "term-3" {
 		t.Fatalf("pane = %v", pane)
 	}
 	if _, named := request["projectId"]; named {
@@ -129,12 +129,23 @@ func TestCLIRequestCarriesTheEnvelopeAndPaneIdentity(t *testing.T) {
 
 func TestCLIPaneIdentityPrefersTheMuxKey(t *testing.T) {
 	f := newCLIFixture(t)
-	f.env["TMUX_PANE"] = "%0" // stale, inherited by the mux daemon from an outer tmux pane
+	f.env["WEZTERM_PANE"] = "0" // another terminal's pane variable, inherited by the mux daemon
 	f.env[callbackMuxKeyEnv] = "term-2"
 	f.run("open", "/a/b.md")
 	pane := f.lastRequest()["pane"].(map[string]any)
 	if pane["kind"] != "mux" || pane["id"] != "term-2" {
-		t.Fatalf("pane = %v, want the mux key to win", pane)
+		t.Fatalf("pane = %v, want the mux key", pane)
+	}
+}
+
+func TestCLIReadsNoOtherTerminalsPaneVariable(t *testing.T) {
+	f := newCLIFixture(t)
+	f.env["WEZTERM_PANE"] = "3"
+	if code := f.run("open", "/a/b.md"); code != exitOK {
+		t.Fatalf("exit = %d", code)
+	}
+	if _, present := f.lastRequest()["pane"]; present {
+		t.Fatal("only the mux key may produce a pane")
 	}
 }
 

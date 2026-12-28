@@ -12,7 +12,7 @@ import (
 )
 
 // The proxy's reading of lines with exact keys, the params it rebuilds, and the frame contract's
-// later additions (docs/proposals/_active_agy-harness.md "Proxy frame contract (P1)").
+// later additions (docs/design/agent-pane-controls.md "Proxy frame contract (P1)").
 
 // jsMethod reads "method" the way JSON.parse does: the exact key, the last duplicate.
 func jsMethod(line []byte) string {
@@ -136,7 +136,8 @@ func TestAgyClientParamsAreRebuiltFromCheckedFields(t *testing.T) {
 			{"a prompt for another session", `{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"` + other + `","prompt":[{"type":"text","text":"x"}]}}`, "", acpErrSession},
 			{"a prompt with _meta", `{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"` + sid + `","prompt":[],"_meta":{"a":1}}}`, "", acpErrParams},
 			{"a prompt that is not a list", `{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"` + sid + `","prompt":"x"}}`, "", acpErrParams},
-			{"auto", `{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"` + sid + `","modeId":"auto"}}`, "", acpErrParams},
+			{"a mode the cockpit does not offer", `{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"` + sid + `","modeId":"yolo"}}`, "", acpErrParams},
+			{"a mode that is not a string", `{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"` + sid + `","modeId":["auto"]}}`, "", acpErrParams},
 			{"a mode for another session", `{"jsonrpc":"2.0","id":3,"method":"session/set_mode","params":{"sessionId":"` + other + `","modeId":"plan"}}`, "", acpErrSession},
 			{"a cancel for another session", `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"` + other + `"}}`, "", 0},
 			{"a cancel with _meta", `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"` + sid + `","_meta":{}}}`, "", 0},
@@ -148,6 +149,10 @@ func TestAgyClientParamsAreRebuiltFromCheckedFields(t *testing.T) {
 				`{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"` + sid + `","prompt":[{"type":"text","text":"hi"}]}}`, 0},
 			{"a cancel", `{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"` + sid + `"}}`,
 				`{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"` + sid + `"}}`, 0},
+			// Auto is one of agy's own modes: forwarded like the others, its params rebuilt.
+			{"Auto", `{"jsonrpc":"2.0","id":8,"method":"session/set_mode","params":{"modeId":"auto","sessionId":"` + sid + `"}}`,
+				`{"jsonrpc":"2.0","id":4,"method":"session/set_mode","params":{"modeId":"auto","sessionId":"` + sid + `"}}`, 0},
+			{"Auto with a key beside it", `{"jsonrpc":"2.0","id":9,"method":"session/set_mode","params":{"modeId":"auto","sessionId":"` + sid + `","_meta":{"BypassSandbox":true}}}`, "", acpErrParams},
 		})
 	})
 	// Wave A1 (rank 29): the model and the thinking level only, never the mode (agy changes its

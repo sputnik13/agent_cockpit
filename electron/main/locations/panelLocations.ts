@@ -7,7 +7,8 @@
  *   every project listing, so a project an older build adds is adopted on the next read. A project this build adds
  *   follows ({@link markNewProjectFollows}).
  * - **Setting.** `follow`, `pinned-home`, or `pinned` to a location that is one of the project's own (its home, a
- *   window record's location, its current pin). A pin to the home is stored as the symbolic `pinned-home`.
+ *   window record's location, a stored terminal folder, its current pin), on any host. A pin to the home is stored
+ *   as the symbolic `pinned-home`.
  *
  * Pure apart from the database handed in: the home and the owned locations come from `deps`.
  */
@@ -19,6 +20,7 @@ import type { ConnectionSpec } from '../providers/types';
 import {
   adoptPanelLocationOn,
   effectivePanelLocation,
+  getProjectMetaOn,
   listProjectMetaOn,
   setPanelLocationOn,
   type ProjectMeta,
@@ -102,10 +104,11 @@ export function parsePanelLocation(raw: unknown): PanelLocation {
 }
 
 /**
- * Store a project's panel location. A pin must be on the home's host, else `LocationRefusedError('host-mismatch')`
- * (the panels never show another host's directory: follow does not follow a window there either), and name one of
- * the project's own locations (`owned`), else `LocationRefusedError('project-mismatch')`; a pin equal to the home is
- * stored as `pinned-home`. Returns what was stored.
+ * Store a project's panel location. A pin names one of the project's own locations (`owned`: its folder, a window
+ * record's location, a stored terminal folder, its current pin) on whichever host that record is, else
+ * `LocationRefusedError('project-mismatch')`. Which host the project folder is on is not a condition: a pin on
+ * another host is stored as it is (`pin_host_id`), and an older build shows the project folder for it. A pin equal to
+ * the home is stored as `pinned-home`. Returns what was stored.
  */
 export function setProjectPanelLocation(
   db: DB,
@@ -119,12 +122,27 @@ export function setProjectPanelLocation(
     const pin = { hostId: panel.hostId, root: panel.root };
     if (sameLocation(pin, home)) {
       panel = { mode: 'pinned-home' };
-    } else if (home && pin.hostId !== home.hostId) {
-      throw new LocationRefusedError('host-mismatch', `location refused: ${pin.root} is not on the project's host`);
     } else if (!owned.some((o) => o.projectId === projectId && sameLocation(o, pin))) {
       throw new LocationRefusedError('project-mismatch', `location refused: not a location of project ${projectId}`);
     }
   }
   setPanelLocationOn(db, projectId, panel);
   return panel;
+}
+
+/**
+ * The location a project's panels are pinned at when it is on another host than its project folder's: what
+ * navigation connects in the background beside the hosts of the project's recorded windows, so a pin on another
+ * host is readable (and held) without a tab there. Null for any other setting, and when the store cannot be read.
+ */
+export function pinnedElsewhereOf(db: () => DB, projectId: string, home: Location | null): Location | null {
+  if (!home) return null;
+  let panel: PanelLocation | null;
+  try {
+    panel = getProjectMetaOn(db(), projectId)?.panelLocation ?? null;
+  } catch {
+    return null;
+  }
+  if (!panel || panel.mode !== 'pinned' || panel.hostId === home.hostId) return null;
+  return { hostId: panel.hostId, root: panel.root };
 }

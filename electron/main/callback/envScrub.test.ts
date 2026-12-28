@@ -1,8 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { terminalPaneEnv } from '@shared/tmux/terminalConfig';
-import { CALLBACK_TMUX_ENV_NAMES } from '@shared/callback/env';
+import { buildCallbackEnvironment, callbackMuxOperands } from '@shared/callback/env';
 import { isCallbackEnvName, scrubCallbackEnv, withoutCallbackEnv } from './envScrub';
 
 const INHERITED = {
@@ -18,7 +17,7 @@ const KEPT = {
   COCKPIT_MUX_BIN: '/tmp/mux-bin',
   COCKPIT_MUX_EPHEMERAL: '1',
   COCKPIT_PLAYWRIGHT_HEADLESS: '1',
-  AC_TMUX_SOCKET: 'isolated',
+  AC_ISOLATED_RUN: '1',
   PATH: '/usr/bin:/bin',
   // Lookalikes that are NOT callback variables.
   COCKPIT_CLIENT: 'x',
@@ -48,9 +47,9 @@ describe('startup environment scrub (scenario 10, scrub assertions)', () => {
   it('is unconditional: nothing in the environment or settings gates it', () => {
     for (const gate of [
       {},
-      { AC_TMUX_EPHEMERAL: '1' },
+      { AC_ISOLATED_RUN: '1' },
       { COCKPIT_MUX_EPHEMERAL: '1' },
-      { AC_TMUX_EPHEMERAL: '1', COCKPIT_MUX_EPHEMERAL: '1' },
+      { AC_ISOLATED_RUN: '1', COCKPIT_MUX_EPHEMERAL: '1' },
     ]) {
       const env: NodeJS.ProcessEnv = { ...INHERITED, ...gate };
       expect(scrubCallbackEnv(env)).toEqual(Object.keys(INHERITED).sort());
@@ -78,8 +77,7 @@ describe('startup environment scrub (scenario 10, scrub assertions)', () => {
     it('leaves nothing for a spawned terminal to inherit (no cross-app callback)', () => {
       Object.assign(process.env, INHERITED);
       scrubCallbackEnv();
-      const paneEnv = terminalPaneEnv(process.env);
-      for (const name of Object.keys(paneEnv)) {
+      for (const name of Object.keys(process.env)) {
         expect(name === 'COCKPIT_CLI' || name.startsWith('COCKPIT_CALLBACK_')).toBe(false);
       }
     });
@@ -143,8 +141,11 @@ describe('withoutCallbackEnv (the environment of a spawn that must carry none)',
     expect(copy).toEqual(scrubbed);
   });
 
-  it('removes every variable the app injects (tmux set and the mux key)', () => {
-    for (const name of [...CALLBACK_TMUX_ENV_NAMES, 'COCKPIT_CALLBACK_MUX_KEY']) {
+  it('removes every variable the app injects into a pane', () => {
+    const environment = buildCallbackEnvironment({ sock: '/tmp/a/a.sock', cli: '/tmp/a/bin/cockpit' })!;
+    const injected = callbackMuxOperands(environment, 't1').map((operand) => operand.slice(0, operand.indexOf('=')));
+    expect(injected).toHaveLength(4);
+    for (const name of injected) {
       expect(isCallbackEnvName(name)).toBe(true);
       expect(withoutCallbackEnv({ [name]: 'x', PATH: '/bin' })).toEqual({ PATH: '/bin' });
     }

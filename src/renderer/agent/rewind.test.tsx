@@ -1,89 +1,23 @@
 // @vitest-environment jsdom
 /** Rewind from a user message: offered only where the session reports it; main does the dry run and the confirm. */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { emptyAgentView, foldAgentEvent, type AgentSnapshot } from '@shared/agent/fold';
+import { agentApi as api, flush, mountAgentPane, setupAgentPaneTest } from '../testing/agentPaneHarness';
+import type { AgentSnapshot } from '@shared/agent/fold';
 import type { AgentEvent } from '@shared/agent/types';
 
-// `agentCockpit` captures `window.api` at import time: install the fake first.
-const api = vi.hoisted(() => {
-  const fake = {
-    provider: { listDir: vi.fn().mockResolvedValue([]) },
-    agent: {
-      attach: vi.fn(),
-      snapshot: vi.fn(),
-      harnessStatus: vi.fn(),
-      send: vi.fn(),
-      approve: vi.fn(),
-      decline: vi.fn(),
-      answer: vi.fn(),
-      interrupt: vi.fn(),
-      fork: vi.fn(),
-      stopSubagent: vi.fn(),
-      rewind: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
-
-import { useProjectsStore } from '../providerClient';
-import { resetAgentStoreForTest } from './agentStore';
-import { AgentPane } from './AgentPane';
-import { useHarnessStatusStore } from './harnessStatusStore';
+import { applyAgentPush, resetAgentStoreForTest } from './agentStore';
 import { useSubagentsAreaStore } from './subagentsAreaStore';
 
 const P = 'p-local';
 const A = 'a-rewind';
 const ref = { projectId: P, agentId: A };
 
-const flush = async (): Promise<void> => {
-  await act(async () => {
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-  });
-};
+const IDLE_FIRST: AgentEvent = { type: 'status', state: 'idle' };
+const mount = (events: AgentEvent[], over: Partial<AgentSnapshot> = {}) => mountAgentPane([IDLE_FIRST, ...events], { agentId: A, projectId: P, over });
 
-let seq = 0;
-const mount = async (events: AgentEvent[], over: Partial<AgentSnapshot> = {}) => {
-  let view = emptyAgentView('e');
-  seq = 0;
-  for (const event of [{ type: 'status', state: 'idle' } as AgentEvent, ...events]) {
-    seq += 1;
-    view = foldAgentEvent(view, { epoch: 'e', seq, event });
-  }
-  api.agent.snapshot.mockResolvedValue({ ...view, agentId: A, cwd: '/repo', harness: 'claude', link: 'attached', linkDetail: null, ...over });
-  const got = render(<AgentPane projectId={P} agentId={A} active />);
-  await flush();
-  return got;
-};
-
-
-beforeEach(() => {
-  for (const fn of Object.values(api.agent)) {
-    fn.mockReset();
-    fn.mockResolvedValue(undefined);
-  }
-  resetAgentStoreForTest();
-  useSubagentsAreaStore.setState({ byKey: {} });
-  useHarnessStatusStore.setState({ byProject: {} });
-  useProjectsStore.setState({
-    projects: [{ id: P, label: P, kind: 'local', connection: { kind: 'local', rootPath: '/repo' } }] as never,
-    activeId: P,
-  });
-});
-
-afterEach(() => {
-  cleanup();
-  vi.useRealTimers();
-});
+setupAgentPaneTest({ reset: () => useSubagentsAreaStore.setState({ byKey: {} }), after: () => vi.useRealTimers() });
 
 const caps = (c: Record<string, unknown>): AgentEvent =>
   ({ type: 'session', sessionId: 's', harness: 'claude', capabilities: c, setup: { permissionMode: 'default', settingSources: [], mcp: [], notLoaded: [], unsupported: [] } }) as never;
@@ -126,6 +60,11 @@ describe('Rewind from a user message', () => {
     expect(rewindButtons()[0]!.title).toBe('A turn is running: rewind when it has ended');
     fireEvent.click(rewindButtons()[0]!);
     expect(api.agent.rewind).not.toHaveBeenCalled();
+    // The turn ends: the same row is offered again, with what it does as its tip.
+    act(() => applyAgentPush({ projectId: P, agentId: A, epoch: 'e', seq: 5, event: { type: 'status', state: 'idle' } }));
+    await flush();
+    expect(rewindButtons()[0]).toHaveAttribute('aria-disabled', 'false');
+    expect(rewindButtons()[0]!.title).toBe('Restore the files Claude changed since this message');
     cleanup();
     resetAgentStoreForTest();
     await mount([caps({}), user('first', 'P1')]);

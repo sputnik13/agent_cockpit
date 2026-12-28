@@ -69,7 +69,7 @@ export interface HostInfo {
   /** The projects on the host, in project order. */
   projectIds: string[];
   /**
-   * The projects with windows on the host that is not their home (step 4, P4.5), oldest window first. Absent when
+   * The projects with windows on the host that is not their home, oldest window first. Absent when
    * there is none. Never a project's own host: that is `projectIds`.
    */
   windowProjectIds?: string[];

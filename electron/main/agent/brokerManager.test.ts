@@ -9,19 +9,38 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { AgentStatusPush } from '@shared/agent/attention';
 import type { AgentPushEvent } from '@shared/agent/types';
+import type { AgentApproval } from '@shared/agent/fold';
 import { DEFAULT_AGENT_PERMISSIONS, type AgentPermissions } from '@shared/agent/permissions';
 import { BrokerClient, LocalBrokerSpawn, type AttachHandlers, type BrokerListing } from './host/broker';
+import { buildHelper, FAKE_CLAUDE_VERSION_NODE, installFake, removeBrokerState, stopBrokers, until } from './testing/brokerRig';
 import { CodexAdapter } from './host/codex/adapter';
-import { BrokerAgentManager, clipTitle, HELD_ELSEWHERE, type SessionEndObserver, type SessionMemory } from './brokerManager';
-import { ClaudeAdapter } from './host/claude/adapter';
+import {
+  BrokerAgentManager,
+  CD_NOT_IDLE,
+  cdNotRestarted,
+  cdUnanswered,
+  clipTitle,
+  HELD_ELSEWHERE,
+  RESUME_RECORD_UNREADABLE,
+  EFFORT_NOT_RESTORED_CODE,
+  effortNotRestoredText,
+  movedText,
+  resumeWithheldText,
+  type SessionEndObserver,
+  type SessionMemory,
+} from './brokerManager';
+import { MOVING } from './host/session';
+import { ClaudeAdapter, needsTrustText } from './host/claude/adapter';
 import { ForkFailed } from './fork';
-import { memoryPermissionRecord, type PermissionRecord } from './permissionRecord';
+import { memoryPermissionRecord, sessionRecordKey, type PermissionRecord } from './permissionRecord';
+import { LOCAL_HOST_ID } from '@shared/hosts';
 import { MuxAgentPanes } from './muxPanes';
 import { memoryResumeFacts, type ResumeFactsStore } from './resumeFacts';
+import { fileEffortRecord, memoryEffortRecord, type EffortRecord } from './effortRecord';
 import { planRestore, REASON_ENDED, SessionRestorer } from './restore';
 import { AttentionLedger } from './attentionLedger';
 import { AGENT_CONSENT_REQUIRED } from '@shared/agent/types';
@@ -39,6 +58,15 @@ let trustPlans = 0;
 /** Remembers where each attach started, to tell a first attach (the whole ring) from a restore (the tail). */
 class SpyClient extends BrokerClient {
   readonly froms = new Map<string, number[]>();
+  /** The next this many stops fail, as a helper that cannot stop a broker now does. */
+  failStops = 0;
+  override async stop(id: string): Promise<void> {
+    if (this.failStops > 0) {
+      this.failStops--;
+      throw new Error('the helper could not stop it now');
+    }
+    return super.stop(id);
+  }
   override trustPlan(root: string): ReturnType<BrokerClient['trustPlan']> {
     trustPlans++;
     return super.trustPlan(root);
@@ -56,7 +84,7 @@ const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 const projects = {};
 for (const m of process.argv.join(' ').matchAll(/("(?:[^"\\\\]|\\\\.)*")=\\{trust_level="(trusted|untrusted)"\\}/g)) projects[JSON.parse(m[1])] = { trust_level: m[2] };
 const kinds = { 'read-only': 'readOnly', 'workspace-write': 'workspaceWrite', 'danger-full-access': 'dangerFullAccess' };
-const thread = (p = {}) => ({ thread: { id: 'thread-1' }, cwd: process.cwd(), model: 'm', approvalPolicy: p.approvalPolicy || 'on-request', approvalsReviewer: p.approvalsReviewer || 'user', sandbox: { type: kinds[p.sandbox] || 'workspaceWrite', writableRoots: [], networkAccess: false } });
+const thread = (p = {}) => ({ thread: { id: 'thread-1' }, cwd: process.cwd(), model: fs.existsSync('only-c') ? 'gpt-c' : fs.existsSync('with-models') ? 'gpt-a' : 'm', approvalPolicy: p.approvalPolicy || 'on-request', approvalsReviewer: p.approvalsReviewer || 'user', sandbox: { type: kinds[p.sandbox] || 'workspaceWrite', writableRoots: [], networkAccess: false } });
 let turn = 0;
 rl.on('line', (l) => {
   fs.appendFileSync('fake.log', l + '\\n');
@@ -80,6 +108,19 @@ rl.on('line', (l) => {
       return ok({ ...thread(m.params), thread: { id: 'thread-fork' } });
     case 'thread/read': return ok({ thread: { id: 'thread-1', turns: [] } });
     case 'park': return; // never answered
+    case 'model/list':
+      // A codex that lists its models: the directory holds a 'with-models' file (else it lists nothing, as before).
+      // 'with-model-c' adds gpt-c, which offers only low; 'only-c' lists gpt-c alone (and the thread runs it);
+      // 'slow-models' (the milliseconds) answers that much later.
+      if (!fs.existsSync('with-models') && !fs.existsSync('only-c')) return out({ id: m.id, error: { code: -32601, message: 'no ' + m.method } });
+      {
+        const row = (id, efforts) => ({ model: id, displayName: id.toUpperCase(), description: '', hidden: false,
+          supportedReasoningEfforts: efforts.map((e) => ({ reasoningEffort: e, description: '' })) });
+        const data = fs.existsSync('only-c') ? [row('gpt-c', ['low'])]
+          : [row('gpt-a', ['low', 'high']), row('gpt-b', ['low', 'high']), ...(fs.existsSync('with-model-c') ? [row('gpt-c', ['low'])] : [])];
+        const later = fs.existsSync('slow-models') ? Number(fs.readFileSync('slow-models', 'utf8')) : 0;
+        return setTimeout(() => ok({ nextCursor: null, data }), later);
+      }
     case 'turn/start': {
       turn++;
       ok({ turn: { id: 'U' + turn } });
@@ -98,20 +139,63 @@ rl.on('line', (l) => {
 
 /**
  * A stand-in `claude` (no real claude, no quota): logs its argv to `claude-argv.log` in its directory, answers the
- * SDK's control requests, and answers each message as the session its argv names (`--session-id`, else `--resume`).
+ * SDK's control requests (`set_cwd` logged to `claude-cd.log` and answered as the binary does; a target holding
+ * `untrusted` needs trust, one holding `vanish` is removed after the answer, one holding `slow-cd` is answered late),
+ * and answers each message as the session its argv names (`--session-id`, else `--resume`). A directory holding
+ * `with-models` offers 'haiku' with three efforts (run at `high` unless its flag layer names another) and 'plain'
+ * with none; a model set is the conversation's, so a resume runs it again.
  */
 const FAKE_CLAUDE = `#!/usr/bin/env node
+${FAKE_CLAUDE_VERSION_NODE}
 const fs = require('fs');
 fs.appendFileSync('claude-argv.log', JSON.stringify(process.argv.slice(2)) + '\\n');
 const arg = (name) => (process.argv.find((a) => a.startsWith(name + '=')) || '').slice(name.length + 1);
 const sid = arg('--session-id') || arg('--resume');
 const rl = require('readline').createInterface({ input: process.stdin });
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+let at = process.cwd();
+let flag = null;
+let model = fs.existsSync('claude-model') ? fs.readFileSync('claude-model', 'utf8') : 'haiku';
 rl.on('line', (l) => {
   const m = JSON.parse(l);
-  if (m.type === 'control_request') {
+  if (m.type === 'control_request' && m.request.subtype === 'set_cwd') {
+    // The binary's move of its session (\`/cd\`): logged where it ran; a directory holding 'untrusted' needs trust;
+    // the directory it is in already answers changed: false. It moves at once; a directory holding 'slow-cd' (the
+    // milliseconds) is answered that much later.
+    fs.appendFileSync('claude-cd.log', JSON.stringify(m.request) + '\\n');
+    const p = m.request.path;
+    const response = fs.existsSync(p + '/untrusted') ? { status: 'needs_trust', directory: p }
+      : p === at ? { status: 'ok', cwd: p, changed: false }
+      : { status: 'ok', cwd: p, changed: true, transcript_relocated: true };
+    if (response.status === 'ok') at = p;
+    const later = fs.existsSync(p + '/slow-cd') ? Number(fs.readFileSync(p + '/slow-cd', 'utf8')) : 0;
+    setTimeout(() => {
+      out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response } });
+      // A directory holding 'vanish' is gone right after the move (the restart there then fails).
+      if (fs.existsSync(p + '/vanish')) fs.rmSync(p, { recursive: true, force: true });
+    }, later);
+  } else if (m.type === 'control_request' && fs.existsSync('with-models') && ['apply_flag_settings', 'get_settings', 'get_context_usage', 'set_model'].includes(m.request.subtype)) {
+    // A directory holding 'with-models': 'haiku' offering three efforts, run at 'high' unless this binary's flag layer
+    // names another (as the binary keeps a chosen effort: in its own process only), and 'plain' with none. The model
+    // is the conversation's (kept in claude-model, so a resume runs it again). Flags logged to claude-flags.log.
+    if (m.request.subtype === 'set_model') {
+      model = m.request.model;
+      fs.writeFileSync('claude-model', model);
+    }
+    if (m.request.subtype === 'apply_flag_settings') {
+      fs.appendFileSync('claude-flags.log', JSON.stringify(m.request.settings) + '\\n');
+      if ('effortLevel' in m.request.settings) flag = m.request.settings.effortLevel || null;
+    }
+    const response = m.request.subtype === 'get_settings'
+      ? { applied: { ...(model === 'haiku' ? { effort: flag || 'high' } : {}), model }, sources: flag ? [{ source: 'flagSettings', settings: { effortLevel: flag } }] : [] }
+      : m.request.subtype === 'get_context_usage' ? { model } : {};
+    out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response } });
+  } else if (m.type === 'control_request') {
+    const models = fs.existsSync('with-models')
+      ? [{ value: 'haiku', displayName: 'Haiku', description: '', supportedEffortLevels: ['low', 'medium', 'high'] }, { value: 'plain', displayName: 'Plain', description: '', supportsEffort: false }]
+      : [];
     const response = m.request.subtype === 'mcp_status' ? { mcpServers: [] }
-      : { commands: [], models: [], output_style: 'default', available_output_styles: [], account: {}, current_permission_mode: 'default' };
+      : { commands: [], models, output_style: 'default', available_output_styles: [], account: {}, current_permission_mode: 'default' };
     out({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response } });
   } else if (m.type === 'user') {
     // A message with "slow" in it is answered a while later (a turn still running when its view goes).
@@ -132,14 +216,9 @@ beforeAll(() => {
   const bin = join(work, 'bin');
   mkdirSync(bin);
   helper = join(bin, 'helper');
-  execFileSync('go', ['build', '-o', helper, '.'], {
-    cwd: resolve(__dirname, '../../../remote-helper'),
-    env: { ...process.env, GOCACHE: '/tmp/gocache-broker' },
-  });
-  writeFileSync(join(bin, 'codex'), FAKE);
-  chmodSync(join(bin, 'codex'), 0o755);
-  writeFileSync(join(bin, 'claude'), FAKE_CLAUDE);
-  chmodSync(join(bin, 'claude'), 0o755);
+  buildHelper(helper);
+  installFake(bin, 'codex', FAKE);
+  installFake(bin, 'claude', FAKE_CLAUDE);
   // The adapters run in this process (the app's main), the helper's binaries run from its own env.
   pathBefore = process.env.PATH;
   process.env.PATH = `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`;
@@ -150,8 +229,8 @@ beforeAll(() => {
 
 afterAll(async () => {
   for (const m of managers) m.detachAll();
-  for (const b of await client.list().catch(() => [])) await client.stop(b.id).catch(() => undefined);
-  rmSync(join(`/tmp/cockpit-agent-${process.getuid?.()}`, hash.slice(0, 16)), { recursive: true, force: true });
+  await stopBrokers(client);
+  removeBrokerState(hash);
   rmSync(work, { recursive: true, force: true });
   process.env.PATH = pathBefore;
 });
@@ -162,10 +241,12 @@ function app(
   permissionRecord?: PermissionRecord,
   ends?: SessionEndObserver,
   forkStartMs?: number,
+  startOptionsMs?: number,
 ): { m: BrokerAgentManager; pushes: AgentPushEvent[] } {
   const pushes: AgentPushEvent[] = [];
   const m = new BrokerAgentManager({
     ...(forkStartMs ? { forkStartMs } : {}),
+    ...(startOptionsMs ? { startOptionsMs } : {}),
     ...(permissions ? { permissions } : {}),
     ...(permissionRecord ? { permissionRecord } : {}),
     ...(ends ? { ends } : {}),
@@ -194,13 +275,6 @@ const fakeLog = (root: string): string[] => {
     return readFileSync(join(root, 'fake.log'), 'utf8').split('\n').filter(Boolean);
   } catch {
     return [];
-  }
-};
-const until = async (pred: () => boolean | Promise<boolean>, what: string, ms = 12_000): Promise<void> => {
-  const end = Date.now() + ms;
-  while (!(await pred())) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 25));
   }
 };
 const ref = (agentId: string) => ({ projectId: 'p1', agentId });
@@ -240,7 +314,7 @@ describe('BrokerAgentManager (sessions in the helper, a view in the app)', () =>
     expect((await second.m.list('p1')).map((h) => h.agentId)).toContain(id);
     second.m.attach(ref(id));
     await until(() => (second.m.snapshot(ref(id))?.pending.length ?? 0) === 1, 'the approval to come back');
-    const pending = second.m.snapshot(ref(id))!.pending[0]!;
+    const pending = second.m.snapshot(ref(id))!.pending[0]! as AgentApproval;
     expect(await second.m.approve(ref(id), pending.requestId, pending.choices[0]!.id)).toMatchObject({ ok: true });
     await new Promise((r) => setTimeout(r, 250));
     expect(fakeLog(root).filter((l) => /^\{"id":9001,"result"/.test(l))).toHaveLength(1);
@@ -393,19 +467,18 @@ describe('BrokerAgentManager (sessions in the helper, a view in the app)', () =>
       await stopAll(root);
     });
 
-    it('starts a new session when no live session runs that thread in that directory', async () => {
+    it('starts a new session for another thread, and attaches to the holder of the thread from any directory', async () => {
       const { root, id } = await holder();
       const { m } = app();
-      // Another thread in the same directory, and the same thread in another directory.
       const other = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'T', resume: 'thread-9' });
       expect(other).not.toBe(id);
+      // The thread's one writer runs in `root`; a resume naming another directory (the session's directory before or
+      // after a `/cd`) reaches it, never a second app-server.
       const elsewhere = newRoot();
-      const moved = await m.start({ projectId: 'p1', harness: 'codex', root: elsewhere, title: 'T', resume: 'thread-1' });
-      expect(moved).not.toBe(id);
-      expect(await brokersIn(elsewhere)).toEqual([moved]);
+      expect(await m.start({ projectId: 'p1', harness: 'codex', root: elsewhere, title: 'T', resume: 'thread-1' })).toBe(id);
+      expect(await brokersIn(elsewhere)).toEqual([]);
       m.detachAll();
       await stopAll(root);
-      await stopAll(elsewhere);
     });
   });
 
@@ -469,9 +542,43 @@ describe('BrokerAgentManager (sessions in the helper, a view in the app)', () =>
       m.detachAll();
     });
 
-    it('launches when nothing matches (another root, harness or session, or not live) or the helper cannot list', async () => {
+    it('a resume that joins the running session says so and names the options it did not apply', async () => {
+      const { m, starts } = rig(async () => [listing({ id: 'broker-claude-1' })]);
+      const base = { projectId: 'p1', harness: 'claude' as const, root: '/w/app', title: 'T', resume: SID };
+      expect(await m.startWith(base)).toEqual({ agentId: 'broker-claude-1', unapplied: [], attached: true });
+      expect(await m.startWith({ ...base, permissions: { permissionMode: 'default' } })).toEqual({
+        agentId: 'broker-claude-1',
+        unapplied: ['approval'],
+        attached: true,
+      });
+      // A model and an effort the harness reported on this host: named, and told back as not applied.
+      vi.spyOn(m, 'startChoices').mockReturnValue({ models: [{ id: 'opus', label: 'Opus' }], efforts: [{ id: 'high', label: 'High' }] });
+      expect(await m.startWith({ ...base, model: 'opus', effort: 'high' })).toEqual({
+        agentId: 'broker-claude-1',
+        unapplied: ['model', 'effort'],
+        attached: true,
+      });
+      expect(starts).toEqual([]);
+      m.detachAll();
+    });
+
+    it('attaches to a holder in another directory: the session id is the one writer, whatever the root (a /cd)', async () => {
+      const { m, starts } = rig(async () => [listing({ id: 'broker-claude-a', root: '/w/other' })]);
+      expect(await m.start({ projectId: 'p1', harness: 'claude', root: '/w/app', title: 'T', resume: SID })).toBe('broker-claude-a');
+      expect(starts).toEqual([]);
+      m.detachAll();
+    });
+
+    it('Pi still matches its directory: the same id in another directory is another session', async () => {
+      const { m, starts } = rig(async () => [listing({ id: 'broker-pi-a', harness: 'pi', root: '/w/other' })]);
+      await expect(m.start({ projectId: 'p1', harness: 'pi', root: '/w/app', title: 'T', resume: SID })).rejects.toThrow('not started');
+      expect(starts).toHaveLength(1);
+      expect(starts[0]).toMatchObject({ harness: 'pi', projectRoot: '/w/app' });
+      m.detachAll();
+    });
+
+    it('launches when nothing matches (another harness or session, or not live) or the helper cannot list', async () => {
       const others = [
-        listing({ id: 'broker-claude-a', root: '/w/other' }),
         listing({ id: 'broker-claude-c', harness: 'codex' }),
         listing({ id: 'broker-claude-d', sessionId: '5f0c1e2a-0000-4000-8000-000000000002' }),
         listing({ id: 'broker-claude-e', live: false }),
@@ -487,7 +594,7 @@ describe('BrokerAgentManager (sessions in the helper, a view in the app)', () =>
       expect(failing.starts).toHaveLength(1);
     });
 
-    // The lookup is per HOST: the project a broker stores is only where it was started (P4.4). A broker whose
+    // The lookup is per HOST: the project a broker stores is only where it was started. A broker whose
     // stored project differs is still the one writer of its session.
     for (const harness of ['claude', 'codex'] as const) {
       it(`${harness}: a broker started under another project whose window is this project's is attached, never a second writer`, async () => {
@@ -797,7 +904,7 @@ describe('the per-host status feed', () => {
     await m.send(ref(id), 'approve');
     await until(() => statusOf(m, id)?.state === 'needs-you', 'needs you');
     expect(statusOf(m, id)).toMatchObject({ pending: 1 });
-    const pending = m.snapshot(ref(id))!.pending[0]!;
+    const pending = m.snapshot(ref(id))!.pending[0]! as AgentApproval;
     await m.approve(ref(id), pending.requestId, pending.choices[0]!.id);
     await until(() => statusOf(m, id)?.state !== 'needs-you', 'answered');
     await m.send(ref(id), 'quit');
@@ -977,6 +1084,95 @@ describe('a project on another host', () => {
   });
 });
 
+/**
+ * The New agent dialog's start (`startWith`; main's IPC checked the approval first): the chosen approval takes the
+ * Preferences default's place and is the session's permission record; a model and an effort are taken only from what
+ * a session of the harness reported on this host in this run, and are set on the started session only.
+ */
+describe("a start with the dialog's options (real helper, stand-in codex)", () => {
+  /** A directory whose codex lists its models. */
+  const rootWithModels = (): string => {
+    const root = newRoot();
+    writeFileSync(join(root, 'with-models'), '');
+    return root;
+  };
+  const threadStart = (root: string) => JSON.parse(fakeLog(root).find((l) => l.includes('"method":"thread/start"'))!).params as Record<string, unknown>;
+  const turnStarts = (root: string) =>
+    fakeLog(root)
+      .filter((l) => l.includes('"method":"turn/start"'))
+      .map((l) => (JSON.parse(l) as { params: Record<string, unknown> }).params);
+
+  it('the chosen approval starts the session and is its permission record, in place of the Preferences default', async () => {
+    const record = memoryPermissionRecord();
+    const { m } = app(() => DEFAULT_AGENT_PERMISSIONS, record);
+    const root = newRoot();
+    const started = await m.startWith({ projectId: 'p1', harness: 'codex', root, title: 'T', permissions: { approvalPolicy: 'on-request', sandbox: 'read-only' } });
+    const id = started.agentId;
+    expect(started.unapplied).toEqual([]);
+    await until(() => m.snapshot(ref(id))?.state === 'idle', 'idle');
+    expect(threadStart(root)).toMatchObject({ approvalPolicy: 'on-request', sandbox: 'read-only', approvalsReviewer: 'user' });
+    expect(m.snapshot(ref(id))?.settings.find((st) => st.id === 'permissions')?.current).toBe('read-only');
+    expect(record.get(id)).toEqual({ approvalPolicy: 'on-request', sandbox: 'read-only', approvalsReviewer: 'user' });
+    await m.close(ref(id));
+  });
+
+  it('a model or effort no session reported on this host is refused before anything is started', async () => {
+    const { m } = app();
+    const root = newRoot();
+    const before = (await client.list()).length;
+    expect(m.startChoices('p1', 'codex')).toEqual({ models: [], efforts: [] });
+    await expect(m.startWith({ projectId: 'p1', harness: 'codex', root, title: 'T', model: 'gpt-b' })).rejects.toThrow(/model is not one/);
+    await expect(m.startWith({ projectId: 'p1', harness: 'codex', root, title: 'T', effort: 'high' })).rejects.toThrow(/effort is not one/);
+    expect((await client.list()).length).toBe(before);
+    expect(fakeLog(root)).toEqual([]);
+  });
+
+  it('a reported model and effort are set on the started session only, and what a session never reports is answered as unapplied', async () => {
+    const { m } = app(undefined, undefined, undefined, undefined, 400);
+    // A first session reports what Codex offers on this host: only then can a start name one.
+    const first = await m.start({ projectId: 'p1', harness: 'codex', root: rootWithModels(), title: 'T' });
+    const opened = [first];
+    await until(() => m.startChoices('p1', 'codex').efforts.length > 0, 'the reported models and efforts');
+    expect(m.startChoices('p1', 'codex')).toEqual({
+      models: [
+        { id: 'gpt-a', label: 'GPT-A' },
+        { id: 'gpt-b', label: 'GPT-B' },
+      ],
+      efforts: [
+        { id: 'low', label: expect.any(String) },
+        { id: 'high', label: expect.any(String) },
+      ],
+    });
+    // Another harness on the same host reported nothing.
+    expect(m.startChoices('p1', 'claude')).toEqual({ models: [], efforts: [] });
+    await expect(m.startWith({ projectId: 'p1', harness: 'codex', root: newRoot(), title: 'T', model: 'gpt-z' })).rejects.toThrow(/model is not one/);
+
+    const root = rootWithModels();
+    const started = await m.startWith({ projectId: 'p1', harness: 'codex', root, title: 'T', model: 'gpt-b', effort: 'high' });
+    expect(started.unapplied).toEqual([]);
+    const id = started.agentId;
+    opened.push(id);
+    expect(m.snapshot(ref(id))?.session?.setup.model).toBe('gpt-b');
+    expect(m.snapshot(ref(id))?.settings.find((st) => st.id === 'effort')?.current).toBe('high');
+    // The first session keeps its own: the choice is the started session's only.
+    expect(m.snapshot(ref(first))?.session?.setup.model).not.toBe('gpt-b');
+    await m.send(ref(id), 'hello');
+    await until(() => turnStarts(root).length > 0, 'the turn');
+    expect(turnStarts(root)[0]).toMatchObject({ model: 'gpt-b', effort: 'high' });
+
+    // A session whose codex lists no model never reports the named one: it runs with its own, and the start says so.
+    const bare = newRoot();
+    const plain = await m.startWith({ projectId: 'p1', harness: 'codex', root: bare, title: 'T', model: 'gpt-b', effort: 'high' });
+    opened.push(plain.agentId);
+    expect(plain.unapplied).toEqual(['model', 'effort']);
+    await until(() => m.snapshot(ref(plain.agentId))?.state === 'idle', 'idle');
+    await m.send(ref(plain.agentId), 'hello');
+    await until(() => turnStarts(bare).length > 0, 'the turn');
+    expect(turnStarts(bare)[0]).not.toHaveProperty('model');
+    for (const a of opened) await m.close(ref(a));
+  });
+});
+
 describe('permission mode at start', () => {
   const prefs = (codex: AgentPermissions['codex']): (() => AgentPermissions) => () => ({ ...DEFAULT_AGENT_PERMISSIONS, codex });
 
@@ -1009,6 +1205,64 @@ describe('permission mode at start', () => {
     fakeLog(root)
       .filter((l) => l.includes('"method":"thread/resume"'))
       .map((l) => (JSON.parse(l) as { params: Record<string, unknown> }).params);
+
+  it('a manager given no Preferences reader starts a new session at Ask, never the shipped Auto-review', async () => {
+    const record = memoryPermissionRecord();
+    const { m } = app(undefined, record);
+    const root = newRoot();
+    const id = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'T' });
+    await until(() => m.snapshot(ref(id))?.state === 'idle', 'idle');
+    const start = fakeLog(root).find((l) => l.includes('"method":"thread/start"'))!;
+    expect(JSON.parse(start).params).toMatchObject({ approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'user' });
+    expect(record.get(id)).toEqual({ approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'user' });
+    await m.close(ref(id));
+  });
+
+  it('with the shipped default in force (a fresh profile, or a converted one) a new Codex session starts with Auto-review, recorded; a session with no record never gets it', async () => {
+    const record = memoryPermissionRecord();
+    const shipped = (): AgentPermissions => DEFAULT_AGENT_PERMISSIONS;
+    const { m } = app(shipped, record);
+    const root = newRoot();
+    const id = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'T' });
+    await until(() => m.snapshot(ref(id))?.state === 'idle', 'idle');
+    const start = fakeLog(root).find((l) => l.includes('"method":"thread/start"'))!;
+    expect(JSON.parse(start).params).toMatchObject({ approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'auto_review' });
+    expect(m.snapshot(ref(id))?.settings.find((st) => st.id === 'permissions')?.current).toBe('auto-review');
+    expect(m.snapshot(ref(id))?.session?.setup.reviewer).toBe('auto_review');
+    expect(record.get(id)).toEqual({ approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'auto_review' });
+    await m.send(ref(id), 'hello');
+    await until(async () => (await client.list()).find((b) => b.id === id)?.sessionId === 'thread-1', 'the thread id');
+    m.detachAll();
+    // A later app run that has no record of the session (and the same shipped default): the strictest values with
+    // the user answering, never the shipped Auto-review. A fallback is never the default.
+    const { m: next } = app(shipped, memoryPermissionRecord());
+    next.attach(ref(id));
+    await until(() => next.snapshot(ref(id))?.state === 'idle', 'the reattached session');
+    expect(resumes(root).at(-1)).toMatchObject({ threadId: 'thread-1', approvalPolicy: 'untrusted', sandbox: 'read-only', approvalsReviewer: 'user' });
+    expect(JSON.stringify(next.snapshot(ref(id))?.entries)).toContain('were not known');
+    await next.close(ref(id));
+  });
+
+  it('a session started under a stored Ask keeps its own record when the Preferences default is the shipped Auto-review', async () => {
+    const record = memoryPermissionRecord();
+    const { m } = app(prefs({ approvalPolicy: 'on-request', sandbox: 'workspace-write' }), record);
+    const root = newRoot();
+    const id = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'T' });
+    await until(() => m.snapshot(ref(id))?.state === 'idle', 'idle');
+    expect(JSON.parse(fakeLog(root).find((l) => l.includes('"method":"thread/start"'))!).params).toMatchObject({ approvalsReviewer: 'user' });
+    const stored = record.get(id);
+    await m.send(ref(id), 'hello');
+    await until(async () => (await client.list()).find((b) => b.id === id)?.sessionId === 'thread-1', 'the thread id');
+    m.detachAll();
+    const { m: next } = app(() => DEFAULT_AGENT_PERMISSIONS, record);
+    next.attach(ref(id));
+    await until(() => next.snapshot(ref(id))?.state === 'idle', 'the reattached session');
+    expect(resumes(root).at(-1)).toMatchObject({ threadId: 'thread-1', approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'user' });
+    expect(next.snapshot(ref(id))?.settings.find((st) => st.id === 'permissions')?.current).toBe('ask');
+    // The record is not rewritten by the reattach.
+    expect(record.get(id)).toEqual(stored);
+    await next.close(ref(id));
+  });
 
   it('an app restart resumes a found session with its confirmed mode, never the Preferences default', async () => {
     const record = memoryPermissionRecord();
@@ -1361,6 +1615,290 @@ describe('permission mode at start', () => {
  * restorer and the manager wired as in main, over the real helper. A broker that is gone (here stopped behind the
  * app's back, as when it ended idle) is started again under its own agent id on the project's next connect.
  */
+describe("a resume of an earlier conversation starts at the session's own recorded level (real helper, stand-in codex)", () => {
+  const prefs = (codex: AgentPermissions['codex']): (() => AgentPermissions) => () => ({ ...DEFAULT_AGENT_PERMISSIONS, codex });
+  /** The stand-in codex names every thread `thread-1`. */
+  const THREAD = 'thread-1';
+  const KEY = sessionRecordKey(LOCAL_HOST_ID, 'codex', THREAD);
+  const ASK = { approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'user' } as const;
+  const READ_ONLY = { approvalPolicy: 'on-request', sandbox: 'read-only', approvalsReviewer: 'user' } as const;
+  const AUTO_REVIEW = { approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'auto_review' } as const;
+  const FULL_ACCESS = { approvalPolicy: 'never', sandbox: 'danger-full-access', approvalsReviewer: 'user' } as const;
+  const make = (permissions: () => AgentPermissions, sessionPermissionRecord: PermissionRecord, permissionRecord = memoryPermissionRecord()) => {
+    const m = new BrokerAgentManager({
+      profileHash: () => hash,
+      client: () => client,
+      startClient: async () => client,
+      adapter: () => new CodexAdapter({ version: async () => '0.173.0' }),
+      permissions,
+      permissionRecord,
+      sessionPermissionRecord,
+      retryMs: 20,
+      slowRetryMs: 50,
+    });
+    managers.push(m);
+    return { m, record: permissionRecord };
+  };
+  const lastResume = (root: string) =>
+    fakeLog(root)
+      .filter((l) => l.includes('"method":"thread/resume"'))
+      .map((l) => (JSON.parse(l) as { params: Record<string, unknown> }).params)
+      .at(-1);
+  const idle = (m: BrokerAgentManager, id: string) => until(() => m.snapshot(ref(id))?.state === 'idle', 'idle');
+  const said = (m: BrokerAgentManager, id: string): string => JSON.stringify(m.snapshot(ref(id))?.entries ?? []);
+  const picker = (m: BrokerAgentManager, id: string) => m.snapshot(ref(id))?.settings.find((st) => st.id === 'permissions')?.current;
+
+  it('what a session ran with is kept under its harness session id, outlives its closed tab, and is what a resume under a new agent id starts with', async () => {
+    const sessions = memoryPermissionRecord();
+    // The Preferences default is the shipped Auto-review throughout: the resume must not start with it.
+    const { m, record } = make(() => DEFAULT_AGENT_PERMISSIONS, sessions);
+    const root = newRoot();
+    const first = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'T' });
+    await idle(m, first);
+    // Kept as soon as the harness names its session, with what it was started with.
+    await until(() => JSON.stringify(sessions.get(KEY)) === JSON.stringify(AUTO_REVIEW), 'the start values by session');
+    // (main's IPC gate ran before this call)
+    expect(await m.setSetting(ref(first), 'permissions', 'read-only')).toMatchObject({ ok: true });
+    await until(() => JSON.stringify(sessions.get(KEY)) === JSON.stringify(READ_ONLY), 'the changed values by session');
+    await m.close(ref(first));
+    // The tab's own record left with the tab; the session's stays.
+    expect(record.get(first)).toBeUndefined();
+    expect(sessions.get(KEY)).toEqual(READ_ONLY);
+
+    const second = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'T', resume: THREAD });
+    expect(second).not.toBe(first);
+    await idle(m, second);
+    expect(lastResume(root)).toMatchObject({ threadId: THREAD, ...READ_ONLY });
+    expect(picker(m, second)).toBe('read-only');
+    // It is the new tab's record too, and nothing is said: the level was restored as it was.
+    expect(record.get(second)).toEqual(READ_ONLY);
+    expect(said(m, second)).not.toContain('last ran at');
+    await m.close(ref(second));
+  });
+
+  it('a session main has no record of resumes at the Preferences default, as before', async () => {
+    const sessions = memoryPermissionRecord();
+    const { m } = make(() => DEFAULT_AGENT_PERMISSIONS, sessions);
+    const root = newRoot();
+    const id = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'T', resume: THREAD });
+    await idle(m, id);
+    expect(lastResume(root)).toMatchObject({ threadId: THREAD, ...AUTO_REVIEW });
+    expect(said(m, id)).not.toContain('last ran at');
+    await m.close(ref(id));
+    // A record of the same session on another host, or of another harness, is not this session's.
+    const other = memoryPermissionRecord();
+    other.set(sessionRecordKey('host-a', 'codex', THREAD), READ_ONLY);
+    other.set(sessionRecordKey(LOCAL_HOST_ID, 'claude', THREAD), { permissionMode: 'plan' });
+    const { m: next } = make(prefs({ approvalPolicy: 'untrusted', sandbox: 'workspace-write' }), other);
+    const rootB = newRoot();
+    const idB = await next.start({ projectId: 'p1', harness: 'codex', root: rootB, title: 'T', resume: THREAD });
+    await idle(next, idB);
+    expect(lastResume(rootB)).toMatchObject({ approvalPolicy: 'untrusted', sandbox: 'workspace-write', approvalsReviewer: 'user' });
+    await next.close(ref(idB));
+  });
+
+  it('a recorded dangerous level that is not the Preferences default is not restored: the session asks, says so, and that is its record from then on', async () => {
+    const sessions = memoryPermissionRecord();
+    sessions.set(KEY, FULL_ACCESS);
+    const { m, record } = make(() => DEFAULT_AGENT_PERMISSIONS, sessions);
+    const root = newRoot();
+    const id = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'T', resume: THREAD });
+    await idle(m, id);
+    expect(lastResume(root)).toMatchObject({ threadId: THREAD, ...ASK });
+    expect(picker(m, id)).toBe('ask');
+    expect(record.get(id)).toEqual(ASK);
+    await until(() => said(m, id).includes('last ran at'), 'the notice');
+    expect(said(m, id)).toContain(resumeWithheldText('Full Access', 'Ask for approval'));
+    // What it runs at now is what the session is recorded with: a later resume restores Ask, and says nothing.
+    await until(() => JSON.stringify(sessions.get(KEY)) === JSON.stringify(ASK), 'the record of what it runs at');
+    await m.close(ref(id));
+    const again = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'T', resume: THREAD });
+    await idle(m, again);
+    expect(lastResume(root)).toMatchObject(ASK);
+    expect(said(m, again)).not.toContain('last ran at');
+    await m.close(ref(again));
+  });
+
+  it('a recorded dangerous level that is the Preferences default is restored, with no notice', async () => {
+    const sessions = memoryPermissionRecord();
+    sessions.set(KEY, AUTO_REVIEW);
+    const { m } = make(() => DEFAULT_AGENT_PERMISSIONS, sessions);
+    const root = newRoot();
+    const id = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'T', resume: THREAD });
+    await idle(m, id);
+    expect(lastResume(root)).toMatchObject(AUTO_REVIEW);
+    expect(said(m, id)).not.toContain('last ran at');
+    await m.close(ref(id));
+    // The same record under a Preferences default of Ask: Auto-review is no longer the default, so it is withheld.
+    const { m: next } = make(prefs({ approvalPolicy: 'on-request', sandbox: 'workspace-write' }), sessions);
+    const rootB = newRoot();
+    const idB = await next.start({ projectId: 'p1', harness: 'codex', root: rootB, title: 'T', resume: THREAD });
+    await idle(next, idB);
+    expect(lastResume(rootB)).toMatchObject(ASK);
+    await until(() => said(next, idB).includes(resumeWithheldText('Auto-review', 'Ask for approval')), 'the notice');
+    await next.close(ref(idB));
+  });
+
+  it("an approval the start names wins over the session's record", async () => {
+    const sessions = memoryPermissionRecord();
+    sessions.set(KEY, READ_ONLY);
+    const { m } = make(() => DEFAULT_AGENT_PERMISSIONS, sessions);
+    const root = newRoot();
+    const started = await m.startWith({ projectId: 'p1', harness: 'codex', root, title: 'T', resume: THREAD, permissions: { approvalPolicy: 'untrusted', sandbox: 'workspace-write' } });
+    await idle(m, started.agentId);
+    expect(lastResume(root)).toMatchObject({ approvalPolicy: 'untrusted', sandbox: 'workspace-write', approvalsReviewer: 'user' });
+    await m.close(ref(started.agentId));
+  });
+
+  it('a record that cannot be read is Ask with a notice, never the Preferences default', async () => {
+    // An entry that holds no Codex values, and a record file that could not be read at all.
+    const wrong = memoryPermissionRecord();
+    wrong.set(KEY, { permissionMode: 'bypassPermissions' });
+    const lost: PermissionRecord = { ...memoryPermissionRecord(), inspect: () => ({ state: 'unreadable' }) };
+    for (const sessions of [wrong, lost]) {
+      const { m } = make(() => DEFAULT_AGENT_PERMISSIONS, sessions);
+      const root = newRoot();
+      const id = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'T', resume: THREAD });
+      await idle(m, id);
+      expect(lastResume(root)).toMatchObject(ASK);
+      await until(() => said(m, id).includes(RESUME_RECORD_UNREADABLE), 'the notice');
+      await m.close(ref(id));
+    }
+  });
+
+  it('a new session never reads the record, and Pi and agy never keep or read one', async () => {
+    const sessions = memoryPermissionRecord();
+    sessions.set(KEY, READ_ONLY);
+    const { m } = make(() => DEFAULT_AGENT_PERMISSIONS, sessions);
+    const root = newRoot();
+    const id = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'T' });
+    await idle(m, id);
+    expect(JSON.parse(fakeLog(root).find((l) => l.includes('"method":"thread/start"'))!).params).toMatchObject(AUTO_REVIEW);
+    await m.close(ref(id));
+    const read = (m as unknown as { resumePermissions(hostId: string, harness: string, sessionId: string): unknown }).resumePermissions.bind(m);
+    sessions.set(sessionRecordKey(LOCAL_HOST_ID, 'pi', THREAD), { toolAccess: 'tools-read-only' });
+    sessions.set(sessionRecordKey(LOCAL_HOST_ID, 'agy', THREAD), { agyLevel: 'skip-permissions' });
+    expect(read(LOCAL_HOST_ID, 'pi', THREAD)).toBeNull();
+    expect(read(LOCAL_HOST_ID, 'agy', THREAD)).toBeNull();
+  });
+
+  describe('Claude, and a start that fails (stub helper)', () => {
+    const SID = '5f0c1e2a-0000-4000-8000-0000000000aa';
+    const CLAUDE_KEY = sessionRecordKey(LOCAL_HOST_ID, 'claude', SID);
+    /** A helper that lists nothing, records every start, and attaches nothing. */
+    const rig = (permissions: () => AgentPermissions, sessions: PermissionRecord, startFails = false) => {
+      const starts: Array<Record<string, unknown>> = [];
+      const stub = {
+        list: async () => [],
+        start: async (_id: string, spec: Record<string, unknown>) => {
+          starts.push(spec);
+          if (startFails) throw new Error('stub helper: not started');
+        },
+        attach: async () => {
+          throw new Error('stub helper: no attach');
+        },
+      } as unknown as BrokerClient;
+      const record = memoryPermissionRecord();
+      const m = new BrokerAgentManager({
+        profileHash: () => hash,
+        client: () => stub,
+        startClient: async () => stub,
+        isDirectory: async () => true,
+        adapter: () => new CodexAdapter(),
+        permissions,
+        permissionRecord: record,
+        sessionPermissionRecord: sessions,
+        retryMs: 20,
+        slowRetryMs: 50,
+      });
+      managers.push(m);
+      return { m, starts, record };
+    };
+    const notices = (m: BrokerAgentManager): Map<string, { text: string }> => (m as unknown as { stopNotices: Map<string, { text: string }> }).stopNotices;
+    const resumeOf = { projectId: 'p1', harness: 'claude' as const, root: '/w/app', title: 'T', resume: SID };
+
+    it("a Claude resume starts in the session's recorded mode, never the Preferences default", async () => {
+      const sessions = memoryPermissionRecord();
+      sessions.set(CLAUDE_KEY, { permissionMode: 'plan' });
+      const { m, record, starts } = rig(() => DEFAULT_AGENT_PERMISSIONS, sessions);
+      const id = await m.start(resumeOf);
+      expect(record.get(id)).toEqual({ permissionMode: 'plan' });
+      expect(starts[0]).toMatchObject({ harness: 'claude', sessionId: SID, resume: true });
+      expect(notices(m).size).toBe(0);
+      m.detachAll();
+      // With no record: the Preferences default (Auto as shipped).
+      const bare = rig(() => DEFAULT_AGENT_PERMISSIONS, memoryPermissionRecord());
+      expect(bare.record.get(await bare.m.start(resumeOf))).toEqual({ permissionMode: 'auto' });
+      bare.m.detachAll();
+    });
+
+    it('a recorded bypass is restored only under a bypass default; otherwise the binary is started without it, at Ask, with the notice', async () => {
+      const sessions = memoryPermissionRecord();
+      sessions.set(CLAUDE_KEY, { permissionMode: 'bypassPermissions' });
+      const { m, record, starts } = rig(() => DEFAULT_AGENT_PERMISSIONS, sessions);
+      const id = await m.start(resumeOf);
+      expect(record.get(id)).toEqual({ permissionMode: 'default' });
+      expect(starts[0]).not.toHaveProperty('allowBypass');
+      expect([...notices(m).values()].map((n) => n.text)).toEqual([resumeWithheldText('Bypass permissions', 'Ask')]);
+      m.detachAll();
+      const bypass = rig(() => ({ ...DEFAULT_AGENT_PERMISSIONS, claude: { permissionMode: 'bypassPermissions' } }), sessions);
+      const kept = await bypass.m.start(resumeOf);
+      expect(bypass.record.get(kept)).toEqual({ permissionMode: 'bypassPermissions' });
+      expect(bypass.starts[0]).toMatchObject({ allowBypass: true });
+      expect(notices(bypass.m).size).toBe(0);
+      bypass.m.detachAll();
+    });
+
+    it("an approval the start names wins over a recorded dangerous level, and nothing is said about the record it never read", async () => {
+      const sessions = memoryPermissionRecord();
+      sessions.set(CLAUDE_KEY, { permissionMode: 'bypassPermissions' });
+      const { m, record, starts } = rig(() => DEFAULT_AGENT_PERMISSIONS, sessions);
+      const started = await m.startWith({ ...resumeOf, permissions: { permissionMode: 'plan' } });
+      expect(record.get(started.agentId)).toEqual({ permissionMode: 'plan' });
+      expect(starts[0]).not.toHaveProperty('allowBypass');
+      expect(notices(m).size).toBe(0);
+      m.detachAll();
+    });
+
+    it('a session is recorded once the harness names it, also when its level was known before that and is not reported again', async () => {
+      const sessions = memoryPermissionRecord();
+      const { m, record } = rig(() => ({ ...DEFAULT_AGENT_PERMISSIONS, claude: { permissionMode: 'plan' } }), sessions);
+      const id = await m.start({ projectId: 'p1', harness: 'claude', root: '/w/app', title: 'T' });
+      expect(record.get(id)).toEqual({ permissionMode: 'plan' });
+      expect(sessions.inspect(CLAUDE_KEY)).toEqual({ state: 'none' });
+      // The live stream names the session and carries no `settings` event after it.
+      interface Held {
+        view: { epoch: string };
+        seen: number;
+        harness: string | null;
+      }
+      const inner = m as unknown as { sessions: Map<string, Held>; receive(session: Held, frame: Record<string, unknown>): void };
+      const [held] = [...inner.sessions.values()];
+      expect(held).toBeDefined();
+      // The stub helper attaches nothing: the view is given the harness its attach would have named.
+      held!.harness = 'claude';
+      inner.receive(held!, {
+        type: 'event',
+        epoch: held!.view.epoch,
+        seq: held!.seen + 1,
+        at: 0,
+        event: { type: 'session', sessionId: SID, harness: 'claude', capabilities: {}, setup: {} },
+      });
+      expect(sessions.get(CLAUDE_KEY)).toEqual({ permissionMode: 'plan' });
+      m.detachAll();
+    });
+
+    it('a resume whose start fails leaves no notice behind for a later session', async () => {
+      const sessions = memoryPermissionRecord();
+      sessions.set(CLAUDE_KEY, { permissionMode: 'bypassPermissions' });
+      const { m, starts } = rig(() => DEFAULT_AGENT_PERMISSIONS, sessions, true);
+      await expect(m.start(resumeOf)).rejects.toThrow('stub helper: not started');
+      expect(starts).toHaveLength(1);
+      expect(notices(m).size).toBe(0);
+    });
+  });
+});
+
 describe('a remembered session whose broker is gone (real helper, stand-in codex)', () => {
   interface Rig {
     m: BrokerAgentManager;
@@ -1378,7 +1916,10 @@ describe('a remembered session whose broker is gone (real helper, stand-in codex
     ref: (agentId: string) => { projectId: string; agentId: string };
   }
   let rigs = 0;
-  const rig = (store: ResumeFactsStore = memoryResumeFacts(), over: { idleMinutes?: () => number; client?: () => BrokerClient; pid?: string } = {}): Rig => {
+  const rig = (
+    store: ResumeFactsStore = memoryResumeFacts(),
+    over: { idleMinutes?: () => number; client?: () => BrokerClient; pid?: string; efforts?: EffortRecord; startOptionsMs?: number } = {},
+  ): Rig => {
     const warns: string[] = [];
     const pid = over.pid ?? `mem${++rigs}`;
     const ref = (agentId: string) => ({ projectId: pid, agentId });
@@ -1403,9 +1944,14 @@ describe('a remembered session whose broker is gone (real helper, stand-in codex
       profileHash: () => hash,
       client: pick,
       startClient: async () => pick(),
-      adapter: () => new CodexAdapter({ version: async () => '0.173.0' }),
+      adapter: (h) =>
+        h === 'claude'
+          ? new ClaudeAdapter({ auth: async () => null, statusDelayMs: 0, sessions: { list: async () => [], history: async () => [], rename: async () => true } })
+          : new CodexAdapter({ version: async () => '0.173.0' }),
       memory: restorer,
       ...(over.idleMinutes ? { idleMinutes: over.idleMinutes } : {}),
+      ...(over.efforts ? { effortRecord: over.efforts } : {}),
+      ...(over.startOptionsMs ? { startOptionsMs: over.startOptionsMs } : {}),
       warn: (w) => warns.push(w),
       retryMs: 20,
       slowRetryMs: 50,
@@ -1685,6 +2231,253 @@ describe('a remembered session whose broker is gone (real helper, stand-in codex
     expect(specs).toHaveLength(1);
     expect(specs[0]).not.toHaveProperty('idleMinutes');
     o.m.detachAll();
+  });
+
+  describe('the effort it was started with or last took is set again (Claude keeps it only in the binary that took it)', { timeout: 40_000 }, () => {
+    /** A directory whose stand-in lists models with efforts (codex: low, high; claude: low, medium, high at high). */
+    const withModels = (): string => {
+      const root = newRoot();
+      writeFileSync(join(root, 'with-models'), '');
+      return root;
+    };
+    const turnStarts = (root: string) =>
+      fakeLog(root)
+        .filter((l) => l.includes('"method":"turn/start"'))
+        .map((l) => (JSON.parse(l) as { params: Record<string, unknown> }).params);
+    const flags = (root: string): Array<Record<string, unknown>> => {
+      try {
+        return readFileSync(join(root, 'claude-flags.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+      } catch {
+        return [];
+      }
+    };
+    const effortOf = (r: Rig, id: string) => r.m.snapshot(r.ref(id))?.settings.find((st) => st.id === 'effort')?.current;
+    /** The picker names `effort` as the level in use, plainly (never a guess such as "low (not reported)"). */
+    const runs = (r: Rig, id: string, effort: string): boolean => {
+      const setting = r.m.snapshot(r.ref(id))?.settings.find((st) => st.id === 'effort');
+      return setting?.current === effort && setting.choices.find((c) => c.id === effort)?.label === effort;
+    };
+    /** A first session of the harness on this host reports its efforts: only then can a start name one. */
+    const reported = async (r: Rig, harness: 'claude' | 'codex'): Promise<void> => {
+      const first = await r.m.start({ projectId: r.pid, harness, root: withModels(), title: 'T' });
+      await until(() => r.m.startChoices(r.pid, harness).efforts.length > 0, 'the reported efforts');
+      await r.panes.close(r.ref(first));
+    };
+    /** A session started with `effort` that ran a turn, then lost its broker without its tab being closed. */
+    const lostWith = async (r: Rig, harness: 'claude' | 'codex', effort: string): Promise<{ id: string; root: string }> => {
+      await reported(r, harness);
+      const root = withModels();
+      const started = await r.m.startWith({ projectId: r.pid, harness, root, title: 'T', effort });
+      expect(started.unapplied).toEqual([]);
+      const id = started.agentId;
+      await until(() => up(r, id) && runs(r, id, effort), 'the started effort');
+      expect(await r.m.send(r.ref(id), 'hello')).toMatchObject({ ok: true });
+      await until(() => !!r.store.entry(r.pid, id)?.sessionId, 'the session id in the tab memory');
+      await until(() => (r.m.snapshot(r.ref(id))?.entries.some((e) => e.type === (harness === 'claude' ? 'item' : 'user')) ?? false) && up(r, id), 'the turn');
+      r.reconnect();
+      await client.stop(id);
+      expect(await broker(id)).toBeUndefined();
+      return { id, root };
+    };
+
+    it('Codex: restored under its own id, its next turn runs the effort it was started with; a close forgets it', async () => {
+      const efforts = memoryEffortRecord();
+      const r = rig(memoryResumeFacts(), { efforts });
+      const { id, root } = await lostWith(r, 'codex', 'high');
+      expect(turnStarts(root)[0]).toMatchObject({ effort: 'high' });
+      expect(efforts.get(id)).toBe('high');
+      await r.restorer.restore(r.pid);
+      await until(() => up(r, id) && runs(r, id, 'high'), 'the effort set again');
+      expect(count(root, 'thread/resume')).toBe(1);
+      expect(count(root, 'turn/start')).toBe(1); // setting it sends nothing to the harness by itself
+      expect(await r.m.send(r.ref(id), 'again')).toMatchObject({ ok: true });
+      await until(() => turnStarts(root).length === 2, 'the turn after the restore');
+      expect(turnStarts(root)[1]).toMatchObject({ effort: 'high' });
+      await r.panes.close(r.ref(id));
+      expect(efforts.get(id)).toBeUndefined();
+    });
+
+    it('Claude, across an app restart: the new binary runs the effort the session was started with, not its own level', async () => {
+      const file = join(work, `efforts-${randomBytes(4).toString('hex')}.json`);
+      const first = rig(memoryResumeFacts(), { efforts: fileEffortRecord(() => file) });
+      const { id, root } = await lostWith(first, 'claude', 'medium');
+      expect(flags(root)).toEqual([{ effortLevel: 'medium' }]);
+      first.m.detachAll();
+      // A new run of the app reads the profile's file.
+      const second = rig(first.store, { pid: first.pid, efforts: fileEffortRecord(() => file) });
+      await second.restorer.restore(second.pid);
+      await until(() => up(second, id), 'the session back up');
+      await until(() => runs(second, id, 'medium'), 'the effort set again');
+      // Sent to the new binary (resuming the session), and that binary reports it runs it.
+      const argv = readFileSync(join(root, 'claude-argv.log'), 'utf8').split('\n').filter(Boolean);
+      expect(argv).toHaveLength(2);
+      expect(argv[1]).toContain('--resume=');
+      expect(flags(root)).toEqual([{ effortLevel: 'medium' }, { effortLevel: 'medium' }]);
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ [id]: { effort: 'medium' } });
+      await second.panes.close(second.ref(id));
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({});
+    });
+
+    it('a pick in the pane is what a restart of the ended session sets again', async () => {
+      const r = rig(memoryResumeFacts(), { efforts: memoryEffortRecord() });
+      const root = withModels();
+      const id = await r.m.start({ projectId: r.pid, harness: 'codex', root, title: 'T' });
+      await until(() => up(r, id) && effortOf(r, id) !== undefined, 'the effort picker');
+      expect(await r.m.setSetting(r.ref(id), 'effort', 'low')).toMatchObject({ ok: true });
+      await r.m.send(r.ref(id), 'quit'); // the harness ends; the tab offers its restart
+      await until(() => r.m.snapshot(r.ref(id))?.state === 'ended', 'the ended harness');
+      await r.m.restart(r.ref(id), async (_h, dir) => dir);
+      await until(() => up(r, id) && runs(r, id, 'low'), 'the effort set again');
+      await r.m.send(r.ref(id), 'hello');
+      await until(() => turnStarts(root).length === 2, 'the turn after the restart');
+      expect(turnStarts(root)[1]).toMatchObject({ effort: 'low' });
+      await r.panes.close(r.ref(id));
+    });
+
+    it('an effort the restored session does not offer is not claimed: the pane says so and shows what it runs', async () => {
+      const r = rig(memoryResumeFacts(), { efforts: memoryEffortRecord(), startOptionsMs: 400 });
+      const { id, root } = await lostWith(r, 'codex', 'high');
+      rmSync(join(root, 'with-models')); // codex lists no model there any more: no effort is offered
+      await r.restorer.restore(r.pid);
+      await until(() => up(r, id), 'the session back up');
+      await until(() => r.m.snapshot(r.ref(id))?.entries.some((e) => e.type === 'notice' && e.code === EFFORT_NOT_RESTORED_CODE) ?? false, 'the notice');
+      expect(JSON.stringify(r.m.snapshot(r.ref(id))?.entries)).toContain(JSON.stringify(effortNotRestoredText('codex', 'high')).slice(1, -1));
+      expect(effortOf(r, id)).toBeUndefined();
+      expect(r.warns.join('\n')).toMatch(/effort of agent session .* was not set again/);
+      await r.m.send(r.ref(id), 'again');
+      await until(() => turnStarts(root).length === 2, 'the turn after the restore');
+      expect(turnStarts(root)[1]).not.toHaveProperty('effort');
+      await r.panes.close(r.ref(id));
+    });
+
+    const noticed = (r: Rig, id: string): boolean =>
+      r.m.snapshot(r.ref(id))?.entries.some((e) => e.type === 'notice' && e.code === EFFORT_NOT_RESTORED_CODE) ?? false;
+    const settle = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
+
+    it('waits until the new view lists the level: nothing is sent before (a model list that answers late)', async () => {
+      const r = rig(memoryResumeFacts(), { efforts: memoryEffortRecord() });
+      const { id, root } = await lostWith(r, 'codex', 'high');
+      writeFileSync(join(root, 'slow-models'), '800');
+      await r.restorer.restore(r.pid);
+      await until(() => up(r, id) && runs(r, id, 'high'), 'the effort set again');
+      expect(noticed(r, id)).toBe(false);
+      expect(r.warns.join('\n')).not.toMatch(/was not set again/);
+      await r.m.send(r.ref(id), 'again');
+      await until(() => turnStarts(root).length === 2, 'the turn after the restore');
+      expect(turnStarts(root)[1]).toMatchObject({ effort: 'high' });
+      await r.panes.close(r.ref(id));
+    });
+
+    it('a pick made while it waits is what is sent, never the level read before the wait', async () => {
+      const efforts = memoryEffortRecord();
+      const r = rig(memoryResumeFacts(), { efforts, startOptionsMs: 5000 });
+      const { id, root } = await lostWith(r, 'codex', 'high');
+      // The restored thread runs gpt-c, which offers only low: high is not listed, so the re-apply waits.
+      writeFileSync(join(root, 'only-c'), '');
+      await r.restorer.restore(r.pid);
+      await until(() => up(r, id) && effortOf(r, id) !== undefined, 'the effort picker');
+      expect(await r.m.setSetting(r.ref(id), 'effort', 'low')).toMatchObject({ ok: true });
+      expect(efforts.get(id)).toBe('low');
+      await settle(600); // past the re-apply's next look
+      expect(noticed(r, id)).toBe(false);
+      expect(r.warns.join('\n')).not.toMatch(/was not set again/);
+      await r.m.send(r.ref(id), 'again');
+      await until(() => turnStarts(root).length === 2, 'the turn after the restore');
+      expect(turnStarts(root)[1]).toMatchObject({ effort: 'low' });
+      await r.panes.close(r.ref(id));
+    });
+
+    it('a level dropped while it waits (a model change) is neither sent nor told; a close while it waits sends nothing', async () => {
+      const efforts = memoryEffortRecord();
+      const r = rig(memoryResumeFacts(), { efforts, startOptionsMs: 1200 });
+      const { id, root } = await lostWith(r, 'codex', 'high');
+      writeFileSync(join(root, 'only-c'), '');
+      await r.restorer.restore(r.pid);
+      await until(() => up(r, id) && effortOf(r, id) !== undefined, 'the effort picker');
+      // The model the session runs does not offer high: a model change there drops the recorded level.
+      expect(await r.m.setModel(r.ref(id), 'gpt-c')).toMatchObject({ ok: true });
+      expect(efforts.get(id)).toBeUndefined();
+      await settle(1800); // past the re-apply's bound
+      expect(noticed(r, id)).toBe(false);
+      expect(r.warns.join('\n')).not.toMatch(/was not set again/);
+      await r.panes.close(r.ref(id));
+
+      // A close while the re-apply waits: nothing is sent, nothing is told.
+      const second = rig(memoryResumeFacts(), { efforts: memoryEffortRecord(), startOptionsMs: 1200 });
+      const lost2 = await lostWith(second, 'codex', 'high');
+      writeFileSync(join(lost2.root, 'only-c'), '');
+      await second.restorer.restore(second.pid);
+      await until(() => up(second, lost2.id), 'the session back up');
+      await second.panes.close(second.ref(lost2.id));
+      await settle(1800);
+      expect(second.warns.join('\n')).not.toMatch(/was not set again/);
+    });
+
+    it('a refused set is not recorded: the level the session took stays', async () => {
+      const efforts = memoryEffortRecord();
+      const r = rig(memoryResumeFacts(), { efforts });
+      const id = await r.m.start({ projectId: r.pid, harness: 'codex', root: withModels(), title: 'T' });
+      await until(() => up(r, id) && effortOf(r, id) !== undefined, 'the effort picker');
+      expect(await r.m.setSetting(r.ref(id), 'effort', 'low')).toMatchObject({ ok: true });
+      const refused = await r.m.setSetting(r.ref(id), 'effort', 'xhigh'); // not offered by this model
+      expect(refused.ok).toBe(false);
+      expect(efforts.get(id)).toBe('low');
+      await r.panes.close(r.ref(id));
+    });
+
+    it('Claude: a model change to one with no effort levels drops the record, so a later start tells nothing false', async () => {
+      const efforts = memoryEffortRecord();
+      const r = rig(memoryResumeFacts(), { efforts, startOptionsMs: 1200 });
+      await reported(r, 'claude');
+      const root = withModels();
+      const started = await r.m.startWith({ projectId: r.pid, harness: 'claude', root, title: 'T', effort: 'medium' });
+      const id = started.agentId;
+      await until(() => up(r, id) && runs(r, id, 'medium'), 'the started effort');
+      expect(efforts.get(id)).toBe('medium');
+      expect(await r.m.setModel(r.ref(id), 'plain')).toMatchObject({ ok: true });
+      expect(efforts.get(id)).toBeUndefined();
+      expect(await r.m.send(r.ref(id), 'hello')).toMatchObject({ ok: true });
+      await until(() => !!r.store.entry(r.pid, id)?.sessionId, 'the session id in the tab memory');
+      await until(() => (r.m.snapshot(r.ref(id))?.entries.some((e) => e.type === 'item') ?? false) && up(r, id), 'the turn');
+      r.reconnect();
+      await client.stop(id);
+      await r.restorer.restore(r.pid);
+      await until(() => up(r, id) && r.m.snapshot(r.ref(id))?.session?.setup.model === 'plain', 'the session back up on its model');
+      await settle(1800); // past the re-apply's bound
+      expect(noticed(r, id)).toBe(false);
+      expect(flags(root)).toEqual([{ effortLevel: 'medium' }]); // nothing sent to the new binary
+      await r.panes.close(r.ref(id));
+    });
+
+    it('Codex: a level the next model drops is forgotten, and not set again after switching back without a pick', async () => {
+      const efforts = memoryEffortRecord();
+      const r = rig(memoryResumeFacts(), { efforts });
+      const root = withModels();
+      writeFileSync(join(root, 'with-model-c'), '');
+      const id = await r.m.start({ projectId: r.pid, harness: 'codex', root, title: 'T' });
+      await until(() => up(r, id) && effortOf(r, id) !== undefined, 'the effort picker');
+      expect(await r.m.setSetting(r.ref(id), 'effort', 'high')).toMatchObject({ ok: true });
+      // A model that offers it too keeps it; one that does not drops it, as the adapter drops its choice.
+      expect(await r.m.setModel(r.ref(id), 'gpt-b')).toMatchObject({ ok: true });
+      expect(efforts.get(id)).toBe('high');
+      expect(await r.m.setModel(r.ref(id), 'gpt-c')).toMatchObject({ ok: true });
+      expect(efforts.get(id)).toBeUndefined();
+      expect(await r.m.setModel(r.ref(id), 'gpt-a')).toMatchObject({ ok: true });
+      expect(efforts.get(id)).toBeUndefined();
+      expect(await r.m.send(r.ref(id), 'hello')).toMatchObject({ ok: true });
+      await until(() => r.store.entry(r.pid, id)?.sessionId === 'thread-1', 'the thread id in the tab memory');
+      await until(() => turnStarts(root).length === 1 && up(r, id), 'the turn');
+      expect(turnStarts(root)[0]).not.toHaveProperty('effort'); // the session itself no longer holds high
+      r.reconnect();
+      await client.stop(id);
+      await r.restorer.restore(r.pid);
+      await until(() => up(r, id) && effortOf(r, id) !== undefined, 'the session back up');
+      await settle(400);
+      await r.m.send(r.ref(id), 'again');
+      await until(() => turnStarts(root).length === 2, 'the turn after the restore');
+      expect(turnStarts(root)[1]).not.toHaveProperty('effort');
+      await r.panes.close(r.ref(id));
+    });
   });
 });
 
@@ -2115,6 +2908,466 @@ describe('fork into a new tab', () => {
       );
       expect(record.get('src')).toBeUndefined();
       m.detachAll();
+    });
+  });
+});
+
+describe('/cd: a session moved to another directory (real helper, stand-in claude and codex)', () => {
+  afterEach(() => {
+    client.failStops = 0;
+  });
+  const lines = (root: string, file: string): string[] => {
+    try {
+      return readFileSync(join(root, file), 'utf8').split('\n').filter(Boolean);
+    } catch {
+      return [];
+    }
+  };
+  const cdPaths = (root: string): string[] => lines(root, 'claude-cd.log').map((l) => (JSON.parse(l) as { path: string }).path);
+  /** A manager with the app's tab memory, as main wires it (the restorer is the session memory and lists through it). */
+  const movingApp = (
+    o: { cdReplyTimeoutMs?: number; replyTimeoutMs?: number; permissions?: () => AgentPermissions; permissionRecord?: PermissionRecord } = {},
+  ) => {
+    const store = memoryResumeFacts();
+    let manager: BrokerAgentManager | null = null;
+    const restorer = new SessionRestorer({
+      store,
+      sessions: (projectId) => manager!.listed(projectId),
+      revive: async () => 'started',
+      attach: () => undefined,
+      isConnected: () => true,
+    });
+    const m = new BrokerAgentManager({
+      profileHash: () => hash,
+      client: () => client,
+      startClient: async () => client,
+      memory: restorer,
+      adapter: (h) =>
+        h === 'claude'
+          ? new ClaudeAdapter({ auth: async () => null, statusDelayMs: 0, sessions: { list: async () => [], history: async () => [], rename: async () => true } })
+          : new CodexAdapter({ version: async () => '0.173.0' }),
+      retryMs: 20,
+      slowRetryMs: 50,
+      ...o,
+    });
+    manager = m;
+    managers.push(m);
+    return { m, store, restorer };
+  };
+  const idle = (m: BrokerAgentManager, id: string) => () => m.snapshot(ref(id))?.link === 'attached' && m.snapshot(ref(id))?.state === 'idle';
+  /** A session of `harness` in a new directory, with one turn of its own. */
+  const conversed = async (harness: 'claude' | 'codex', o: Parameters<typeof movingApp>[0] = {}) => {
+    const app = movingApp(o);
+    const from = newRoot();
+    const id = await app.m.start({ projectId: 'p1', harness, root: from, title: 'Work' });
+    await until(idle(app.m, id), 'the session');
+    expect(await app.m.send(ref(id), 'hello')).toMatchObject({ ok: true });
+    // Its turn ended (the stand-in codex answers with no item, the stand-in claude with one).
+    const done = harness === 'claude' ? 'item' : 'user';
+    await until(() => (app.m.snapshot(ref(id))?.entries.some((e) => e.type === done) ?? false) && idle(app.m, id)(), 'the turn');
+    const sessionId = app.m.snapshot(ref(id))!.session!.sessionId;
+    return { ...app, from, id, sessionId };
+  };
+  const listed = async (id: string) => (await client.list()).find((b) => b.id === id && b.live && !b.exited);
+  /** Live brokers of the harness session on the host (one writer: never more than one). */
+  const holders = async (sessionId: string) => (await client.list()).filter((b) => b.sessionId === sessionId && b.live && !b.exited);
+  /** The manager's own session (what a test cannot reach through its surface). */
+  const held = (m: BrokerAgentManager, id: string) =>
+    [
+      ...(m as unknown as { sessions: Map<string, { agentId: string; key: string; link: string; view: Record<string, unknown> }> }).sessions.values(),
+    ].find((x) => x.agentId === id)!;
+
+  it('Claude: the binary moves to the RESOLVED directory first, then it is restarted there under the same agent id, resuming it', async () => {
+    const { m, store, from, id, sessionId } = await conversed('claude');
+    // `authorize` resolves what was asked for (a link, on the session's host) to another path: that path is used.
+    const asked = newRoot();
+    const to = newRoot();
+    const authorized: Array<[string, string]> = [];
+    expect(await m.changeDirectory(ref(id), asked, async (h, r) => (authorized.push([h, r]), to))).toEqual({ root: to, changed: true });
+    expect(authorized).toEqual([['claude', asked]]);
+    // The move went to the running binary with the resolved path alone (never a trust field), before it was stopped.
+    expect(lines(from, 'claude-cd.log').map((l) => JSON.parse(l) as Record<string, unknown>)).toEqual([
+      expect.objectContaining({ subtype: 'set_cwd', path: to }),
+    ]);
+    expect(lines(from, 'claude-cd.log')[0]).not.toMatch(/trust/);
+    await until(idle(m, id), 'the session in its new directory');
+    // The broker runs there under the same agent id, resuming the same session.
+    expect(await listed(id)).toMatchObject({ root: to, sessionId, harness: 'claude' });
+    expect(lines(to, 'claude-argv.log').map((l) => JSON.parse(l) as string[]).at(-1)).toContain(`--resume=${sessionId}`);
+    expect(lines(asked, 'claude-argv.log')).toEqual([]);
+    expect(m.snapshot(ref(id))!.cwd).toBe(to);
+    expect(store.get('p1', id)).toMatchObject({ cwd: to, sessionId });
+    await until(() => JSON.stringify(m.snapshot(ref(id))!.entries).includes(movedText('claude', to, true)), 'the notice');
+    // A resume that names the session's earlier directory reaches its one writer, never a second Claude.
+    expect(await m.start({ projectId: 'p1', harness: 'claude', root: from, title: 'Work', resume: sessionId })).toBe(id);
+    expect((await holders(sessionId)).map((b) => b.id)).toEqual([id]);
+    await m.close(ref(id));
+  });
+
+  it('Codex: restarted in the resolved directory resuming the thread there (no move of its own first)', async () => {
+    const { m, store, from, id, sessionId } = await conversed('codex');
+    const asked = newRoot();
+    const to = newRoot();
+    expect(await m.changeDirectory(ref(id), asked, async () => to)).toEqual({ root: to, changed: true });
+    await until(idle(m, id), 'the session in its new directory');
+    expect(await listed(id)).toMatchObject({ root: to, sessionId, harness: 'codex' });
+    const resumed = fakeLog(to).map((l) => JSON.parse(l) as { method?: string; params?: { threadId?: string; cwd?: string } }).filter((x) => x.method === 'thread/resume');
+    expect(resumed).toEqual([expect.objectContaining({ params: expect.objectContaining({ threadId: sessionId, cwd: to }) })]);
+    expect(fakeLog(from).some((l) => l.includes('"method":"thread/resume"'))).toBe(false);
+    expect(fakeLog(asked)).toEqual([]);
+    expect(store.get('p1', id)).toMatchObject({ cwd: to });
+    await until(() => JSON.stringify(m.snapshot(ref(id))!.entries).includes(movedText('codex', to, true)), 'the notice');
+    // A resume naming the thread's earlier directory reaches its holder (codex would refuse a second writer).
+    expect(await m.start({ projectId: 'p1', harness: 'codex', root: from, title: 'Work', resume: sessionId })).toBe(id);
+    expect((await holders(sessionId)).map((b) => b.id)).toEqual([id]);
+    await m.close(ref(id));
+  });
+
+  it('Codex: the effort the pane picked is set again on the session restarted in its new directory', async () => {
+    const app = movingApp();
+    const withModels = (): string => {
+      const d = newRoot();
+      writeFileSync(join(d, 'with-models'), '');
+      return d;
+    };
+    const from = withModels();
+    const id = await app.m.start({ projectId: 'p1', harness: 'codex', root: from, title: 'Work' });
+    const effort = () => app.m.snapshot(ref(id))?.settings.find((st) => st.id === 'effort');
+    await until(() => idle(app.m, id)() && effort() !== undefined, 'the effort picker');
+    expect(await app.m.setSetting(ref(id), 'effort', 'low')).toMatchObject({ ok: true });
+    expect(await app.m.send(ref(id), 'hello')).toMatchObject({ ok: true });
+    await until(() => (app.m.snapshot(ref(id))?.entries.some((e) => e.type === 'user') ?? false) && idle(app.m, id)(), 'the turn');
+    const to = withModels();
+    expect(await app.m.changeDirectory(ref(id), to, async () => to)).toEqual({ root: to, changed: true });
+    await until(() => idle(app.m, id)() && effort()?.current === 'low' && effort()?.choices.find((c) => c.id === 'low')?.label === 'low', 'the effort set again');
+    await app.m.send(ref(id), 'again');
+    const turns = () => fakeLog(to).filter((l) => l.includes('"method":"turn/start"'));
+    await until(() => turns().length === 1, 'the turn in the new directory');
+    expect((JSON.parse(turns()[0]!) as { params: Record<string, unknown> }).params).toMatchObject({ effort: 'low' });
+    await app.m.close(ref(id));
+  });
+
+  it('Codex: a turn that starts while the move is being authorized is never cut by the stop', async () => {
+    const { m, from, id } = await conversed('codex');
+    const before = await listed(id);
+    const to = newRoot();
+    // The approval keeps the turn waiting: by the stop, the session is no longer idle.
+    const moving = m.changeDirectory(ref(id), to, async (_h, r) => {
+      await m.send(ref(id), 'approve');
+      await until(() => (m.snapshot(ref(id))?.pending.length ?? 0) === 1, 'the approval');
+      return r;
+    });
+    await expect(moving).rejects.toThrow(CD_NOT_IDLE);
+    expect(await listed(id)).toMatchObject({ root: from, pid: before!.pid, startedAt: before!.startedAt });
+    expect(m.snapshot(ref(id))!.pending).toHaveLength(1);
+    // Only the trust decision ran there (before anything changes); no app-server was started in it.
+    expect(fakeLog(to).some((l) => l.includes('"method":"thread/'))).toBe(false);
+    await m.close(ref(id));
+  });
+
+  it('a refused consent, a busy session, the same directory and a refused move change nothing', async () => {
+    const { m, store, from, id } = await conversed('claude');
+    const before = await listed(id);
+    const to = newRoot();
+    await expect(m.changeDirectory(ref(id), to, async () => Promise.reject(new Error(AGENT_CONSENT_REQUIRED)))).rejects.toThrow(AGENT_CONSENT_REQUIRED);
+    expect(await m.changeDirectory(ref(id), from, async (_h, r) => r)).toEqual({ root: from, changed: false });
+    // Claude Code has not trusted the directory: refused with why, the session goes on where it was.
+    writeFileSync(join(to, 'untrusted'), '');
+    await expect(m.changeDirectory(ref(id), to, async (_h, r) => r)).rejects.toThrow(needsTrustText(to));
+    expect(await m.send(ref(id), 'slow')).toMatchObject({ ok: true });
+    await until(() => m.snapshot(ref(id))?.state === 'running', 'the slow turn');
+    await expect(m.changeDirectory(ref(id), to, async (_h, r) => r)).rejects.toThrow(CD_NOT_IDLE);
+    await until(idle(m, id), 'the slow turn to end');
+    // The same broker, in the same directory, with the same memory; only the trust refusal reached the binary.
+    expect(await listed(id)).toMatchObject({ root: from, pid: before!.pid, startedAt: before!.startedAt });
+    expect(lines(from, 'claude-cd.log')).toHaveLength(1);
+    expect(store.get('p1', id)).toMatchObject({ cwd: from });
+    await m.close(ref(id));
+  });
+
+  it('refuses before anything reaches the harness: something waiting or queued, an unturned fork, a restore, a directory gone', async () => {
+    const { m, restorer, from, id } = await conversed('claude');
+    const before = await listed(id);
+    const to = newRoot();
+    let asked = 0;
+    const authorize = async (_h: string, r: string) => (asked++, r);
+    const s = held(m, id);
+    const view = s.view;
+    // An idle view with a request still waiting (one that does not block), or with a message queued.
+    s.view = { ...view, pending: [{ requestId: 'r1', type: 'question' }] };
+    await expect(m.changeDirectory(ref(id), to, authorize)).rejects.toThrow(CD_NOT_IDLE);
+    s.view = { ...view, queue: [{ id: 'q1', text: 'later' }] };
+    await expect(m.changeDirectory(ref(id), to, authorize)).rejects.toThrow(CD_NOT_IDLE);
+    s.view = view;
+    // An idle view whose link is not attached (its connection is being opened again): nothing can be moved through it.
+    const link = s.link;
+    s.link = 'connecting';
+    await expect(m.changeDirectory(ref(id), to, authorize)).rejects.toThrow(CD_NOT_IDLE);
+    s.link = link;
+    // A fork with no turn of its own (its restart forks again, in its source's directory).
+    forksOf(m).set(s.key, { source: 'src', sourceRef: ref('src'), started: true, turned: false, ownView: false });
+    await expect(m.changeDirectory(ref(id), to, authorize)).rejects.toThrow('no turn of its own');
+    forksOf(m).delete(s.key);
+    // Being started again by the restore.
+    (restorer as unknown as { restoring: () => boolean }).restoring = () => true;
+    await expect(m.changeDirectory(ref(id), to, authorize)).rejects.toThrow('being started again');
+    delete (restorer as unknown as { restoring?: unknown }).restoring;
+    expect(asked).toBe(0);
+    // A directory gone after it was authorized: refused before the binary is asked to move.
+    const gone = join(real, `gone-${n}`);
+    await expect(m.changeDirectory(ref(id), gone, authorize)).rejects.toThrow('not a directory');
+    expect(lines(from, 'claude-cd.log')).toEqual([]);
+    expect(await listed(id)).toMatchObject({ root: from, pid: before!.pid, startedAt: before!.startedAt });
+    await m.close(ref(id));
+  });
+
+  it('a restart that fails after the move leaves the tab ended with its memory in the new directory, and no stale notice', async () => {
+    const { m, store, id, sessionId } = await conversed('claude');
+    const to = newRoot();
+    writeFileSync(join(to, 'vanish'), '');
+    await expect(m.changeDirectory(ref(id), to, async (_h, r) => r)).rejects.toThrow();
+    // The conversation moved with the binary before the stop: a Restart resumes it there.
+    expect(store.get('p1', id)).toMatchObject({ cwd: to, sessionId });
+    expect(await listed(id)).toBeUndefined();
+    await until(() => m.snapshot(ref(id))?.link === 'not-running', 'the tab to show the session ended');
+    expect((m as unknown as { stopNotices: Map<string, unknown> }).stopNotices.size).toBe(0);
+    await m.close(ref(id));
+  });
+
+  it('a stop that fails once after the move is tried again: the session is restarted in the new directory', async () => {
+    const { m, store, id, sessionId } = await conversed('claude');
+    const to = newRoot();
+    client.failStops = 1;
+    expect(await m.changeDirectory(ref(id), to, async (_h, r) => r)).toEqual({ root: to, changed: true });
+    expect(client.failStops).toBe(0);
+    await until(idle(m, id), 'the session in its new directory');
+    expect(await listed(id)).toMatchObject({ root: to, sessionId });
+    expect((await holders(sessionId)).map((b) => b.id)).toEqual([id]);
+    expect(store.get('p1', id)).toMatchObject({ cwd: to });
+    await m.close(ref(id));
+  });
+
+  it('a stop that keeps failing after the move: the session stays in the new directory for every reader, and /cd there again finishes it', async () => {
+    const { m, store, restorer, from, id, sessionId } = await conversed('claude');
+    const to = newRoot();
+    client.failStops = 99;
+    await expect(m.changeDirectory(ref(id), to, async (_h, r) => r)).rejects.toThrow(
+      cdNotRestarted('claude', to, 'the helper could not stop it now'),
+    );
+    // The broker still runs where it was started; the binary and its conversation are in `to`.
+    expect(await listed(id)).toMatchObject({ root: from, sessionId });
+    expect(store.get('p1', id)).toMatchObject({ cwd: to, sessionId });
+    // What lists the session, and a restore pass over that listing, keep it in `to` (never moved back).
+    expect((await m.listed('p1')).find((l) => l.agentId === id)).toMatchObject({ root: to });
+    await restorer.restore('p1');
+    expect(store.get('p1', id)).toMatchObject({ cwd: to });
+    // Nothing starts a turn the restart would cut, and a resume from the launcher in `to` reaches the one writer.
+    expect(await m.send(ref(id), 'hello')).toMatchObject({ ok: false, error: MOVING });
+    expect(await m.start({ projectId: 'p1', harness: 'claude', root: to, title: 'Work', resume: sessionId })).toBe(id);
+    expect((await holders(sessionId)).map((b) => b.id)).toEqual([id]);
+    // The same /cd again goes through the move latch (the binary is not asked twice) and finishes the move.
+    client.failStops = 0;
+    expect(await m.changeDirectory(ref(id), to, async (_h, r) => r)).toEqual({ root: to, changed: true });
+    await until(idle(m, id), 'the session in its new directory');
+    expect(await listed(id)).toMatchObject({ root: to, sessionId });
+    expect(cdPaths(from)).toEqual([to]);
+    expect((await holders(sessionId)).map((b) => b.id)).toEqual([id]);
+    // Restarted there, nothing is owed any more: the same directory is "already there" again.
+    expect(await m.changeDirectory(ref(id), to, async (_h, r) => r)).toEqual({ root: to, changed: false });
+    await m.close(ref(id));
+  });
+
+  it('after a move whose restart failed, /cd back to the old directory is a move (never "already there"), and a Restart resumes where the binary went', async () => {
+    const { m, from, id, sessionId } = await conversed('claude');
+    const to = newRoot();
+    client.failStops = 99;
+    await expect(m.changeDirectory(ref(id), to, async (_h, r) => r)).rejects.toThrow(cdNotRestarted('claude', to, 'the helper could not stop it now'));
+    client.failStops = 0;
+    expect(await m.changeDirectory(ref(id), from, async (_h, r) => r)).toEqual({ root: from, changed: true });
+    expect(cdPaths(from)).toEqual([to, from]);
+    await until(idle(m, id), 'the session back in its directory');
+    expect(await listed(id)).toMatchObject({ root: from, sessionId });
+
+    // Again, and this time the binary ends before the move is finished: its Restart starts it where it moved to.
+    const next = newRoot();
+    client.failStops = 99;
+    await expect(m.changeDirectory(ref(id), next, async (_h, r) => r)).rejects.toThrow(cdNotRestarted('claude', next, 'the helper could not stop it now'));
+    client.failStops = 0;
+    const broker = (await listed(id))!;
+    for (const pid of execFileSync('pgrep', ['-P', String(broker.pid)], { encoding: 'utf8' }).split('\n').filter(Boolean)) process.kill(Number(pid));
+    await until(() => m.snapshot(ref(id))?.state === 'ended', 'the binary to end');
+    await m.restart(ref(id));
+    await until(idle(m, id), 'the restarted session');
+    expect(await listed(id)).toMatchObject({ root: next, sessionId });
+    expect(lines(next, 'claude-argv.log').map((l) => JSON.parse(l) as string[]).at(-1)).toContain(`--resume=${sessionId}`);
+    await m.close(ref(id));
+  });
+
+  it('a move that is not answered in time is an unknown outcome, never a refusal: /cd there again finishes it', async () => {
+    const { m, store, from, id, sessionId } = await conversed('claude', { cdReplyTimeoutMs: 300 });
+    const to = newRoot();
+    writeFileSync(join(to, 'slow-cd'), '1200');
+    await expect(m.changeDirectory(ref(id), to, async (_h, r) => r)).rejects.toThrow(cdUnanswered('claude', to));
+    // The binary moves while main waits; nothing is claimed of where it is: no "already in" the old directory.
+    await expect(m.changeDirectory(ref(id), from, async (_h, r) => r)).rejects.toThrow(MOVING);
+    expect(store.get('p1', id)).toMatchObject({ cwd: from });
+    // An unconfirmed move is not a move the session is owed: what lists it still names the broker's directory.
+    expect((await m.listed('p1')).find((l) => l.agentId === id)).toMatchObject({ root: from });
+    await new Promise((r) => setTimeout(r, 1300));
+    expect(await m.changeDirectory(ref(id), to, async (_h, r) => r)).toEqual({ root: to, changed: true });
+    await until(idle(m, id), 'the session in its new directory');
+    expect(await listed(id)).toMatchObject({ root: to, sessionId });
+    expect(store.get('p1', id)).toMatchObject({ cwd: to });
+    expect(cdPaths(from)).toEqual([to]);
+    expect((await holders(sessionId)).map((b) => b.id)).toEqual([id]);
+    await m.close(ref(id));
+  });
+
+  it('a move waits for its own longer answer time, not the one of other commands', async () => {
+    const { m, id, sessionId } = await conversed('claude', { replyTimeoutMs: 400, cdReplyTimeoutMs: 5000 });
+    const to = newRoot();
+    writeFileSync(join(to, 'slow-cd'), '900');
+    expect(await m.changeDirectory(ref(id), to, async (_h, r) => r)).toEqual({ root: to, changed: true });
+    await until(idle(m, id), 'the session in its new directory');
+    expect(await listed(id)).toMatchObject({ root: to, sessionId });
+    await m.close(ref(id));
+  });
+
+  it("a move whose view's connection closes is an unknown outcome: asked again on a new view, the binary says it is there", async () => {
+    const { m, from, id, sessionId } = await conversed('claude');
+    const to = newRoot();
+    writeFileSync(join(to, 'slow-cd'), '800');
+    const moving = m.changeDirectory(ref(id), to, async (_h, r) => r);
+    await until(() => cdPaths(from).length === 1, 'the move at the binary');
+    m.detach(ref(id));
+    await expect(moving).rejects.toThrow(cdUnanswered('claude', to));
+    await new Promise((r) => setTimeout(r, 900));
+    m.attach(ref(id));
+    await until(idle(m, id), 'a new view');
+    expect(await m.changeDirectory(ref(id), to, async (_h, r) => r)).toEqual({ root: to, changed: true });
+    // The new view asked the binary again (a new host knows no earlier move): it answered that it is there already.
+    expect(cdPaths(from)).toEqual([to, to]);
+    await until(idle(m, id), 'the session in its new directory');
+    expect(await listed(id)).toMatchObject({ root: to, sessionId });
+    expect((await holders(sessionId)).map((b) => b.id)).toEqual([id]);
+    await m.close(ref(id));
+  });
+
+  it('a second move with no answer never replaces a confirmed one: the session stays owed the move the binary confirmed', async () => {
+    const { m, from, id, sessionId } = await conversed('claude', { cdReplyTimeoutMs: 300 });
+    const to = newRoot();
+    client.failStops = 99;
+    await expect(m.changeDirectory(ref(id), to, async (_h, r) => r)).rejects.toThrow(cdNotRestarted('claude', to, 'the helper could not stop it now'));
+    client.failStops = 0;
+    // Elsewhere, and no answer in time: where the binary is now is not known; the confirmed move is still owed.
+    const next = newRoot();
+    writeFileSync(join(next, 'slow-cd'), '1200');
+    await expect(m.changeDirectory(ref(id), next, async (_h, r) => r)).rejects.toThrow(cdUnanswered('claude', next));
+    expect((await m.listed('p1')).find((l) => l.agentId === id)).toMatchObject({ root: to });
+    // Once the binary moved, the same /cd again finishes that move.
+    await new Promise((r) => setTimeout(r, 1300));
+    expect(await m.changeDirectory(ref(id), next, async (_h, r) => r)).toEqual({ root: next, changed: true });
+    await until(idle(m, id), 'the session in its new directory');
+    expect(await listed(id)).toMatchObject({ root: next, sessionId });
+    expect(cdPaths(from)).toEqual([to, next]);
+    await m.close(ref(id));
+  });
+
+  it('Claude: a session with no conversation yet is not moved first; it starts in the new directory as a new session', async () => {
+    const app = movingApp();
+    const from = newRoot();
+    const id = await app.m.start({ projectId: 'p1', harness: 'claude', root: from, title: 'Work' });
+    await until(idle(app.m, id), 'the session');
+    const to = newRoot();
+    expect(await app.m.changeDirectory(ref(id), to, async (_h, r) => r)).toEqual({ root: to, changed: true });
+    await until(idle(app.m, id), 'the session in its new directory');
+    // No transcript to move: the binary was never asked, and nothing is resumed.
+    expect(cdPaths(from)).toEqual([]);
+    expect(await listed(id)).toMatchObject({ root: to, harness: 'claude' });
+    const argv = lines(to, 'claude-argv.log').map((l) => JSON.parse(l) as string[]).at(-1)!;
+    expect(argv.some((a) => a.startsWith('--resume'))).toBe(false);
+    await until(() => JSON.stringify(app.m.snapshot(ref(id))!.entries).includes(movedText('claude', to, false)), 'the notice');
+    await app.m.close(ref(id));
+  });
+
+  describe("the session's own permissions go with it, never the Preferences default", () => {
+    const mode = (m: BrokerAgentManager, id: string, setting: string) => m.snapshot(ref(id))?.settings.find((st) => st.id === setting)?.current;
+    const resumesIn = (root: string) =>
+      fakeLog(root)
+        .map((l) => JSON.parse(l) as { method?: string; params?: Record<string, unknown> })
+        .filter((x) => x.method === 'thread/resume')
+        .map((x) => x.params!);
+    const codexLoose = (): AgentPermissions => ({ ...DEFAULT_AGENT_PERMISSIONS, codex: { approvalPolicy: 'never', sandbox: 'danger-full-access' } });
+
+    it('Claude: a session set to ask (default) under a bypass default restarts asking, started without bypass allowed', async () => {
+      const bypass = (): AgentPermissions => ({ ...DEFAULT_AGENT_PERMISSIONS, claude: { permissionMode: 'bypassPermissions' } });
+      const { m, id, sessionId } = await conversed('claude', { permissions: bypass });
+      expect(mode(m, id, 'permissionMode')).toBe('bypassPermissions');
+      expect((await listed(id))?.allowBypass).toBe(true);
+      expect(await m.setSetting(ref(id), 'permissionMode', 'default')).toMatchObject({ ok: true });
+      await until(() => mode(m, id, 'permissionMode') === 'default', 'the narrower mode');
+      const to = newRoot();
+      expect(await m.changeDirectory(ref(id), to, async (_h, r) => r)).toEqual({ root: to, changed: true });
+      await until(idle(m, id), 'the session in its new directory');
+      const now = (await listed(id))!;
+      expect(now).toMatchObject({ root: to, sessionId });
+      expect(now.allowBypass ?? false).toBe(false);
+      const argv = lines(to, 'claude-argv.log').map((l) => JSON.parse(l) as string[]).at(-1)!;
+      expect(argv).toContain(`--resume=${sessionId}`);
+      expect(argv).not.toContain('--allow-dangerously-skip-permissions');
+      expect(mode(m, id, 'permissionMode')).toBe('default');
+      expect(m.snapshot(ref(id))?.session?.setup.permissionMode).toBe('default');
+      await m.close(ref(id));
+    });
+
+    it('Claude: a view that shows no mode and no record restarts at Ask, never the shipped Auto (a fallback is never the default)', async () => {
+      const record = memoryPermissionRecord();
+      const { m, id, sessionId } = await conversed('claude', { permissions: () => DEFAULT_AGENT_PERMISSIONS, permissionRecord: record });
+      // The new session took the shipped default and recorded it.
+      expect(mode(m, id, 'permissionMode')).toBe('auto');
+      expect(record.get(id)).toEqual({ permissionMode: 'auto' });
+      record.delete(id);
+      const s = held(m, id);
+      s.view = { ...s.view, settings: [] };
+      const to = newRoot();
+      expect(await m.changeDirectory(ref(id), to, async (_h, r) => r)).toEqual({ root: to, changed: true });
+      await until(idle(m, id), 'the session in its new directory');
+      expect((await listed(id))!).toMatchObject({ root: to, sessionId });
+      expect(mode(m, id, 'permissionMode')).toBe('default');
+      expect(m.snapshot(ref(id))?.session?.setup.permissionMode).toBe('default');
+      await m.close(ref(id));
+    });
+
+    it('Codex: a session set read-only under a never-ask, full-access default resumes read-only in the new directory', async () => {
+      const { m, from, id, sessionId } = await conversed('codex', { permissions: codexLoose });
+      const started = fakeLog(from).find((l) => l.includes('"method":"thread/start"'))!;
+      expect(JSON.parse(started).params).toMatchObject({ approvalPolicy: 'never', sandbox: 'danger-full-access' });
+      expect(await m.setSetting(ref(id), 'permissions', 'read-only')).toMatchObject({ ok: true });
+      await until(() => mode(m, id, 'permissions') === 'read-only', 'the narrower permissions');
+      const to = newRoot();
+      expect(await m.changeDirectory(ref(id), to, async (_h, r) => r)).toEqual({ root: to, changed: true });
+      await until(idle(m, id), 'the session in its new directory');
+      expect(resumesIn(to)).toEqual([
+        expect.objectContaining({ threadId: sessionId, cwd: to, approvalPolicy: 'on-request', sandbox: 'read-only' }),
+      ]);
+      expect(mode(m, id, 'permissions')).toBe('read-only');
+      await m.close(ref(id));
+    });
+
+    it('Codex: a view that shows no permissions and no record resumes with the strictest values and says so (reached only by a view without the setting)', async () => {
+      const record = memoryPermissionRecord();
+      const { m, id, sessionId } = await conversed('codex', { permissions: codexLoose, permissionRecord: record });
+      record.delete(id);
+      const s = held(m, id);
+      s.view = { ...s.view, settings: [] };
+      const to = newRoot();
+      expect(await m.changeDirectory(ref(id), to, async (_h, r) => r)).toEqual({ root: to, changed: true });
+      await until(idle(m, id), 'the session in its new directory');
+      expect(resumesIn(to)).toEqual([
+        expect.objectContaining({ threadId: sessionId, cwd: to, approvalPolicy: 'untrusted', sandbox: 'read-only' }),
+      ]);
+      await until(() => JSON.stringify(m.snapshot(ref(id))!.entries).includes('were not known'), 'the notice');
+      await m.close(ref(id));
     });
   });
 });

@@ -20,7 +20,6 @@ vi.mock('../providerClient', () => ({
 
 import { terminalsSliceOf, useTerminalsStore } from './terminalsStore';
 import { pendingTerminalDirectory, pendingTerminalHarness } from './terminalRegistry';
-import { tabKeyId, useWorkspaceTabsStore } from '../workspace/workspaceTabsStore';
 import { tabLabelsOf, useTerminalTabLabelsStore } from '../workspace/terminalTabLabelsStore';
 
 const slice = (projectId: string) => terminalsSliceOf(useTerminalsStore.getState(), projectId);
@@ -68,7 +67,7 @@ describe('useTerminalsStore project boundaries', () => {
   it('does not synthesize a retired t1 when mux topology has no panes', async () => {
     bridge.list.mockResolvedValue([]);
 
-    await useTerminalsStore.getState().init(false);
+    await useTerminalsStore.getState().init();
 
     expect(slice('project-a')).toMatchObject({ keys: [], activeKey: null, loaded: true });
   });
@@ -78,7 +77,7 @@ describe('useTerminalsStore project boundaries', () => {
     activeProjectId = 'project-b';
     bridge.list.mockResolvedValue([]);
 
-    await useTerminalsStore.getState().init(false);
+    await useTerminalsStore.getState().init();
 
     expect(useTerminalsStore.getState().projectId).toBe('project-b');
     expect(slice('project-b')).toMatchObject({ keys: [], activeKey: null });
@@ -118,45 +117,16 @@ describe('useTerminalsStore project boundaries', () => {
 describe('useTerminalsStore review fixes', () => {
   it('a failed list is a fallback, never authoritative', async () => {
     bridge.list.mockRejectedValue(new Error('boom'));
-    await useTerminalsStore.getState().init(true);
-    expect(slice('project-a')).toMatchObject({ keys: ['t1'], loaded: false });
+    await useTerminalsStore.getState().init();
+    expect(slice('project-a')).toMatchObject({ keys: [], loaded: false });
   });
 
   it('keeps the current activeKey when it is still in the inventory', async () => {
     seed('project-a', ['t1', 't2'], 't2');
     useTerminalsStore.setState({ projectId: null });
     bridge.list.mockResolvedValue(['t1', 't2']);
-    await useTerminalsStore.getState().init(false);
+    await useTerminalsStore.getState().init();
     expect(slice('project-a').activeKey).toBe('t2');
-  });
-
-  it('a cold start restores the saved terminal active tab; a live selection or a missing key wins over it', async () => {
-    const saved = (k: string) => tabKeyId({ kind: 'terminal', backend: 'session', epoch: '', id: k });
-    useWorkspaceTabsStore.setState({ byProject: { 'project-a': { order: [], active: saved('t2') } } });
-    bridge.list.mockResolvedValue(['t1', 't2']);
-    await useTerminalsStore.getState().init(false);
-    expect(slice('project-a').activeKey).toBe('t2');
-    // This activation already has a selection: the saved tab does not override it.
-    seed('project-a', ['t1', 't2'], 't1');
-    useTerminalsStore.setState({ projectId: null });
-    await useTerminalsStore.getState().init(false);
-    expect(slice('project-a').activeKey).toBe('t1');
-    // The saved tab is gone from the inventory: first key.
-    useTerminalsStore.setState({ projectId: null, byProject: {} });
-    bridge.list.mockResolvedValue(['t1', 't3']);
-    await useTerminalsStore.getState().init(false);
-    expect(slice('project-a').activeKey).toBe('t1');
-    useWorkspaceTabsStore.setState({ byProject: {} });
-  });
-
-  it('removing a session tab clears its label and saved order so a reused key starts fresh', () => {
-    seed('project-a', ['t1', 't2'], 't1');
-    const id = tabKeyId({ kind: 'terminal', backend: 'session', epoch: '', id: 't2' });
-    useTerminalTabLabelsStore.getState().rename('project-a', id, 'logs');
-    useWorkspaceTabsStore.getState().setOrder('project-a', ['x', id]);
-    useTerminalsStore.getState().remove('t2', 'project-a');
-    expect(tabLabelsOf(useTerminalTabLabelsStore.getState(), 'project-a')[id]).toBeUndefined();
-    expect(useWorkspaceTabsStore.getState().byProject['project-a']?.order).toEqual(['x']);
   });
 });
 
@@ -171,16 +141,16 @@ describe('useTerminalsStore per-project slices', () => {
   it('keeps an empty inventory from erasing a pending create in the same activation only', async () => {
     bridge.list.mockResolvedValue([]);
     useTerminalsStore.getState().add('t9');
-    await useTerminalsStore.getState().init(false);
+    await useTerminalsStore.getState().init();
     expect(slice('project-a').keys).toEqual(['t9']);
 
     // A later visit (another project committed in between) replaces the cached list.
     activeProjectId = 'project-b';
     bridge.list.mockResolvedValue(['b1']);
-    await useTerminalsStore.getState().init(false);
+    await useTerminalsStore.getState().init();
     activeProjectId = 'project-a';
     bridge.list.mockResolvedValue([]);
-    await useTerminalsStore.getState().init(false);
+    await useTerminalsStore.getState().init();
     expect(slice('project-a')).toMatchObject({ keys: [], activeKey: null, loaded: true });
   });
 

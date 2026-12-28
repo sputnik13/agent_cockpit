@@ -2,20 +2,20 @@
 /**
  * Antigravity (agy) sessions through the app's session manager over a REAL helper broker (its ACP proxy) and a
  * stand-in `agy` (a node script on a test-only PATH: no real agy, no model, no account, no quota). Covers
- * docs/proposals/_active_agy-harness.md AT12, AT13, AT15, AT16, AT24, AT26 and AT28 end to end: the level every start
+ * docs/design/agent-pane-controls.md AT12, AT13, AT15, AT16, AT24, AT26 and AT28 end to end: the level every start
  * takes, the Skip permissions restart, one writer per session, restore under the same agent id, and Skip shown from
  * the live process's flag.
  */
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AGENT_CONSENT_REQUIRED } from '@shared/agent/types';
-import { DEFAULT_AGENT_PERMISSIONS, type AgentPermissions } from '@shared/agent/permissions';
-import type { RemoteTransport } from '../providers/remote/transportTypes';
-import { BrokerClient, LocalBrokerSpawn, RemoteBrokerSpawn, type AttachHandlers } from './host/broker';
+import { ASK_PERMISSIONS, DEFAULT_AGENT_PERMISSIONS, type AgentPermissions } from '@shared/agent/permissions';
+import { BrokerClient, LocalBrokerSpawn, type AttachHandlers } from './host/broker';
+import { buildHelper, installFake, removeBrokerState, remoteStandIn, stopBrokers, until } from './testing/brokerRig';
 import { AgyAdapter, SESSION_GONE_MESSAGE, STRICT_FALLBACK_MESSAGE } from './host/agy/adapter';
 import { memoryAgyChoices } from './host/agy/choices';
 import { THINKING_SETTING } from '@shared/agent/types';
@@ -179,43 +179,22 @@ beforeAll(() => {
   const bin = join(work, 'bin');
   mkdirSync(bin);
   helper = join(bin, 'helper');
-  execFileSync('go', ['build', '-o', helper, '.'], {
-    cwd: resolve(__dirname, '../../../remote-helper'),
-    env: { ...process.env, GOCACHE: '/tmp/gocache-broker' },
-  });
+  buildHelper(helper);
   const agyBin = join(work, 'agybin');
   mkdirSync(agyBin);
-  writeFileSync(join(agyBin, 'agy'), FAKE_AGY);
-  chmodSync(join(agyBin, 'agy'), 0o755);
+  installFake(agyBin, 'agy', FAKE_AGY);
   env = { PATH: `${agyBin}:${bin}:/usr/bin:/bin`, HOME: work };
   hash = randomBytes(32).toString('hex');
   client = new BrokerClient(new LocalBrokerSpawn(helper, env), hash);
 
-  // The remote stand-in: the exact command line a remote exec channel runs, on this machine, with the minimal PATH of
-  // an exec channel. A fake login shell (named like a POSIX one, as the helper requires) does what a profile does.
-  const shbin = join(work, 'shbin');
-  mkdirSync(shbin);
-  const loginShell = join(shbin, 'bash');
-  writeFileSync(
-    loginShell,
-    `#!/bin/sh\n[ "$1" = -lc ] || exit 9\nshift\necho login >> ${join(work, 'shell.log')}\nexport PATH="${agyBin}:$PATH"\nexec /bin/sh -c "$@"\n`,
-  );
-  chmodSync(loginShell, 0o755);
-  remoteEnv = { PATH: '/usr/bin:/bin', HOME: work, SHELL: loginShell };
-  const transport = {
-    execStream: async (command: string) => {
-      const child = spawn('/bin/sh', ['-c', command], { env: remoteEnv, stdio: ['pipe', 'pipe', 'pipe'] });
-      child.stdin.on('error', () => undefined);
-      return { stdin: child.stdin, stdout: child.stdout, stderr: child.stderr };
-    },
-  } as unknown as RemoteTransport;
-  remoteClient = new BrokerClient(new RemoteBrokerSpawn(transport, helper), hash);
+  // The remote stand-in: a remote exec channel's command line on this machine; its login profile puts agy on PATH.
+  ({ remoteEnv, remoteClient } = remoteStandIn(work, helper, hash, agyBin));
 });
 
 afterAll(async () => {
   for (const m of managers) m.detachAll();
-  for (const b of await client.list().catch(() => [])) await client.stop(b.id).catch(() => undefined);
-  rmSync(join(`/tmp/cockpit-agent-${process.getuid?.()}`, hash.slice(0, 16)), { recursive: true, force: true });
+  await stopBrokers(client);
+  removeBrokerState(hash);
   rmSync(work, { recursive: true, force: true });
 });
 
@@ -247,7 +226,8 @@ function app(
     ...(over.limitsMinMs !== undefined ? { agyLimitsMinMs: over.limitsMinMs } : {}),
     startClient: async () => c,
     adapter: () => new AgyAdapter({ version: async () => '1.6.1', choices }),
-    permissions: () => over.prefs ?? DEFAULT_AGENT_PERMISSIONS,
+    // A profile that stored Ask, unless the test names another default (the shipped one, Auto, has its own tests).
+    permissions: () => over.prefs ?? ASK_PERMISSIONS,
     ...(over.memory ? { memory: over.memory } : {}),
     ...(over.windows ? { windows: over.windows } : {}),
     retryMs: 20,
@@ -256,7 +236,7 @@ function app(
   managers.push(m);
   return { m, record };
 }
-const SKIP_PREFS: AgentPermissions = { ...DEFAULT_AGENT_PERMISSIONS, agy: { agyLevel: 'skip-permissions' } };
+const SKIP_PREFS: AgentPermissions = { ...ASK_PERMISSIONS, agy: { agyLevel: 'skip-permissions' } };
 
 /** A client whose listing cannot be read while `down` is set (the helper is unreachable, or answers what cannot be parsed). */
 const unlisting = (c: BrokerClient): { client: BrokerClient; down: { on: boolean } } => {
@@ -347,13 +327,6 @@ const starts = (root: string): string[][] => agyLog(root).filter((l) => l.kind =
 const calls = (root: string, method: string): LogLine[] => agyLog(root).filter((l) => l.kind === 'cmd' && l.method === method);
 const ASK = ['acp'];
 const SKIP = ['acp', '--dangerously-skip-permissions'];
-const until = async (pred: () => boolean | Promise<boolean>, what: string, ms = 12_000): Promise<void> => {
-  const end = Date.now() + ms;
-  while (!(await pred())) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 25));
-  }
-};
 const ref = (agentId: string, projectId = 'p1') => ({ projectId, agentId });
 type Ref = ReturnType<typeof ref>;
 const up = (m: BrokerAgentManager, r: Ref): boolean => m.snapshot(r)?.link === 'attached' && m.snapshot(r)?.state === 'idle';
@@ -422,6 +395,42 @@ const rig = (record: PermissionRecord = memoryPermissionRecord(), prefs?: AgentP
 };
 
 describe('a new agy session (AT12)', () => {
+  it('with nothing stored in Preferences (the shipped default) it starts at Auto: set by session/set_mode through the helper, recorded, and a turn runs', async () => {
+    const a = app({ prefs: DEFAULT_AGENT_PERMISSIONS });
+    const root = newRoot();
+    const { id } = await started(a, root);
+    // Auto is a mode, not the launch flag: agy starts without it, and the mode goes through the helper's allowlist.
+    expect(starts(root)).toEqual([ASK]);
+    expect(calls(root, 'session/set_mode').map((c) => c.arg)).toEqual(['auto']);
+    expect(calls(root, 'session/set_config_option')).toHaveLength(0);
+    expect(level(a.m, ref(id))).toBe('auto');
+    expect(a.record.inspect(id)).toEqual({ state: 'valid', permissions: { agyLevel: 'auto' } });
+    expect(notices(a.m, ref(id)).filter((t) => /Auto|Ask/.test(t))).toEqual([]);
+    await turn(a.m, ref(id), 'hello');
+    // A reattach (the app restarted) reads the session's record: still Auto, whatever Preferences say now.
+    a.m.detachAll();
+    const b = app({ record: a.record, prefs: ASK_PERMISSIONS });
+    b.m.attach(ref(id));
+    await until(() => up(b.m, ref(id)), 'reattached');
+    expect(level(b.m, ref(id))).toBe('auto');
+    await b.m.close(ref(id));
+  });
+
+  it('a session started before the default changed keeps its own recorded Ask, whatever the Preferences default is now', async () => {
+    const a = app({ prefs: ASK_PERMISSIONS });
+    const root = newRoot();
+    const { id } = await started(a, root);
+    expect(a.record.inspect(id)).toEqual({ state: 'valid', permissions: { agyLevel: 'default' } });
+    a.m.detachAll();
+    const b = app({ record: a.record, prefs: DEFAULT_AGENT_PERMISSIONS });
+    b.m.attach(ref(id));
+    await until(() => up(b.m, ref(id)), 'reattached');
+    expect(level(b.m, ref(id))).toBe('default');
+    expect(calls(root, 'session/set_mode').map((c) => c.arg)).not.toContain('auto');
+    expect(b.record.inspect(id)).toEqual({ state: 'valid', permissions: { agyLevel: 'default' } });
+    await b.m.close(ref(id));
+  });
+
   it('starts `agy acp` in the directory at the Preferences level (Ask), records it, and a turn runs', async () => {
     const a = app();
     const root = newRoot();
@@ -472,11 +481,12 @@ describe('a resume from `start` under a new agent id (the picker, an ended pane)
     await until(async () => !(await client.list()).some((b) => b.sessionId === sid && b.live && !b.exited), 'no holder');
     return { root, sid };
   };
-  const PLAN_PREFS: AgentPermissions = { ...DEFAULT_AGENT_PERMISSIONS, agy: { agyLevel: 'plan' } };
+  const PLAN_PREFS: AgentPermissions = { ...ASK_PERMISSIONS, agy: { agyLevel: 'plan' } };
 
   it.each([
     ['Skip permissions', SKIP_PREFS],
     ['Plan', PLAN_PREFS],
+    ['Auto (the shipped default)', DEFAULT_AGENT_PERMISSIONS],
   ])('with no live holder and a Preferences default of %s: Ask, recorded for the new agent id, never the default', async (_name, prefs) => {
     const { root, sid } = await closed();
     const b = app({ prefs });
@@ -541,7 +551,9 @@ describe('Skip permissions is a restart on the same session (AT13)', () => {
     // A turn runs: refused, nothing stopped or written.
     expect(await a.m.send(ref(id), 'hang')).toMatchObject({ ok: true });
     await until(() => a.m.snapshot(ref(id))?.state === 'running', 'running');
-    await expect(a.m.setAgyLevel(ref(id), 'skip-permissions', async (_h, r) => r)).rejects.toThrow(/only while the Antigravity session is idle/);
+    await expect(a.m.setAgyLevel(ref(id), 'skip-permissions', async (_h, r) => r)).rejects.toThrow(
+      'Switching to Skip permissions restarts agy on this session: wait for the turn to end, or interrupt it.',
+    );
     expect(atWrite).toEqual([]);
     expect(await a.m.interrupt(ref(id))).toMatchObject({ ok: true });
     await until(() => up(a.m, ref(id)), 'idle after the cancel');
@@ -569,13 +581,23 @@ describe('Skip permissions is a restart on the same session (AT13)', () => {
     await until(() => up(a.m, ref(id)) && level(a.m, ref(id)) === 'plan', 'up again at Plan');
     expect(starts(root)).toEqual([ASK, SKIP, ASK]);
     expect(base.inspect(id)).toEqual({ state: 'valid', permissions: { agyLevel: 'plan' } });
-    // Auto is withheld: never a level the cockpit sets, from a mode or from Skip permissions.
-    expect(await a.m.setAgyLevel(ref(id), 'auto')).toMatchObject({ ok: false });
-    expect(base.inspect(id)).toEqual({ state: 'valid', permissions: { agyLevel: 'plan' } });
+    // Auto is a mode like Plan: between modes a plain set_mode (no restart), the record following the pick.
+    expect(await a.m.setAgyLevel(ref(id), 'auto')).toMatchObject({ ok: true });
+    await until(() => level(a.m, ref(id)) === 'auto', 'Auto shown');
+    expect(starts(root)).toEqual([ASK, SKIP, ASK]);
+    expect(calls(root, 'session/set_mode').map((c) => c.arg).at(-1)).toBe('auto');
+    await until(() => base.inspect(id).state === 'valid' && JSON.stringify(base.inspect(id)).includes('auto'), 'the record follows');
+    expect(base.inspect(id)).toEqual({ state: 'valid', permissions: { agyLevel: 'auto' } });
     expect(await a.m.setAgyLevel(ref(id), 'skip-permissions', async (_h, r) => r)).toEqual({ ok: true });
     await until(() => up(a.m, ref(id)) && level(a.m, ref(id)) === 'skip-permissions', 'Skip again');
-    await expect(a.m.setAgyLevel(ref(id), 'auto', async (_h, r) => r)).rejects.toThrow(/not on offer/);
+    // An unknown level is never set, from a mode or from Skip permissions.
+    await expect(a.m.setAgyLevel(ref(id), 'yolo', async (_h, r) => r)).rejects.toThrow(/not an Antigravity level/);
     expect(starts(root)).toEqual([ASK, SKIP, ASK, SKIP]);
+    // Leaving Skip permissions for Auto is a restart without the flag, at Auto.
+    expect(await a.m.setAgyLevel(ref(id), 'auto', async (_h, r) => r)).toEqual({ ok: true });
+    await until(() => up(a.m, ref(id)) && level(a.m, ref(id)) === 'auto', 'up again at Auto');
+    expect(starts(root)).toEqual([ASK, SKIP, ASK, SKIP, ASK]);
+    expect(base.inspect(id)).toEqual({ state: 'valid', permissions: { agyLevel: 'auto' } });
     await a.m.close(ref(id));
   });
 });
@@ -1001,12 +1023,32 @@ describe('a stop that had to kill agy is told (contract point 9, AT25)', () => {
     expect((await client.listing()).stopRecords.filter((r) => r.id === id)).toHaveLength(1);
     const told = (): number => (a.m.snapshot(ref(id))?.entries ?? []).filter((e) => e.type === 'notice' && e.code === AGY_STOP_KILLED_CODE).length;
     await until(() => told() === 1, 'the notice');
+    // A warning, never an info line (the stop notices also carry a `/cd`'s info notice).
+    expect((a.m.snapshot(ref(id))?.entries ?? []).find((e) => e.type === 'notice' && e.code === AGY_STOP_KILLED_CODE)).toMatchObject({ level: 'warn' });
     // Another level change (this agy stops on SIGTERM): the old record is not told again.
     expect(await a.m.setAgyLevel(ref(id), 'plan', async (_h, r) => r)).toEqual({ ok: true });
     await until(() => up(a.m, ref(id)) && level(a.m, ref(id)) === 'plan', 'up again at Plan');
     await new Promise((r) => setTimeout(r, 200));
     expect(told()).toBe(0); // a new view: the notice went with the old one, and nothing new was told
     expect(notices(a.m, ref(id)).some((t) => /was killed/.test(t))).toBe(false);
+    await a.m.close(ref(id));
+  });
+});
+
+describe('no /cd for agy in main (docs/design/agent-pane-controls.md "Change directory")', () => {
+  it('an idle agy session with a conversation is refused before consent is asked: nothing is stopped or started', async () => {
+    const a = app();
+    const root = newRoot();
+    const { id } = await started(a, root);
+    await turn(a.m, ref(id), 'hello');
+    const before = (await client.list()).find((b) => b.id === id)!;
+    const to = newRoot();
+    let asked = 0;
+    await expect(a.m.changeDirectory(ref(id), to, async (_h, r) => (asked++, r))).rejects.toThrow('This session cannot move to another directory');
+    expect(asked).toBe(0);
+    expect(starts(root)).toHaveLength(1);
+    expect(starts(to)).toEqual([]);
+    expect((await client.list()).find((b) => b.id === id)).toMatchObject({ root, pid: before.pid, startedAt: before.startedAt });
     await a.m.close(ref(id));
   });
 });
@@ -1389,6 +1431,109 @@ describe('earlier sessions, plan limits and fork through the real helper (wave A
     await expect(a.m.fork(ref(id), 'T (fork)', sameRoot)).rejects.toThrow(/cannot fork an Antigravity session/);
     expect((await client.list()).map((b) => b.id)).toEqual(before);
     expect(calls(root, 'session/fork')).toHaveLength(0);
+    await a.m.close(ref(id));
+  });
+});
+
+
+describe('a Skip permissions restart is refused while anything would be cut, with what blocks it (AT13)', () => {
+  /** Records every write, and whether any agy of `root` was running then. */
+  const watched = (): { record: PermissionRecord; writes: string[] } => {
+    const base = memoryPermissionRecord();
+    const writes: string[] = [];
+    return { record: { ...base, set: (id, p) => (writes.push(String(p.agyLevel)), base.set(id, p)) }, writes };
+  };
+
+  it('agy asking for an approval: refused before consent, nothing stopped or written; once answered it restarts', async () => {
+    const { record, writes } = watched();
+    const a = app({ record });
+    const root = newRoot();
+    const { id } = await started(a, root);
+    writes.length = 0;
+    expect(await a.m.send(ref(id), 'ask')).toMatchObject({ ok: true });
+    await until(() => (a.m.snapshot(ref(id))?.pending.length ?? 0) === 1, 'the approval card');
+    expect(a.m.snapshot(ref(id))?.state).toBe('waiting');
+    const asked: string[] = [];
+    await expect(a.m.setAgyLevel(ref(id), 'skip-permissions', async (_h, r) => (asked.push(r), r))).rejects.toThrow(
+      'Switching to Skip permissions restarts agy on this session: answer or stop the pending request first.',
+    );
+    expect(asked).toEqual([]);
+    expect(starts(root)).toEqual([ASK]);
+    expect(writes).toEqual([]);
+    expect(calls(root, 'session/cancel')).toHaveLength(0);
+    // The request is still there to answer, and once it is, the restart goes.
+    const card = a.m.snapshot(ref(id))!.pending[0]!;
+    expect(await a.m.approve(ref(id), card.requestId, 'deny')).toMatchObject({ ok: true });
+    await until(() => up(a.m, ref(id)) && a.m.snapshot(ref(id))!.pending.length === 0, 'answered, idle');
+    expect(await a.m.setAgyLevel(ref(id), 'skip-permissions', async (_h, r) => r)).toEqual({ ok: true });
+    await until(() => up(a.m, ref(id)) && level(a.m, ref(id)) === 'skip-permissions', 'up again under the flag');
+    expect(starts(root)).toEqual([ASK, SKIP]);
+    await a.m.close(ref(id));
+  });
+
+  it("a view still starting (its picker already shown): refused, nothing restarted; idle once agy's start ends", async () => {
+    const a = app();
+    const root = newRoot();
+    let at: Ref | null = null;
+    const tried: Array<Promise<string>> = [];
+    a.m.setListener((push) => {
+      if (!at || !('event' in push) || tried.length > 0) return;
+      const s = a.m.snapshot(at);
+      if (s?.state === 'starting' && s.settings.some((x) => x.id === 'agyLevel')) {
+        tried.push(a.m.setAgyLevel(at, 'skip-permissions', async (_h, r) => r).then(() => 'restarted', (e: Error) => e.message));
+      }
+    });
+    const id = await a.m.start({ projectId: 'p1', harness: 'agy', root, title: 'T' });
+    at = ref(id);
+    await until(() => up(a.m, ref(id)), 'idle');
+    // The start resolves the agent id before its view attaches; a reattach shows the same window.
+    if (tried.length === 0) {
+      a.m.detachAll();
+      a.m.attach(ref(id));
+      await until(() => up(a.m, ref(id)), 'idle again');
+    }
+    expect(tried).toHaveLength(1);
+    expect(await tried[0]).toBe('Switching to Skip permissions restarts agy on this session: wait until agy has finished starting.');
+    expect(starts(root)).toEqual([ASK]);
+    await a.m.close(ref(id));
+  });
+
+  it('a turn that starts while consent is checked: refused right before the stop, nothing stopped or written', async () => {
+    const { record, writes } = watched();
+    const a = app({ record });
+    const root = newRoot();
+    const { id } = await started(a, root);
+    writes.length = 0;
+    const meanwhile = async (_h: string, r: string): Promise<string> => {
+      expect(await a.m.send(ref(id), 'hang')).toMatchObject({ ok: true });
+      await until(() => a.m.snapshot(ref(id))?.state === 'running', 'running');
+      return r;
+    };
+    await expect(a.m.setAgyLevel(ref(id), 'skip-permissions', meanwhile)).rejects.toThrow(
+      'Switching to Skip permissions restarts agy on this session: wait for the turn to end, or interrupt it.',
+    );
+    expect(starts(root)).toEqual([ASK]);
+    expect(writes).toEqual([]);
+    expect(agyRunning(root)).toBe(true);
+    expect(a.m.snapshot(ref(id))?.state).toBe('running');
+    expect(await a.m.interrupt(ref(id))).toMatchObject({ ok: true });
+    await until(() => up(a.m, ref(id)), 'idle after the cancel');
+    await a.m.close(ref(id));
+  });
+
+  it('leaving Skip permissions during a turn: refused with its own words', async () => {
+    const a = app({ prefs: SKIP_PREFS });
+    const root = newRoot();
+    const { id } = await started(a, root);
+    expect(level(a.m, ref(id))).toBe('skip-permissions');
+    expect(await a.m.send(ref(id), 'hang')).toMatchObject({ ok: true });
+    await until(() => a.m.snapshot(ref(id))?.state === 'running', 'running');
+    await expect(a.m.setAgyLevel(ref(id), 'plan', async (_h, r) => r)).rejects.toThrow(
+      'Leaving Skip permissions restarts agy on this session: wait for the turn to end, or interrupt it.',
+    );
+    expect(starts(root)).toEqual([SKIP]);
+    expect(await a.m.interrupt(ref(id))).toMatchObject({ ok: true });
+    await until(() => up(a.m, ref(id)), 'idle after the cancel');
     await a.m.close(ref(id));
   });
 });

@@ -1,9 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { SetupToolName, SetupToolResult } from '@shared/setupCheck';
-import type { TerminalBackend } from '@shared/settings';
 import { Button, StateBlock } from '../ui';
 import { AlertIcon, CheckIcon, FolderIcon, MinusIcon, RefreshIcon, ServerIcon } from '../ui/icons';
-import { useSettingsStore } from '../settings';
 import { isMacPlatform } from '../workspace/tabShortcuts';
 import { addLocalProject, openAddRemote } from './addProject';
 import { useWelcomeStore } from './welcomeStore';
@@ -17,27 +15,16 @@ export interface ToolLine {
   text: string;
 }
 
-const usesTmux = (backend: TerminalBackend): boolean => backend !== 'cockpit-mux';
-
 /**
- * What each tool's result means for this profile (docs/design/ui-ux-revamp.md, "First run"). Only git, and tmux
- * while a tmux terminal backend is chosen, are needed; the rest are optional (one panel or one harness each).
+ * What each tool's result means (docs/design/ui-ux-revamp.md, "First run"). Only git is needed; the rest are
+ * optional (one panel or one harness each). Terminals need no tool: Cockpit mux ships with the app.
  */
-export function toolLine(name: SetupToolName, found: boolean, backend: TerminalBackend): ToolLine {
+export function toolLine(name: SetupToolName, found: boolean): ToolLine {
   switch (name) {
     case 'git':
       return found
         ? { tone: 'found', text: 'Found · Changes, diffs and worktrees use it' }
         : { tone: 'needed', text: 'Not found · Changes, diffs and worktrees need it' };
-    case 'tmux':
-      if (usesTmux(backend)) {
-        return found
-          ? { tone: 'found', text: 'Found · terminals use it' }
-          : { tone: 'needed', text: 'Not found · terminals cannot start without it (or choose Cockpit mux in Preferences)' };
-      }
-      return found
-        ? { tone: 'found', text: 'Found · used only by the tmux terminal backends' }
-        : { tone: 'optional', text: 'Not found · optional, Cockpit mux runs terminals without it' };
     case 'br':
       return found
         ? { tone: 'found', text: 'Found · the Workgraph panel uses it' }
@@ -63,8 +50,8 @@ const TONE_ICON: Record<ToolTone, JSX.Element> = {
   optional: <MinusIcon className="text-dim" />,
 };
 
-function ToolRow({ tool, backend }: { tool: SetupToolResult; backend: TerminalBackend }): JSX.Element {
-  const line = toolLine(tool.name, tool.path !== null, backend);
+function ToolRow({ tool }: { tool: SetupToolResult }): JSX.Element {
+  const line = toolLine(tool.name, tool.path !== null);
   return (
     <li
       data-setup-tool={tool.name}
@@ -91,7 +78,6 @@ function SetupCheck(): JSX.Element {
   const load = useWelcomeStore((s) => s.setupLoad);
   const error = useWelcomeStore((s) => s.setupError);
   const check = useWelcomeStore((s) => s.check);
-  const backend = useSettingsStore((s) => s.settings.terminalBackend);
   const checking = load === 'checking';
 
   let body: JSX.Element;
@@ -116,7 +102,7 @@ function SetupCheck(): JSX.Element {
     body = (
       <ul aria-label="Setup check" aria-busy={checking || undefined} className="rounded border border-edge-strong bg-bg">
         {setup.tools.map((t) => (
-          <ToolRow key={t.name} tool={t} backend={backend} />
+          <ToolRow key={t.name} tool={t} />
         ))}
       </ul>
     );

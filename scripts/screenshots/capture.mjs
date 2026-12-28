@@ -4,59 +4,34 @@
 // Run via `npm run screenshots` (builds first) or directly with `node`.
 // Isolation (see docs/BUILD.md "Running an isolated instance"):
 //   --user-data-dir  → empty profile, so only the demo project is ever shown.
-//   --tmux-socket    → a separate tmux server, so the running app is untouched.
+//   COCKPIT_MUX_HOME → a private, ephemeral mux daemon, so the running app is untouched.
 
-import { _electron as electron } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { mkdirSync, mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync } from 'node:fs';
 import { generateFixture } from './fixture.mjs';
+import { createRun, launchApp, addProject, closeApp, cleanup, sleep } from './driver.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
-const MAIN = join(ROOT, 'out', 'main', 'index.js');
 const OUT_DIR = join(ROOT, 'docs', 'images');
 
-// Dedicated, throwaway tmux socket — never the app's default 'agent-cockpit'.
-const TMUX_SOCKET = 'agent-cockpit-shots';
+const RUN = createRun('shots');
 // A Nerd Font so powerline/git glyphs in the demo prompt render correctly.
 const FONT_FAMILY = 'RobotoMono Nerd Font Mono';
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function shot(win, name) {
   await win.screenshot({ path: join(OUT_DIR, `${name}.png`) });
   console.log('  •', `docs/images/${name}.png`);
 }
 
-/** Tear down the isolated tmux server (exclusively this run's). */
-function killShotSessions() {
-  try {
-    execFileSync('tmux', ['-L', TMUX_SOCKET, 'kill-server']);
-  } catch {
-    /* no server / already gone */
-  }
-}
-
 async function main() {
   mkdirSync(OUT_DIR, { recursive: true });
   console.log('Generating demo fixture…');
   const fixture = generateFixture();
-  const userDataDir = mkdtempSync(join(tmpdir(), 'agent-cockpit-shots-'));
 
   console.log('Launching isolated app…');
-  const app = await electron.launch({
-    args: [
-      MAIN,
-      '--headless',
-      `--user-data-dir=${userDataDir}`,
-      `--tmux-socket=${TMUX_SOCKET}`,
-    ],
-  });
-  const win = await app.firstWindow();
-  await win.waitForLoadState('domcontentloaded');
+  const { app, win } = await launchApp(RUN);
 
   // Deterministic window size for stable screenshots.
   await app.evaluate(({ BrowserWindow }) => {
@@ -68,22 +43,12 @@ async function main() {
   // Reloading re-hydrates the renderer from the persisted store and the provider
   // goes live with the chosen font.
   console.log('Configuring + adding demo project…');
-  await win.evaluate(
-    async ({ rootPath, fontFamily }) => {
-      await window.api.settings.set({ fontFamily });
-      const p = await window.api.projects.add({
-        label: 'Demo Notes',
-        connection: { kind: 'local', rootPath },
-      });
-      await window.api.projects.activate(p.id);
-    },
-    { rootPath: fixture, fontFamily: FONT_FAMILY },
-  );
-  await win.reload();
-  await win.waitForLoadState('domcontentloaded');
-
-  // Let the local provider connect and the panels load (changes, workgraph).
-  await sleep(5000);
+  // The driver reloads and waits for the local provider to connect and the panels (changes, workgraph) to load.
+  await addProject(win, {
+    label: 'Demo Notes',
+    connection: { kind: 'local', rootPath: fixture },
+    settings: { fontFamily: FONT_FAMILY },
+  });
 
   console.log('Capturing…');
   await shot(win, 'workspace');
@@ -130,13 +95,14 @@ async function main() {
     console.warn('  (skipped review-diagrams shot:', e.message, ')');
   }
 
-  // app.close() can hang on tmux control-mode teardown; don't block on it.
-  await Promise.race([app.close().catch(() => {}), sleep(3000)]);
-  killShotSessions();
+  // app.close() can hang on teardown; do not block on it.
+  await closeApp(app);
+  await cleanup(RUN);
   console.log('Done.');
 }
 
-main().catch((e) => {
+main().catch(async (e) => {
   console.error(e);
+  await cleanup(RUN);
   process.exit(1);
 });

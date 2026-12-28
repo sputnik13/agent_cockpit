@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { HARNESS_IDS } from '@shared/agent/types';
 import {
+  altDigitLabel,
+  altDigitTypesPlainText,
   ariaShortcut,
+  harnessOfAltDigit,
   matchAskAgentShortcut,
   matchJumpShortcut,
   matchSubagentsShortcut,
@@ -24,12 +28,15 @@ describe('tab creation shortcuts', () => {
   it('maps primary+T to a new terminal and primary+Shift+T to a new agent', () => {
     expect(matchTabShortcut(ev({ metaKey: true }), true)).toBe('new-terminal');
     expect(matchTabShortcut(ev({ metaKey: true, shiftKey: true, key: 'T' }), true)).toBe('new-agent');
-    expect(matchTabShortcut(ev({ metaKey: true, shiftKey: true, key: 'X' }), true)).toBe('new-codex');
-    expect(matchTabShortcut(ev({ metaKey: true, key: 'x' }), true)).toBeNull();
-    expect(shortcutLabel('new-codex', true)).toBe('⇧⌘X');
-    expect(ariaShortcut('new-codex', false)).toBe('Control+Shift+X');
     expect(matchTabShortcut(ev({ ctrlKey: true }), false)).toBe('new-terminal');
     expect(matchTabShortcut(ev({ ctrlKey: true, shiftKey: true }), false)).toBe('new-agent');
+  });
+
+  it('has no chord per harness: the old Codex chord (primary+Shift+X) and New window chord (primary+Shift+O) create nothing', () => {
+    expect(matchTabShortcut(ev({ metaKey: true, shiftKey: true, key: 'X', code: 'KeyX' }), true)).toBeNull();
+    expect(matchTabShortcut(ev({ ctrlKey: true, shiftKey: true, key: 'X', code: 'KeyX' }), false)).toBeNull();
+    expect(matchTabShortcut(ev({ metaKey: true, shiftKey: true, key: 'O', code: 'KeyO' }), true)).toBeNull();
+    expect(matchTabShortcut(ev({ metaKey: true, key: 'x', code: 'KeyX' }), true)).toBeNull();
   });
 
   it('uses the platform primary modifier only, and no Alt', () => {
@@ -68,6 +75,36 @@ describe('tab creation shortcuts', () => {
     expect(shortcutLabel('new-terminal', false)).toBe('Ctrl+T');
     expect(shortcutLabel('new-agent', false)).toBe('Ctrl+Shift+T');
     expect(ariaShortcut('new-agent', true)).toBe('Meta+Shift+T');
+  });
+});
+
+describe('choosing the harness in the New agent dialog (Alt+digit)', () => {
+  const digit = (n: number, o: Partial<Parameters<typeof harnessOfAltDigit>[0]> = {}) =>
+    // With Option held macOS types a symbol: the produced character is never the digit.
+    ev({ key: '¡', code: `Digit${n}`, altKey: true, ...o });
+
+  it('maps Alt+1..4 to the harnesses in their listed order, by the physical digit key', () => {
+    expect(HARNESS_IDS.map((_, i) => harnessOfAltDigit(digit(i + 1)))).toEqual([...HARNESS_IDS]);
+    expect(harnessOfAltDigit(digit(HARNESS_IDS.length + 1))).toBeNull();
+    // The produced character alone is not the key (a layout where another key types "1").
+    expect(harnessOfAltDigit(ev({ key: '1', code: 'KeyQ', altKey: true }))).toBeNull();
+  });
+
+  it('needs Alt alone: no other modifier, no repeat, and never the bare digit', () => {
+    expect(harnessOfAltDigit(digit(1, { altKey: false }))).toBeNull();
+    expect(harnessOfAltDigit(digit(1, { metaKey: true }))).toBeNull();
+    expect(harnessOfAltDigit(digit(1, { ctrlKey: true }))).toBeNull();
+    expect(harnessOfAltDigit(digit(1, { shiftKey: true }))).toBeNull();
+    expect(harnessOfAltDigit(digit(1, { repeat: true }))).toBeNull();
+  });
+
+  it('tells a key that types a plain character (a layout`s @ # |) from one that types another symbol or nothing', () => {
+    for (const key of ['@', '#', '|', '[', '~', '!']) expect(altDigitTypesPlainText(digit(2, { key }))).toBe(true);
+    for (const key of ['™', '¡', '£', '2', 'Dead', ' ']) expect(altDigitTypesPlainText(digit(2, { key }))).toBe(false);
+  });
+
+  it('is labelled per platform', () => {
+    expect([altDigitLabel(0, true), altDigitLabel(3, false)]).toEqual(['⌥1', 'Alt+4']);
   });
 });
 

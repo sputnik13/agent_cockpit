@@ -6,7 +6,7 @@
  * watch events and serving reads. A session ends only by explicit `close()` or
  * idle age-out (separate proposal).
  *
- * Session-held location (step 4, P4.2): a session no longer owns a watch of its
+ * Session-held location: a session no longer owns a watch of its
  * own. It HOLDS its project's home location (`homeLocation`: host and root) in
  * the `LocationManager`, which keeps one primary watch per live location shared
  * by every holder (two projects on one root: one watch, each project hears it),
@@ -17,19 +17,23 @@
  * symmetric-teardown trap). The released location's watches end with its last
  * holder.
  *
- * Panel location (step 4, P4.3): a connected session also holds the location its
+ * Panel location: a connected session also holds the location its
  * project's panels show when that is not its home (`holdPanelLocation`, an agent
  * tab's directory followed by the panels, or an explicit pin), so that location
- * is watched too. It is held under its own holder id and released on EXACTLY the
- * home's teardown edges (one `releaseHome` releases both), and when the panels
- * show the home again. Only a location on the home's host is held (no project
- * attaches another host yet).
+ * is watched too. It is held under its own holder id, through the session that
+ * reaches its host: the home session for a location on the home's host (released
+ * on EXACTLY the home's teardown edges: one `releaseHome` releases both), the
+ * project's attachment to that host for a location on another (released on that
+ * attachment's own edges, `releasePanelThrough`, never the home's). Either is
+ * released when the panels show the home again. A panel location too broad to
+ * watch (`tooBroadToWatch`: `/`, a home directory, an ancestor of a project
+ * folder on that host) is held READ-ONLY: the hold starts no watch.
  *
  * A LOCAL session also owns its terminal callback socket (`deps.callback`),
  * on exactly the watch's lifecycle: started on the edge into `connected`,
  * stopped on the edge into `disconnected`/`failed` AND on eviction/`closeAll`.
  *
- * Terminal scopes (step 4, P4.5, plan Q4): the session map is keyed by a TERMINAL SCOPE id
+ * Terminal scopes (step 4): the session map is keyed by a TERMINAL SCOPE id
  * (`@shared/hostProject/scope`). A project's HOME scope id is its project id, so every session that existed before
  * is keyed exactly as before and behaves exactly as before. A project attached to ANOTHER host (`attach`, for a
  * window there) is a second session of the SAME provider class, built with the real project id (its mux view,
@@ -39,7 +43,9 @@
  * LOCAL attachment's terminals carry no callback variables (stated limit; a remote one binds on its host's helper). `listOpen()` lists only home sessions (every caller that
  * means a project); `listScopes()` lists every session.
  */
+import { homedir } from 'node:os';
 import { LOCAL_HOST_ID, type Location } from '@shared/hostProject/keys';
+import { isTooBroadWatchRoot } from '@shared/paths/directoryFloor';
 import {
   describeScopeId,
   isHomeScopeId,
@@ -52,6 +58,12 @@ import type { ConnectionSpec, ConnectionStatus, WatchEvent, WorkspaceProvider } 
 import type { ProviderRegistry } from './registry';
 import { LocationManager, locationMapKey } from '../locations/locationManager';
 import type { LocationWatchSource } from '../locations/types';
+
+/**
+ * The `ConnectionStatus.detail` of the final `disconnected` a session gets when it is closed because its project's
+ * connection was edited (`projects:update`): the session is gone, and the next open uses the new connection.
+ */
+export const CONNECTION_EDITED_DETAIL = 'the connection was edited (reconnect to use it)';
 
 export interface SessionManagerDeps {
   /** Resolve a project's connection spec (defaults to the SQLite project store). */
@@ -94,11 +106,18 @@ export interface SessionManagerDeps {
    */
   callback?: SessionCallbackLifecycle;
   /**
-   * The connection spec of `projectId` attached to `hostId`, a host other than its home (P4.5): the host's typed
+   * The connection spec of `projectId` attached to `hostId`, a host other than its home: the host's typed
    * address and `directory` as the root. Null when the host has no address main knows. Absent: no attachment can be
    * made (tests that never attach).
    */
   scopeSpec?: (projectId: string, hostId: string, directory: string) => ConnectionSpec | null;
+  /**
+   * The folder of every project on `hostId` (the project store's): a panel location that contains one of them is
+   * too broad to watch. Absent: only the folders this manager knows (every held home).
+   */
+  projectRootsOn?: (hostId: string) => readonly string[];
+  /** The home directory on the app's own host (default: `os.homedir()`; injected for tests). */
+  localHome?: () => string | null;
 }
 
 /**
@@ -123,7 +142,7 @@ function sessionHolderId(projectId: string): string {
   return `session:${projectId}`;
 }
 
-/** The holder id of a project's panels (a shown location that is not the home, P4.3). */
+/** The holder id of a project's panels (a shown location that is not the home). */
 function panelHolderId(projectId: string): string {
   return `panel:${projectId}`;
 }
@@ -131,12 +150,29 @@ function panelHolderId(projectId: string): string {
 /**
  * The watch source of a location that is not the provider's own root: its primary watch is the provider's watch
  * rooted at that directory (`subscribeWorktreeWatch`: paths relative to it, working tree only, exactly the coverage
- * the ad-hoc directory had before P4.3 through the home's extra watch).
+ * the ad-hoc directory had before panel holds through the home's extra watch).
  */
 function rootedSource(provider: WorkspaceProvider, root: string): LocationWatchSource {
   return {
     rooted: true,
     subscribeWatch: (_globs, handler) => provider.subscribeWorktreeWatch(root, handler),
+    subscribeWorktreeWatch: (path, handler) => provider.subscribeWorktreeWatch(path, handler),
+  };
+}
+
+/**
+ * The watch source of a panel location too broad to watch (`SessionManager.tooBroadToWatch`): it has NO primary watch
+ * to give. A recursive watch of `/`, a home directory or a directory holding a project is a walk of the user's whole
+ * tree (on a remote host, on the helper's one worker with no cap), so the provider is never asked: the subscribe is
+ * refused here, which the `LocationManager` treats as any source that cannot subscribe (the location has no primary
+ * of its own). The location is still held, so the project hears a FULL source's watch of it (another project whose
+ * own folder it is) and its selection is accepted. A selected worktree outside it keeps the extra watch, which has
+ * the `LocationManager`'s own floor.
+ */
+function unwatchedSource(provider: WorkspaceProvider): LocationWatchSource {
+  return {
+    rooted: true,
+    subscribeWatch: () => Promise.reject(new Error('too broad a directory to watch')),
     subscribeWorktreeWatch: (path, handler) => provider.subscribeWorktreeWatch(path, handler),
   };
 }
@@ -179,21 +215,26 @@ export class SessionManager {
   private activeId: string | null = null;
   /** Listeners called when a provider is evicted for a project (disconnect/
    *  reconnect/close/failed-connect). The IPC layer uses this to dispose its
-   *  tmuxControl/tmuxDisposers/termDisposers caches for the pid, ensuring a
-   *  reconnected provider always wires fresh subscriptions (fixes D2). */
+   *  termDisposers cache for the pid, ensuring a reconnected provider always
+   *  wires fresh subscriptions (fixes D2). */
   private evictionListeners = new Set<(projectId: string) => void>();
   /**
-   * Per-session last-activity timestamp (epoch ms), keyed by projectId. Runtime
+   * Per-session last-activity timestamp (epoch ms), keyed by scope id. Runtime
    * only (not persisted) — it drives idle aging-out (see sessionReaper.ts).
-   * Seeded on open() and refreshed on focus / background %output via touch().
+   * Seeded on open() and refreshed via touch(): when a project gains focus and
+   * when it loses it (see {@link setActive}). A project's attachments to other
+   * hosts share its clock: touching the project touches them too.
    */
   private activityAt = new Map<string, number>();
   /** The location each session holds (taken on `connected`, released on its end), by projectId. */
   private held = new Map<string, Location>();
-  /** The panel location each session holds besides its home (P4.3), with the source it holds it through. */
+  /**
+   * The panel location each session holds besides its home, with the source it holds it through. `watched` false:
+   * held read-only (too broad to watch), through a source that subscribes nothing.
+   */
   private panelHeld = new Map<
     string,
-    { location: Location; provider: WorkspaceProvider; source: LocationWatchSource; scopeId: string }
+    { location: Location; provider: WorkspaceProvider; source: LocationWatchSource; scopeId: string; watched: boolean }
   >();
   private readonly locations: LocationManager;
   /** Per-session last-known connection state, so we only start a watch on the
@@ -285,14 +326,13 @@ export class SessionManager {
    * Resolves once the local callback listener start of `projectId`'s session, if
    * one is in flight, has settled (immediately otherwise); never rejects.
    *
-   * Anything that creates or attaches a terminal injects the socket path as it
-   * stands at that moment, so it must wait for this first. `connected` is
-   * reported to the renderer BEFORE the bind completes, and the renderer's
-   * terminal and control-mode IPC resolves the provider with `get()`, not through
-   * `open()`: without the wait, a control-mode attach could read no socket,
-   * attach with no variables, and the server-wide `update-environment` entries
-   * would then STRIP the values its session already held. Waiting delays no
-   * status event: `onStatus` still fires first, synchronously.
+   * Anything that creates a terminal injects the socket path as it stands at
+   * that moment, so it must wait for this first. `connected` is reported to the
+   * renderer BEFORE the bind completes, and the renderer's terminal IPC resolves
+   * the provider with `get()`, not through `open()`: without the wait, a pane
+   * created on that edge would read no socket and carry no variables for its
+   * whole life. Waiting delays no status event: `onStatus` still fires first,
+   * synchronously.
    */
   callbackReady(projectId: string): Promise<void> {
     return this.callbackStarts.get(projectId) ?? Promise.resolve();
@@ -357,7 +397,7 @@ export class SessionManager {
    * independently-called teardown paths.
    */
   private async releaseHome(projectId: string): Promise<void> {
-    // A panel location held through an attachment to another host (P4.5) is that attachment's: the home going
+    // A panel location held through an attachment to another host is that attachment's: the home going
     // down does not end it (it ends on the attachment's own edges, `releasePanelThrough`).
     const held = this.panelHeld.get(projectId);
     const panel = held && held.scopeId === projectId ? held : undefined;
@@ -371,13 +411,17 @@ export class SessionManager {
   }
 
   /**
-   * The location `projectId`'s panels show (step 4, P4.3; the renderer sends it on every change and on the project's
+   * The location `projectId`'s panels show (step 4; the renderer sends it on every change and on the project's
    * edge into connected). A location other than the home is held for the project's panels while the session that
    * reaches its host is connected: the home session for a location on the home's host, the project's attachment to
-   * that host for another one (P4.5). Null, the home, a host the project has no connected session on, or a session
+   * that host for another one. Null, the home, a host the project has no connected session on, or a session
    * that is not connected holds nothing and releases a previous one. The new hold is taken BEFORE the old one is
    * released (and synchronously), so a selection sent right after it finds the location live. Released with the home
    * by `releaseHome`, and with the attachment it is held through on that attachment's own teardown edges.
+   *
+   * A location too broad to watch (`tooBroadToWatch`) is held all the same, READ-ONLY: through a source that gives no
+   * primary watch (`panelLocationUnwatched` then answers true). This is the one funnel every route into a panel
+   * location's watch passes (a followed terminal's folder, an agent's directory, a pin).
    */
   async holdPanelLocation(projectId: string, location: Location | null): Promise<void> {
     // The record's home when the home session holds nothing (its host may be down while another host is up).
@@ -390,19 +434,30 @@ export class SessionManager {
     const wanted =
       scopeId !== null && provider !== undefined && this.lastState.get(scopeId) === 'connected' ? location : null;
     const prev = this.panelHeld.get(projectId);
-    if (prev && wanted && prev.provider === provider && locationMapKey(prev.location) === locationMapKey(wanted)) {
+    // Every route here (a followed terminal's folder, an agent's directory, a pin) passes the one floor, asked again
+    // on every hold (a project added under the directory since makes it too broad).
+    const watched = wanted !== null && !this.tooBroadToWatch(wanted);
+    if (
+      prev &&
+      wanted &&
+      prev.provider === provider &&
+      prev.watched === watched &&
+      locationMapKey(prev.location) === locationMapKey(wanted)
+    ) {
       // Held again: one reference, and a failed subscribe is retried.
       return this.locations.hold(prev.location, { id: panelHolderId(projectId), projectId, source: prev.source });
     }
     let started: Promise<void> = Promise.resolve();
     if (wanted && provider && scopeId !== null) {
-      const source = rootedSource(provider, wanted.root);
-      this.panelHeld.set(projectId, { location: wanted, provider, source, scopeId });
+      const source = watched ? rootedSource(provider, wanted.root) : unwatchedSource(provider);
+      this.panelHeld.set(projectId, { location: wanted, provider, source, scopeId, watched });
       started = this.locations.hold(wanted, { id: panelHolderId(projectId), projectId, source });
     } else {
       this.panelHeld.delete(projectId);
     }
-    if (prev) await this.locations.release(prev.location, panelHolderId(projectId));
+    // The same location held again through another source (its floor verdict changed) keeps its one reference.
+    const moved = prev && !(wanted && locationMapKey(prev.location) === locationMapKey(wanted));
+    if (prev && moved) await this.locations.release(prev.location, panelHolderId(projectId));
     await started;
   }
 
@@ -415,9 +470,37 @@ export class SessionManager {
     await this.locations.release(panel.location, panelHolderId(projectId));
   }
 
-  /** The panel location `projectId`'s session holds besides its home (P4.3), or undefined. */
+  /** The panel location `projectId`'s session holds besides its home, or undefined. */
   heldPanelLocation(projectId: string): Location | undefined {
     return this.panelHeld.get(projectId)?.location;
+  }
+
+  /**
+   * Whether the panel location `projectId` holds is held READ-ONLY: too broad to watch, so the hold started no
+   * watch and the panels there change only when they are read again. False when it is watched or nothing is held.
+   */
+  panelLocationUnwatched(projectId: string): boolean {
+    return this.panelHeld.get(projectId)?.watched === false;
+  }
+
+  /**
+   * Whether a panel location is too broad for a watch of its own (`isTooBroadWatchRoot`): `/`, the home directory
+   * (the app's own host; on a remote host, whose home cannot be known, any directory of fewer than three segments),
+   * or a directory that contains a project's folder on that host: every held home (each connected project's, the
+   * asking project's among them when the location is on its host) and every project the store lists there. A
+   * session's OWN home is never asked: it is the folder the user opened.
+   */
+  private tooBroadToWatch(location: Location): boolean {
+    const local = location.hostId === LOCAL_HOST_ID;
+    const roots = new Set<string>();
+    for (const home of this.held.values()) if (home.hostId === location.hostId) roots.add(home.root);
+    try {
+      for (const root of this.deps.projectRootsOn?.(location.hostId) ?? []) roots.add(root);
+    } catch {
+      /* a store failure leaves the folders known here; the other rules do not depend on it */
+    }
+    const home = local ? (this.deps.localHome ?? homedir)() : null;
+    return isTooBroadWatchRoot(location.root, [...roots], { home, homeUnknown: !local });
   }
 
   /**
@@ -481,8 +564,8 @@ export class SessionManager {
   /**
    * Subscribe to provider eviction events. Called immediately before a provider
    * is evicted (disconnected and removed from the session map). The IPC layer
-   * uses this to dispose its per-pid tmuxControl/tmuxDisposers/termDisposers
-   * caches so a reconnected provider always wires fresh subscriptions (D2).
+   * uses this to dispose its per-pid termDisposers cache so a reconnected
+   * provider always wires fresh subscriptions (D2).
    * Returns an unsubscribe function.
    */
   onEviction(listener: (projectId: string) => void): () => void {
@@ -590,9 +673,9 @@ export class SessionManager {
     //
     // A local session's callback socket is bound BEFORE the session is handed
     // out: its terminals inject the socket path at creation, and the first
-    // terminal created right after `open()` resolves (a restored tab, a first
-    // control-mode attach) would otherwise race the bind and start without the
-    // variables, for the whole life of its tmux session. The start never rejects.
+    // terminal created right after `open()` resolves (a restored tab) would
+    // otherwise race the bind and start without the variables, for the whole
+    // life of its pane. The start never rejects.
     // (IPC paths that do not go through open() wait on callbackReady() themselves.)
     await this.callbackReady(projectId);
     return provider;
@@ -664,31 +747,46 @@ export class SessionManager {
    * Record `projectId` as the active project (the slice the panels render and
    * the default target for omitted-projectId reads). Backgrounded sessions stay
    * fully live — there is no suspend/resume.
+   *
+   * Selecting a project connects it as `connect` does: a cached session whose own machine reports it dropped
+   * (`disconnected` or `failed`: a host connection lost, a remote the user disconnected) is rebuilt, ONE attempt per
+   * selection. `open()` alone would hand that dead session back as it is, and the project would stay down while the
+   * user looks at it. A session still connecting, or `reconnecting`, is left to its own connect.
    */
   async activate(projectId: string): Promise<WorkspaceProvider> {
     if (!isHomeScopeId(projectId)) throw new ScopeNotAProjectError(projectId);
-    const provider = await this.open(projectId);
+    const provider = await this.connect(projectId);
     // A session closed while it connected (an address edit, a project edit) is not made active: the caller would
     // hold a provider no longer in the map, and a restore would reconnect what the close meant to stop.
     if (this.sessions.get(projectId) !== provider) {
       throw new Error(`the session of '${projectId}' was closed while it connected`);
     }
-    this.activeId = projectId;
-    this.deps.persistActive(projectId);
+    this.setActive(projectId);
     return provider;
   }
 
   /**
-   * Navigate to a project WITHOUT waiting for its connection (step 4, P4.5, `nav:set`): it is the active project
-   * (and persisted) at once, and its session opens in the background exactly as `activate` opens it (a connected
-   * session is left as it is). The returned promise settles with that open; a failure is the project's own status
-   * (`failed`), never a refused switch.
+   * Make `projectId` the active project (persisted). The project that stops being active is touched: it was in use
+   * until now (the reaper never ages the active project out), so its idle time, and its attachments', counts from
+   * here and not from when it was last focused.
+   */
+  private setActive(projectId: string): void {
+    const previous = this.activeId;
+    if (previous !== null && previous !== projectId) this.touch(previous);
+    this.activeId = projectId;
+    this.deps.persistActive(projectId);
+  }
+
+  /**
+   * Navigate to a project WITHOUT waiting for its connection (`nav:set`): it is the active project
+   * (and persisted) at once, and its session connects in the background exactly as `activate` connects it (a
+   * connected session is left as it is; a dropped one is rebuilt, once). The returned promise settles with that
+   * connect; a failure is the project's own status (`failed`), never a refused switch.
    */
   navigate(projectId: string): Promise<void> {
     if (!isHomeScopeId(projectId)) throw new ScopeNotAProjectError(projectId);
-    this.activeId = projectId;
-    this.deps.persistActive(projectId);
-    return this.open(projectId).then(() => undefined);
+    this.setActive(projectId);
+    return this.connect(projectId).then(() => undefined);
   }
 
   get(projectId: string): WorkspaceProvider | undefined {
@@ -697,25 +795,27 @@ export class SessionManager {
 
   /**
    * Per-session connection status — the ConnectionMachine-backed truth via the
-   * provider. The idle reaper reads this (never the renderer tmuxStore enum) so
+   * provider. The idle reaper reads this (never a renderer store) so
    * connection state stays single-owner (CLAUDE.md). Undefined if no session.
    */
   statusOf(projectId: string): ConnectionStatus | undefined {
     return this.softDisconnected.get(projectId) ?? this.sessions.get(projectId)?.status();
   }
 
-  /** Record activity for a session (focus, seed, or background %output). */
+  /**
+   * Record activity for a session (focus, leaving focus, or the seed on open). A project's touch is also its live
+   * attachments' to other hosts: they hold its windows and are in use whenever the project is, so an attachment of a
+   * project used a minute ago is not aged out by an older clock of its own.
+   */
   touch(projectId: string): void {
-    this.activityAt.set(projectId, this.now());
+    const at = this.now();
+    this.activityAt.set(projectId, at);
+    if (isHomeScopeId(projectId)) for (const id of this.attachmentsOf(projectId)) this.activityAt.set(id, at);
   }
 
   /** Last-activity timestamp (epoch ms) for a session, or undefined if none. */
   activityOf(projectId: string): number | undefined {
     return this.activityAt.get(projectId);
-  }
-
-  getActive(): WorkspaceProvider | undefined {
-    return this.activeId ? this.sessions.get(this.activeId) : undefined;
   }
 
   activeProjectId(): string | null {
@@ -778,7 +878,7 @@ export class SessionManager {
   }
 
   /**
-   * Attach `projectId` to `hostId` and connect it there, WITHOUT making anything active (P4.5: a window on that
+   * Attach `projectId` to `hostId` and connect it there, WITHOUT making anything active (a window on that
    * host needs it). The home host is the project's own session (`connect`). Another host gets an attachment built
    * from `scopeSpec(projectId, hostId, directory)`; an attachment that already exists keeps the directory it was
    * made with (`directory` only seeds a new one; its address is resolved again whenever its provider is rebuilt) and
@@ -848,8 +948,8 @@ export class SessionManager {
    */
   async reconnect(projectId: string): Promise<WorkspaceProvider> {
     await this.evictForReconnect(projectId);
-    // activate() calls open() which creates a fresh provider and connects it
-    // (re-provisions remote helper) and records it as the active session.
+    // activate() goes through connect() and open(), which (nothing being cached now) create a fresh provider and
+    // connect it (re-provisions the remote helper), and records it as the active session.
     return this.activate(projectId);
   }
 

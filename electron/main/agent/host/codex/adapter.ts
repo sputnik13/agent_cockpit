@@ -2,9 +2,10 @@
  * Codex adapter: `codex app-server` over stdio behind {@link HarnessAdapter}.
  *
  *  - `thread/start` and `thread/resume` set the requested approval policy,
- *    sandbox (the per-session choice, else the Preferences default; today's
- *    `on-request` / `workspace-write` when none) and approvals reviewer (`user`
- *    unless the session's own confirmed record says `auto_review`). A change
+ *    sandbox (the per-session choice, else the Preferences default; `on-request`
+ *    / `workspace-write` when a start names none) and approvals reviewer (the
+ *    one the start names: `auto_review` from the shipped Preferences default
+ *    or the session's own record, `user` when it names none). A change
  *    from the pane is sent with the next `turn/start`. A session that reports a
  *    looser policy, sandbox or reviewer than asked for is ended; a stricter one
  *    is adopted. The pane offers the three as ONE picker of Codex's presets
@@ -87,7 +88,7 @@ import {
   codexPermissionChoice,
   codexPermissionsOfChoice,
   codexReviewerOf,
-  DEFAULT_AGENT_PERMISSIONS,
+  ASK_PERMISSIONS,
   DEFAULT_CODEX_REVIEWER,
   isCodexApprovalPolicy,
   isCodexReviewer,
@@ -107,6 +108,7 @@ import { codexKeys, findRejection, repoInfo, trustArgs, trustKeys } from './trus
 import { logger } from '../../../logger';
 import { reportHistoryFailure, shortReason } from '../historyFailure';
 import { SHELL_TIMEOUT_MS, shellOutputText } from '@shared/agent/shell';
+import { CD_COMMAND } from '@shared/agent/changeDirectory';
 import {
   checkExternalUrl,
   cleanServerText,
@@ -125,7 +127,11 @@ import {
 } from '../elicitation';
 import { searchMentionFiles } from '../fileMention';
 
-const DEFAULT_CODEX_PERMISSIONS: CodexPermissions = { ...DEFAULT_AGENT_PERMISSIONS.codex, approvalsReviewer: DEFAULT_CODEX_REVIEWER };
+/**
+ * What a start that names no value uses: Ask for approval (never the shipped Preferences default, which main passes
+ * as start values for a new session). A record without a reviewer means the user answers.
+ */
+const DEFAULT_CODEX_PERMISSIONS: CodexPermissions = { ...ASK_PERMISSIONS.codex, approvalsReviewer: DEFAULT_CODEX_REVIEWER };
 
 /** Stricter first: the user answering is stricter than codex's auto-review answering. */
 const REVIEWER_RANK: Record<CodexReviewer, number> = { user: 0, auto_review: 1 };
@@ -361,7 +367,7 @@ const APPLIES_NEXT = 'Applies from the next message';
 const UNSUPPORTED = [
   'plan mode',
   'MCP server forms in the openai form modes (offered for Decline only)',
-  'built-in slash commands other than /compact, /goal, /rename and /review',
+  'built-in slash commands other than /cd, /compact, /goal, /rename and /review',
 ];
 /** Listed for a session on another host only: codex's sign-in callback listens where codex runs. */
 const UNSUPPORTED_REMOTE_SIGN_IN = 'MCP server sign-in (the session runs on another host)';
@@ -531,8 +537,8 @@ export class CodexAdapter implements HarnessAdapter {
   private readonly mcp = new Map<string, string>();
   private plugins = new Set<string>();
   private setup: AgentSetup = {
-    permissionMode: DEFAULT_AGENT_PERMISSIONS.codex.approvalPolicy,
-    sandbox: DEFAULT_AGENT_PERMISSIONS.codex.sandbox,
+    permissionMode: DEFAULT_CODEX_PERMISSIONS.approvalPolicy,
+    sandbox: DEFAULT_CODEX_PERMISSIONS.sandbox,
     reviewer: DEFAULT_CODEX_REVIEWER,
     settingSources: [],
     mcp: [],
@@ -613,6 +619,8 @@ export class CodexAdapter implements HarnessAdapter {
       mcpSignIn: this.openUrl !== null && this.broker !== null && this.broker.client.remote !== true,
       fileMentions: this.broker !== null,
       ...(this.revertSupported ? { rewind: 'history' as const } : {}),
+      // `/cd`: main restarts the app-server in the new directory, and `thread/resume` names it as the thread's `cwd`.
+      ...(this.broker !== null ? { changeDirectory: 'resume' as const } : {}),
     };
   }
 
@@ -1696,6 +1704,7 @@ export class CodexAdapter implements HarnessAdapter {
   private publishCommands(): void {
     const commands: AgentCommand[] = [
       { name: 'rename', description: 'Rename this session and its tab', argumentHint: '<name>', source: 'builtin' },
+      ...(this.broker !== null ? [CD_COMMAND] : []),
       ...(this.compactSupported ? [COMPACT_COMMAND] : []),
       ...(this.goalSupport === 'yes' ? [GOAL_COMMAND] : []),
       ...(this.reviewSupported ? [REVIEW_COMMAND] : []),

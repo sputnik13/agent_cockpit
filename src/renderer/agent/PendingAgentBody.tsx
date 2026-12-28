@@ -1,5 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { HARNESS_LABELS } from '@shared/agent/types';
+import { claudeSdkStateOf, isClaudeSdkRequired, withoutSdkCode } from '@shared/agent/claudeSdk';
+import { ClaudeSdkAction } from './ClaudeSdkAction';
 import { Button } from '../ui';
 import { ConsentDisclosure } from './ConsentDisclosure';
 import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
@@ -8,7 +10,8 @@ import type { HarnessTab } from './harnessStore';
 
 /**
  * Body of an agent tab that has no session host yet. While `asking` it holds the
- * "Start this session?" disclosure; nothing is started before Start. Cancel closes the tab.
+ * "Start this session?" disclosure; nothing is started before Start. Cancel closes the tab. A tab that waits for
+ * its host asks nothing; one whose folder is missing on its host, or whose start failed, says why (`error`).
  */
 export function PendingAgentBody({
   projectId,
@@ -27,10 +30,19 @@ export function PendingAgentBody({
   }, [active, phase]);
   if (!pending || !tab.harness) return null;
   const label = HARNESS_LABELS[tab.harness];
-  if (pending.phase === 'checking' || pending.phase === 'starting') {
+  if (pending.phase === 'waiting' || pending.phase === 'checking' || pending.phase === 'starting') {
     return (
-      <div className="agent-font flex h-full items-center justify-center p-4 text-[length:calc(var(--mono-size)*1.08)] text-dim" role="status">
-        {pending.phase === 'checking' ? `Opening ${label}…` : `Starting ${label}…`}
+      <div
+        className="agent-font flex h-full items-center justify-center p-4 text-[length:calc(var(--mono-size)*1.08)] text-dim"
+        role="status"
+        data-pending-agent={pending.phase}
+      >
+        {/* While it waits, the workspace shows its host's offline card over this body. */}
+        {pending.phase === 'waiting'
+          ? `${label} starts in ${pending.cwd} when its host is connected.`
+          : pending.phase === 'checking'
+            ? `Opening ${label}…`
+            : `Starting ${label}…`}
       </div>
     );
   }
@@ -46,7 +58,13 @@ export function PendingAgentBody({
         {pending.phase === 'asking' ? <ConsentDisclosure harness={tab.harness} /> : null}
         {pending.phase === 'error' ? (
           <div role="alert" className="text-[length:calc(var(--mono-size)*0.92)] text-removed">
-            {pending.error}
+            {withoutSdkCode(pending.error ?? '')}
+          </div>
+        ) : null}
+        {/* Anthropic's SDK is missing: Install asks in main's own dialog, then the start is tried again. */}
+        {pending.phase === 'error' && tab.harness === 'claude' && isClaudeSdkRequired(pending.error) ? (
+          <div data-claude-sdk-pending>
+            <ClaudeSdkAction state={claudeSdkStateOf(pending.error)} onInstalled={() => void resolvePending(projectId, tab.agentId)} />
           </div>
         ) : null}
         <div className="flex gap-2">

@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { AGY_LEVEL_LABELS, AGY_UNASKED_SUFFIX, agyShownLevelUnsafe } from '@shared/agent/agy';
+import { AGY_AUTO_DESCRIPTION, AGY_AUTO_TONE, AGY_CONSENT_TEXT, AGY_LEVEL_LABELS, AGY_UNASKED_SUFFIX, agyLevelDangerous, agyShownLevelUnsafe } from '@shared/agent/agy';
+import { PERMISSION_SETTING } from '@shared/agent/permissions';
 import type { AgentSetup } from '@shared/agent/types';
 import { permissionBadge } from './SessionHeader';
+import { sessionOnlyNote } from './SessionPickers';
 
 // The header's badge for an agy session: what the adapter shows agy runs with (a label), never what was asked for.
 const setup = (permissionMode: string): AgentSetup => ({ permissionMode, settingSources: [], mcp: [], notLoaded: [], unsupported: [] });
@@ -24,6 +26,30 @@ describe('the agy permission badge', () => {
       expect(agyShownLevelUnsafe(`${AGY_LEVEL_LABELS[l]}${AGY_UNASKED_SUFFIX}`)).toBe(true);
     }
     expect(agyShownLevelUnsafe(AGY_LEVEL_LABELS['skip-permissions'])).toBe(true);
+  });
+
+  it('Auto is shown by its label, changed and not unsafe; its un-asked form is unsafe (one tone constant decides)', () => {
+    expect(AGY_AUTO_TONE).toBe('changed');
+    expect(agyLevelDangerous('auto')).toBe(false);
+    expect(agyLevelDangerous('skip-permissions')).toBe(true);
+    expect(permissionBadge(setup(AGY_LEVEL_LABELS.auto), 'agy')).toEqual({ text: 'Auto', danger: false });
+    expect(agyShownLevelUnsafe(AGY_LEVEL_LABELS.auto)).toBe(false);
+    expect(agyShownLevelUnsafe(`${AGY_LEVEL_LABELS.auto}${AGY_UNASKED_SUFFIX}`)).toBe(true);
+  });
+
+  it('what Auto does without asking is said once, and the consent text carries it: Auto is the level a new session starts at', () => {
+    expect(AGY_CONSENT_TEXT).toContain(`Auto unless you changed it. At Auto ${AGY_AUTO_DESCRIPTION}.`);
+    for (const said of ['overwritten and deleted', 'files outside the workspace are read', 'network outside the sandbox', 'may change between agy versions', 'does not prove the sandbox works']) {
+      expect(AGY_AUTO_DESCRIPTION).toContain(said);
+    }
+  });
+
+  it("the level picker says where a new session's level comes from: agy has a Preferences default now", () => {
+    expect(sessionOnlyNote('Antigravity', PERMISSION_SETTING.agy)).toBe(
+      "Applies to this session only. Antigravity's own settings are not changed. New sessions start with the default in Preferences.",
+    );
+    // Pi has none: it never asks.
+    expect(sessionOnlyNote('Pi', PERMISSION_SETTING.pi)).toBe("Applies to this session only. Pi's own settings are not changed.");
   });
 
   it('a label that is none of the levels is shown unsafe, never as a safe level', () => {

@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * The agent tab memory by host (P4.4; plan section 2.4 as amended by spike A) over the real window registry
+ * The agent tab memory by host (plan section 2.4 as amended by spike A) over the real window registry
  * (`agent_cockpit_windows`, real migrations, in-memory SQLite): the one-time import from the older builds'
  * `agent-pane-resume.json` (left byte-identical), the mirror of home-host entries (never one on another host), the
  * reconcile after an older build wrote the file (an addition comes in, a removal never removes anything), and the
@@ -10,7 +10,7 @@
  */
 import Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -233,6 +233,14 @@ describeDb('the agent tab memory by host', () => {
       expect(json(v1()).profiles[PROFILE]['p-local']['agent-n1']).toBeUndefined();
     });
 
+    (process.platform === 'win32' ? it.skip : it)('writes both files (the new one and the older builds\' mirror) private, mode 0600', () => {
+      writeFileSync(v1(), JSON.stringify(OLD, null, 2) + '\n', { mode: 0o644 });
+      const s = store();
+      s.openTab('p-local', 'agent-n1', { harness: 'codex', cwd: '/w/app', sessionId: 'thr-0000n1', title: 'New' });
+      expect(statSync(v2()).mode & 0o777).toBe(0o600);
+      expect(statSync(v1()).mode & 0o777).toBe(0o600);
+    });
+
     it('never writes an entry held under another host: an older build never restores it on the home host', async () => {
       // A tab of p-local held on another machine (a window there), with no address this project's home has.
       writeFileSync(v1(), JSON.stringify({ version: 1, profiles: { [PROFILE]: { 'p-local': { 'agent-home': { harness: 'codex', cwd: '/w/app', sessionId: 'thr-0000ho', tab: true } } } } }, null, 2) + '\n');
@@ -354,6 +362,24 @@ describeDb('the agent tab memory by host', () => {
       expect(sha(v1())).toBe(oldBytes);
       s.mark('p-box', 'agent-b', { title: 'B2' });
       expect(json(v1()).profiles[PROFILE]['p-box']['agent-b']).toMatchObject({ title: 'B2', tab: true });
+    });
+
+    it('an entry of the same agent id already under the project folder’s host is never overwritten by the one that would follow: the copy is dropped', () => {
+      openedOnOldHost();
+      // As a build that listed one account through two host records left it: the agent under both, the session's
+      // own entry (halted, tries, title) under the project folder's host.
+      const raw = json(v2());
+      raw.profiles[PROFILE]['h-new'] = { 'agent-b': { ...raw.profiles[PROFILE]['h-old']['agent-b'], title: 'Own', halted: 'kept', tries: 2 } };
+      writeFileSync(v2(), JSON.stringify(raw));
+      listWindowsOn(db).records.forEach((r) => expect(r.hostId).toBe('h-old'));
+      warnings = [];
+      const s = store(atHost('h-new', BOX));
+      expect(s.tabs('p-box').map((t) => t.agentId)).toEqual(['agent-b']);
+      expect(json(v2()).profiles[PROFILE]['h-new']['agent-b']).toMatchObject({ projectId: 'p-box', title: 'Own', halted: 'kept', tries: 2 });
+      expect(json(v2()).profiles[PROFILE]['h-old']).toBeUndefined();
+      expect(warnings.join('\n')).toContain('were dropped');
+      // Its one record is where its entry is.
+      expect(listWindowsOn(db).records.map((r) => [r.id, r.hostId])).toEqual([['agent-b', 'h-new']]);
     });
 
     it('with no recorded address in the file, the window record\'s address decides', () => {
@@ -662,6 +688,26 @@ describeDb('the window registry', () => {
     expect(r.owner('h-box', 'agent-unknown')).toBeNull();
   });
 
+  it('says when an agent’s record is on ANOTHER host (a closed one too), after the tab memory was reconciled; never for no record or an unreadable store', () => {
+    const order: string[] = [];
+    const r = new WindowRegistry({ db: () => db, ready: () => void order.push('ready'), warn: (m) => warnings.push(m) });
+    r.opened(w);
+    expect(r.elsewhere('local', 'agent-1')).toBe(true);
+    expect(order).toEqual(['ready']);
+    expect(r.elsewhere('h-box', 'agent-1')).toBe(false);
+    expect(r.elsewhere('local', 'agent-unknown')).toBe(false);
+    r.closed('agent-1');
+    expect(r.elsewhere('local', 'agent-1')).toBe(true);
+    const broken = new WindowRegistry({
+      db: () => {
+        throw new Error('store closed');
+      },
+      warn: (m) => warnings.push(m),
+    });
+    expect(broken.elsewhere('local', 'agent-1')).toBe(false);
+    expect(warnings.join('\n')).toContain('store closed');
+  });
+
   it('a closed mark hides the window from the listing and a reopen lifts it; a removal deletes it', () => {
     const r = registry();
     r.opened(w);
@@ -683,5 +729,53 @@ describeDb('the window registry', () => {
     expect(() => r.opened(w)).not.toThrow();
     expect(r.owner('h-box', 'agent-1')).toBeNull();
     expect(warnings.join('\n')).toContain('store closed');
+  });
+});
+
+describeDb('a /cd: the tab memory and the window record follow the directory', () => {
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'agent-windows-'));
+    db = new Database(':memory:');
+    runMigrations(db);
+    mark = null;
+    warnings = [];
+    changed = [];
+  });
+  afterEach(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const directoryOf = (agentId: string) => listWindowsOn(db).records.find((r) => r.id === agentId)?.directory;
+
+  it("the restorer's move rewrites only the directory, and the record and the older builds' mirror follow", () => {
+    const s = store();
+    const sid = '5f0c1e2a-0000-4000-8000-0000000000a1';
+    s.openTab('p-local', 'agent-m1', { harness: 'claude', cwd: '/w/app', sessionId: sid, title: 'Main' });
+    changed.length = 0;
+    const restorer = new SessionRestorer({ store: s, sessions: async () => [], revive: async () => 'started', attach: () => undefined, isConnected: () => true });
+    restorer.moved({ projectId: 'p-local', agentId: 'agent-m1' }, '/w/lib');
+    expect(s.entry('p-local', 'agent-m1')).toMatchObject({ harness: 'claude', cwd: '/w/lib', sessionId: sid, title: 'Main', tab: true });
+    expect(directoryOf('agent-m1')).toBe('/w/lib');
+    expect(changed).toEqual(['p-local']);
+    expect(json(v1()).profiles[PROFILE]['p-local']['agent-m1']).toMatchObject({ cwd: '/w/lib', sessionId: sid });
+    // The same directory again changes nothing; an agent with no entry gets none.
+    restorer.moved({ projectId: 'p-local', agentId: 'agent-m1' }, '/w/lib');
+    restorer.moved({ projectId: 'p-local', agentId: 'agent-none' }, '/w/lib');
+    expect(changed).toEqual(['p-local']);
+    expect(s.get('p-local', 'agent-none')).toBeNull();
+  });
+
+  it('a window record moved on its own keeps everything else, and a relative directory is refused (logged)', () => {
+    const r = registry();
+    r.opened({ agentId: 'agent-1', projectId: 'p1', hostId: 'h-box', conn: BOX, directory: '/srv/app', harness: 'codex', title: 'T' });
+    changed.length = 0;
+    r.moved('agent-1', '/srv/other');
+    r.moved('agent-1', '/srv/other');
+    expect(changed).toEqual(['p1']);
+    expect(listWindowsOn(db).records[0]).toMatchObject({ id: 'agent-1', directory: '/srv/other', hostId: 'h-box', title: 'T', harness: 'codex' });
+    r.moved('agent-1', 'relative');
+    expect(directoryOf('agent-1')).toBe('/srv/other');
+    expect(warnings.join('\n')).toMatch(/not absolute/);
   });
 });

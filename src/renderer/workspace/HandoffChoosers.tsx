@@ -27,10 +27,18 @@ const NEW_PREFIX = '__new:';
 
 const unavailable: HandoffResult = { ok: false, reason: 'unavailable', message: NO_HOST_MESSAGE };
 
-/** A snapshot of the host's lists that re-reads whenever the host says they may have changed. */
-function useHostLists(projectId: string): {
+/**
+ * A snapshot of the host's lists that re-reads whenever the host says they may have changed. `agentId` is the agent
+ * a command comes from: the terminal tabs listed are the ones on that agent's host.
+ */
+function useHostLists(
+  projectId: string,
+  agentId?: string,
+): {
   host: HandoffHost | null;
   terminals: HandoffTerminalTab[];
+  /** Why some terminal tabs are not listed (they run on another of the project's hosts); null when all are. */
+  terminalNote: string | null;
   agents: HandoffAgentTab[];
   canStartAgent: boolean;
 } {
@@ -38,14 +46,18 @@ function useHostLists(projectId: string): {
   const [version, setVersion] = useState(0);
   useEffect(() => host?.subscribe(() => setVersion((n) => n + 1)), [host]);
   return useMemo(
-    () => ({
-      host,
-      terminals: host?.terminalTabs() ?? [],
-      agents: host?.agentTabs() ?? [],
-      canStartAgent: host?.canStartAgent() ?? false,
-    }),
+    () => {
+      const source = agentId ? { agentId } : undefined;
+      return {
+        host,
+        terminals: host?.terminalTabs(source) ?? [],
+        terminalNote: host?.terminalHostNote(source) ?? null,
+        agents: host?.agentTabs() ?? [],
+        canStartAgent: host?.canStartAgent() ?? false,
+      };
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `version` is the host's change counter
-    [host, version],
+    [host, version, agentId],
   );
 }
 
@@ -63,7 +75,7 @@ export function TypeInTerminalChooser({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }): JSX.Element {
-  const { host, terminals } = useHostLists(projectId);
+  const { host, terminals, terminalNote } = useHostLists(projectId, agentId);
   const agentDir = (agentId ? host?.agentDirectory(agentId) : null) ?? null;
   const options: ChooserOption[] = [
     ...terminals.map((t) => ({ id: t.id, label: t.label, ...(t.active ? { hint: 'showing now' } : {}) })),
@@ -96,6 +108,7 @@ export function TypeInTerminalChooser({
                 : "The agent's working directory is not known, so check where the tab you choose is before running this."}
             </div>
           ) : null}
+          {terminalNote ? <div data-handoff-host-note>{terminalNote}</div> : null}
           <div>
             If that tab is running a program (an editor, a REPL, another agent), the text arrives as keystrokes
             typed into it, not at a shell prompt. The agent&apos;s request stays waiting for your answer.

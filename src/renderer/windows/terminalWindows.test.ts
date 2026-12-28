@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
- * Windows on other hosts (step 4, P4.5): main's records in the renderer, the tab ids they get, and creating one
- * through the attachment's mounted body.
+ * Windows on other hosts: main's records in the renderer and the tab ids they get. Creating one is
+ * `createTerminal.test.ts`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TerminalWindowInfo } from '@shared/windows';
@@ -15,11 +15,10 @@ import {
   useTerminalWindowsStore,
 } from './terminalWindowsStore';
 import { isOffHomeTabId, offHomeLabel, offHomeTabId, recordOfTab, windowIdOfRecord } from './offHomeTabs';
-import { createOffHomeTerminal } from './offHomeCreate';
 import { isOffHomeScope, projectOfScope } from './scopes';
-import { registerMuxTabActions } from '../terminal/muxTabActions';
 import { useProjectsStore } from '@renderer/providerClient/projectsStore';
-import { useScopeStatusStore } from './scopeStatusStore';
+import { applyScopeStatus } from './scopeStatusStore';
+import { usePresenceStore } from '../providerClient';
 import { useTerminalsStore } from '../terminal/terminalsStore';
 import { useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { useTerminalEpochStore } from '../terminal/terminalEpochStore';
@@ -98,7 +97,8 @@ describe('off-home tab ids', () => {
     expect(windowIdOfRecord(snap, rec('w9'))).toBeNull();
     expect(windowIdOfRecord(snap, rec('w1', { backendRef: null }))).toBeNull();
     expect(offHomeLabel(rec('w1', { title: 'build' }))).toBe('build');
-    expect(offHomeLabel(rec('w1', { directory: '/srv/app/' }))).toBe('app');
+    // Never the folder's name: the folder is the tab's hint, shown only where it tells two tabs apart.
+    expect(offHomeLabel(rec('w1', { directory: '/srv/app/' }))).toBe('shell');
   });
 });
 
@@ -167,51 +167,19 @@ describe('terminalWindowsStore', () => {
     const S9 = terminalScopeId('p9', 'h2', 'local') as string;
     useProjectsStore.setState({ projects: [{ id: 'p1' }, { id: 'p9' }] as never, activeId: null, loaded: true });
     const off = initTerminalWindowsSync();
-    useScopeStatusStore.getState().apply({ scopeId: S9, projectId: 'p9', hostId: 'h2', status: { state: 'connected', since: 'x' } as never });
-    useScopeStatusStore.getState().apply({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state: 'connected', since: 'x' } as never });
+    applyScopeStatus({ scopeId: S9, projectId: 'p9', hostId: 'h2', status: { state: 'connected', since: 'x' } as never });
+    applyScopeStatus({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state: 'connected', since: 'x' } as never });
     useTerminalsStore.setState((st) => ({ byProject: { ...st.byProject, [S9]: { keys: ['k'], activeKey: 'k', loaded: true } } }));
     useMuxTopologyStore.getState().commit(S9, { epoch: 'e9', revision: 1, activeSessionId: null, sessions: [] });
     useTerminalEpochStore.setState((st) => ({ epochs: { ...st.epochs, [S9]: 3 } }));
     expect(useMuxTopologyStore.getState().byProject[S9]).toBeDefined();
     useProjectsStore.setState({ projects: [{ id: 'p1' }] as never });
-    expect(useScopeStatusStore.getState().byScope[S9]).toBeUndefined();
+    expect(usePresenceStore.getState().statuses[S9]).toBeUndefined();
     expect(useTerminalsStore.getState().byProject[S9]).toBeUndefined();
     expect(useMuxTopologyStore.getState().byProject[S9]).toBeUndefined();
     expect(useTerminalEpochStore.getState().epochs[S9]).toBeUndefined();
     // The project that stays keeps its attachment.
-    expect(useScopeStatusStore.getState().byScope[S2]).toBeDefined();
-    off();
-  });
-});
-
-describe('createOffHomeTerminal', () => {
-  it('opens the attachment, creates through its registered body and resolves to the recorded tab', async () => {
-    const create = vi.fn(async () => 'key-new');
-    let unregister = (): void => {};
-    // The body mounts a moment after the attachment is opened.
-    const unsub = useTerminalWindowsStore.subscribe((s) => {
-      if (s.opened.p1?.some((o) => o.scopeId === S2))
-        unregister = registerMuxTabActions(S2, { select: vi.fn(), create, close: vi.fn(async () => {}) });
-    });
-    listTerminals.mockResolvedValue([rec('w7', { backendRef: 'key-new' })]);
-    const tabId = await createOffHomeTerminal('p1', { scopeId: S2, hostId: 'h2', directory: '/srv/app' });
-    expect(create).toHaveBeenCalledWith('/srv/app');
-    expect(tabId).toBe('term:host:h2:w7');
-    unsub();
-    unregister();
-  });
-
-  it('rejects when the attachment’s body never registers, or the create made nothing', async () => {
-    vi.useFakeTimers();
-    const pending = createOffHomeTerminal('p1', { scopeId: S2, hostId: 'h2', directory: '/d' });
-    const settled = expect(pending).rejects.toThrow('did not open');
-    await vi.advanceTimersByTimeAsync(5000);
-    await settled;
-    vi.useRealTimers();
-    const off = registerMuxTabActions(S2, { select: vi.fn(), create: vi.fn(async () => null), close: vi.fn(async () => {}) });
-    await expect(createOffHomeTerminal('p1', { scopeId: S2, hostId: 'h2', directory: '/d' })).rejects.toThrow(
-      'could not be created',
-    );
+    expect(usePresenceStore.getState().statuses[S2]).toBeDefined();
     off();
   });
 });

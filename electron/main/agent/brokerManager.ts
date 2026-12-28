@@ -7,13 +7,17 @@
  * the view from the ring. Detaching (disconnect, eviction, quit, crash) closes the view and
  * changes nothing in the helper; only closing a tab, a restart and an isolated run's quit end
  * a session. Every method is addressed by an explicit `(projectId, agentId)`; main keys the session it holds by
- * `(hostId, agentId)` (the host the project's agent sessions run on, `hostOf`), so one harness session on one host
- * has one view (docs/ARCHITECTURE.md "Unified Terminal and Agent Tabs").
+ * `(hostId, agentId)`, so one harness session on one host has one view (docs/ARCHITECTURE.md "Unified Terminal and
+ * Agent Tabs"). The host is the one the address names (`hostId`: a start, a listing, a presence's own calls), else
+ * the host main's window record of that agent id names, else the project folder's (`hostOf`). It is never a function
+ * of the project alone for an agent that has a record, and every helper call, directory check and listing goes to
+ * that host's presence of the project (docs/ARCHITECTURE.md "Agents on any host").
  *
  * Which project a broker belongs to is its window record's (`windowRegistry.ts`); the project a broker stores is only
  * its origin label, used when it has no record (one an older build started). The single-writer lookup
  * (`liveHolder`) matches per host, never by the stored project: after a move or an import the broker still carries
- * its origin, and a project-keyed lookup would start a second writer.
+ * its origin, and a project-keyed lookup would start a second writer. For Claude and Codex it matches whatever the
+ * broker's root (a `/cd` moves a session to another directory).
  *
  * The helper forgets a session whose broker is gone (it ends itself when nothing is attached and
  * nothing happens for its idle period). The app's memory of the project's tabs ({@link SessionMemory},
@@ -30,6 +34,7 @@ import { emptyAgentView, foldAgentEvent, type AgentSnapshot, type AgentView } fr
 import { HOST_PROTOCOL, type CommandFrame, type HostFrame } from '@shared/agent/hostProtocol';
 import {
   HARNESS_IDS,
+  HARNESS_LABELS,
   resumesWithoutTurn,
   unknownHarness,
   type AgentEvent,
@@ -44,7 +49,16 @@ import {
   type McpAction,
 } from '@shared/agent/types';
 import {
-  DEFAULT_AGENT_PERMISSIONS,
+  NO_START_CHOICES,
+  effortSettingOf,
+  resumeKeepsApproval,
+  resumePermissionsOf,
+  startChoiceRefusal,
+  type AgentStartChoices,
+  type UnappliedStartOption,
+} from '@shared/agent/startOptions';
+import {
+  ASK_PERMISSIONS,
   DEFAULT_PI_TOOL_ACCESS,
   PI_FALLBACK_TOOL_ACCESS,
   codexPermissionsOfChoice,
@@ -59,13 +73,18 @@ import {
   type StartPermissions,
 } from '@shared/agent/permissions';
 import { isPiSessionId, PI_MIN_VERSION } from '@shared/agent/pi';
-import { AGY_OFFERED_MODES, DEFAULT_AGY_LEVEL, isAgyLevel, isAgySessionId, type AgyLevel } from '@shared/agent/agy';
+import { CLAUDE_MIN_VERSION } from '@shared/agent/claude';
+import { AGY_FALLBACK_LEVEL, AGY_OFFERED_MODES, isAgyLevel, isAgySessionId, type AgyLevel } from '@shared/agent/agy';
+import { restartBlockedText, restartBlocker } from '@shared/agent/restartGate';
 import { agyStartDecision } from './host/agy/singleWriter';
 import type { AgentImage } from '@shared/agent/images';
 import type { AgentSessionAction } from '@shared/agent/sessionActions';
-import { memoryPermissionRecord, parseStartPermissions, type PermissionRecord } from './permissionRecord';
+import { memoryPermissionRecord, parseStartPermissions, sessionRecordKey, type PermissionRecord } from './permissionRecord';
+import { memoryEffortRecord, type EffortRecord } from './effortRecord';
 import { piRefusal } from './host/pi/refusal';
+import { claudeRefusal } from './host/claude/refusal';
 import { conversationMark, ForkFailed, forkSource } from './fork';
+import { CLAUDE_SDK_NAME, CLAUDE_SDK_REQUIRED } from '@shared/agent/claudeSdk';
 import type { HarnessAdapter } from './host/adapter';
 import { parseHarnessStatus, type ParsedHarnessStatus } from '@shared/agent/harnessStatus';
 import { isNoSuchBroker, type BrokerClient, type BrokerListing, type BrokerSpec, type BrokerStopRecord } from './host/broker';
@@ -93,6 +112,8 @@ export interface SessionMemory {
   recall(ref: PaneRef): RecalledSession | null;
   /** A session was started under this agent id (a start, a restart, a start again). */
   started(ref: PaneRef, facts: { harness: HarnessId; root: string; sessionId: string | null; title: string; resumed: boolean }): void;
+  /** The session now belongs in `root` (a `/cd`): a restart or a restore resumes it there, also if its start there fails. */
+  moved?(ref: PaneRef, root: string): void;
   /** What main sees of an attached session changed: its harness is `up` or has `ended`; `conversed` when its view holds a turn. */
   seen(ref: PaneRef, state: 'up' | 'ended', conversed: boolean): void;
   /**
@@ -101,7 +122,7 @@ export interface SessionMemory {
    */
   restoring?(ref: PaneRef): boolean;
   /** A session of the project being started again resumes this harness session. */
-  restoringSession?(projectId: string, harness: HarnessId, sessionId: string): boolean;
+  restoringSession?(projectId: string, harness: HarnessId, sessionId: string, hostId?: string): boolean;
 }
 
 /** One session as the helper lists it, with what a restore needs to know of its broker. */
@@ -114,31 +135,58 @@ export interface ListedSession extends AgentHostInfo {
 
 export interface BrokerManagerDeps {
   profileHash: () => string;
-  /** The project's helper (this machine's, or its host's), for everything except a start. Throws when it cannot be reached now. */
-  client: (projectId: string) => BrokerClient;
-  /** Whether the directory exists where the project runs; local files by default. */
-  isDirectory?: (projectId: string, root: string) => Promise<boolean>;
-  /** The helper for a start: the harness inherits the project's callback environment from it. */
-  startClient: (projectId: string) => Promise<BrokerClient>;
+  /**
+   * The helper of the project's presence on `hostId` (this machine's, or that host's), for everything except a start.
+   * Throws when it cannot be reached now (the presence is not connected).
+   */
+  client: (projectId: string, hostId: string) => BrokerClient;
+  /** Whether the directory exists on that host; local files by default. */
+  isDirectory?: (projectId: string, root: string, hostId: string) => Promise<boolean>;
+  /** The helper for a start: on the project folder's host the harness inherits the project's callback environment from it. */
+  startClient: (projectId: string, hostId: string) => Promise<BrokerClient>;
   adapter: (harness: HarnessId) => HarnessAdapter;
+  /**
+   * Anthropic's Claude Agent SDK in the app's profile (`claudeSdk/installer.ts`): every Claude launch ensures it first
+   * (`start`: may ask and download; `background`, a restore: neither, refused while it is missing), and a Claude view
+   * attaches only once it is `ready` (until then the tab says so and waits). Absent: always there (development).
+   */
+  claudeSdk?: { ready(): boolean; ensure(how: 'start' | 'background'): Promise<unknown> };
   /** The Preferences default a session starts with when it has no choice of its own (today's behaviour if absent). */
   permissions?: () => AgentPermissions;
   /** Each session's confirmed permission values, kept across app runs (in memory when absent). */
   permissionRecord?: PermissionRecord;
+  /**
+   * What each Claude and Codex harness session last ran with, by `sessionRecordKey` (host, harness, session id),
+   * kept after its tab closed: what a resume of the conversation under a new agent id starts with (in memory when
+   * absent).
+   */
+  sessionPermissionRecord?: PermissionRecord;
+  /**
+   * The effort each Claude and Codex agent id was started with or last changed to, kept across app runs: set again
+   * when the agent id starts again (`reapplyEffort`). In memory when absent.
+   */
+  effortRecord?: EffortRecord;
   /** The app's memory of the project's agent tabs (nothing is remembered when absent). */
   memory?: SessionMemory;
   /**
-   * The host the project's agent sessions run on (`local` or a host record id; in P4.4 the project's home). The
-   * key of every session main holds. All projects on this machine when absent.
+   * The host an address that names none is on (`local` or a host record id): the host main's window record of
+   * `agentId` names, else the project folder's host. All projects on this machine when absent.
    */
-  hostOf?: (projectId: string) => string;
-  /** The window records: which project an agent on a host belongs to; null when it has none (then its origin label). */
-  windows?: { owner(hostId: string, agentId: string): string | null };
+  hostOf?: (projectId: string, agentId?: string) => string;
+  /**
+   * The window records. `owner`: the project an agent's record on `hostId` names, null when it has none THERE.
+   * `elsewhere`: whether the agent has a record on ANOTHER host (then a broker listed on `hostId` under that id is
+   * that host's session, reached a second time through another host record of the same account, and never this
+   * presence's). With neither, only the origin label a broker stores is known.
+   */
+  windows?: { owner(hostId: string, agentId: string): string | null; elsewhere?(hostId: string, agentId: string): boolean };
   /**
    * The Preferences idle period a NEW broker is started with, as the helper's `idleMinutes` (0: its default; see
    * `AGENT_IDLE_NEVER`). Read at each start; a running broker keeps the one it was started with.
    */
   idleMinutes?: () => number;
+  /** A host's name as the Hosts list shows it, for a refusal that names the host (null: unknown, "this host"). */
+  hostName?: (hostId: string) => string | null;
   warn?: (message: string) => void;
   retryMs?: number;
   slowRetryMs?: number;
@@ -150,8 +198,12 @@ export interface BrokerManagerDeps {
   agyLimitsMinMs?: number;
   /** How long a rewind's apply may take before its outcome is reported unknown (tests shorten it). */
   rewindApplyTimeoutMs?: number;
+  /** How long a `/cd`'s move (Claude's `set_cwd`) may take before its outcome is reported unknown (tests shorten it). */
+  cdReplyTimeoutMs?: number;
   /** How long a fork waits for its new session to run (60 s by default). */
   forkStartMs?: number;
+  /** How long a start waits for its new session to report the model or effort it named (20 s by default). */
+  startOptionsMs?: number;
   /** Told of every stop main makes and of every end the helper reports (the attention inbox). */
   ends?: SessionEndObserver;
 }
@@ -170,10 +222,21 @@ export interface SessionEndObserver {
   ended(ref: PaneRef, why: string): void;
 }
 
-/** One harness session of one project: one harness tab. */
+/**
+ * One harness session of one project: one harness tab. `hostId` names the host it runs on (a new session's host, or
+ * what main read from its own window record); absent, main resolves it from that record (`BrokerManagerDeps.hostOf`).
+ * The renderer never supplies it for an existing agent.
+ */
 export interface PaneRef {
   projectId: string;
   agentId: string;
+  hostId?: string;
+}
+
+/** A project's presence on a host; `hostId` absent: the project folder's host. */
+interface Presence {
+  projectId: string;
+  hostId?: string;
 }
 
 /** What a session started by this run attaches with the first time: from the start of its ring. */
@@ -195,6 +258,8 @@ interface Prepared {
 }
 
 interface Session extends PaneRef {
+  /** The host it runs on, as resolved when it was attached. */
+  hostId: string;
   /** The key main holds it under: `(hostId, agentId)` as resolved when it was attached. */
   key: string;
   link: AgentLink;
@@ -253,14 +318,54 @@ const MAX_QUICK_ENDS = 3;
 const REPLY_TIMEOUT_MS = 15_000;
 /** A rewind's apply restores or deletes every file, or rewrites a thread: it gets longer than other commands. */
 const REWIND_APPLY_TIMEOUT_MS = 120_000;
+/** A `/cd`'s move relocates the transcript on the session's host: it gets longer than other commands. */
+const CD_REPLY_TIMEOUT_MS = 60_000;
+/** Stops tried after a `/cd` moved the binary (the session must be restarted there; a failed stop is tried again). */
+const CD_STOP_ATTEMPTS = 3;
 const NO_ANSWER = 'the agent session did not answer';
+/** A Claude tab's link detail while the SDK is not installed (the pane offers Install beside it). */
+export const CLAUDE_SDK_WAIT_DETAIL = `${CLAUDE_SDK_REQUIRED}: ${CLAUDE_SDK_NAME} is not installed`;
 /** A Codex session's id before its thread exists; never something to resume. */
 const PENDING_PREFIX = 'pending-';
 const key = (hostId: string, agentId: string): string => `${hostId} ${agentId}`;
 /** A Claude, Codex or Pi session the start found running in another project's tab (never a second writer). */
 export const HELD_ELSEWHERE = 'this conversation is open in a tab of another project; use that tab';
+/** A resume of a session whose live broker is another host's tab: two host records reach the same account. */
+export const HELD_OTHER_HOST = 'this conversation is open in a tab on another host that reaches the same account; use that tab';
 /** An agy restart whose session another tab's broker runs: never started a second time. */
 export const HELD_ELSEWHERE_TAB = 'this Antigravity conversation is running in another tab; use that tab, or close it first';
+/** A `/cd` asked while the session works, asks or holds queued messages. */
+export const CD_NOT_IDLE = 'Change the directory once the session is idle, with nothing waiting or queued';
+/** The notice a resumed session shows when it did not start at the level main recorded for it. */
+export const RESUME_LEVEL_CODE = 'permission-mode';
+/** A resume whose recorded level is dangerous and is not the Preferences default: not restored without the user. */
+export const resumeWithheldText = (was: string, now: string): string =>
+  `This conversation last ran at ${was}. Resuming it does not restore a level that runs tools without asking you or without a sandbox, ` +
+  `so it runs at ${now}. Choose ${was} again with the Permissions picker below.`;
+/** A resume whose recorded level cannot be read: Ask, never the Preferences default. */
+export const RESUME_RECORD_UNREADABLE =
+  "The app's record of the approval level this conversation last ran at could not be read, so it was resumed at Ask. " +
+  'Choose another level with the Permissions picker below.';
+/** The notice a session started again under its agent id shows when the effort it had could not be set again. */
+export const EFFORT_NOT_RESTORED_CODE = 'effort-not-restored';
+export const effortNotRestoredText = (harness: HarnessId, effort: string): string =>
+  `This session ran at effort ${effort} before it was started again, and that level could not be set again. ` +
+  `It runs at the level the ${harness === 'codex' ? 'Reasoning effort' : 'Effort'} picker shows; choose another there.`;
+/** The harnesses whose effort main remembers by agent id and sets again on a new start of it (`reapplyEffort`). */
+const remembersEffort = (harness: HarnessId): boolean => harness === 'claude' || harness === 'codex';
+/** The notice the view after a `/cd` shows. */
+export const CD_NOTICE_CODE = 'cd';
+/** What that notice says: where the session is now, and that it was restarted there. */
+export const movedText = (harness: HarnessId, root: string, resumed: boolean): string =>
+  `Moved to ${root}. ${HARNESS_LABELS[harness]} was restarted there${resumed ? ' and resumed this conversation' : ''}.`;
+/** A `/cd` whose move went to the harness and got no answer (timed out, or the view's connection closed). */
+export const cdUnanswered = (harness: HarnessId, root: string): string =>
+  `${HARNESS_LABELS[harness]} was asked to move to ${root} and did not answer, so whether it moved is not known. ` +
+  `Type /cd ${root} again to finish the move (asking again is safe).`;
+/** A `/cd` whose move the harness made, and whose broker could not be stopped to restart it there. */
+export const cdNotRestarted = (harness: HarnessId, root: string, why: string): string =>
+  `${HARNESS_LABELS[harness]} moved to ${root} but could not be restarted there (${why}). ` +
+  `Type /cd ${root} again to finish the move.`;
 
 /**
  * The permission mode a view shows for its session, as start values: what a restart or a
@@ -352,6 +457,34 @@ export function launchIdentity(
 }
 
 /** What a launch is started with. */
+/** How long a start waits for its new session to report the list holding the model or effort it named. */
+const START_OPTIONS_MS = 20_000;
+
+/** What `start` takes: where and what to start, and the New agent dialog's options (each absent: as before it). */
+export interface StartRequest {
+  projectId: string;
+  /** The host to start on (checked by the caller against the hosts main lists); absent: the project folder's host. */
+  hostId?: string;
+  harness: HarnessId;
+  root: string;
+  resume?: string;
+  title: string;
+  /**
+   * The session's start values and permission record, in place of the Preferences default (a new session) or of the
+   * level recorded for the harness session (a Claude or Codex resume).
+   */
+  permissions?: StartPermissions;
+  model?: string;
+  effort?: string;
+}
+
+/** What a start answers: the tab's agent id, the named options that were not applied, and whether it only joined a running session. */
+export interface StartOutcome {
+  agentId: string;
+  unapplied: UnappliedStartOption[];
+  attached?: true;
+}
+
 interface LaunchOptions {
   harness: HarnessId;
   root: string;
@@ -403,18 +536,36 @@ export class BrokerAgentManager {
   private readonly piStarts = new Map<string, Promise<void>>();
   /** Resumes in flight from `start`, by `harness sessionId` (any project): the archive/delete gate refuses those. */
   private readonly resuming = new Map<string, number>();
+  /** What sessions of each harness reported they offer on each host in this run, by `hostId harness` (`startChoices`). */
+  private readonly offered = new Map<string, AgentStartChoices>();
   private commandId = 0;
   /** Monotonic over this run (never reset by a detach), so a consumer can drop stale or duplicate statuses. */
   private attentionRev = 0;
   /** The helper's stop records already shown (`id stoppedAt`), this run: each is told once (contract point 9). */
   private readonly shownStops = new Set<string>();
-  /** By session key: what the next view of the agent id tells (an agy stop main asked for reached SIGKILL). */
-  private readonly stopNotices = new Map<string, string>();
+  /**
+   * By session key: what the next view of the agent id tells (an agy stop main asked for reached SIGKILL; a `/cd` that
+   * restarted the session in another directory; a resume that did not start at the level recorded for its session).
+   */
+  private readonly stopNotices = new Map<string, { level: 'info' | 'warn'; code: string; text: string }>();
+  /**
+   * By session key: a `/cd` whose move went to the harness and that has not been restarted in its directory yet (this
+   * run). `confirmed`: the harness said it moved there (its session record is there now), so the session is listed,
+   * restarted and remembered there, whatever its broker's own root says; unconfirmed: the move got no answer (where
+   * the record is is not known; a `/cd` there again finds out). Ends with the next start of the agent id, or its close.
+   */
+  private readonly relocations = new Map<string, { root: string; confirmed: boolean }>();
 
   private readonly record: PermissionRecord;
+  /** By harness session, not by agent id: see `BrokerManagerDeps.sessionPermissionRecord`. */
+  private readonly sessionRecord: PermissionRecord;
+  /** By agent id: the effort a Claude or Codex session took (`setSetting`), set again by `reapplyEffort`. */
+  private readonly efforts: EffortRecord;
 
   constructor(private readonly deps: BrokerManagerDeps) {
     this.record = deps.permissionRecord ?? memoryPermissionRecord();
+    this.sessionRecord = deps.sessionPermissionRecord ?? memoryPermissionRecord();
+    this.efforts = deps.effortRecord ?? memoryEffortRecord();
     this.agyUsage = new AgyUsageReader(deps.agyLimitsMinMs);
   }
 
@@ -424,43 +575,69 @@ export class BrokerAgentManager {
    * cannot be read now fails the read (the figures shown stay, asked again after the bound); only a host with no file,
    * or a file naming no agy limit, is "not wanted".
    */
-  private agyLimits(projectId: string, now: number): AgyUsageRead {
-    return this.agyUsage.read(this.hostOf(projectId), now, async () => {
-      const r = await this.deps.client(projectId).harnessConfig();
+  private agyLimits(at: Presence, now: number): AgyUsageRead {
+    return this.agyUsage.read(this.hostOf(at), now, async () => {
+      const r = await this.clientOf(at).harnessConfig();
       const status = r.found ? parseHarnessStatus(r.text) : { config: null, notices: [] };
-      return agyLimitsWanted(status) ? this.deps.client(projectId).agyUsage() : null;
+      return agyLimitsWanted(status) ? this.clientOf(at).agyUsage() : null;
     });
   }
 
-  /** The host the project's agent sessions run on; a project whose host cannot be read now is a scope of its own. */
-  private hostOf(projectId: string): string {
+  /**
+   * The host an address is on: the one it names, else the host main's record of its agent names, else the project
+   * folder's. An address whose host cannot be read now is a scope of its own (nothing is found or started there).
+   */
+  private hostOf(at: Presence & { agentId?: string }): string {
+    if (at.hostId !== undefined) return at.hostId;
     try {
-      return this.deps.hostOf?.(projectId) ?? LOCAL_HOST_ID;
+      return this.deps.hostOf?.(at.projectId, at.agentId) ?? LOCAL_HOST_ID;
     } catch (err) {
       this.deps.warn?.(`agent session host not read: ${errorText(err)}`);
-      return `unresolved ${projectId}`;
+      return `unresolved ${at.projectId}`;
     }
+  }
+
+  /** `ref` with its host resolved once: what every step of one operation uses. */
+  private pin(ref: PaneRef): PaneRef & { hostId: string } {
+    return { projectId: ref.projectId, agentId: ref.agentId, hostId: this.hostOf(ref) };
+  }
+
+  /** The helper of the presence an address is on. */
+  private clientOf(at: Presence & { agentId?: string }): BrokerClient {
+    return this.deps.client(at.projectId, this.hostOf(at));
   }
 
   /** The key of the session `ref` names: `(hostId, agentId)`. */
   private keyOf(ref: PaneRef): string {
-    return key(this.hostOf(ref.projectId), ref.agentId);
+    return key(this.hostOf(ref), ref.agentId);
   }
 
-  /** The project a listed broker belongs to: its window record's, else the project it stores (its origin). */
-  private ownerOf(b: BrokerListing, hostId: string): string {
+  /**
+   * The project a broker listed through `hostId` belongs to THERE, or null when it is not that host's session at all.
+   * Its window record on that host decides. A broker whose agent id has a record on ANOTHER host is that host's
+   * session: two host records can reach one account (one machine under a name and an address, `ssh localhost`
+   * beside this computer), and each helper then lists the same brokers; a second presence attaching one would take
+   * the view from the first (the helper keeps one attached client per broker). With no record at all only the
+   * project the broker stores (its origin) is known, and that counts only on that project's own folder's host: a
+   * session with no record is one an older build or an earlier run started, which is always there.
+   */
+  private ownerOf(b: BrokerListing, hostId: string): string | null {
     let owner: string | null = null;
+    let elsewhere = false;
     try {
       owner = this.deps.windows?.owner(hostId, b.id) ?? null;
+      if (owner === null) elsewhere = this.deps.windows?.elsewhere?.(hostId, b.id) === true;
     } catch (err) {
       this.deps.warn?.(`agent window record not read: ${errorText(err)}`);
     }
-    return owner ?? b.projectId;
+    if (owner !== null) return owner;
+    if (elsewhere) return null;
+    return this.hostOf({ projectId: b.projectId }) === hostId ? b.projectId : null;
   }
 
-  /** Whether a broker the project's helper lists is one of the project's sessions. */
-  private belongs(b: BrokerListing, projectId: string): boolean {
-    return this.ownerOf(b, this.hostOf(projectId)) === projectId;
+  /** Whether a broker the presence's helper lists is one of the project's sessions. */
+  private belongs(b: BrokerListing, at: Presence & { agentId?: string }): boolean {
+    return this.ownerOf(b, this.hostOf(at)) === at.projectId;
   }
 
   /** Install the one forwarder to the renderer (`evt:agent`). */
@@ -483,30 +660,37 @@ export class BrokerAgentManager {
    * ended; attaching is what lets main see a pending approval without any view mounted) and
    * return the current status of each. Later changes arrive through the status listener. Idempotent.
    */
-  async watchProject(projectId: string): Promise<AgentStatusEntry[]> {
-    for (const host of await this.list(projectId)) this.attach({ projectId, agentId: host.agentId });
-    return this.statuses(projectId);
+  async watchProject(projectId: string, hostId?: string): Promise<AgentStatusEntry[]> {
+    const host = this.hostOf({ projectId, hostId });
+    for (const listed of await this.list(projectId, host)) this.attach({ projectId, agentId: listed.agentId, hostId: host });
+    return this.statuses(projectId, host);
   }
 
-  /** The current status of every session main holds for the project. */
-  statuses(projectId: string): AgentStatusEntry[] {
+  /** The current status of every session main holds for the project (`hostId`: only those on that host). */
+  statuses(projectId: string, hostId?: string): AgentStatusEntry[] {
     const out: AgentStatusEntry[] = [];
     for (const s of this.sessions.values()) {
-      if (s.projectId === projectId && s.attention) out.push({ agentId: s.agentId, attention: s.attention });
+      if (s.projectId === projectId && (hostId === undefined || s.hostId === hostId) && s.attention) {
+        out.push({ agentId: s.agentId, attention: s.attention });
+      }
     }
     return out;
   }
 
-  /** The Preferences default for a harness, as start values. */
+  /**
+   * The Preferences default for a harness, as start values: what the profile stores (Auto where the shipped default
+   * was written into it; a value that is not stored reads as Ask). With no reader wired it is Ask, as every fallback.
+   * Only a NEW session reads it; every restart, restore and reattach reads the session's own record.
+   */
   private defaults(harness: HarnessId): StartPermissions {
-    return startPermissionsFor(harness, this.deps.permissions?.() ?? DEFAULT_AGENT_PERMISSIONS);
+    return startPermissionsFor(harness, this.deps.permissions?.() ?? ASK_PERMISSIONS);
   }
 
   /**
    * What a session this app did not just launch resumes with (a reattach, or a restart): what its
    * view shows, else the confirmed record. Else nothing is known, and it never loosens a live
-   * session: Claude `default` (a reattach ignores it and keeps the mode the binary reports), Codex
-   * the strictest values (`strict`: the pane says so, and the user can change them).
+   * session: Claude `default` (Ask, never the shipped default; a reattach ignores it and keeps the mode
+   * the binary reports), Codex the strictest values (`strict`: the pane says so, and the user can change them).
    */
   private restorePermissions(
     session: Pick<Session, 'view' | 'agentId'> | { view: null; agentId: string },
@@ -518,7 +702,7 @@ export class BrokerAgentManager {
     if (known) return { permissions: known, strict: false };
     switch (harness) {
       case 'claude':
-        return { permissions: { permissionMode: DEFAULT_AGENT_PERMISSIONS.claude.permissionMode }, strict: false };
+        return { permissions: { permissionMode: ASK_PERMISSIONS.claude.permissionMode }, strict: false };
       case 'codex':
         return { permissions: { approvalPolicy: CODEX_APPROVAL_POLICIES[0], sandbox: CODEX_SANDBOXES[0] }, strict: true };
       default:
@@ -542,29 +726,80 @@ export class BrokerAgentManager {
 
   /**
    * The level every agy start that is not a NEW session uses (a restart, a restore, a reattach, a level change): the
-   * session's own record. No record is Ask, never the Preferences default (which may be Skip permissions); a record
+   * session's own record. No record is Ask, never the Preferences default (Auto as shipped, and it may be Skip permissions); a record
    * that cannot be read, or holds no agy level, is Ask with a notice (`strict`). So a restore, a restart or a
    * reattach never enters Skip permissions without that session's own record (proposal "Which level a start uses").
    */
   agyPermissions(agentId: string): { permissions: StartPermissions; strict: boolean } {
     const entry = this.record.inspect(agentId);
-    if (entry.state === 'none') return { permissions: { agyLevel: DEFAULT_AGY_LEVEL }, strict: false };
+    if (entry.state === 'none') return { permissions: { agyLevel: AGY_FALLBACK_LEVEL }, strict: false };
     if (entry.state === 'valid' && isAgyLevel(entry.permissions.agyLevel)) return { permissions: { agyLevel: entry.permissions.agyLevel }, strict: false };
-    return { permissions: { agyLevel: DEFAULT_AGY_LEVEL }, strict: true };
+    return { permissions: { agyLevel: AGY_FALLBACK_LEVEL }, strict: true };
   }
 
-  /** The view's permission values are what a later reattach resumes with: keep the record in step. */
+  /**
+   * The view's permission values are what a later reattach resumes with: keep the record in step. For Claude and
+   * Codex the same values are kept under the harness's own session id too, once the view reports one: the tab's
+   * record leaves when the tab is closed, and a later resume of the conversation under a new agent id starts with
+   * what it last ran with (`resumePermissions`).
+   */
   private keepRecord(session: Session): void {
-    if (!session.harness) return;
-    const p = viewPermissions(session.view, session.harness);
+    const { harness } = session;
+    if (!harness) return;
+    const p = viewPermissions(session.view, harness);
     if (p && JSON.stringify(p) !== JSON.stringify(this.record.get(session.agentId))) this.record.set(session.agentId, p);
+    const sessionId = session.view.session?.sessionId;
+    const known = p ?? recordOf(harness, this.record.get(session.agentId));
+    if (!resumeKeepsApproval(harness) || !known || !sessionId || !resumable(sessionId)) return;
+    const k = sessionRecordKey(session.hostId, harness, sessionId);
+    if (JSON.stringify(known) !== JSON.stringify(this.sessionRecord.get(k))) this.sessionRecord.set(k, known);
+  }
+
+  /**
+   * What a Claude or Codex resume under a NEW agent id starts with when the start named no approval: what main
+   * recorded for that harness session on that host (`keepRecord`), and never the Preferences default in its place.
+   * Null when main has no record of the session: the caller then uses the Preferences default, as every such resume
+   * did before the record existed.
+   *
+   * Never loosened by this path: a recorded dangerous level that is not the Preferences default is not restored (its
+   * dangerous values become Ask's, with a notice naming both: `resumePermissionsOf`), and a record that cannot be read
+   * is Ask with a notice, never the Preferences default (which may be Auto).
+   */
+  private resumePermissions(
+    hostId: string,
+    harness: HarnessId,
+    sessionId: string,
+  ): { permissions: StartPermissions; notice: string | null } | null {
+    if (!resumeKeepsApproval(harness)) return null;
+    const entry = this.sessionRecord.inspect(sessionRecordKey(hostId, harness, sessionId));
+    if (entry.state === 'none') return null;
+    const defaults = this.deps.permissions?.() ?? ASK_PERMISSIONS;
+    const kept = entry.state === 'valid' ? resumePermissionsOf(harness, entry.permissions, defaults) : null;
+    if (!kept) return { permissions: startPermissionsFor(harness, ASK_PERMISSIONS), notice: RESUME_RECORD_UNREADABLE };
+    return { permissions: kept.permissions, notice: kept.withheld ? resumeWithheldText(kept.withheld.was, kept.withheld.now) : null };
   }
 
   /**
    * Start a new session in the helper and attach to it. Resolves with its agent id once it is running. A resume of
    * a harness session a live session already runs attaches to that session instead (see `liveHolder`).
    */
-  async start(req: { projectId: string; harness: HarnessId; root: string; resume?: string; title: string }): Promise<string> {
+  async start(req: StartRequest): Promise<string> {
+    return (await this.startWith(req)).agentId;
+  }
+
+  /**
+   * {@link start} with the New agent dialog's options (`ipc.ts` checked the approval first): `permissions` are the
+   * session's start values and permission record in place of the Preferences default (for a Claude or Codex resume:
+   * in place of the level recorded for that harness session, `resumePermissions`); `model` and `effort` are
+   * set on the started session only, through the commands the pane's own pickers send, once it reports them.
+   * A model or effort this harness has not reported on the project's host in this run is refused before anything
+   * is started. `unapplied` names what could not be set after the start (the session runs with the harness's own).
+   * A resume that attaches to the session already running it starts nothing and applies nothing: it answers
+   * `attached` and names every option the request carried as `unapplied`.
+   */
+  async startWith(req: StartRequest): Promise<StartOutcome> {
+    const refusal = startChoiceRefusal(this.startChoices(req.projectId, req.harness, req.hostId), req);
+    if (refusal) throw new Error(refusal);
     if (!req.resume) return this.startSession(req);
     const k = `${req.harness} ${req.resume}`;
     this.resuming.set(k, (this.resuming.get(k) ?? 0) + 1);
@@ -586,35 +821,179 @@ export class BrokerAgentManager {
    * Every broker of this profile the project's helper lists, of ANY project (its host's helper serves them all): the
    * harness sessions they hold. Rejects when the helper cannot be asked.
    */
-  async brokerSessions(projectId: string): Promise<Array<{ harness: string; sessionId: string | null }>> {
-    return (await this.deps.client(projectId).list()).map((b) => ({ harness: b.harness, sessionId: b.sessionId || null }));
+  async brokerSessions(projectId: string, hostId?: string): Promise<Array<{ harness: string; sessionId: string | null }>> {
+    return (await this.clientOf({ projectId, hostId }).list()).map((b) => ({ harness: b.harness, sessionId: b.sessionId || null }));
   }
 
-  private async startSession(req: { projectId: string; harness: HarnessId; root: string; resume?: string; title: string }): Promise<string> {
+  /**
+   * The models and efforts sessions of `harness` reported on the project's host in this run of the app (empty until
+   * one did): what a start may name, and what the New agent dialog offers beside "Default".
+   */
+  startChoices(projectId: string, harness: HarnessId, hostId?: string): AgentStartChoices {
+    return this.offered.get(`${this.hostOf({ projectId, hostId })} ${harness}`) ?? NO_START_CHOICES;
+  }
+
+  /** Keep what the session's view reports it offers, by host and harness (never cleared in a run; a later report replaces it). */
+  private noteOffered(session: Session): void {
+    if (!session.harness) return;
+    const k = `${session.hostId} ${session.harness}`;
+    const cur = this.offered.get(k) ?? NO_START_CHOICES;
+    const effort = session.view.settings.find((x) => x.id === effortSettingOf(session.harness!));
+    const models = session.view.models.map((m) => ({ id: m.id, label: m.label }));
+    const efforts = (effort?.choices ?? []).map((c) => ({ id: c.id, label: c.label }));
+    // A view that has not reported a list yet (a session still starting) never empties what an earlier one reported.
+    const next = { models: models.length > 0 ? models : cur.models, efforts: efforts.length > 0 ? efforts : cur.efforts };
+    if (JSON.stringify(next) !== JSON.stringify(cur)) this.offered.set(k, next);
+  }
+
+  /**
+   * Set the named model and effort on the session just started, once its view reports the list that holds each
+   * (bounded: a session that never reports it keeps the harness's own). Session only: the same commands the pane's
+   * pickers send. Returns what was not applied.
+   */
+  private async applyStartOptions(ref: PaneRef, harness: HarnessId, o: { model?: string; effort?: string }): Promise<UnappliedStartOption[]> {
+    const unapplied: UnappliedStartOption[] = [];
+    const setting = effortSettingOf(harness);
+    const reported = (read: (view: AgentView) => boolean): Promise<boolean> => this.viewReports(ref, read);
+    const apply = async (name: UnappliedStartOption, ready: (view: AgentView) => boolean, run: () => Promise<AgentReply>): Promise<void> => {
+      let ok = false;
+      try {
+        ok = (await reported(ready)) && (await run()).ok;
+      } catch (err) {
+        this.deps.warn?.(`a new session's ${name} was not set: ${errorText(err)}`);
+      }
+      if (!ok) unapplied.push(name);
+    };
+    if (o.model !== undefined) {
+      const model = o.model;
+      await apply('model', (v) => v.models.some((m) => m.id === model), () => this.setModel(ref, model));
+    }
+    if (o.effort !== undefined) {
+      const effort = o.effort;
+      await apply(
+        'effort',
+        (v) => v.settings.some((x) => x.id === setting && x.choices.some((c) => c.id === effort)),
+        () => this.setSetting(ref, setting, effort),
+      );
+    }
+    return unapplied;
+  }
+
+  /**
+   * Until the session's attached view reports what `read` looks for (true), or it is no longer held or
+   * `startOptionsMs` passed (false).
+   */
+  private viewReports(ref: PaneRef, read: (view: AgentView) => boolean): Promise<boolean> {
+    const until = Date.now() + (this.deps.startOptionsMs ?? START_OPTIONS_MS);
+    return new Promise<boolean>((resolve) => {
+      const check = (): void => {
+        const session = this.held(ref);
+        if (!session) return resolve(false);
+        if (session.connection && read(session.view)) return resolve(true);
+        if (Date.now() >= until) return resolve(false);
+        const timer = setTimeout(check, 100);
+        timer.unref?.();
+      };
+      check();
+    });
+  }
+
+  /**
+   * Set the effort the agent id last took (`efforts`) on the session just started again under it (a restore, a
+   * restart, a `/cd`): Claude keeps a chosen effort only in the binary that took it, so the new binary would run the
+   * model's own level while showing the conversation's model. Not awaited by the start. Sent with the pane's own
+   * command once the new view lists that level (bounded by `startOptionsMs`), the value read again when it is sent (a
+   * pick made meanwhile is what is recorded then). One that cannot be set leaves the level the harness runs, which
+   * the picker names, and the pane says so. Codex too (a resumed thread is not known to keep a level its turns
+   * carried); Pi keeps its thinking level in its own session and agy has its own memory (`host/agy/choices.ts`).
+   */
+  private reapplyEffort(ref: PaneRef, harness: HarnessId): void {
+    if (!remembersEffort(harness) || this.efforts.get(ref.agentId) === undefined) return;
+    const setting = effortSettingOf(harness);
+    const lists = (view: AgentView, effort: string | undefined): boolean =>
+      effort !== undefined && view.settings.some((x) => x.id === setting && x.choices.some((c) => c.id === effort));
+    void (async () => {
+      const ready = await this.viewReports(ref, (view) => lists(view, this.efforts.get(ref.agentId)));
+      const effort = this.efforts.get(ref.agentId);
+      // The tab closed meanwhile (its record left with it), or the session is not held any more.
+      if (effort === undefined || !this.held(ref)) return;
+      let error: string | null = ready ? null : 'the session does not offer it';
+      if (ready) {
+        try {
+          const reply = await this.setSetting(ref, setting, effort);
+          if (!reply.ok) error = reply.error ?? 'refused';
+        } catch (err) {
+          error = errorText(err);
+        }
+      }
+      if (error === null) return;
+      this.deps.warn?.(`the effort of agent session ${ref.agentId} was not set again: ${error}`);
+      this.held(ref)?.host?.session.note('warn', EFFORT_NOT_RESTORED_CODE, effortNotRestoredText(harness, effort));
+    })();
+  }
+
+  private async startSession(req: StartRequest): Promise<StartOutcome> {
     // Its own tab is starting that harness session again right now: a second process would race it.
-    if (req.resume && this.memoryAsks(() => this.deps.memory?.restoringSession?.(req.projectId, req.harness, req.resume!))) {
+    // The presence the session starts on, resolved once: every step below uses it.
+    const at = { projectId: req.projectId, hostId: this.hostOf({ projectId: req.projectId, hostId: req.hostId }) };
+    if (req.resume && this.memoryAsks(() => this.deps.memory?.restoringSession?.(req.projectId, req.harness, req.resume!, at.hostId))) {
       throw new Error('this conversation is being started again in its own tab; use that tab');
     }
     if (req.harness === 'pi' && req.resume !== undefined && !isPiSessionId(req.resume)) throw new Error('not a Pi session id');
     if (req.harness === 'agy' && req.resume !== undefined && !isAgySessionId(req.resume)) throw new Error(NOT_AGY_SESSION);
-    await this.checkDirectory(req.projectId, req.root);
-    return this.oneStart(req.projectId, req.harness, req.resume, async () => {
-      const holder = req.resume ? await this.liveHolder(req.projectId, req.harness, req.root, req.resume) : null;
+    await this.checkDirectory(at, req.root);
+    return this.oneStart(at, req.harness, req.resume, async () => {
+      const holder = req.resume ? await this.liveHolder(at, req.harness, req.root, req.resume) : null;
       if (holder) {
         // Another project's tab runs it: shown there, never started a second time (nor viewed twice on one host).
+        // So does a tab on another host record of the same account (`owner` null): one writer, one view.
+        if (holder.owner === null) throw new Error(HELD_OTHER_HOST);
         if (holder.owner !== req.projectId) throw new Error(HELD_ELSEWHERE);
         // The conversation goes on in the session that already runs it: nothing is started or stopped.
-        this.attach({ projectId: req.projectId, agentId: holder.agentId });
-        return holder.agentId;
+        this.attach({ ...at, agentId: holder.agentId });
+        // The running session keeps its own approval, model and effort: what this start named is told back.
+        const named: UnappliedStartOption[] = [
+          ...(req.permissions !== undefined ? (['approval'] as const) : []),
+          ...(req.model !== undefined ? (['model'] as const) : []),
+          ...(req.effort !== undefined ? (['effort'] as const) : []),
+        ];
+        return { agentId: holder.agentId, unapplied: named, attached: true };
       }
       const agentId = randomUUID();
-      // A new Pi session starts at full access (D7): main chooses it, the renderer never names a level. An agy
-      // RESUME under this new agent id is not a new session: it starts at Ask, never the Preferences default (which
-      // may be Skip permissions), and that is the new agent id's record (`newAgent`).
-      const permissions = req.harness === 'agy' && req.resume !== undefined ? { agyLevel: DEFAULT_AGY_LEVEL } : this.defaults(req.harness);
-      await this.launch(req.projectId, agentId, { ...req, permissions, newAgent: true });
-      this.attach({ projectId: req.projectId, agentId });
-      return agentId;
+      // A new session starts at the Preferences default (Auto as shipped). A new Pi session starts at full access
+      // (D7): main chooses it, the renderer never names a level. An agy RESUME under this new agent id is not a new
+      // session: it starts at Ask, never the Preferences default (which may be Skip permissions), and that is the new
+      // agent id's record (`newAgent`).
+      // The New agent dialog's approval (checked in `ipc.ts`) takes the default's place for a new session; it never
+      // reaches an agy resume or Pi (whose level is the record's: full for a new session).
+      // A Claude or Codex RESUME that named no approval is not a new session either: it starts at the level main
+      // recorded for that harness session (`resumePermissions`), and at the Preferences default only when main has
+      // no record of it. An approval the dialog named is the user's choice and wins.
+      const chosen = req.harness === 'pi' ? undefined : req.permissions;
+      const own = chosen === undefined && req.resume !== undefined ? this.resumePermissions(at.hostId, req.harness, req.resume) : null;
+      const permissions =
+        req.harness === 'agy' && req.resume !== undefined
+          ? { agyLevel: AGY_FALLBACK_LEVEL }
+          : (chosen ?? own?.permissions ?? this.defaults(req.harness));
+      const { permissions: _p, model, effort, projectId: _project, hostId: _host, ...launch } = req;
+      const ref = { ...at, agentId };
+      // Told by the new session's first view (a recorded level that was not restored, or a record that was not read).
+      if (own?.notice) this.stopNotices.set(this.keyOf(ref), { level: 'warn', code: RESUME_LEVEL_CODE, text: own.notice });
+      try {
+        await this.launch(ref, { ...launch, permissions, newAgent: true });
+      } catch (err) {
+        this.stopNotices.delete(this.keyOf(ref));
+        throw err;
+      }
+      this.attach(ref);
+      const unapplied =
+        model !== undefined || effort !== undefined
+          ? await this.applyStartOptions(ref, req.harness, {
+              ...(model !== undefined ? { model } : {}),
+              ...(effort !== undefined ? { effort } : {}),
+            })
+          : [];
+      return { agentId, unapplied };
     });
   }
 
@@ -623,10 +1002,10 @@ export class BrokerAgentManager {
    * and agy, which lost a turn to a second writer [P]): a second start waits for the first, then finds its broker
    * through `liveHolder` and attaches to it instead of launching. Claude and Codex starts are not held back here.
    */
-  private oneStart<T>(projectId: string, harness: HarnessId, sessionId: string | undefined, work: () => Promise<T>): Promise<T> {
+  private oneStart<T>(at: Presence & { agentId?: string }, harness: HarnessId, sessionId: string | undefined, work: () => Promise<T>): Promise<T> {
     if (!refusesNothing(harness) || !sessionId) return work();
     // Per host: two projects on one host must not open one session at once either.
-    const k = `${key(this.hostOf(projectId), sessionId)} ${harness}`;
+    const k = `${key(this.hostOf(at), sessionId)} ${harness}`;
     const prev = this.piStarts.get(k) ?? Promise.resolve();
     const run = prev.then(work, work);
     const tail = run.then(
@@ -657,48 +1036,54 @@ export class BrokerAgentManager {
    * Per HOST: the helper lists every session of this profile on the host, whichever project's tab it is, and the
    * project a broker stores is only where it was started (a moved or imported window keeps it). So any project's
    * broker is a holder; `owner` says whose tab it is (its window record, else that origin).
+   *
+   * WHATEVER ITS ROOT, for Claude and Codex: the harness session id is the one writer's identity, and a `/cd` moves a
+   * session's broker to another directory (or, when its restart failed, leaves the broker's root behind the binary),
+   * so a resume naming the session's earlier directory still reaches its holder. agy keeps its own fail-closed rule
+   * (`agyStartDecision`: a holder in another directory refuses); Pi, which has no `/cd`, still matches by root.
    */
   private async liveHolder(
-    projectId: string,
+    at: Presence,
     harness: HarnessId,
     root: string,
     resume: string,
-  ): Promise<{ agentId: string; owner: string } | null> {
+  ): Promise<{ agentId: string; owner: string | null } | null> {
     let listed: BrokerListing[];
     try {
-      listed = await this.deps.client(projectId).list();
+      listed = await this.clientOf(at).list();
     } catch (err) {
       // agy: the listing is the only guard against a second writer, which loses a turn silently (decision U4). No
       // listing refuses the start, retryable; Claude, Codex and Pi start as before.
-      if (harness === 'agy') return this.agyHolder(projectId, err instanceof Error ? err : new Error(errorText(err)), root, resume);
+      if (harness === 'agy') return this.agyHolder(at, err instanceof Error ? err : new Error(errorText(err)), root, resume);
       return null;
     }
-    if (harness === 'agy') return this.agyHolder(projectId, listed, root, resume);
+    if (harness === 'agy') return this.agyHolder(at, listed, root, resume);
     const found = listed.find(
       (b) =>
         b.harness === harness &&
-        b.root === root &&
+        // Pi keeps a session under its directory: the same id in another directory is another (new, empty) session.
+        (harness !== 'pi' || b.root === root) &&
         b.sessionId === resume &&
         b.live &&
         !b.exited &&
         BROKER_ID_RE.test(b.id),
     );
-    return found ? { agentId: found.id, owner: this.ownerOf(found, this.hostOf(projectId)) } : null;
+    return found ? { agentId: found.id, owner: this.ownerOf(found, this.hostOf(at)) } : null;
   }
 
   /** {@link liveHolder} for agy: P2's fail-closed decision over the host's listing (or the error that it could not be read). */
-  private agyHolder(projectId: string, listed: BrokerListing[] | Error, root: string, resume: string): { agentId: string; owner: string } | null {
+  private agyHolder(at: Presence, listed: BrokerListing[] | Error, root: string, resume: string): { agentId: string; owner: string | null } | null {
     const decision = agyStartDecision(listed, { root, sessionId: resume });
     if (decision.kind === 'refuse') throw new Error(decision.message);
     if (decision.kind === 'launch' || listed instanceof Error) return null;
     const found = listed.find((b) => b.id === decision.id);
     if (!found || !BROKER_ID_RE.test(found.id)) throw new Error('the Antigravity session that holds this conversation has an id the cockpit does not accept');
-    return { agentId: found.id, owner: this.ownerOf(found, this.hostOf(projectId)) };
+    return { agentId: found.id, owner: this.ownerOf(found, this.hostOf(at)) };
   }
 
   /** The project's sessions in the helper (live, or whose binary ended), oldest first: one tab each. */
-  async list(projectId: string): Promise<AgentHostInfo[]> {
-    return (await this.listed(projectId)).map(({ live: _live, exited: _exited, ...host }) => host);
+  async list(projectId: string, hostId?: string): Promise<AgentHostInfo[]> {
+    return (await this.listed(projectId, undefined, hostId)).map(({ live: _live, exited: _exited, ...host }) => host);
   }
 
   /**
@@ -709,14 +1094,18 @@ export class BrokerAgentManager {
    */
   async listed(
     projectId: string,
-    listing: () => Promise<BrokerListing[]> = () => this.deps.client(projectId).list(),
+    listing?: () => Promise<BrokerListing[]>,
+    hostId?: string,
   ): Promise<ListedSession[]> {
-    return (await listing())
-      .filter((b) => isHarness(b.harness) && this.belongs(b, projectId))
+    const at = { projectId, hostId: this.hostOf({ projectId, hostId }) };
+    return (await (listing ? listing() : this.clientOf(at).list()))
+      .filter((b) => isHarness(b.harness) && this.belongs(b, at))
       .map((b) => ({
         agentId: b.id,
         harness: b.harness as HarnessId,
-        root: b.root,
+        // A session whose binary moved (`/cd`) and was not restarted there yet is where its binary is, not where its
+        // broker was started: what lists, restores and reports it (`restore.ts`, `muxPanes.ts`) never moves it back.
+        root: this.movedRoot(key(at.hostId, b.id)) ?? b.root,
         title: b.title || null,
         startedAt: Date.parse(b.startedAt) || null,
         sessionId: resumable(b.sessionId) ? b.sessionId : null,
@@ -729,9 +1118,9 @@ export class BrokerAgentManager {
    * The harness status config from the project's host (its helper reads the file; this parses it). A host with no
    * file, a helper too old to know the command, or an unreachable one all answer "no config": the bar shows no limits.
    */
-  async harnessStatus(projectId: string): Promise<ParsedHarnessStatus> {
+  async harnessStatus(projectId: string, hostId?: string): Promise<ParsedHarnessStatus> {
     try {
-      const r = await this.deps.client(projectId).harnessConfig();
+      const r = await this.clientOf({ projectId, hostId }).harnessConfig();
       return r.found ? parseHarnessStatus(r.text) : { config: null, notices: [] };
     } catch {
       return { config: null, notices: [] };
@@ -742,23 +1131,24 @@ export class BrokerAgentManager {
    * The earlier sessions of a directory, read by the project's helper (a read only): a remote project's host, and Pi's
    * session files on either side (Pi has no listing command of its own). `archived`: only the archived ones.
    */
-  async hostSessions(projectId: string, harness: HarnessId, cwd: string, opts?: { archived?: boolean }): Promise<AgentSessionInfo[]> {
-    return this.deps.client(projectId).threads(harness, cwd, opts);
+  async hostSessions(projectId: string, harness: HarnessId, cwd: string, opts?: { archived?: boolean }, hostId?: string): Promise<AgentSessionInfo[]> {
+    return this.clientOf({ projectId, hostId }).threads(harness, cwd, opts);
   }
 
   /** Archive, unarchive or delete an earlier session of a directory through the project's helper. */
   async hostSessionAction(
     projectId: string,
     req: { harness: HarnessId; cwd: string; sessionId: string; action: AgentSessionAction; archived: boolean },
+    hostId?: string,
   ): Promise<void> {
-    await this.deps.client(projectId).threadAction(req.harness, req.cwd, req.sessionId, req.action, req.archived);
+    await this.clientOf({ projectId, hostId }).threadAction(req.harness, req.cwd, req.sessionId, req.action, req.archived);
   }
 
   /** Flag the sessions this profile's helper runs. */
-  async markCockpit(projectId: string, harness: HarnessId, sessions: AgentSessionInfo[]): Promise<AgentSessionInfo[]> {
+  async markCockpit(projectId: string, harness: HarnessId, sessions: AgentSessionInfo[], hostId?: string): Promise<AgentSessionInfo[]> {
     let listed: BrokerListing[] = [];
     try {
-      listed = await this.deps.client(projectId).list();
+      listed = await this.clientOf({ projectId, hostId }).list();
     } catch {
       /* no helper: nothing is flagged */
     }
@@ -769,7 +1159,8 @@ export class BrokerAgentManager {
   /** Attach to the session, unless already attached or attaching. */
   attach(ref: PaneRef): void {
     if (!BROKER_ID_RE.test(ref.agentId)) throw new Error('invalid agentId');
-    const k = this.keyOf(ref);
+    const hostId = this.hostOf(ref);
+    const k = key(hostId, ref.agentId);
     const cur = this.sessions.get(k);
     if (cur && cur.projectId !== ref.projectId) throw new Error('this agent session belongs to another project');
     if (cur && (cur.connection || cur.looping)) return;
@@ -778,6 +1169,7 @@ export class BrokerAgentManager {
       key: k,
       projectId: ref.projectId,
       agentId: ref.agentId,
+      hostId,
       link: 'connecting',
       linkDetail: null,
       harness: null,
@@ -824,8 +1216,27 @@ export class BrokerAgentManager {
     return this.issue(ref, { op: 'interrupt' });
   }
 
-  setModel(ref: PaneRef, model: string): Promise<AgentReply> {
-    return this.issue(ref, { op: 'model', model });
+  async setModel(ref: PaneRef, model: string): Promise<AgentReply> {
+    const reply = await this.issue(ref, { op: 'model', model });
+    if (reply.ok) this.keepEffortFor(ref);
+    return reply;
+  }
+
+  /**
+   * After a model change the session took: keep the recorded effort only while the session still holds it. Both
+   * adapters drop a chosen effort exactly when the new model does not offer it (Claude's and Codex's `setModel`), and
+   * neither tells the chosen value apart from what it shows, so the same rule is applied to what the view now lists:
+   * the adapter publishes the new model's settings before it answers, and the host delivers that event before the
+   * reply. A dropped level leaves the record (the user picks one again), so a later start of the agent id neither
+   * sets it again silently nor tells that it could not.
+   */
+  private keepEffortFor(ref: PaneRef): void {
+    const session = this.held(ref);
+    const recorded = this.efforts.get(ref.agentId);
+    if (!session?.harness || !remembersEffort(session.harness) || recorded === undefined) return;
+    const setting = effortSettingOf(session.harness);
+    const offered = session.view.settings.some((x) => x.id === setting && x.choices.some((c) => c.id === recorded));
+    if (!offered) this.efforts.delete(ref.agentId);
   }
 
   rename(ref: PaneRef, name: string): Promise<AgentReply> {
@@ -863,7 +1274,7 @@ export class BrokerAgentManager {
    * cannot be asked.
    */
   async otherHolders(ref: PaneRef, harness: HarnessId, sessionId: string): Promise<number> {
-    const listed = await this.deps.client(ref.projectId).list();
+    const listed = await this.clientOf(ref).list();
     const brokers = listed.filter((b) => b.harness === harness && b.sessionId === sessionId && b.live && !b.exited && b.id !== ref.agentId);
     const own = this.keyOf(ref);
     const views = [...this.sessions.values()].filter((s) => s.key !== own && s.harness === harness && s.view.session?.sessionId === sessionId);
@@ -880,6 +1291,10 @@ export class BrokerAgentManager {
     // A permission change the session took (main's confirm and consent gate ran before this) is
     // what a later reattach resumes with.
     const session = this.held(ref);
+    // An effort the session took is what a later start of the agent id sets again (`reapplyEffort`).
+    if (reply.ok && session?.harness && remembersEffort(session.harness) && setting === effortSettingOf(session.harness)) {
+      this.efforts.set(ref.agentId, value);
+    }
     if (reply.ok && session?.harness && PERMISSION_SETTING_IDS.includes(setting)) {
       // agy: the record is the level the user picked (an adopted stricter mode never replaces it).
       const base =
@@ -900,7 +1315,8 @@ export class BrokerAgentManager {
 
   /**
    * Change a Pi session's tool level: a restart of Pi on the same session, because tools are launch arguments
-   * (proposal "Tool access"). Only while the session is idle. In order: (1) the directory is checked again
+   * (proposal "Tool access"). Only while nothing is under way that the stop would cut (`assertRestartable`, before
+   * consent and again right before the stop). In order: (1) the directory is checked again
    * (`authorize`: consent); (2) the session is ended and main waits until the helper lists it gone; (3) the record is
    * written; (4) Pi is started under the same agent id with the same session id and the new level. Whatever fails
    * after (2) leaves the session ended, and its next start uses the record, so the process and the record never
@@ -914,37 +1330,26 @@ export class BrokerAgentManager {
     if (!isPiToolAccess(value)) throw new Error('not a Pi tool level');
     const session = this.of(ref);
     if (session.harness !== 'pi') throw new Error('only a Pi session has a tool level');
-    if (this.isRestoring(ref)) throw new Error('this agent session is being started again');
-    if (session.link !== 'attached' || session.view.state !== 'idle') {
-      throw new Error("Pi's tools can be changed only while the session is idle");
-    }
+    const shownTools = session.view.settings.find((s) => s.id === PERMISSION_SETTING.pi)?.current ?? '';
+    this.assertRestartable(ref, PERMISSION_SETTING.pi, shownTools, value);
     const sessionId = session.view.session?.sessionId;
     if (!isPiSessionId(sessionId)) throw new Error('this Pi session has no session id yet');
     const known = session.root;
     const talked = conversed(session.view);
     await this.exclusive(ref, () =>
-      this.oneStart(ref.projectId, 'pi', sessionId, async () => {
+      this.oneStart(ref, 'pi', sessionId, async () => {
         const root = authorize ? await authorize('pi', known) : known;
-        await this.checkDirectory(ref.projectId, root);
-        const prepared = await this.prepareLaunch(ref.projectId, 'pi', root);
-        const listed = await this.deps.client(ref.projectId).list();
-        const title = listed.find((b) => b.id === ref.agentId)?.title ?? '';
-        try {
-          await this.stopInHelper(ref);
-          this.detachStopped(ref);
-          await this.waitGone(ref);
-          this.record.set(ref.agentId, { toolAccess: value });
-          await this.startPrepared(ref.projectId, ref.agentId, prepared, {
-            harness: 'pi',
-            root,
-            title,
-            permissions: { toolAccess: value },
-            resume: sessionId,
-            ...(talked ? { conversed: true } : {}),
-          });
-        } finally {
-          this.attach(ref); // running again, or not running with its tab's restart
-        }
+        await this.relaunchAt(
+          ref,
+          'pi',
+          root,
+          { permissions: { toolAccess: value }, resume: sessionId, ...(talked ? { conversed: true } : {}) },
+          {
+            // A turn or a request may have begun during the awaits: checked again right before the stop.
+            beforeKill: () => this.assertRestartable(ref, PERMISSION_SETTING.pi, shownTools, value),
+            beforeStart: () => this.record.set(ref.agentId, { toolAccess: value }),
+          },
+        );
       }),
     );
     return { ok: true };
@@ -954,7 +1359,8 @@ export class BrokerAgentManager {
    * Change an agy session's level. Plan, Ask and Accept edits are agy's own modes, applied at once by the adapter
    * (`session/set_mode`). Skip permissions is the launch flag `--dangerously-skip-permissions`, so entering it, and any
    * change while agy runs with it, is a restart of agy on the same session, Pi's `setToolAccess` sequence: only while
-   * idle; (1) the directory is checked again (`authorize`: consent); (2) the broker is stopped (the helper cancels an
+   * nothing is under way that the stop would cut (`assertRestartable`, before consent and again right before the stop);
+   * (1) the directory is checked again (`authorize`: consent); (2) the broker is stopped (the helper cancels an
    * open prompt first) and main waits until the helper no longer lists it; (3) the record is written; (4) agy is
    * started under the same agent id naming the same session id, with `allowBypass` set or cleared; the adapter then
    * loads the session and sets the mode (`default` under the flag). Whatever fails after (2) leaves the session ended
@@ -969,50 +1375,197 @@ export class BrokerAgentManager {
     const fromSkip = shown?.current === 'skip-permissions';
     if (value !== 'skip-permissions' && !fromSkip) return this.setSetting(ref, PERMISSION_SETTING.agy, value);
     if (value === shown?.current) return { ok: true };
-    // Leaving Skip permissions: only a mode the session offers (never Auto: withheld).
+    // Leaving Skip permissions: only a mode the pane may offer, and (below) one this session offers.
     if (value !== 'skip-permissions' && !(AGY_OFFERED_MODES as readonly string[]).includes(value)) throw new Error('that level is not on offer');
     if (value !== 'skip-permissions' && shown && !shown.choices.some((c) => c.id === value)) throw new Error('that level is not on offer for this session');
-    if (this.isRestoring(ref)) throw new Error('this agent session is being started again');
-    if (session.link !== 'attached' || session.view.state !== 'idle') {
-      throw new Error('Skip permissions is a launch flag: it can be changed only while the Antigravity session is idle');
-    }
+    const from = shown?.current ?? '';
+    this.assertRestartable(ref, PERMISSION_SETTING.agy, from, value);
     const sessionId = session.view.session?.sessionId;
     if (!isAgySessionId(sessionId)) throw new Error('this Antigravity session has no session id yet');
     const known = session.root;
     const level: AgyLevel = value;
     await this.exclusive(ref, () =>
-      this.oneStart(ref.projectId, 'agy', sessionId, async () => {
+      this.oneStart(ref, 'agy', sessionId, async () => {
         const root = authorize ? await authorize('agy', known) : known;
-        await this.checkDirectory(ref.projectId, root);
-        const prepared = await this.prepareLaunch(ref.projectId, 'agy', root);
-        const listed = await this.deps.client(ref.projectId).list();
-        const title = listed.find((b) => b.id === ref.agentId)?.title ?? '';
-        try {
-          await this.stopInHelper(ref);
-          this.detachStopped(ref);
-          await this.waitGone(ref);
-          this.record.set(ref.agentId, { agyLevel: level });
-          await this.startPrepared(ref.projectId, ref.agentId, prepared, {
-            harness: 'agy',
-            root,
-            title,
-            permissions: { agyLevel: level },
-            resume: sessionId,
-            conversed: true,
-          });
-        } finally {
-          this.attach(ref); // running again, or not running with its tab's restart
-        }
+        await this.relaunchAt(
+          ref,
+          'agy',
+          root,
+          { permissions: { agyLevel: level }, resume: sessionId, conversed: true },
+          {
+            // A turn or a request may have begun during the awaits: checked again right before the stop.
+            beforeKill: () => this.assertRestartable(ref, PERMISSION_SETTING.agy, from, value),
+            beforeStart: () => this.record.set(ref.agentId, { agyLevel: level }),
+          },
+        );
       }),
     );
     return { ok: true };
+  }
+
+  /**
+   * Move a session to another directory (`/cd`; docs/design/agent-pane-controls.md "Change directory"): the harness is
+   * restarted there under the same agent id, resuming the same conversation, so the broker and the tab memory name the
+   * new directory (the single-writer lookup, `liveHolder`, goes by harness and session id whatever the root). Only
+   * while the session is idle with nothing waiting or queued. In order: (1) `authorize` resolves `target` on the
+   * session's host and checks its consent for the harness (a refusal changes nothing); (2) what can fail without
+   * changing anything (the directory, the Codex trust decision, the helper); (3) a harness that keeps its session
+   * record by directory moves it there while it runs (`relocate`: Claude's `set_cwd`, which refuses on its own terms
+   * and changes nothing then); (4) the broker is stopped and main waits until the helper lists it gone; (5) it is
+   * started in the new directory resuming the session.
+   *
+   * From a confirmed (3) on, the move is owed its restart (`relocations`): the tab memory and the listing name the new
+   * directory, a failed stop is tried again (`CD_STOP_ATTEMPTS`) and then reported (`cdNotRestarted`), and the same
+   * `/cd` again goes through the host's latch to finish it. A move that got no answer (the reply timed out or the
+   * view's connection closed) is an UNKNOWN outcome (`cdUnanswered`), never a refusal: asking again is safe (the binary
+   * answers `changed: false` where it already is). With a move owed, nothing is "already" there: every `/cd` asks
+   * the harness. A harness without (3) (Codex) is checked idle again after the awaits, right before the stop.
+   * Resolves with the directory, `changed` false when it is the one in use.
+   */
+  async changeDirectory(
+    ref: PaneRef,
+    target: string,
+    authorize: (harness: HarnessId, root: string) => Promise<string>,
+  ): Promise<{ root: string; changed: boolean }> {
+    const session = this.of(ref);
+    const harness = session.harness;
+    const how = session.view.session?.capabilities.changeDirectory;
+    if (!harness || !how) throw new Error('This session cannot move to another directory');
+    if (this.isRestoring(ref)) throw new Error('this agent session is being started again');
+    if (!this.idleNow(ref)) throw new Error(CD_NOT_IDLE);
+    // A fork with no turn of its own is forked again from its source on a restart: in the source's directory.
+    if (this.forks.has(session.key) && !this.talked(session)) {
+      throw new Error('This fork has had no turn of its own yet: send it a message first, then move it');
+    }
+    const from = session.root;
+    const sessionId = session.view.session?.sessionId;
+    const ran = resumesWithoutTurn(harness) || this.talked(session) || this.recalledConversed(session);
+    const resume = ran && sessionId && resumable(sessionId) ? sessionId : undefined;
+    const { permissions, strict } = this.restorePermissions(session, harness);
+    const k = session.key;
+    return this.exclusive(ref, () =>
+      this.oneStart(ref, harness, resume, async () => {
+        const root = await authorize(harness, target);
+        if (root === from && !this.relocations.has(k)) return { root, changed: false };
+        const moved = (): void => this.remember(() => this.deps.memory?.moved?.(ref, root));
+        const relocates = how === 'relocate' && resume !== undefined;
+        await this.relaunchAt(
+          ref,
+          harness,
+          root,
+          { permissions, ...(strict ? { strictFallback: true } : {}), ...(resume ? { resume, conversed: true } : {}) },
+          {
+            beforeStop: async () => {
+              if (!relocates) return;
+              const reply = await this.issue(ref, { op: 'cd', path: root }, this.deps.cdReplyTimeoutMs ?? CD_REPLY_TIMEOUT_MS);
+              if (!reply.ok && (reply.error === NO_ANSWER || reply.error === CONNECTION_CLOSED)) {
+                // Sent, no answer: the binary may have moved. A confirmed earlier move stays what the session is owed.
+                if (!this.relocations.get(k)?.confirmed) this.relocations.set(k, { root, confirmed: false });
+                throw new Error(cdUnanswered(harness, root));
+              }
+              if (!reply.ok) throw new Error(reply.error ?? 'the session did not move');
+              // The conversation is in the new directory now, whatever happens to the restart.
+              this.relocations.set(k, { root, confirmed: true });
+              moved();
+            },
+            // The host's move latch keeps a relocated session idle; any other is looked at again after the awaits.
+            ...(relocates ? { stopAttempts: CD_STOP_ATTEMPTS } : { beforeKill: () => this.assertIdle(ref) }),
+            stopFailed: (err) => (relocates ? new Error(cdNotRestarted(harness, root, errorText(err))) : err),
+            beforeStart: () => {
+              moved();
+              this.stopNotices.set(k, { level: 'info', code: CD_NOTICE_CODE, text: movedText(harness, root, resume !== undefined) });
+            },
+          },
+        ).catch((err: unknown) => {
+          // A start that failed tells nothing: the tab shows it ended, with its restart (in the new directory).
+          this.stopNotices.delete(k);
+          throw err;
+        });
+        this.reapplyEffort(ref, harness);
+        return { root, changed: true };
+      }),
+    );
+  }
+
+  /** The session is attached and idle, with nothing waiting or queued: what a `/cd` needs, before and right before the stop. */
+  private idleNow(ref: PaneRef): boolean {
+    const s = this.held(ref);
+    return !!s && s.link === 'attached' && s.view.state === 'idle' && s.view.pending.length === 0 && (s.view.queue ?? []).length === 0;
+  }
+
+  /**
+   * Refuse a change that restarts the harness (agy's Skip permissions, Pi's tools) while anything is under way that the
+   * stop would cut: a restore, no attached view, an ended session, a pending request, the view's own start, a turn
+   * (or one the harness holds for a change in flight) or a queue. The words say what blocks it and what to do; the
+   * pane disables the choice by the same rule (`restartGate.ts`).
+   */
+  private assertRestartable(ref: PaneRef, settingId: string, current: string, value: string): void {
+    const s = this.held(ref);
+    const blocker = s ? restartBlocker(s.view, s.link, this.isRestoring(ref)) : 'not-attached';
+    if (blocker) throw new Error(restartBlockedText(settingId, current, value, blocker));
+  }
+
+  private assertIdle(ref: PaneRef): void {
+    if (!this.idleNow(ref)) throw new Error(CD_NOT_IDLE);
+  }
+
+  /** The directory a `/cd` confirmed moved this session's binary to, while its restart there is owed. */
+  private movedRoot(k: string): string | null {
+    const r = this.relocations.get(k);
+    return r?.confirmed ? r.root : null;
+  }
+
+  /**
+   * Stop an idle session and start it again under the same agent id in `root` (already authorized): a Pi tool level,
+   * agy's Skip permissions, a `/cd`. What can fail without changing anything comes first (the directory, the Codex
+   * trust decision, the helper, `beforeStop`); then the broker is stopped (`beforeKill` runs after the last await
+   * before the stop; a failed stop is tried `stopAttempts` times, then reported as `stopFailed` makes it) and main
+   * waits until the helper lists it gone, `beforeStart` runs (the record a level change writes), and the session is
+   * launched. Whatever fails after the stop leaves the session ended; the tab is attached again either way (running
+   * again, or not running with its restart).
+   */
+  private async relaunchAt(
+    ref: PaneRef,
+    harness: HarnessId,
+    root: string,
+    o: Omit<LaunchOptions, 'harness' | 'root' | 'title'>,
+    steps: {
+      beforeStop?: () => Promise<void>;
+      beforeKill?: () => void;
+      stopAttempts?: number;
+      stopFailed?: (err: unknown) => unknown;
+      beforeStart?: () => void;
+    } = {},
+  ): Promise<void> {
+    await this.checkDirectory(ref, root);
+    const prepared = await this.prepareLaunch(ref, harness, root);
+    const listed = await this.clientOf(ref).list();
+    const title = listed.find((b) => b.id === ref.agentId)?.title ?? '';
+    await steps.beforeStop?.();
+    try {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await this.stopInHelper(ref, steps.beforeKill);
+          break;
+        } catch (err) {
+          if (attempt >= (steps.stopAttempts ?? 1)) throw steps.stopFailed ? steps.stopFailed(err) : err;
+          await new Promise<void>((r) => setTimeout(r, this.deps.retryMs ?? RETRY_MS).unref?.());
+        }
+      }
+      this.detachStopped(ref);
+      await this.waitGone(ref);
+      steps.beforeStart?.();
+      await this.startPrepared(ref, prepared, { harness, root, title, ...o });
+    } finally {
+      this.attach(ref);
+    }
   }
 
   /** Until the helper no longer lists the session (its broker and harness are gone). */
   private async waitGone(ref: PaneRef, timeoutMs = 10_000): Promise<void> {
     const until = Date.now() + timeoutMs;
     for (;;) {
-      const found = (await this.deps.client(ref.projectId).list()).find((b) => b.id === ref.agentId && b.live && !b.exited);
+      const found = (await this.clientOf(ref).list()).find((b) => b.id === ref.agentId && b.live && !b.exited);
       if (!found) return;
       if (Date.now() > until) throw new Error('the session did not end; close its tab or try again');
       await new Promise<void>((r) => setTimeout(r, this.deps.retryMs ?? RETRY_MS).unref?.());
@@ -1052,7 +1605,7 @@ export class BrokerAgentManager {
     const root = await authorize(source.harness, source.root);
     // Never another directory: consent resolves the path again, and a path that now resolves elsewhere is refused.
     if (root !== source.root) throw new Error("this session's directory now resolves to another path; it was not forked");
-    await this.checkDirectory(ref.projectId, root);
+    await this.checkDirectory(ref, root);
     // Again after the awaits: a turn may have started, the session gone or changed meanwhile.
     const session = this.of(ref);
     const now = forkSource(session, this.isRestoring(ref));
@@ -1062,17 +1615,18 @@ export class BrokerAgentManager {
     // An agy fork always starts at Ask, as an agy resume under a new agent id does: never the source's Skip
     // permissions or any other level of its record (owner decision D1). Claude and Codex fork in the source's mode.
     const { permissions, strict } =
-      source.harness === 'agy' ? { permissions: { agyLevel: DEFAULT_AGY_LEVEL }, strict: false } : this.restorePermissions(session, source.harness);
+      source.harness === 'agy' ? { permissions: { agyLevel: AGY_FALLBACK_LEVEL }, strict: false } : this.restorePermissions(session, source.harness);
     // agy: the helper's short `agy acp` makes the fork (`session/fork`, never through a broker), then the new tab loads
     // it by id like a resume. A turn that ran meanwhile may have been copied half written: refused (the fork agy made
     // stays in agy's list, unused).
     const byId = source.harness === 'agy' ? await this.agyFork(ref, root, source.sessionId, conversationMark(session.view)) : undefined;
     const agentId = randomUUID();
-    const next = { projectId: ref.projectId, agentId };
+    // The fork runs where its source does: on the source's host, never the project folder's by default.
+    const next = { projectId: ref.projectId, agentId, hostId: session.hostId };
     const k = this.keyOf(next);
     const state: ForkState = {
       source: source.sessionId,
-      sourceRef: { ...ref },
+      sourceRef: { projectId: ref.projectId, agentId: ref.agentId, hostId: session.hostId },
       started: false,
       turned: false,
       ownView: false,
@@ -1081,7 +1635,7 @@ export class BrokerAgentManager {
     const ran = new Promise<void>((resolve, reject) => (state.settle = { resolve, reject }));
     this.forks.set(k, state);
     try {
-      await this.launch(ref.projectId, agentId, {
+      await this.launch(next, {
         harness: source.harness,
         root,
         title,
@@ -1118,7 +1672,7 @@ export class BrokerAgentManager {
 
   /** agy's fork of `sessionId` (the helper's `agent-fork agy`), refused when the source ran a turn meanwhile. */
   private async agyFork(ref: PaneRef, root: string, sessionId: string, mark: string): Promise<string> {
-    const forkId = await (await this.deps.startClient(ref.projectId)).agyFork(root, sessionId);
+    const forkId = await (await this.deps.startClient(ref.projectId, this.hostOf(ref))).agyFork(root, sessionId);
     const after = this.of(ref);
     forkSource(after, this.isRestoring(ref));
     // The mark names the view's session too: another session there refuses as a turn does.
@@ -1213,11 +1767,13 @@ export class BrokerAgentManager {
       await this.stopInHelper(ref);
     }
     // A close's stop that had to kill agy: no tab is left to tell, so it is logged (`noteKilledStop`, once).
-    if (session?.harness === 'agy') await this.noteKilledStop(ref, this.deps.client(ref.projectId));
+    if (session?.harness === 'agy') await this.noteKilledStop(ref, this.clientOf(ref));
     this.stopNotices.delete(this.keyOf(ref));
+    this.relocations.delete(this.keyOf(ref));
     this.own.delete(this.keyOf(ref));
     this.forks.delete(this.keyOf(ref));
     this.record.delete(ref.agentId);
+    this.efforts.delete(ref.agentId);
     this.detach(ref);
     // The tab is gone for good: tell the feed's consumers (a detach alone is not an end).
     this.statusListener?.({ projectId: ref.projectId, agentId: ref.agentId, attention: null });
@@ -1248,7 +1804,7 @@ export class BrokerAgentManager {
   }
 
   /**
-   * The agent's window moved to another project on the same host (step 4, P4.6; its record already says so): the view
+   * The agent's window moved to another project on the same host (step 4; its record already says so): the view
    * held under the old project is dropped (the broker keeps running and keeps the project it stores), that project's
    * status entry ends, and this run's own sessions name the new project. The new project attaches as usual.
    */
@@ -1256,13 +1812,18 @@ export class BrokerAgentManager {
     this.detach(ref);
     this.statusListener?.({ projectId: ref.projectId, agentId: ref.agentId, attention: null });
     const k = this.keyOf(ref);
-    if (this.own.has(k)) this.own.set(k, { projectId: toProjectId, agentId: ref.agentId });
+    const mine = this.own.get(k);
+    // The host stays: a move changes the project a window belongs to, never where it runs.
+    if (mine) this.own.set(k, { ...mine, projectId: toProjectId });
   }
 
-  /** A disconnect or an eviction: detach only. */
-  detachProject(projectId: string): void {
+  /**
+   * A disconnect or an eviction: detach only. `onHost`: only the project's sessions on a host it accepts (one
+   * presence went; the project's sessions on its other hosts stay attached). Absent: every session of the project.
+   */
+  detachProject(projectId: string, onHost?: (hostId: string) => boolean): void {
     for (const [k, session] of [...this.sessions]) {
-      if (session.projectId === projectId) this.drop(k);
+      if (session.projectId === projectId && (!onHost || onHost(session.hostId))) this.drop(k);
     }
   }
 
@@ -1304,16 +1865,17 @@ export class BrokerAgentManager {
       throw new Error('this agent session cannot be restarted now');
     }
     await this.exclusive(ref, async () => {
-      const listed = await this.deps.client(ref.projectId).list();
-      const found = listed.find((b) => b.id === ref.agentId && this.belongs(b, ref.projectId));
+      const listed = await this.clientOf(ref).list();
+      const found = listed.find((b) => b.id === ref.agentId && this.belongs(b, ref));
       // A session the helper no longer has is known from the app's memory of its tab.
       const kept = this.deps.memory?.recall(ref) ?? null;
       const harness = session.harness ?? (found && isHarness(found.harness) ? found.harness : null) ?? kept?.harness ?? null;
-      const known0 = session.root || found?.root || kept?.root || '';
+      // A `/cd` whose move the binary confirmed and whose restart failed: the conversation is in the new directory.
+      const known0 = this.movedRoot(session.key) || session.root || found?.root || kept?.root || '';
       if (!harness || !known0) throw new Error('this agent session cannot be restarted: it is not known');
       const root = authorize ? await authorize(harness, known0) : known0;
       // Before anything changes: a restart that cannot start must leave the session as it is.
-      await this.checkDirectory(ref.projectId, root);
+      await this.checkDirectory(ref, root);
       // Codex resumes any real thread; Claude only a conversation that has had a turn.
       const known =
         session.view.session?.sessionId ?? (found && resumable(found.sessionId) ? found.sessionId : undefined) ?? kept?.sessionId ?? undefined;
@@ -1327,14 +1889,14 @@ export class BrokerAgentManager {
       // The session keeps the mode its pane last showed, else the one recorded for it, else the strict fallback.
       const { permissions, strict } = this.restorePermissions(session, harness);
       // Everything that can fail without changing anything comes before the old session is stopped.
-      const prepared = await this.prepareLaunch(ref.projectId, harness, root);
+      const prepared = await this.prepareLaunch(ref, harness, root);
       const resume = ran && known ? known : undefined;
-      await this.oneStart(ref.projectId, harness, resume, async () => {
+      await this.oneStart(ref, harness, resume, async () => {
         // agy refuses nothing: a broker of another tab (any project on the host) that holds the session is a second writer.
         if (harness === 'agy' && resume) await this.refuseAgyHeldElsewhere(ref, root, resume);
         if (found) await this.stopInHelper(ref);
         this.detachStopped(ref);
-        await this.startPrepared(ref.projectId, ref.agentId, prepared, {
+        await this.startPrepared(ref, prepared, {
           harness,
           root,
           title,
@@ -1346,6 +1908,7 @@ export class BrokerAgentManager {
         if (refork && forked) forked.started = false;
       });
       this.attach(ref);
+      this.reapplyEffort(ref, harness);
     });
   }
 
@@ -1368,10 +1931,10 @@ export class BrokerAgentManager {
     authorize?: (harness: HarnessId, root: string) => Promise<string>,
   ): Promise<'started' | 'held' | 'elsewhere'> {
     if (!BROKER_ID_RE.test(ref.agentId)) throw new Error('invalid agentId');
-    return this.exclusive(ref, () => this.oneStart(ref.projectId, kept.harness, kept.sessionId, async () => {
-      const listed = await this.deps.client(ref.projectId).list();
+    return this.exclusive(ref, () => this.oneStart(ref, kept.harness, kept.sessionId, async () => {
+      const listed = await this.clientOf(ref).list();
       const found = listed.find((b) => b.id === ref.agentId);
-      if (found && !this.belongs(found, ref.projectId)) throw new Error('this agent session belongs to another project');
+      if (found && !this.belongs(found, ref)) throw new Error('this agent session belongs to another project');
       if (found?.live) {
         this.attach(ref);
         return 'held';
@@ -1381,7 +1944,8 @@ export class BrokerAgentManager {
         listed.some(
           (b) =>
             b.id !== ref.agentId &&
-            this.belongs(b, ref.projectId) &&
+            // The project's own, or another host's session listed here a second time (never a second writer for it).
+            (this.belongs(b, ref) || this.ownerOf(b, this.hostOf(ref)) === null) &&
             b.harness === kept.harness &&
             b.sessionId === kept.sessionId &&
             b.live &&
@@ -1400,12 +1964,13 @@ export class BrokerAgentManager {
         if (decision.kind === 'attach') return 'elsewhere';
         if (decision.kind === 'refuse') throw new Error(decision.message);
       }
-      await this.checkDirectory(ref.projectId, root);
+      await this.checkDirectory(ref, root);
       const { permissions, strict } = this.restorePermissions({ view: null, agentId: ref.agentId }, kept.harness);
-      const prepared = await this.prepareLaunch(ref.projectId, kept.harness, root);
+      // A restore never asks for (or downloads) the Claude Agent SDK: refused while it is missing, nothing written.
+      const prepared = await this.prepareLaunch(ref, kept.harness, root, 'background');
       if (found) await this.stopInHelper(ref);
       this.detachStopped(ref);
-      await this.startPrepared(ref.projectId, ref.agentId, prepared, {
+      await this.startPrepared(ref, prepared, {
         harness: kept.harness,
         root,
         title: kept.title,
@@ -1415,6 +1980,7 @@ export class BrokerAgentManager {
         conversed: true,
       });
       this.attach(ref);
+      this.reapplyEffort(ref, kept.harness);
       return 'started' as const;
     }));
   }
@@ -1423,7 +1989,7 @@ export class BrokerAgentManager {
   private async refuseAgyHeldElsewhere(ref: PaneRef, root: string, sessionId: string): Promise<void> {
     let listed: BrokerListing[] | Error;
     try {
-      listed = (await this.deps.client(ref.projectId).list()).filter((b) => b.id !== ref.agentId);
+      listed = (await this.clientOf(ref).list()).filter((b) => b.id !== ref.agentId);
     } catch (err) {
       listed = err instanceof Error ? err : new Error(errorText(err));
     }
@@ -1470,13 +2036,13 @@ export class BrokerAgentManager {
   }
 
   /** Remove the brokers of this profile whose binary ended and whose view is gone. */
-  async collect(projectId: string): Promise<void> {
-    await this.deps.client(projectId).collect();
+  async collect(projectId: string, hostId?: string): Promise<void> {
+    await this.clientOf({ projectId, hostId }).collect();
   }
 
-  private async checkDirectory(projectId: string, root: string): Promise<void> {
+  private async checkDirectory(at: Presence & { agentId?: string }, root: string): Promise<void> {
     const ok = this.deps.isDirectory
-      ? await this.deps.isDirectory(projectId, root)
+      ? await this.deps.isDirectory(at.projectId, root, this.hostOf(at))
       : statSync(root, { throwIfNoEntry: false })?.isDirectory() === true;
     if (!ok) throw new Error(`not a directory: ${root}`);
   }
@@ -1502,21 +2068,20 @@ export class BrokerAgentManager {
   }
 
   /** Start the broker (the session itself) and remember how the first attach goes. */
-  private async launch(
-    projectId: string,
-    agentId: string,
-    o: LaunchOptions,
-  ): Promise<void> {
-    await this.startPrepared(projectId, agentId, await this.prepareLaunch(projectId, o.harness, o.root), o);
+  private async launch(ref: PaneRef, o: LaunchOptions): Promise<void> {
+    await this.startPrepared(ref, await this.prepareLaunch(ref, o.harness, o.root), o);
   }
 
   /** What can fail before anything is started or stopped: the Codex trust decision, and the helper to start in. */
   private async prepareLaunch(
-    projectId: string,
+    at: Presence & { agentId?: string },
     harness: HarnessId,
     root: string,
+    sdk: 'start' | 'background' = 'start',
   ): Promise<{ client: BrokerClient; plan: Awaited<ReturnType<BrokerClient['trustPlan']>> | null }> {
-    const client = await this.deps.startClient(projectId);
+    // The SDK the Claude view runs on comes first: nothing is started on the host for a view that cannot run.
+    if (harness === 'claude') await this.deps.claudeSdk?.ensure(sdk);
+    const client = await this.deps.startClient(at.projectId, this.hostOf(at));
     // Codex: the trust decision comes first, because the app-server is started with its override.
     // The helper makes it, next to the binary, so a remote helper reads its own codex config.
     switch (harness) {
@@ -1532,11 +2097,13 @@ export class BrokerAgentManager {
   }
 
   private async startPrepared(
-    projectId: string,
-    agentId: string,
+    at: PaneRef,
     ready: Awaited<ReturnType<BrokerAgentManager['prepareLaunch']>>,
     o: LaunchOptions,
   ): Promise<void> {
+    // The host is resolved once: a new agent has no record until the tab memory is told below, with this host.
+    const ref = this.pin(at);
+    const { projectId, agentId } = ref;
     if (!BROKER_ID_RE.test(agentId)) throw new Error('invalid agentId');
     const { client, plan } = ready;
     // Known before the broker exists, so an attach that races the start still begins at the start.
@@ -1573,6 +2140,8 @@ export class BrokerAgentManager {
       ...(o.fork && o.harness === 'claude' ? { forkFrom: o.fork } : {}),
       // Pi: the level is a launch field (the helper adds the read-only flags), and the version floor it checks.
       ...(o.harness === 'pi' ? { toolAccess: o.permissions.toolAccess ?? DEFAULT_PI_TOOL_ACCESS, minVersion: PI_MIN_VERSION } : {}),
+      // Claude: the host's own CLI runs; the helper checks it is at least what this app's SDK needs.
+      ...(o.harness === 'claude' ? { minVersion: CLAUDE_MIN_VERSION } : {}),
     };
     // The default is never sent, so a helper older than the field starts every session as before.
     const idleMinutes = this.deps.idleMinutes?.() ?? 0;
@@ -1587,7 +2156,12 @@ export class BrokerAgentManager {
       }
     } catch (err) {
       this.prepared.delete(agentId);
-      const refused = o.harness === 'pi' ? piRefusal(errorText(err)) : null;
+      const refused =
+        o.harness === 'pi'
+          ? piRefusal(errorText(err))
+          : o.harness === 'claude'
+            ? claudeRefusal(errorText(err), this.deps.hostName?.(ref.hostId))
+            : null;
       if (refused) throw new Error(refused);
       if (o.harness === 'agy' && OLD_HELPER_AGY.test(errorText(err))) throw new Error(AGY_HELPER_TOO_OLD);
       if (o.fork && OLD_HELPER_FORK.test(errorText(err))) {
@@ -1601,7 +2175,9 @@ export class BrokerAgentManager {
       }
       throw err;
     }
-    this.own.set(this.keyOf({ projectId, agentId }), { projectId, agentId });
+    this.own.set(this.keyOf(ref), ref);
+    // A new binary runs this agent id where it was started: no `/cd` move is owed any more.
+    this.relocations.delete(this.keyOf(ref));
     // A Pi session's record is written only when the user picks a level (`setToolAccess`): no record is the default.
     // An agy agent id's record is written when the id is new (a new session: its Preferences level; a resume from
     // `start`: Ask), then only by the user's picks (`setSetting`, `setAgyLevel`, which writes it before this start): a
@@ -1610,7 +2186,7 @@ export class BrokerAgentManager {
     if (o.harness !== 'pi' && (o.harness !== 'agy' || o.newAgent === true)) this.record.set(agentId, o.permissions);
     this.remember(() =>
       this.deps.memory?.started(
-        { projectId, agentId },
+        ref,
         { harness: o.harness, root: o.root, sessionId: resumable(sessionId) ? sessionId : null, title: o.title, resumed: o.resume !== undefined },
       ),
     );
@@ -1618,7 +2194,7 @@ export class BrokerAgentManager {
 
   /** The tab memory says a turn was seen in this session. */
   private recalledConversed(session: Session): boolean {
-    return this.memoryAsks(() => this.deps.memory?.recall({ projectId: session.projectId, agentId: session.agentId })?.conversed);
+    return this.memoryAsks(() => this.deps.memory?.recall(refOf(session))?.conversed);
   }
 
   /** The tab memory never fails a start, an attach or a view: a write that fails is only logged. */
@@ -1679,7 +2255,7 @@ export class BrokerAgentManager {
   }
 
   private told(session: Session, state: 'up' | 'ended'): void {
-    const ref = { projectId: session.projectId, agentId: session.agentId };
+    const ref = refOf(session);
     this.remember(() => this.deps.memory?.seen(ref, state, this.talked(session)));
   }
 
@@ -1701,12 +2277,16 @@ export class BrokerAgentManager {
     this.settleAll(session);
   }
 
-  /** Stop the session in the helper. A broker that is already gone is stopped. */
-  private async stopInHelper(ref: PaneRef): Promise<void> {
-    const client = this.deps.client(ref.projectId);
+  /**
+   * Stop the session in the helper. A broker that is already gone is stopped. `beforeKill` runs after the last await
+   * before the stop (a check that throws stops nothing).
+   */
+  private async stopInHelper(ref: PaneRef, beforeKill?: () => void): Promise<void> {
+    const client = this.clientOf(ref);
     const found = (await client.list()).find((b) => b.id === ref.agentId);
     if (!found) return;
-    if (!this.belongs(found, ref.projectId)) throw new Error('this agent session belongs to another project');
+    if (!this.belongs(found, ref)) throw new Error('this agent session belongs to another project');
+    beforeKill?.();
     this.deps.ends?.expectEnd(ref);
     try {
       await client.stop(ref.agentId);
@@ -1740,16 +2320,16 @@ export class BrokerAgentManager {
       if (this.shownStops.has(seen)) continue;
       this.shownStops.add(seen);
       this.deps.warn?.(`agy session ${r.id} did not stop in time and was killed (${r.stoppedAt})`);
-      this.stopNotices.set(this.keyOf(ref), agyStopKilled(r.stoppedAt));
+      this.stopNotices.set(this.keyOf(ref), { level: 'warn', code: AGY_STOP_KILLED_CODE, text: agyStopKilled(r.stoppedAt) });
     }
   }
 
   /** The notice a stop record left for this session's view, told once the view is up (a load's replay resets it). */
   private tellStopNotice(session: Session, host: BrokerHost): void {
-    const text = this.stopNotices.get(session.key);
-    if (text === undefined || session.host !== host || host.session.status === 'ended') return;
+    const notice = this.stopNotices.get(session.key);
+    if (notice === undefined || session.host !== host || host.session.status === 'ended') return;
     this.stopNotices.delete(session.key);
-    host.session.note('warn', AGY_STOP_KILLED_CODE, text);
+    host.session.note(notice.level, notice.code, notice.text);
   }
 
   /**
@@ -1779,9 +2359,7 @@ export class BrokerAgentManager {
     for (;;) {
       if (!this.current(session)) return;
       try {
-        const found = (await this.deps.client(session.projectId).list()).find(
-          (b) => b.id === session.agentId && this.belongs(b, session.projectId),
-        );
+        const found = (await this.clientOf(session).list()).find((b) => b.id === session.agentId && this.belongs(b, session));
         if (!this.current(session)) return;
         if (!found || !isHarness(found.harness)) {
           this.prepared.delete(session.agentId);
@@ -1809,7 +2387,7 @@ export class BrokerAgentManager {
     this.reportEnded(session, 'The session is no longer running');
     let recalled: RecalledSession | null = null;
     try {
-      recalled = this.deps.memory?.recall({ projectId: session.projectId, agentId: session.agentId }) ?? null;
+      recalled = this.deps.memory?.recall(refOf(session)) ?? null;
     } catch (err) {
       this.deps.warn?.(`agent tab memory not read: ${errorText(err)}`);
     }
@@ -1823,7 +2401,7 @@ export class BrokerAgentManager {
   /** The helper's verdict that a session ended, for the attention inbox (which decides whether it is a problem). */
   private reportEnded(session: Session, why: string): void {
     try {
-      this.deps.ends?.ended({ projectId: session.projectId, agentId: session.agentId }, why);
+      this.deps.ends?.ended(refOf(session), why);
     } catch (err) {
       this.deps.warn?.(`session end not reported: ${errorText(err)}`);
     }
@@ -1832,6 +2410,14 @@ export class BrokerAgentManager {
   /** Open a view on a listed session. True once the view is attached. */
   private async openView(session: Session, found: BrokerListing): Promise<boolean> {
     const harness = found.harness as HarnessId;
+    // A Claude view runs on the SDK in the app's profile: until it is installed the tab says so and the loop waits
+    // (it attaches by itself once Install finished). Nothing is downloaded from here.
+    if (harness === 'claude' && this.deps.claudeSdk && !this.deps.claudeSdk.ready()) {
+      session.harness = harness;
+      session.root ||= found.root;
+      this.setLink(session, 'connecting', CLAUDE_SDK_WAIT_DETAIL);
+      return false;
+    }
     const prepared = this.prepared.get(session.agentId);
     // A fork that has not run yet is started as the fork by every view, never as a fresh session.
     const forked = this.forks.get(session.key);
@@ -1872,7 +2458,7 @@ export class BrokerAgentManager {
         // Skip permissions of a LIVE process is the helper's listing (`allowBypass`, what the broker was started
         // with), never the record or what this run asked for: a process started with the flag is never shown as Ask,
         // even when its record is gone or unreadable (AT24). A helper that lists no flag ran agy without it.
-        launched = { allowBypass: found.allowBypass === true, agyUsage: (now) => this.agyLimits(session.projectId, now) };
+        launched = { allowBypass: found.allowBypass === true, agyUsage: (now) => this.agyLimits(session, now) };
         break;
       default:
         return unknownHarness(harness);
@@ -1885,7 +2471,7 @@ export class BrokerAgentManager {
     const restored = prepared ? null : this.restorePermissions(session, harness);
     const permissions = prepared ? prepared.permissions : restored!.permissions;
     const strictFallback = prepared ? prepared.strictFallback === true : restored!.strict;
-    const client = this.deps.client(session.projectId);
+    const client = this.clientOf(session);
     session.harness = harness;
     session.root = found.root;
     const host = new BrokerHost({
@@ -1908,7 +2494,7 @@ export class BrokerAgentManager {
       onViewEnded: () => void this.viewEnded(session, host, adapter.sessionGone?.() === true),
       onSession: (sessionId) => {
         if (sessionId !== found.sessionId) void recordSession(client, session.agentId, sessionId);
-        if (resumable(sessionId)) this.sessionListener?.({ projectId: session.projectId, agentId: session.agentId }, sessionId);
+        if (resumable(sessionId)) this.sessionListener?.(refOf(session), sessionId);
       },
     });
     const result = host.connect({
@@ -1969,7 +2555,7 @@ export class BrokerAgentManager {
     let found: BrokerListing | undefined;
     let known = true;
     try {
-      found = (await this.deps.client(session.projectId).list()).find((b) => b.id === session.agentId);
+      found = (await this.clientOf(session).list()).find((b) => b.id === session.agentId);
     } catch {
       known = false; // the helper could not be asked: that says nothing about the session
     }
@@ -2005,6 +2591,7 @@ export class BrokerAgentManager {
     }
     if (frame.type === 'snapshot') {
       session.view = { ...emptyAgentView(), ...frame.snapshot };
+      this.noteOffered(session);
       this.keepRecord(session);
       session.seen = session.connection!.welcome.headSeq;
       this.watchFork(session, []);
@@ -2012,6 +2599,7 @@ export class BrokerAgentManager {
       this.publish(session);
     } else if (frame.type === 'replay') {
       for (const entry of frame.events) session.view = foldAgentEvent(session.view, entry);
+      this.noteOffered(session);
       this.keepRecord(session);
       session.seen = session.connection!.welcome.headSeq;
       this.watchFork(session, frame.events.map((e) => e.event));
@@ -2026,7 +2614,10 @@ export class BrokerAgentManager {
       }
       session.seen = entry.seq;
       session.view = foldAgentEvent(session.view, entry);
-      if (entry.event.type === 'settings') this.keepRecord(session);
+      // `session`: the harness's own session id (a Codex thread id exists only once the thread started), which the
+      // by-session record is kept under.
+      if (entry.event.type === 'settings' || entry.event.type === 'session') this.keepRecord(session);
+      if (entry.event.type === 'settings' || entry.event.type === 'models') this.noteOffered(session);
       this.watchFork(session, [entry.event]);
       this.listener?.({ projectId: session.projectId, agentId: session.agentId, ...entry });
       this.publish(session);
@@ -2074,6 +2665,13 @@ export class BrokerAgentManager {
 }
 
 const CONNECTION_CLOSED = 'the connection to the agent session closed';
+
+/** The address of a held session, with the host it runs on. */
+const refOf = (session: Session): PaneRef & { hostId: string } => ({
+  projectId: session.projectId,
+  agentId: session.agentId,
+  hostId: session.hostId,
+});
 
 /** The harness's session id is what a later attach resumes: a write that fails is tried again. */
 async function recordSession(client: BrokerClient, id: string, sessionId: string): Promise<void> {

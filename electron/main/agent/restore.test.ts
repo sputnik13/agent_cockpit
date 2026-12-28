@@ -5,6 +5,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { AGENT_CONSENT_REQUIRED, type HarnessId } from '@shared/agent/types';
+import { claudeSdkRequiredText, isClaudeSdkRequired } from '@shared/agent/claudeSdk';
 import type { ListedSession, PaneRef } from './brokerManager';
 import { memoryResumeFacts, type RememberedSession, type ResumeFactsStore } from './resumeFacts';
 import { MAX_AUTO_STARTS, planRestore, REASON_ENDED, SessionRestorer } from './restore';
@@ -274,6 +275,28 @@ describe('SessionRestorer', () => {
     await w.restorer.restore('p1');
     expect(w.revived).toHaveLength(2);
     expect(w.restorer.recall({ projectId: 'p1', agentId: 'agent-aa' })!.reason).toBeNull();
+  });
+
+  it("the Claude Agent SDK missing: nothing is started or written (no halted), the tab says so, and a later connect restores it", async () => {
+    const w = world();
+    w.opened('agent-aa', { harness: 'claude', conversed: true });
+    const before = JSON.stringify(w.store.entry('p1', 'agent-aa'));
+    w.setRevive(async () => {
+      throw new Error(claudeSdkRequiredText({ status: 'missing' }));
+    });
+    await w.restorer.restore('p1');
+    expect(JSON.stringify(w.store.entry('p1', 'agent-aa'))).toBe(before);
+    expect(w.startFailures).toEqual([]);
+    const reason = w.restorer.recall({ projectId: 'p1', agentId: 'agent-aa' })!.reason!;
+    expect(isClaudeSdkRequired(reason)).toBe(true);
+    expect(reason).toContain('restart the tab to install it');
+    w.restorer.forgetProject('p1');
+    w.setRevive(async (ref) => {
+      w.helper.push(listed(ref.agentId));
+      return 'started';
+    });
+    await w.restorer.restore('p1');
+    expect(w.revived).toHaveLength(2);
   });
 
   it('a start that fails leaves the tab not running with the reason, and no later connect tries it again by itself', async () => {
@@ -602,5 +625,155 @@ describe('SessionRestorer', () => {
     expect(w.restorer.recall({ projectId: 'p1', agentId: 'agent-aa' })).toBeNull();
     expect(w.restorer.recall({ projectId: 'p1', agentId: 'pane-only' })).toBeNull();
     expect(w.restorer.tabs('p1', [])).toEqual([]);
+  });
+});
+
+/**
+ * A project present on two hosts: its own folder's (`local`) and `h-b`. Each presence has its own tab memory, its own
+ * helper listing and its own connection; the host of an agent is what `where` (main's window records) says.
+ */
+function twoHosts() {
+  const stores: Record<string, ResumeFactsStore> = { home: memoryResumeFacts(), 'h-b': memoryResumeFacts() };
+  const helpers: Record<string, ListedSession[]> = { home: [], 'h-b': [] };
+  const where = new Map<string, string>();
+  const up = new Set<string>(['home', 'h-b']);
+  const revived: string[] = [];
+  const asked: string[] = [];
+  const rechecked: string[] = [];
+  const settled: string[] = [];
+  let reviveWith: (ref: PaneRef) => Promise<'started' | 'held' | 'elsewhere'> = async () => 'started';
+  const at = (hostId: string | undefined): string => hostId ?? 'home';
+  const restorer = new SessionRestorer({
+    store: stores.home!,
+    storeOn: (hostId) => stores[hostId]!,
+    presenceHost: (_projectId, hostId, agentId) => {
+      const host = hostId ?? (agentId !== undefined ? where.get(agentId) : undefined);
+      return host === undefined || host === 'local' ? undefined : host;
+    },
+    sessions: async (_projectId, hostId) => {
+      asked.push(at(hostId));
+      return [...helpers[at(hostId)]!];
+    },
+    revive: (ref) => {
+      revived.push(`${at(ref.hostId)} ${ref.agentId}`);
+      return reviveWith(ref);
+    },
+    attach: () => undefined,
+    recheck: (ref) => void rechecked.push(`${at(ref.hostId)} ${ref.agentId}`),
+    passSettled: (_projectId, hostId) => void settled.push(at(hostId)),
+    isConnected: (_projectId, hostId) => up.has(at(hostId)),
+    warn: vi.fn(),
+  });
+  /** A session the project had open on `hostId` (main's record names that host). */
+  const opened = (agentId: string, hostId?: string): void => {
+    if (hostId) where.set(agentId, hostId);
+    restorer.started({ projectId: 'p1', agentId }, { harness: 'codex', root: '/srv/app', sessionId: `thread-${agentId}`, title: 'Agent', resumed: false });
+  };
+  return { stores, helpers, up, revived, asked, rechecked, settled, restorer, opened, setRevive: (f: typeof reviveWith) => void (reviveWith = f) };
+}
+
+describe('SessionRestorer: one pass per presence (a project on two hosts)', () => {
+  it('a session is remembered in the memory of the host main’s record names, never in the project folder’s', () => {
+    const w = twoHosts();
+    w.opened('agent-home');
+    w.opened('agent-far', 'h-b');
+    expect(w.stores.home!.tabs('p1').map((t) => t.agentId)).toEqual(['agent-home']);
+    expect(w.stores['h-b']!.tabs('p1').map((t) => t.agentId)).toEqual(['agent-far']);
+    // What a restart or a revive reads back comes from the same host's memory.
+    expect(w.restorer.recall({ projectId: 'p1', agentId: 'agent-far' })).toMatchObject({ sessionId: 'thread-agent-far' });
+    expect(w.restorer.tabs('p1', []).map((t) => t.agentId)).toEqual(['agent-home']);
+    expect(w.restorer.tabs('p1', [], 'h-b').map((t) => t.agentId)).toEqual(['agent-far']);
+  });
+
+  it('a presence’s pass asks only its own helper and starts only its own sessions, naming its host', async () => {
+    const w = twoHosts();
+    w.opened('agent-home');
+    w.opened('agent-far', 'h-b');
+    await w.restorer.restore('p1');
+    expect(w.asked).toEqual(['home']);
+    expect(w.revived).toEqual(['home agent-home']);
+    await w.restorer.restore('p1', 'h-b');
+    expect(w.asked).toEqual(['home', 'h-b']);
+    expect(w.revived).toEqual(['home agent-home', 'h-b agent-far']);
+    // Once per connection, each: a repeated call starts nothing again on either.
+    await w.restorer.restore('p1');
+    await w.restorer.restore('p1', 'h-b');
+    expect(w.revived).toHaveLength(2);
+    expect(w.settled.sort()).toEqual(['h-b', 'home']);
+  });
+
+  it('a presence that is not connected is not restored, whatever the project’s other presence is', async () => {
+    const w = twoHosts();
+    w.opened('agent-far', 'h-b');
+    w.up.delete('h-b');
+    await w.restorer.restore('p1', 'h-b');
+    expect(w.asked).toEqual([]);
+    expect(w.revived).toEqual([]);
+    // Not kept as that connection's pass: its connect restores.
+    w.up.add('h-b');
+    await w.restorer.restore('p1', 'h-b');
+    expect(w.revived).toEqual(['h-b agent-far']);
+  });
+
+  it('one presence’s connection ending forgets only its pass: the other host’s sessions are not started again, and its own are on its next connect', async () => {
+    const w = twoHosts();
+    w.opened('agent-home');
+    w.opened('agent-far', 'h-b');
+    await w.restorer.restore('p1');
+    await w.restorer.restore('p1', 'h-b');
+    w.revived.length = 0;
+    // Host B's presence ends and comes back.
+    w.restorer.forgetProject('p1', 'h-b');
+    await w.restorer.restore('p1');
+    expect(w.revived).toEqual([]);
+    await w.restorer.restore('p1', 'h-b');
+    expect(w.revived).toEqual(['h-b agent-far']);
+    // The project folder's presence ends and comes back: host B's pass stands.
+    w.revived.length = 0;
+    w.restorer.forgetProject('p1');
+    await w.restorer.restore('p1', 'h-b');
+    expect(w.revived).toEqual([]);
+    await w.restorer.restore('p1');
+    expect(w.revived).toEqual(['home agent-home']);
+  });
+
+  it('the restoring mark is the presence’s: a slow start on one host marks nothing on the other, and ends with a recheck of its own session', async () => {
+    const w = twoHosts();
+    w.opened('agent-home');
+    w.opened('agent-far', 'h-b');
+    let release!: () => void;
+    w.setRevive(() => new Promise((r) => (release = () => r('started'))));
+    const pass = w.restorer.restore('p1', 'h-b');
+    // Marked from the call, synchronously, by its own record's host.
+    expect(w.restorer.restoring({ projectId: 'p1', agentId: 'agent-far' })).toBe(true);
+    expect(w.restorer.restoring({ projectId: 'p1', agentId: 'agent-home' })).toBe(false);
+    expect(w.restorer.restoringSession('p1', 'codex', 'thread-agent-far', 'h-b')).toBe(true);
+    // The same harness session id on the project folder's host is another session.
+    expect(w.restorer.restoringSession('p1', 'codex', 'thread-agent-far')).toBe(false);
+    await vi.waitFor(() => expect(w.revived).toEqual(['h-b agent-far']));
+    release();
+    await pass;
+    expect(w.restorer.restoring({ projectId: 'p1', agentId: 'agent-far' })).toBe(false);
+    expect(w.rechecked).toEqual(['h-b agent-far']);
+  });
+
+  it('a start refused for want of that host’s approval says so for that tab only and writes nothing to either memory', async () => {
+    const w = twoHosts();
+    w.opened('agent-home');
+    w.opened('agent-far', 'h-b');
+    const before = JSON.stringify([w.stores.home!.tabs('p1'), w.stores['h-b']!.tabs('p1')]);
+    w.setRevive(async (ref) => {
+      if (ref.hostId === 'h-b') throw new Error(`${AGENT_CONSENT_REQUIRED}: /srv/app`);
+      return 'started';
+    });
+    await w.restorer.restore('p1', 'h-b');
+    expect(JSON.stringify([w.stores.home!.tabs('p1'), w.stores['h-b']!.tabs('p1')])).toBe(before);
+    expect(w.restorer.recall({ projectId: 'p1', agentId: 'agent-far' })!.reason).toContain('not approved');
+    expect(w.restorer.recall({ projectId: 'p1', agentId: 'agent-home' })!.reason).toBeNull();
+    // The reason is that connection's: the other presence ending does not clear it, its own does.
+    w.restorer.forgetProject('p1');
+    expect(w.restorer.recall({ projectId: 'p1', agentId: 'agent-far' })!.reason).toContain('not approved');
+    w.restorer.forgetProject('p1', 'h-b');
+    expect(w.restorer.recall({ projectId: 'p1', agentId: 'agent-far' })!.reason).toBeNull();
   });
 });

@@ -1,32 +1,51 @@
 import { create } from 'zustand';
 import type { ConnectionStatus } from '@shared/providers/types';
+import { withoutKey } from '../lib/recordOps';
+import { withPresenceStatus } from '../presence/presence';
 
 /**
- * Per-project connection/session state, fed by the main process's status
- * events. Drives the rail state dots and the status region. Every live session
- * (including backgrounded ones) keeps its connection state here; panels and
- * panelDataSync are pure derivations of it (the ConnectionMachine in main is the
- * single owner — CLAUDE.md).
+ * The presence status store: the renderer's ONE record of connection status, one entry per presence (a project's
+ * live session on one host), keyed by its terminal scope id (`@shared/hostProject/scope`). The presence on the
+ * project folder's host is keyed by the project id itself (its scope id IS the project id); a presence on another
+ * host by `projectId NUL hostId`. Every reader names the presence it means by that key: a status is never taken from
+ * the active project.
+ *
+ * Main owns the state (`ConnectionMachine`, CLAUDE.md); this store only mirrors its two feeds: `evt:status` for the
+ * project folder's presence ({@link initSessionSync}) and `evt:scope-status` for the others
+ * (`windows/scopeStatusStore.ts`, which also owns their terminal teardown). The status bar, the host list, the
+ * project tab, the strip, the offline card and the panels are pure derivations of it (`presence/presence.ts`);
+ * `panelDataSync` runs a project's own load and teardown only on the edges of its project folder's presence, and
+ * loads, clears and holds a panel location on the edges of the presence that reaches it.
  */
-interface SessionState {
+interface PresenceState {
+  /** Per terminal scope id (a project id for the project folder's presence). */
   statuses: Record<string, ConnectionStatus>;
-  setStatus: (projectId: string, status: ConnectionStatus) => void;
-  clear: (projectId: string) => void;
+  setStatus: (scopeId: string, status: ConnectionStatus) => void;
+  clear: (scopeId: string) => void;
 }
 
-export const useSessionStore = create<SessionState>((set) => ({
+export const usePresenceStore = create<PresenceState>((set) => ({
   statuses: {},
-  setStatus: (projectId, status) =>
-    set((s) => ({ statuses: { ...s.statuses, [projectId]: status } })),
-  clear: (projectId) =>
+  setStatus: (scopeId, status) =>
+    // The same status sent again changes nothing (no reader re-renders, no edge is seen twice).
     set((s) => {
-      const next = { ...s.statuses };
-      delete next[projectId];
-      return { statuses: next };
+      const next = withPresenceStatus(s.statuses, scopeId, status);
+      return next === s.statuses ? s : { statuses: next };
+    }),
+  clear: (scopeId) =>
+    set((s) => {
+      if (!(scopeId in s.statuses)) return s;
+      return { statuses: withoutKey(s.statuses, scopeId) };
     }),
 }));
 
-/** Subscribe the session store to main's status events. Call once at app start.
+/**
+ * @deprecated The presence store under its older name (the same object): a reader that names a project id reads
+ * that project's presence on its own folder's host. New code imports {@link usePresenceStore}.
+ */
+export const useSessionStore = usePresenceStore;
+
+/** Subscribe the presence store to main's status events for project folder presences. Call once at app start.
  *
  * Subscribes to the evt:status PUSH first, then hydrates from a one-shot PULL of
  * main's current snapshot. A renderer reload resets this store to empty and main
@@ -36,33 +55,34 @@ export const useSessionStore = create<SessionState>((set) => ({
  * clobbers newer truth. Main's ConnectionMachine stays the single owner. */
 export function initSessionSync(): () => void {
   const off = window.api.events.onStatus((e) => {
-    useSessionStore.getState().setStatus(e.projectId, e.status);
+    usePresenceStore.getState().setStatus(e.projectId, e.status);
   });
   void window.api.provider.getStatuses().then((statuses) => {
     for (const [projectId, status] of Object.entries(statuses)) {
-      const store = useSessionStore.getState();
+      const store = usePresenceStore.getState();
       if (!store.statuses[projectId]) store.setStatus(projectId, status);
     }
   });
   return off;
 }
 
+/** The status of the presence keyed `scopeId` (a project id names the presence on that project's own folder's host). */
 export const selectStatus =
-  (projectId: string | null) =>
-  (s: SessionState): ConnectionStatus | null =>
-    projectId ? (s.statuses[projectId] ?? null) : null;
+  (scopeId: string | null) =>
+  (s: Pick<PresenceState, 'statuses'>): ConnectionStatus | null =>
+    scopeId ? (s.statuses[scopeId] ?? null) : null;
 
-/** True when the project's provider is in the `connected` state. */
+/** True when the presence is in the `connected` state. */
 export const isConnected =
-  (projectId: string | null) =>
-  (s: SessionState): boolean =>
-    projectId ? s.statuses[projectId]?.state === 'connected' : false;
+  (scopeId: string | null) =>
+  (s: Pick<PresenceState, 'statuses'>): boolean =>
+    scopeId ? s.statuses[scopeId]?.state === 'connected' : false;
 
-/** True when the project's provider is in `disconnected` or `failed` state. */
+/** True when the presence is in `disconnected` or `failed` state. */
 export const isDisconnected =
-  (projectId: string | null) =>
-  (s: SessionState): boolean => {
-    if (!projectId) return false;
-    const state = s.statuses[projectId]?.state;
+  (scopeId: string | null) =>
+  (s: Pick<PresenceState, 'statuses'>): boolean => {
+    if (!scopeId) return false;
+    const state = s.statuses[scopeId]?.state;
     return state === 'disconnected' || state === 'failed';
   };

@@ -1,23 +1,34 @@
 /**
  * IPC of windows on any host (docs/ARCHITECTURE.md "Windows on Other Hosts"):
- * - `windows:create` checks a New window request and attaches the host (`createWindow.ts`);
+ * - `windows:create` checks a create request, attaches the host and creates a terminal (`createWindow.ts`);
  * - `windows:list-terminals` answers the project's recorded terminal windows on hosts other than its home, each with
  *   the scope id the renderer opens it through (`terminalRecords.ts`);
  * - `windows:forget-terminal` marks one such record closed (`closed_at`; the user closed a tab whose host cannot
- *   destroy its window now). A window its connected host still lists is refused (`host-can-destroy`).
+ *   destroy its window now). A window its connected host still lists is refused (`host-can-destroy`);
+ * - `windows:terminal-folders` answers the folder each terminal pane on the project folder's host was started in;
+ * - `folders:list` lists the folders inside a path on a host (`folderList.ts`), `folders:check` checks a typed
+ *   folder before a create (`folderCheck.ts`), and `folders:recent` lists the folders last used on a host. All three
+ *   only read, and none connects a host.
  * The renderer never writes a record otherwise: main records a window on its first listing and deletes it only on a
  * confirmed close.
  */
 import { ipcMain } from 'electron';
 import { Channels } from '@shared/ipc/channels';
 import { terminalScopeId } from '@shared/hostProject/scope';
+import { windowLocationOf } from '@shared/hostProject/panelLocation';
 import type { Location } from '@shared/hostProject/keys';
 import type { TerminalWindowInfo, WindowForgetResult } from '@shared/windows';
 import { createWindow, type CreateWindowDeps } from './createWindow';
+import { checkFolder, type FolderCheckDeps } from './folderCheck';
+import { listFolders } from './folderList';
 import type { TerminalRecorder } from './terminalRecords';
 
 export interface WindowsCreateIpcDeps extends CreateWindowDeps {
-  recorder: Pick<TerminalRecorder, 'records' | 'forget'>;
+  recorder: Pick<TerminalRecorder, 'records' | 'forget' | 'folders'>;
+  /** The deps of the folder check; the folder listing uses the same host lookup and reads. */
+  folderCheck: FolderCheckDeps;
+  /** The folders last used on a host, newest first. */
+  recentFolders: (hostId: string) => string[];
 }
 
 function textOf(v: unknown, name: string): string {
@@ -45,6 +56,8 @@ export function terminalWindowsOf(
       backendRef: r.backendRef!,
       title: r.title,
       scopeId: terminalScopeId(projectId, r.hostId, home.hostId),
+      // Where the panels follow to when its tab is shown: the one rule every window record's location has.
+      location: windowLocationOf(r, home),
     }));
 }
 
@@ -60,4 +73,14 @@ export function registerWindowsCreateIpc(deps: WindowsCreateIpcDeps): void {
       return outcome === 'closed' ? { ok: true } : { ok: false, reason: outcome };
     },
   );
+  ipcMain.handle(Channels.windowsTerminalFolders, (_e, req: { projectId?: unknown } | undefined) => ({
+    folders: deps.recorder.folders(textOf(req?.projectId, 'projectId')),
+  }));
+  ipcMain.handle(Channels.foldersCheck, async (_e, req: unknown) => ({ result: await checkFolder(deps.folderCheck, req) }));
+  ipcMain.handle(Channels.foldersList, async (_e, req: unknown) => ({ result: await listFolders(deps.folderCheck, req) }));
+  ipcMain.handle(Channels.foldersRecent, (_e, req: { hostId?: unknown } | undefined) => {
+    const hostId = textOf(req?.hostId, 'hostId');
+    // An unknown host has no folders: nothing is read for a name main does not know.
+    return { folders: deps.hostKnown(hostId) ? deps.recentFolders(hostId) : [] };
+  });
 }

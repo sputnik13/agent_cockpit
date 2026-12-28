@@ -903,24 +903,6 @@ func (store *Store) SetSessionPinned(id string, pinned bool) error {
 	return nil
 }
 
-func (store *Store) MarkSessionDead(id string, at time.Time) error {
-	if at.IsZero() {
-		at = time.Now()
-	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	result, err := store.database.Exec(`UPDATE sessions SET status='dead', last_attached_at=? WHERE id=?`, at.UnixMilli(), id)
-	if err != nil {
-		return err
-	}
-	if changed, err := result.RowsAffected(); err != nil {
-		return err
-	} else if changed == 0 {
-		return fmt.Errorf("mux session %q not found", id)
-	}
-	return nil
-}
-
 // DestroySession is the explicit destructive lifecycle operation. Unlike age
 // and size cleanup it deliberately removes a pinned session too.
 func (store *Store) DestroySession(id string) error {

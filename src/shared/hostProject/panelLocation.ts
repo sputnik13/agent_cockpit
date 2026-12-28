@@ -2,9 +2,10 @@
  * Panel locations (docs/ARCHITECTURE.md "Panels by Location"): which location
  * (a directory root on one host) a project's Changes, Explorer, Workgraph and the new opens of Content show.
  *
- * One value per project, never per panel: `follow` (the active window's location; the home when there is none),
- * `pinned-home` (symbolic: whatever the project's home is now, so an older build editing the connection carries
- * the panels with it), or `pinned` to an explicit location. Persisted by main in `agent_cockpit_project_meta`.
+ * One value per project, never per panel: `follow` (the active window's location, on any host; the home when there
+ * is none), `pinned-home` (symbolic: whatever the project's home is now, so an older build editing the connection
+ * carries the panels with it), or `pinned` to an explicit location on any host. Persisted by main in
+ * `agent_cockpit_project_meta`.
  *
  * Pure: shared by main (what a project owns, what it is held at) and the renderer (what it shows).
  */
@@ -57,21 +58,19 @@ export function sameLocation(a: Location | null | undefined, b: Location | null 
 }
 
 /**
- * The location a project's panels show: pinned (explicitly, or to the home) whatever window is active; following, the
- * active window's location, but only one on the home's host (no project has windows on other hosts yet: a window
- * left on another host by an address change is not followed, its host is not attached), else the home. A pin is held
- * to the same rule: main refuses a pin on another host (`host-mismatch`), and a stored one (the home's host changed
- * after the pin) shows the home.
+ * The location a project's panels show: pinned (explicitly, or to the project folder) whatever window is active;
+ * following, the active window's location on whichever host it runs, else the project folder (no active window, or
+ * one main has no location for). A pin is shown where it points, on any host: main accepts one only at a location
+ * the project owns (its folder, a window's location, an earlier pin). Which host the project folder is on is never a
+ * condition here. Whether the location can be READ is another matter (the project's presence on that host must be
+ * connected): a location whose host is down is still the shown one, and the panels say so, never another's data.
  */
 export function shownLocationOf(
   setting: PanelLocation,
   home: Location | null,
   activeWindow: Location | null,
 ): Location | null {
-  if (setting.mode === 'pinned') {
-    return home && setting.hostId !== home.hostId ? home : { hostId: setting.hostId, root: setting.root };
-  }
+  if (setting.mode === 'pinned') return { hostId: setting.hostId, root: setting.root };
   if (setting.mode === 'pinned-home') return home;
-  if (activeWindow && (!home || activeWindow.hostId === home.hostId)) return activeWindow;
-  return home;
+  return activeWindow ?? home;
 }

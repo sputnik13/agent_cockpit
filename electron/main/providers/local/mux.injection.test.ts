@@ -9,7 +9,7 @@
  * Electron profile, and `SHELL=/bin/sh` keeps the panes deterministic (no user rc
  * files). The remote mux (a live host) is NOT exercised here.
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,7 +23,6 @@ vi.mock('../../config', () => ({
     terminalBackend: 'cockpit-mux',
     muxPersistScrollback: true,
     muxScrollbackLines: 10_000,
-    deterministicSessionNames: false,
   }),
 }));
 
@@ -41,7 +40,6 @@ const SAVED = [
   'COCKPIT_MUX_BIN',
   'COCKPIT_MUX_EPHEMERAL',
   'SHELL',
-  'TMUX_PANE',
 ] as const;
 const saved: Record<string, string | undefined> = {};
 let root: string;
@@ -80,8 +78,18 @@ async function eventually<T>(assertion: () => T | Promise<T>, timeoutMs = 12_000
   throw lastError ?? new Error('timed out');
 }
 
+/** The live daemon needs the built artifacts in `cockpit-mux/dist` (not checked in); without them the test skips. */
+const hasMuxDist = (() => {
+  try {
+    return readdirSync(join(process.cwd(), 'cockpit-mux', 'dist')).some((name) => /^manifest.*\.json$/.test(name));
+  } catch {
+    return false;
+  }
+})();
+
 describe('local mux callback injection (live daemon, private mux home)', () => {
   it('delivers the variables and the app-chosen key to the first pane, a split and a new window', async (ctx) => {
+    if (!hasMuxDist) return ctx.skip('no cockpit-mux/dist: build the mux artifacts to run this');
     const dist = join(process.cwd(), 'cockpit-mux', 'dist');
     const artifact = selectMuxArtifact(
       await loadMuxArtifactManifest(dist),
@@ -94,8 +102,6 @@ describe('local mux callback injection (live daemon, private mux home)', () => {
     process.env['COCKPIT_MUX_BIN'] = join(dist, artifact.filename);
     process.env['COCKPIT_MUX_EPHEMERAL'] = '1';
     process.env['SHELL'] = '/bin/sh'; // the daemon (and so every pane) inherits it
-    // An app launched from a tmux pane makes its mux daemon inherit a STALE TMUX_PANE.
-    process.env['TMUX_PANE'] = '%99';
     provider = new LocalProvider('inj-mux', root, { callbackEnvironment: () => ENV });
 
     /** Make the pane's shell write its real process environment, and read it back. */
@@ -126,8 +132,7 @@ describe('local mux callback injection (live daemon, private mux home)', () => {
       // The per-pane identity is the app-chosen key of THIS pane.
       expect(env.get('COCKPIT_CALLBACK_MUX_KEY')).toBe(key);
       expect(env.get('BYOBU_DISABLE')).toBe('1');
-      // Pane identity as the CLI reads it: the app-chosen key WINS over the stale TMUX_PANE.
-      expect(env.get('TMUX_PANE')).toBe('%99');
+      // Pane identity as the CLI reads it: the app-chosen key.
       expect(paneFromEnv(Object.fromEntries(env))).toEqual({ kind: 'mux', id: key });
     }
   }, 40_000);

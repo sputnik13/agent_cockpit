@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-import { spawn, execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cleanupPersist, preparePersist } from './dev-persist.mjs';
+import { processTable } from './lib/process-table.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -53,8 +53,6 @@ if (!guardianMode && isolatedMode && args.includes('--cleanup')) {
 const persist = persistDir ? preparePersist(persistDir) : null;
 const runRoot = guardianMode ? '' : mkdtempSync(join(tmpdir(), 'agent-cockpit-dev-run-'));
 const ownerSocket = join(runRoot, 'owner.sock');
-// A persistent run's tmux server is not the guardian's to kill.
-const tmuxSocket = isolatedMode && !persist ? `ac-dev-${process.pid}-${randomBytes(4).toString('hex')}` : '';
 const readyFile = process.env.AC_DEV_TEST_READY_FILE;
 if (selfTest && !guardianMode && process.env.AC_DEV_TEST_ROOT_FILE)
   writeFileSync(process.env.AC_DEV_TEST_ROOT_FILE, runRoot);
@@ -106,7 +104,6 @@ function runGuardian() {
       '--guardian',
       ownerSocket,
       runRoot,
-      tmuxSocket,
       join(runRoot, 'electron-main-exited'),
       ...(isolatedMode ? ['--isolated'] : []),
       ...(persist ? ['--persist', persist.root] : []),
@@ -151,31 +148,6 @@ function runDevCommand(guardianRoot, isIsolated) {
       ...(isIsolated ? ['--', `--user-data-dir=${persist?.profile ?? join(guardianRoot, 'profile')}`] : []),
     ],
   };
-}
-
-function processTable() {
-  return execFileSync('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,lstart=,command='], {
-    encoding: 'utf8',
-  })
-    .split('\n')
-    .map((line) => {
-      const match = line
-        .trim()
-        .match(
-          /^([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+(\S+)\s+(\w+\s+\w+\s+[0-9]+\s+[0-9:]+\s+[0-9]+)\s+(.*)$/,
-        );
-      return match
-        ? {
-            pid: Number(match[1]),
-            ppid: Number(match[2]),
-            pgid: Number(match[3]),
-            state: match[4],
-            started: match[5],
-            command: match[6],
-          }
-        : null;
-    })
-    .filter(Boolean);
 }
 
 async function runController() {
@@ -235,8 +207,7 @@ async function runController() {
 }
 
 async function runGuardianProcess() {
-  const [, , , socketPath, guardianRoot, guardianTmuxSocket, appExitFile, ...guardianArgs] =
-    process.argv;
+  const [, , , socketPath, guardianRoot, appExitFile, ...guardianArgs] = process.argv;
   const isSelfTest = guardianArgs.includes('--self-test-supervisor');
   const isSelfTestAppExit = guardianArgs.includes('--self-test-app-exit');
   const isIsolated = guardianArgs.includes('--isolated');
@@ -259,14 +230,19 @@ async function runGuardianProcess() {
   const commandInfo = runDevCommand(guardianRoot, isIsolated);
   const childEnv = { ...process.env };
   childEnv.AC_DEV_APP_EXIT_FILE = appExitFile;
+  // AC_ISOLATED_RUN (electron/main/isolatedRun.ts) marks only an ephemeral isolated run: a stray marker
+  // inherited from the caller never reaches `npm run dev` or a persisted isolated run.
+  delete childEnv.AC_ISOLATED_RUN;
+  // electron-vite reads REMOTE_DEBUGGING_PORT from the environment as well as `--remoteDebuggingPort`, and the
+  // flag only sets it. A caller that is itself the dev app (a pane of `npm run dev`) carries 9222: an isolated
+  // run would then open the real dev app's port. Only the flag chosen above (debugPortFor) may set it.
+  delete childEnv.REMOTE_DEBUGGING_PORT;
   if (persist) {
-    delete childEnv.AC_TMUX_EPHEMERAL;
     delete childEnv.COCKPIT_MUX_EPHEMERAL;
-    Object.assign(childEnv, { AC_TMUX_SOCKET: persist.tmuxSocket, COCKPIT_MUX_HOME: persist.muxHome });
+    childEnv.COCKPIT_MUX_HOME = persist.muxHome;
   } else if (isIsolated) {
     Object.assign(childEnv, {
-      AC_TMUX_SOCKET: guardianTmuxSocket,
-      AC_TMUX_EPHEMERAL: '1',
+      AC_ISOLATED_RUN: '1',
       COCKPIT_MUX_EPHEMERAL: '1',
       COCKPIT_MUX_HOME: join(guardianRoot, 'mux-home'),
     });
@@ -277,11 +253,8 @@ async function runGuardianProcess() {
       JSON.stringify({
         commandArgs: commandInfo.commandArgs,
         environment: Object.fromEntries(
-          ['AC_TMUX_SOCKET', 'AC_TMUX_EPHEMERAL', 'COCKPIT_MUX_EPHEMERAL', 'COCKPIT_MUX_HOME'].map(
-            (key) => [key, childEnv[key] ?? null],
-          ),
+          ['AC_ISOLATED_RUN', 'COCKPIT_MUX_EPHEMERAL', 'COCKPIT_MUX_HOME', 'REMOTE_DEBUGGING_PORT'].map((key) => [key, childEnv[key] ?? null]),
         ),
-        cleanupSocket: guardianTmuxSocket || null,
       }),
     );
   }
@@ -376,13 +349,6 @@ async function runGuardianProcess() {
     signalTracked('SIGTERM');
     await new Promise((resolveDelay) => setTimeout(resolveDelay, 1_500));
     signalTracked('SIGKILL');
-    if (isIsolated && guardianTmuxSocket) {
-      try {
-        execFileSync('tmux', ['-L', guardianTmuxSocket, 'kill-server'], { stdio: 'ignore' });
-      } catch {
-        // The isolated server may already have exited with its last child.
-      }
-    }
     rmSync(guardianRoot, { recursive: true, force: true });
   };
 

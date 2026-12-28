@@ -128,7 +128,7 @@ export function exportNotesMarkdown(notes: NoteRecord[]): string {
     // Line notes get a `path:line` heading so the handoff Markdown points at the
     // exact spot; project/file-level notes (no line) keep the bare target.
     const target = n.line != null ? `${n.targetId}:${n.line}` : n.targetId;
-    // A note taken at a location away from its project's home (P4.3) names that directory: the same path in two
+    // A note taken at a location away from its project's home names that directory: the same path in two
     // directories is two different files.
     const where = n.location
       ? n.location.hostId === 'local'

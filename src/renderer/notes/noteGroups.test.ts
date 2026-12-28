@@ -55,7 +55,7 @@ describe('groupNotes', () => {
   });
 });
 
-describe('groupNotes by location (P4.3)', () => {
+describe('groupNotes by location', () => {
   it('the same path in the home and in another directory is two groups, the away one labelled with its directory', () => {
     const notes = [
       note({ targetId: 'src/a.ts', line: 1, body: 'home' }),

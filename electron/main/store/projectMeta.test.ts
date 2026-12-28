@@ -1,5 +1,5 @@
 /**
- * Project meta (step 4, P4.1): panel locations with a derived default (no row written to derive it),
+ * Project meta: panel locations with a derived default (no row written to derive it),
  * tolerant reads of a newer build's panel mode, and homeless projects promoted into the one
  * authoritative project table under the same id.
  */
@@ -23,6 +23,7 @@ import {
   listHomelessProjectsOn,
   listProjectMetaOn,
   promoteHomelessProjectOn,
+  renameHomelessProjectOn,
   setActiveWindowOn,
   setPanelLocationOn,
 } from './projectMeta';
@@ -62,7 +63,7 @@ describeDb('project meta', () => {
     expect(listProjectMetaOn(db)).toEqual([]); // deriving wrote nothing
   });
 
-  it('adoption (P4.3) stores the default once, never replaces a stored mode, and keeps a newer build\'s mode', () => {
+  it('adoption stores the default once, never replaces a stored mode, and keeps a newer build\'s mode', () => {
     expect(adoptPanelLocationOn(db, 'p1', false)).toBe(true);
     expect(getProjectMetaOn(db, 'p1')!.panelLocation).toEqual({ mode: 'pinned-home' });
     // Idempotent: a later "Follow terminal cwd" change no longer moves an adopted project.
@@ -127,6 +128,21 @@ describeDb('project meta', () => {
     expect(listHomelessProjectsOn(db)).toEqual([]);
     expect(() => promoteHomelessProjectOn(db, h.projectId, { kind: 'local', rootPath: '/x' })).toThrow(ProjectMetaError);
     expect(() => createHomelessProjectOn(db, '  ')).toThrow(ProjectMetaError);
+  });
+
+  it('a homeless project is renamed in place (same id and order); a located or unknown project is not one', () => {
+    const a = addProjectOn(db, { label: 'a', connection: { kind: 'local', rootPath: '/a' } });
+    const h = createHomelessProjectOn(db, 'Draft');
+    expect(renameHomelessProjectOn(db, h.projectId, 'Final')).toBe(true);
+    expect(getProjectMetaOn(db, h.projectId)).toMatchObject({ homeless: true, label: 'Final', sortOrder: h.sortOrder });
+    expect(renameHomelessProjectOn(db, a.id, 'x')).toBe(false);
+    expect(renameHomelessProjectOn(db, 'p-none', 'x')).toBe(false);
+    expect(() => renameHomelessProjectOn(db, h.projectId, '  ')).toThrow(ProjectMetaError);
+    // Promotion carries the new name into the project table.
+    expect(promoteHomelessProjectOn(db, h.projectId, { kind: 'local', rootPath: '/w' }).label).toBe('Final');
+    // Once located its meta row is no homeless one: renaming it here changes nothing (the project table owns the name).
+    expect(renameHomelessProjectOn(db, h.projectId, 'Stale')).toBe(false);
+    expect(getProjectMetaOn(db, h.projectId)).toMatchObject({ homeless: false, label: null });
   });
 
   it('a promotion that fails leaves the homeless record as it was (one transaction)', () => {

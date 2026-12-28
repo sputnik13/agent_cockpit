@@ -48,6 +48,24 @@ describe('MuxClient', () => {
     expect(Buffer.from(response.seed)).toEqual(Buffer.from([0, 255, 128]));
   });
 
+  it('close() does not throw when ending the channel throws; pending work is rejected and the owner told', async () => {
+    const stream = channel();
+    const client = new MuxClient(stream);
+    client.open();
+    const pending = client.request('pane.write', { data: new Uint8Array([0xff]) });
+    const told: string[] = [];
+    client.onClose((error) => told.push(error.message));
+    // What an SSH channel does once its connection is gone.
+    stream.stdin.end = () => {
+      throw new Error('Invalid Zlib instance');
+    };
+
+    expect(() => client.close()).not.toThrow();
+
+    await expect(pending).rejects.toThrow(/mux client closed/);
+    expect(told).toEqual(['mux client closed']);
+  });
+
   it('rejects all pending work when the raw channel ends', async () => {
     const stream = channel();
     const client = new MuxClient(stream);

@@ -7,6 +7,7 @@
  * drafts: the registry restores the same tabs on reconnect and unsent text should survive it.
  */
 import { create } from 'zustand';
+import { withoutKey, withoutPrefix } from '../lib/recordOps';
 
 interface DraftState {
   /** `${projectId} ${agentId}` -> unsent text; absent when empty. */
@@ -29,8 +30,7 @@ export const useDraftStore = create<DraftState>((set) => ({
       const key = draftKey(projectId, agentId);
       if (text === '') {
         if (!(key in s.byKey)) return s;
-        const next = { ...s.byKey };
-        delete next[key];
+        const next = withoutKey(s.byKey, key);
         return { byKey: next };
       }
       return s.byKey[key] === text ? s : { byKey: { ...s.byKey, [key]: text } };
@@ -46,8 +46,7 @@ export const useDraftStore = create<DraftState>((set) => ({
     set((s) => {
       const key = draftKey(projectId, agentId);
       if (!(key in s.byKey)) return s;
-      const next = { ...s.byKey };
-      delete next[key];
+      const next = withoutKey(s.byKey, key);
       return { byKey: next };
     }),
   move: (projectId, fromAgentId, toAgentId) =>
@@ -56,19 +55,15 @@ export const useDraftStore = create<DraftState>((set) => ({
       const text = s.byKey[from];
       if (text === undefined || fromAgentId === toAgentId) return s;
       const to = draftKey(projectId, toAgentId);
-      const next = { ...s.byKey };
-      delete next[from];
+      const next = { ...withoutKey(s.byKey, from) };
       next[to] = next[to] ? `${next[to]}\n\n${text}` : text;
       return { byKey: next };
     }),
   clearProject: (projectId) =>
     set((s) => {
       const prefix = `${projectId} `;
-      const keys = Object.keys(s.byKey).filter((k) => k.startsWith(prefix));
-      if (keys.length === 0) return s;
-      const next = { ...s.byKey };
-      for (const k of keys) delete next[k];
-      return { byKey: next };
+      const next = withoutPrefix(s.byKey, prefix);
+      return next === s.byKey ? s : { byKey: next };
     }),
 }));
 

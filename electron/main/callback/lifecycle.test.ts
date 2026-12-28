@@ -146,8 +146,8 @@ describe('callback listener lifecycle (scenario 6)', () => {
 
   // Injection reads the socket path when a terminal is CREATED. open()/activate()
   // therefore hand the session out only after the bind, or the first terminal made
-  // right after (a restored tab, the first control-mode attach) would race it and
-  // start without the variables for the whole life of its tmux session.
+  // right after (a restored tab) would race it and start without the variables
+  // for the whole life of its pane.
   it('has the socket bound by the time open() resolves, so the first terminal can inject its path', async () => {
     await sessions.open('a');
     expect(broker.localSocketPath('a')).toBe(socketOf('a')); // no waiting
@@ -431,9 +431,9 @@ describe('callback listener lifecycle (scenario 6)', () => {
 });
 
 // A local session reports `connected` BEFORE its callback socket is bound, and the
-// renderer's terminal/control-mode IPC resolves the provider with `get()`, not
+// renderer's terminal IPC resolves the provider with `get()`, not
 // through open(). Whatever creates or attaches a terminal therefore waits on
-// `callbackReady()` (the IPC handlers do; see ipc/controlManagerWiring.test.ts),
+// `callbackReady()` (the IPC handlers do; see ipc/terminalCreationWiring.test.ts),
 // without ever delaying the status event.
 describe('callbackReady (creation and attach paths wait for the pending bind)', () => {
   /** A SessionManager whose listener start is held open until the test releases it. */

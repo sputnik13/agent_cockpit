@@ -40,7 +40,7 @@ export function trustKeys(cwd: string): string[] {
 
 type Projects = Record<string, { trust_level?: string } | undefined>;
 
-const FOLD_CASE = process.platform === 'darwin' || process.platform === 'win32';
+const FOLD_CASE = process.platform === 'darwin';
 
 function normalise(path: string): string {
   let out = realPath(path).normalize('NFC');

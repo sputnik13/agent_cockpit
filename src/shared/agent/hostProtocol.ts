@@ -9,6 +9,7 @@
 import type { AgentPending, AgentView } from './fold';
 import { checkAgentImages, type AgentImage } from './images';
 import { checkShellCommand } from './shell';
+import { checkCdPath } from './changeDirectory';
 import { MENTION_QUERY_LIMIT } from './mention';
 import {
   AGENT_TEXT_LIMIT,
@@ -78,6 +79,12 @@ export type CommandFrame = { id: number } & (
    * user confirmed it and the directory's consent was checked; `excludeFromContext` only where the session reports it.
    */
   | { op: 'shell'; command: string; excludeFromContext?: boolean }
+  /**
+   * Move the running harness and its session record to `path`, an absolute directory main resolved on the session's
+   * host and checked the consent of (where the session reports `capabilities.changeDirectory` `relocate`; only while
+   * nothing runs, waits or is queued). Only main sends it, as the first step of a `/cd`; the restart there follows.
+   */
+  | { op: 'cd'; path: string }
   /**
    * Rewind to a user message's `point` (where the session reports `capabilities.rewind`; only main sends it, after
    * its own dry run and the user's confirm). `preview` changes nothing and answers what an apply would change;
@@ -198,6 +205,13 @@ export function parseCommand(v: unknown): CommandFrame | null {
       const exclude = v['excludeFromContext'];
       if ('refused' in checked || (exclude !== undefined && typeof exclude !== 'boolean')) return null;
       return exclude === true ? { id, op, command: checked.command, excludeFromContext: true } : { id, op, command: checked.command };
+    }
+    case 'cd': {
+      const checked = checkCdPath(v['path']);
+      // Only an absolute path: main resolved it; a relative one would resolve against wherever the harness is now.
+      // Taken as sent or not at all: a path the check would trim names another directory than the one main checked.
+      if ('refused' in checked || checked.path !== v['path'] || !/^(?:\/|[A-Za-z]:[\\/])/.test(checked.path)) return null;
+      return { id, op, path: checked.path };
     }
     case 'rewind': {
       const point = v['point'];

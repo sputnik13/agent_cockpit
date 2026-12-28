@@ -1,40 +1,44 @@
 /**
- * Types text at the prompt of a terminal tab's ACTIVE pane, on each terminal backend, through the same
- * path a user's paste takes: `PaneRenderer.paste` (xterm's own paste handler or wterm's), whose output
- * reaches the pane through the pane's own `onData` wiring:
- *
- * - control-mode: `controlPaneRegistry`'s `onData` -> `tmuxStore.sendInput(projectId, paneId, ...)` ->
- *   main's chunked `send-keys -H` (CLAUDE.md "Control-mode input is chunked by SIZE only"); the pane is
- *   resolved by an explicitly addressed `display-message` (CLAUDE.md "tmux control commands must be
- *   explicitly addressed"), never from the ambient active window;
- * - session-per-tab: `terminalRegistry`'s `onData` -> `terminal.write(key, data, 'input', projectId)`;
- * - cockpit-mux: the same registry, keyed by the window's active pane's terminal key.
+ * Types text at the prompt of a terminal tab's ACTIVE pane through the same path a user's paste takes:
+ * `PaneRenderer.paste` (xterm's own paste handler or wterm's), whose output reaches the pane through
+ * `terminalRegistry`'s `onData` wiring (`terminal.write(key, data, 'input', projectId)`), keyed by the
+ * window's active pane's terminal key.
  *
  * Bracketed-paste markers are the renderer's, added only while the pane's application enabled DECSET 2004;
- * nothing here adds a marker or a newline. A pane that is not showing has no live renderer on a backend
- * that creates it lazily; the caller's `reveal` shows the tab (never creating a renderer here, which would
- * open or seed a session on a guess), and this waits briefly for the renderer to exist.
+ * nothing here adds a marker or a newline. A pane that is not showing may have no live renderer yet; the
+ * caller's `reveal` shows the tab (never creating a renderer here, which would open a session on a guess),
+ * and this waits briefly for the renderer to exist.
  *
- * Refused where one keystroke stream would reach more than the chosen pane, or would not be typed text:
- * a mux pane with input broadcast on, a tmux pane whose window synchronizes panes, and a tmux pane in a
- * mode (copy-mode reads the first byte as a command, possibly a plugin's copy-pipe). On both tmux
- * backends the state is read from tmux for that exact pane and an unreadable answer refuses.
+ * Refused where one keystroke stream would reach more than the chosen pane: a mux pane with input broadcast
+ * on. The daemon's inventory is read for that pane, and an inventory that cannot be read, or that does not list the
+ * pane, refuses (fail closed).
+ *
+ * A terminal tab runs in one presence of the project: the project folder's (addressed by the project id), or the
+ * one on another of its hosts (addressed by that presence's scope id, {@link AwayTerminal}). Every lookup here (the
+ * topology, the inventory rows, the live renderer) is of that one presence: pane keys repeat across daemons, so a
+ * row or a renderer of another presence is never read for it.
  */
-import { useTmuxStore } from '../tmux/tmuxStore';
-import * as controlRegistry from '../tmux/controlPaneRegistry';
 import * as terminalRegistry from '../terminal/terminalRegistry';
 import { muxSliceOf, useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { muxTabState } from '../terminal/muxTabState';
 import { isAgentPane, orderedMuxWindows } from '../terminal/muxTopologyModel';
 import { agentCockpit } from '../providerClient';
-import type { PaneRenderer } from '../tmux/paneRenderer';
+import type { PaneRenderer } from '../terminal/paneRenderer';
 import type { HandoffResult } from './handoff';
 import type { TabKey } from './workspaceTabsStore';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 type TerminalTabKey = TabKey & { kind: 'terminal' };
 
-const WINDOW_ID = /^@\d+$/;
-const PANE_ID = /^%\d+$/;
+/**
+ * A terminal tab that does not run on the project folder's host, as main's window record names it: the terminal
+ * scope its presence is addressed by, and the pane key of the window's first terminal pane (which finds the window
+ * in that presence's topology).
+ */
+export interface AwayTerminal {
+  scopeId: string;
+  paneKey: string;
+}
 
 const fail = (reason: Extract<HandoffResult, { ok: false }>['reason'], message: string): HandoffResult => ({
   ok: false,
@@ -50,96 +54,24 @@ const RENDERER_WAIT_MS = 2500;
 const RENDERER_POLL_MS = 40;
 
 /** A resolved pane: how to find its renderer, or why it cannot be used. */
-type Resolved =
-  | { ok: true; find: () => { renderer: PaneRenderer } | undefined; recheck?: () => Promise<HandoffResult | null> }
-  | { ok: false; result: HandoffResult };
+type Resolved = { ok: true; find: () => { renderer: PaneRenderer } | undefined } | { ok: false; result: HandoffResult };
 
 const AGENT_PANE_REFUSAL = fail(
   'refused',
   'The selected pane of that window is an agent, not a terminal. Select a terminal pane in that window first.',
 );
-const SYNC_REFUSAL = fail(
+
+const BROADCAST_ON = fail(
   'refused',
-  'Input is synchronized across the panes of that tab, so the text would be typed into all of them. Turn synchronize-panes off first.',
+  'Input broadcast is on for that pane, so the text would be typed into several panes. Turn it off first.',
 );
-const MODE_REFUSAL = fail(
-  'refused',
-  'That pane is in copy mode (or another tmux mode), where typed text is read as commands. Leave the mode (press q or Escape in it) first.',
+/** A tab whose window record is not known (it still waits for its host, or its record was just removed). */
+const NOT_RESOLVED = fail('unavailable', 'That terminal tab is not open on its host right now, so nothing was typed.');
+const UNREAD = fail('unavailable', 'The terminal session list could not be read, so the tab was not typed into.');
+const BROADCAST_UNKNOWN = fail(
+  'unavailable',
+  'Whether input broadcast is on for that pane is not known yet, so the tab was not typed into. Try again in a moment.',
 );
-const UNREADABLE = fail(
-  'refused',
-  'Could not tell whether that pane is in copy mode or synchronized, so the text was not typed into it.',
-);
-
-/** Fail closed: only the exact flags "0" (and "0") let text through; anything else is a refusal. */
-function paneGate(synchronized: string | undefined, inMode: string | undefined): HandoffResult | null {
-  if ((synchronized !== '0' && synchronized !== '1') || (inMode !== '0' && inMode !== '1')) return UNREADABLE;
-  if (synchronized === '1') return SYNC_REFUSAL;
-  if (inMode === '1') return MODE_REFUSAL;
-  return null;
-}
-
-async function queryControl(
-  projectId: string,
-  tab: TerminalTabKey,
-): Promise<{ paneId: string } | { result: HandoffResult }> {
-  let reply;
-  try {
-    // A window id targets that window's active pane.
-    reply = await useTmuxStore
-      .getState()
-      .command(`display-message -p -t ${tab.id} '#{pane_id} #{pane_synchronized} #{pane_in_mode}'`, projectId);
-  } catch {
-    return { result: fail('unavailable', 'The terminal session is not reachable.') };
-  }
-  const [paneId, synchronized, inMode] = (reply.lines[0] ?? '').trim().split(/\s+/);
-  if (reply.error || !paneId || !PANE_ID.test(paneId)) return { result: GONE };
-  const refusal = paneGate(synchronized, inMode);
-  return refusal ? { result: refusal } : { paneId };
-}
-
-async function resolveControl(projectId: string, tab: TerminalTabKey): Promise<Resolved> {
-  if (!WINDOW_ID.test(tab.id)) return { ok: false, result: GONE };
-  const first = await queryControl(projectId, tab);
-  if ('result' in first) return { ok: false, result: first.result };
-  const { paneId } = first;
-  return {
-    ok: true,
-    find: () => controlRegistry.peek(projectId, paneId),
-    // After a wait for the renderer the pane may have entered a mode or become another pane.
-    recheck: async () => {
-      const again = await queryControl(projectId, tab);
-      if ('result' in again) return again.result;
-      return again.paneId === paneId ? null : GONE;
-    },
-  };
-}
-
-/**
- * Session-per-tab is a real tmux client (mouse on), so its pane may be in copy-mode or have synchronized
- * panes just like a control-mode one. Main asks tmux for exactly that session; local projects only, and
- * "cannot be known" (a remote host, no tmux, a failed call) refuses like the mux's unreadable inventory.
- */
-async function sessionGate(projectId: string, tab: TerminalTabKey): Promise<HandoffResult | null> {
-  let state;
-  try {
-    state = await agentCockpit.terminal.paneState(tab.id, projectId);
-  } catch {
-    return UNREADABLE;
-  }
-  if (!state) return UNREADABLE;
-  return paneGate(state.synchronized ? '1' : '0', state.inMode ? '1' : '0');
-}
-
-async function resolveSession(projectId: string, tab: TerminalTabKey): Promise<Resolved> {
-  const refusal = await sessionGate(projectId, tab);
-  if (refusal) return { ok: false, result: refusal };
-  return {
-    ok: true,
-    find: () => terminalRegistry.peek(projectId, 'terminal', tab.id),
-    recheck: () => sessionGate(projectId, tab),
-  };
-}
 
 async function resolveMux(projectId: string, tab: TerminalTabKey): Promise<Resolved> {
   const { snapshot } = muxSliceOf(useMuxTopologyStore.getState(), projectId);
@@ -152,43 +84,66 @@ async function resolveMux(projectId: string, tab: TerminalTabKey): Promise<Resol
   // An agent pane is never a typing target: its body is not a terminal. Not redirected to another pane of the
   // window either (the text would land where the user did not point): the refusal says how to proceed.
   if (isAgentPane(pane)) return { ok: false, result: AGENT_PANE_REFUSAL };
-  // Fail closed: when the daemon's inventory cannot be read, broadcast cannot be ruled out.
+  // Fail closed: broadcast must be positively known to be off. The inventory failing, this project's part of it
+  // being unreadable (main names it, its rows absent) or the pane missing from it (a split the daemon has not
+  // listed yet) leaves broadcast unknown, never "off".
   let broadcast: boolean | undefined;
   try {
-    broadcast = muxTabState(await agentCockpit.muxSessions.list(), projectId).broadcast[pane.key];
+    const inventory = await agentCockpit.muxSessions.inventory();
+    if (inventory.unreadProjectIds.includes(projectId)) return { ok: false, result: UNREAD };
+    broadcast = muxTabState(inventory.sessions, projectId).broadcast[pane.key];
   } catch {
-    return { ok: false, result: fail('unavailable', 'The terminal session list could not be read, so the tab was not typed into.') };
+    return { ok: false, result: UNREAD };
   }
-  if (broadcast) {
-    return {
-      ok: false,
-      result: fail('refused', 'Input broadcast is on for that pane, so the text would be typed into several panes. Turn it off first.'),
-    };
-  }
+  if (broadcast === undefined) return { ok: false, result: BROADCAST_UNKNOWN };
+  if (broadcast) return { ok: false, result: BROADCAST_ON };
   return { ok: true, find: () => terminalRegistry.peek(projectId, 'terminal', pane.key) };
+}
+
+/**
+ * The same resolution for a window in another presence of the project. Its broadcast state is read from that
+ * presence's own rows of the every-presence listing (`muxSessions.list`, each row of such a presence carrying its
+ * scope id): a listing that fails, or that holds no row of this scope for the pane, leaves broadcast unknown and
+ * refuses. A row with another scope id, or with none (the project folder's presence), is never this pane's.
+ */
+async function resolveAway(away: AwayTerminal): Promise<Resolved> {
+  const { snapshot } = muxSliceOf(useMuxTopologyStore.getState(), away.scopeId);
+  const window = snapshot.sessions.flatMap((s) => s.windows).find((w) => w.panes.some((p) => p.key === away.paneKey));
+  if (!window) return { ok: false, result: GONE };
+  const pane = window.panes.find((p) => p.paneId === window.activePaneId) ?? window.panes[0];
+  if (!pane || (pane.exited && !isAgentPane(pane))) return { ok: false, result: GONE };
+  if (isAgentPane(pane)) return { ok: false, result: AGENT_PANE_REFUSAL };
+  let broadcast: boolean | undefined;
+  try {
+    const rows = await agentCockpit.muxSessions.list();
+    broadcast = rows.find((r) => r.scopeId === away.scopeId && r.key === pane.key)?.broadcast;
+  } catch {
+    return { ok: false, result: UNREAD };
+  }
+  if (broadcast === undefined) return { ok: false, result: BROADCAST_UNKNOWN };
+  if (broadcast) return { ok: false, result: BROADCAST_ON };
+  return { ok: true, find: () => terminalRegistry.peek(away.scopeId, 'terminal', pane.key) };
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Type `text` at the prompt of `tab`'s active pane. `reveal` shows the tab (without moving focus) and is
- * called only when the pane has no renderer yet. Resolves a typed outcome; never throws.
+ * called only when the pane has no renderer yet. `away` names the presence of a tab that does not run on the project
+ * folder's host; such a tab with no `away` is refused (its window is not known). Which tabs a hand-off may reach is
+ * the caller's rule (the tabs on the host the hand-off comes from); this only types where it was addressed.
+ * Resolves a typed outcome; never throws.
  */
 export async function typeAtPrompt(
   projectId: string,
   tab: TerminalTabKey,
   text: string,
   reveal: () => void,
+  away?: AwayTerminal,
 ): Promise<HandoffResult> {
-  // A window on another host (P4.5) is never a hand-off target in this build.
-  if (tab.backend === 'host') return { ok: false, reason: 'unavailable', message: 'That terminal is on another host.' };
+  if (tab.backend === 'host' && !away) return NOT_RESOLVED;
   try {
-    const resolved =
-      tab.backend === 'control'
-        ? await resolveControl(projectId, tab)
-        : tab.backend === 'mux'
-          ? await resolveMux(projectId, tab)
-          : await resolveSession(projectId, tab);
+    const resolved = tab.backend === 'host' && away ? await resolveAway(away) : await resolveMux(projectId, tab);
     if (!resolved.ok) return resolved.result;
     let found = resolved.find();
     if (!found) {
@@ -198,14 +153,12 @@ export async function typeAtPrompt(
         found = resolved.find();
       }
       if (!found) return NOT_READY;
-      const changed = await resolved.recheck?.();
-      if (changed) return changed;
     }
     // wterm boots its core asynchronously; its paste mode flag is only meaningful after that.
     await found.renderer.ready();
     found.renderer.paste(text);
     return { ok: true };
   } catch (err) {
-    return fail('failed', err instanceof Error ? err.message : String(err));
+    return fail('failed', ipcErrorText(err));
   }
 }

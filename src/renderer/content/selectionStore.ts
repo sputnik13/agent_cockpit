@@ -31,7 +31,7 @@ export interface ContentSelection {
   /** Previous path for renames (image-compare). */
   oldPath?: string | null;
   /**
-   * The location the file is read at (step 4, P4.3), when the panels that opened it showed a location other than
+   * The location the file is read at, when the panels that opened it showed a location other than
    * the project's home (an agent window's directory, or a pin). Absent: the project's home, as before step 4. An
    * older build ignores the field and reads the tab through the project.
    */

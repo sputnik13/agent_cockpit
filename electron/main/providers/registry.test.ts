@@ -1,5 +1,5 @@
 /**
- * The callback hooks a provider is built with (step 4, P4.5): an attachment to another host serves no terminal
+ * The callback hooks a provider is built with: an attachment to another host serves no terminal
  * callback, local or remote (no socket bound or injected, no request handled as the home project).
  */
 import { describe, expect, it } from 'vitest';

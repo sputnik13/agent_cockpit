@@ -14,8 +14,9 @@ import {
   selectMuxArtifact,
   verifyMuxArtifact,
 } from '../muxArtifacts';
+import { withoutCallbackEnv } from '../../callback/envScrub';
 import type { DuplexChannel } from '../remote/transportTypes';
-import { MuxClient } from '../remote/muxClient';
+import { MUX_IDLE_HANDOFF_REFUSAL, MuxClient, MuxClientError } from '../remote/muxClient';
 import {
   MUX_HOLD_REQUEST_TIMEOUT_MS,
   muxHarnessSessions,
@@ -25,6 +26,9 @@ import {
 
 const execFile = promisify(execFileCallback);
 const UPGRADE_TIMEOUT_MS = 12_000;
+/** How long a daemon that accepted `mux.shutdown` may keep answering on its socket before the restart is given up. */
+const IDLE_STOP_TIMEOUT_MS = 2_000;
+const IDLE_STOP_POLL_MS = 50;
 const MAX_HOME_SOCKET_PATH = 90;
 const ownerLeases = new Map<string, { child: ChildProcess; release: () => void }>();
 const ownerStarts = new Map<string, Promise<void>>();
@@ -58,11 +62,16 @@ export async function stopLocalMuxOwners(): Promise<void> {
   );
 }
 
-/** Keep this byte-for-byte compatible with daemon.SocketPath. */
+/**
+ * Keep this byte-for-byte compatible with daemon.SocketPath (`cockpit-mux/daemon/home.go`): the daemon is started with
+ * `--home` only and derives the same path. The limit is in UTF-8 bytes, as the kernel and the daemon measure it, never
+ * in UTF-16 units (`.length`), or a non-ASCII home of 90 characters or fewer but over 90 bytes is dialed beside the home
+ * while the daemon listens under `/tmp/acm-<uid>`. Both sides replay `cockpit-mux/daemon/testdata/socket_path.json`.
+ */
 export function localMuxSocketPath(home: string): string {
   const resolvedHome = pathResolve(home);
   const ordinary = join(resolvedHome, 'mux.sock');
-  if (ordinary.length <= MAX_HOME_SOCKET_PATH) return ordinary;
+  if (Buffer.byteLength(ordinary, 'utf8') <= MAX_HOME_SOCKET_PATH) return ordinary;
   const uid = process.getuid?.() ?? 0;
   const hash = createHash('sha256').update(resolvedHome).digest('hex').slice(0, 24);
   return join('/tmp', `acm-${uid}`, `${hash}.sock`);
@@ -104,6 +113,15 @@ export async function connectRunningLocalMux(
   home: string = localMuxHome(),
   timeoutMs = 5_000,
 ): Promise<DuplexChannel | null> {
+  const socket = await connectRunningSocket(localMuxSocketPath(home), timeoutMs);
+  if (!socket) return null;
+  const stderr = new PassThrough();
+  stderr.end();
+  return { stdin: socket, stdout: socket, stderr };
+}
+
+/** The connect of {@link connectRunningLocalMux}: a socket to the daemon that answers, or null when positively none runs. */
+async function connectRunningSocket(socketPath: string, timeoutMs: number): Promise<Socket | null> {
   for (let attempt = 1; ; attempt += 1) {
     const socket = new Socket();
     try {
@@ -114,7 +132,7 @@ export async function connectRunningLocalMux(
           clearTimeout(timer);
           reject(error);
         });
-        socket.connect(localMuxSocketPath(home), () => {
+        socket.connect(socketPath, () => {
           clearTimeout(timer);
           resolve();
         });
@@ -131,9 +149,7 @@ export async function connectRunningLocalMux(
       throw error;
     }
     socket.removeAllListeners('error');
-    const stderr = new PassThrough();
-    stderr.end();
-    return { stdin: socket, stdout: socket, stderr };
+    return socket;
   }
 }
 
@@ -148,18 +164,28 @@ const REFUSED_CONNECT_RETRY_MS = 50;
  * (`MuxPreSpecWindowsError`). When the marker cannot be written the handoff is skipped (the old daemon keeps serving
  * and the gate keeps refusing it) and a warning says so. After a handoff the marker's panes are recorded at once
  * (best effort; the gate records them otherwise).
+ *
+ * A daemon with NO pane refuses the handoff (it has nothing to hand over, `MUX_IDLE_HANDOFF_REFUSAL`). On exactly
+ * that answer it is stopped through its own `mux.shutdown` on the same connection, and this returns `idle-stopped`
+ * once nothing answers on its socket: the caller then starts the new build's daemon. The daemon's shutdown guard is
+ * what proves it holds no live pane: when it refuses (a pane appeared since) the refusal is thrown and the daemon keeps
+ * serving. Every other handoff rejection is thrown as it is, with nothing else sent. Nothing is ever signalled.
  */
 export async function liveUpgradeLocalMux(
   home: string,
   socketPath: string,
   binaryPath: string,
   sourceHash: string,
-  timeouts: { probeMs?: number; upgradeMs?: number } = {},
-): Promise<'upgraded' | 'skipped'> {
+  timeouts: { probeMs?: number; upgradeMs?: number; stopMs?: number } = {},
+): Promise<'upgraded' | 'skipped' | 'idle-stopped'> {
   const socket = await connectSocket(socketPath);
   const stderr = new PassThrough();
   stderr.end();
   const client = new MuxClient({ stdin: socket, stdout: socket, stderr });
+  let lost = false;
+  client.onClose(() => {
+    lost = true;
+  });
   client.open();
   let unproven = false;
   try {
@@ -179,21 +205,70 @@ export async function liveUpgradeLocalMux(
         return 'skipped';
       }
     }
-    await requestWithin(
-      client.request('mux.upgrade', { binary_path: binaryPath, source_hash: sourceHash }),
-      timeouts.upgradeMs ?? UPGRADE_TIMEOUT_MS,
-      'live handoff',
-    );
+    try {
+      await requestWithin(
+        client.request('mux.upgrade', { binary_path: binaryPath, source_hash: sourceHash }),
+        timeouts.upgradeMs ?? UPGRADE_TIMEOUT_MS,
+        'live handoff',
+      );
+    } catch (error) {
+      // Only the daemon's own "no pane" answer: a timeout, a dropped channel and every other rejection leave the old
+      // daemon serving and reach the caller unchanged.
+      if (!(error instanceof MuxClientError && error.message === MUX_IDLE_HANDOFF_REFUSAL)) throw error;
+      try {
+        await requestWithin(client.request('mux.shutdown', {}), timeouts.upgradeMs ?? UPGRADE_TIMEOUT_MS, 'idle daemon shutdown');
+      } catch (refusal) {
+        // The daemon stops right after it accepts, so its answer can be lost with the channel: whether it stopped is
+        // then read from its socket below. An answer on a channel that is still up is a refusal.
+        if (!lost) {
+          throw new Error(
+            `Cockpit mux was not updated: it had no terminal to hand over and did not stop for the new version (${refusal instanceof Error ? refusal.message : String(refusal)}). It keeps running; try again`,
+            { cause: refusal },
+          );
+        }
+      }
+      client.close();
+      socket.destroy();
+      if (!(await noDaemonAnswers(socketPath, timeouts.stopMs ?? IDLE_STOP_TIMEOUT_MS))) {
+        throw new Error('Cockpit mux was not updated: it was asked to stop for the new version and still answers; try again');
+      }
+      return 'idle-stopped';
+    }
   } finally {
     client.close();
     socket.destroy();
   }
-  if (unproven) {
-    await muxHarnessSessions(() => connectRunningLocalMux(home), timeouts.probeMs ?? MUX_HOLD_REQUEST_TIMEOUT_MS, preSpecMarker(home)).catch(
-      () => undefined,
-    );
-  }
+  if (unproven) await recordPreSpecPanes(home, timeouts.probeMs);
   return 'upgraded';
+}
+
+/**
+ * Record now, best effort, the spec-less terminal panes a pending marker stands for (the gate's own read, which
+ * records them otherwise): a plain terminal opened later then does not count as a window from before.
+ */
+async function recordPreSpecPanes(home: string, probeMs: number = MUX_HOLD_REQUEST_TIMEOUT_MS): Promise<void> {
+  await muxHarnessSessions(() => connectRunningLocalMux(home), probeMs, preSpecMarker(home)).catch(() => undefined);
+}
+
+/**
+ * Whether the daemon that accepted a shutdown has stopped: true once positively nothing answers on its socket (the
+ * socket is gone, or a connect is refused as in {@link connectRunningLocalMux}), false when something still answers,
+ * or the state cannot be told, after `timeoutMs`. A stopping daemon can accept one more connect and close it.
+ */
+async function noDaemonAnswers(socketPath: string, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let answering: Socket | null | undefined;
+    try {
+      answering = await connectRunningSocket(socketPath, Math.max(100, deadline - Date.now()));
+    } catch {
+      answering = undefined;
+    }
+    if (answering === null) return true;
+    answering?.destroy();
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, IDLE_STOP_POLL_MS));
+  }
 }
 
 /** Starts the local daemon only when needed and returns its raw Unix-socket bridge. */
@@ -238,13 +313,18 @@ export class LocalMuxLauncher {
     binary: string,
     sourceHash: string,
   ): Promise<void> {
-    let socketExists = await this.isSocket(socketPath);
-    if (socketExists && !(await this.acceptsConnections(socketPath))) {
-      // A daemon killed without its shutdown path leaves the private endpoint
-      // behind. It has already been verified as a socket for this mux home, so
-      // removing that stale endpoint is safe; spawn below restores service.
-      await unlink(socketPath);
-      socketExists = false;
+    let socketExists = await this.servingSocket(socketPath);
+    let restartedIdle = false;
+    if (socketExists && (await recordedMuxHash(home)) !== sourceHash) {
+      if ((await liveUpgradeLocalMux(home, socketPath, binary, sourceHash)) === 'idle-stopped') {
+        // The daemon of the other build held no pane, so it stopped itself instead of handing over. The new build's
+        // daemon is started below exactly as on a home with no daemon. A lease this process held on the stopped one
+        // (an ephemeral run) is released first, or its owner pipe would stay open under the new daemon's lease.
+        restartedIdle = true;
+        ownerLeases.get(home)?.release();
+        ownerLeases.delete(home);
+        socketExists = await this.servingSocket(socketPath);
+      }
     }
     if (!socketExists) {
       await mkdir(home, { recursive: true, mode: 0o700 });
@@ -258,6 +338,9 @@ export class LocalMuxLauncher {
         child = spawn(binary, ['--home', home, ...(ephemeral ? ['--owner-fd=3'] : [])], {
           detached: true,
           stdio: ephemeral ? ['ignore', logFile, logFile, 'pipe'] : ['ignore', logFile, logFile],
+          // The daemon is shared by every local project and outlives the app: a callback variable in ITS environment
+          // would reach every project's panes. Everything else (PATH, HOME, COCKPIT_MUX_*) is inherited as it was.
+          env: withoutCallbackEnv(),
         });
         child.once('error', (error) => {
           spawnError = error;
@@ -307,9 +390,21 @@ export class LocalMuxLauncher {
           throw new Error(`failed to start local cockpit-mux daemon: ${startupFailure()?.message}`);
         throw new Error(`local cockpit-mux daemon did not become ready; inspect ${logPath}`);
       }
-    } else if ((await recordedMuxHash(home)) !== sourceHash) {
-      await liveUpgradeLocalMux(home, socketPath, binary, sourceHash);
+      // A marker the stopped daemon's handoff attempt left pending is settled against the new daemon at once.
+      if (restartedIdle && (await preSpecMarkerPresent(home))) await recordPreSpecPanes(home);
     }
+  }
+
+  /**
+   * Whether a daemon serves the socket. A socket nothing accepts on is removed (answers false): a daemon killed
+   * without its shutdown path leaves the private endpoint behind. It has already been verified as a socket for this
+   * mux home, so removing that stale endpoint is safe; the start restores service.
+   */
+  private async servingSocket(socketPath: string): Promise<boolean> {
+    if (!(await this.isSocket(socketPath))) return false;
+    if (await this.acceptsConnections(socketPath)) return true;
+    await unlink(socketPath);
+    return false;
   }
 
   private async isSocket(path: string): Promise<boolean> {
@@ -336,6 +431,15 @@ async function muxSourceHash(binary: string): Promise<string> {
   const sourceHash = stdout.trim();
   if (!sourceHash) throw new Error(`local cockpit-mux did not report a source hash: ${binary}`);
   return sourceHash;
+}
+
+/** Whether the mux home holds a pre-spec marker, readable or not. */
+async function preSpecMarkerPresent(home: string): Promise<boolean> {
+  try {
+    return (await preSpecMarker(home).read()) !== null;
+  } catch {
+    return true;
+  }
 }
 
 async function recordedMuxHash(home: string): Promise<string | null> {

@@ -152,6 +152,23 @@ describe('rendererEntry', () => {
   });
 });
 
+describe('redactSecrets gaps', () => {
+  it('redacts the all-capitals service pass names', () => {
+    expect(redactSecrets('DBPASS=abc PGPASS: def')).toBe('DBPASS=[redacted] PGPASS: [redacted]');
+  });
+  it('keeps redacting the token after a scheme word when the closing quote follows the separator', () => {
+    // A pattern for this shape once treated the scheme word as the credential and let the token through.
+    expect(redactSecrets('"Authorization: "Bearer abc123opaque')).toBe('"Authorization: "Bearer [redacted]');
+  });
+  it('still redacts a header value that merely starts with the word header', () => {
+    expect(redactSecrets('Authorization: headerSECRET')).toBe('Authorization: [redacted]');
+  });
+  it('redacts the all-capitals pass fields and keeps bypass', () => {
+    const e = rendererEntry({ level: 'info', message: 'm', fields: { DBPASS: 'x', bypass: 'on' } }, NOW)!;
+    expect(e.fields).toEqual({ DBPASS: '[redacted]', bypass: 'on' });
+  });
+});
+
 describe('redactSecrets', () => {
   it('leaves ordinary text alone', () => {
     for (const text of [
@@ -159,7 +176,7 @@ describe('redactSecrets', () => {
       'password reset failed for ana',
       'basic auth refused by host-b',
       'connect https://host-b:22/path ok',
-      'tmux session=$3 windows=4',
+      'mux session=$3 windows=4',
       'pass: 12 fail: 0',
       'bypass=1 compass=north',
       'Bearer of bad news',
@@ -171,6 +188,7 @@ describe('redactSecrets', () => {
       'see -----BEGIN CERTIFICATE----- in the bundle',
       'sent -H "Authorization: " with no value, then retried',
       'Authorization:   ',
+      'BYPASS=1 COMPASS=north',
     ]) {
       expect(redactSecrets(text)).toBe(text);
     }

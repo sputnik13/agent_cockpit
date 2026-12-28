@@ -267,20 +267,6 @@ export const RestoreIcon = (p: IconProps) => (
     <path d="M6 3v3H3M13 6h-3V3M10 13v-3h3M3 10h3v3" />
   </Svg>
 );
-/** Split a terminal pane side by side (the new pane on the right). */
-export const SplitRightIcon = (p: IconProps) => (
-  <Svg {...p}>
-    <rect x="2.5" y="3" width="11" height="10" rx="1" />
-    <path d="M8 3v10" />
-  </Svg>
-);
-/** Split a terminal pane top and bottom (the new pane below). */
-export const SplitDownIcon = (p: IconProps) => (
-  <Svg {...p}>
-    <rect x="2.5" y="3" width="11" height="10" rx="1" />
-    <path d="M2.5 8h11" />
-  </Svg>
-);
 /** Fork: one line that branches in two (a conversation forked into a new tab). */
 export const ForkIcon = (p: IconProps) => (
   <Svg {...p}>

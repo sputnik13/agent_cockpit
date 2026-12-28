@@ -128,14 +128,12 @@ describe('callback protocol constants', () => {
 });
 
 describe('parseCallbackEnvelope (scenario 2)', () => {
-  it('accepts a request with a tmux pane, a mux pane, and no pane', () => {
-    expect(parseCallbackEnvelope(validRequest({ pane: { kind: 'tmux', id: '%12' } }))).toEqual({
-      ok: true,
-      id: 5,
-      op: 'open',
-      pane: { kind: 'tmux', id: '%12' },
-      args: { path: '/a/b.md' },
-    });
+  it('accepts a request with a mux pane and no pane, and treats a pane of another kind as no pane', () => {
+    for (const kind of ['screen', 'other']) {
+      const parsed = parseCallbackEnvelope(validRequest({ pane: { kind, id: '%12' } }));
+      expect(parsed).toEqual({ ok: true, id: 5, op: 'open', args: { path: '/a/b.md' } });
+      expect(parsed).not.toHaveProperty('pane');
+    }
     expect(
       parseCallbackEnvelope(validRequest({ pane: { kind: 'mux', id: 'term-3' } })),
     ).toMatchObject({
@@ -198,15 +196,15 @@ describe('parseCallbackEnvelope (scenario 2)', () => {
 
   it('rejects a malformed pane but accepts a missing one', () => {
     const bad: unknown[] = [
-      'tmux',
+      'mux',
       [],
       {},
-      { kind: 'tmux' },
-      { kind: 'screen', id: '%1' },
-      { kind: 'tmux', id: '' },
-      { kind: 'tmux', id: 7 },
-      { kind: 'tmux', id: 'a\nb' },
-      { kind: 'tmux', id: 'a\u0000b' },
+      { kind: 'mux' },
+      { kind: 7, id: '%1' },
+      { kind: 'mux', id: '' },
+      { kind: 'mux', id: 7 },
+      { kind: 'mux', id: 'a\nb' },
+      { kind: 'mux', id: 'a\u0000b' },
       { kind: 'mux', id: 'k'.repeat(129) },
     ];
     for (const pane of bad) {
@@ -289,8 +287,12 @@ describe('pane identity from the environment (scenario 2)', () => {
     expect(paneFromEnv(env)).toEqual(pane ?? undefined);
   });
 
+  it("never reads another terminal's pane variable", () => {
+    expect(paneFromEnv({ WEZTERM_PANE: '4', ZELLIJ_PANE_ID: '4' })).toBeUndefined();
+  });
+
   it('produces a pane the envelope accepts', () => {
-    const pane = paneFromEnv({ TMUX_PANE: '%4' }) as CallbackPane;
+    const pane = paneFromEnv({ COCKPIT_CALLBACK_MUX_KEY: 'term-4' }) as CallbackPane;
     expect(parseCallbackEnvelope(validRequest({ pane }))).toMatchObject({ ok: true, pane });
   });
 });

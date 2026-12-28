@@ -1,7 +1,10 @@
 /**
  * Presentational unified tab strip: terminal and agent tabs in one row, a type
  * glyph, inline rename (double-click or F2; Enter commits, Escape cancels), a close
- * control, native HTML5 drag-reorder, a `+` menu and an overflow menu.
+ * control, native HTML5 drag-reorder, a `+` button (a new terminal here, at once) with a
+ * chevron menu beside it (New terminal, New agent…, New terminal in another folder…), and
+ * an overflow menu. A tab's name is never its directory; a short folder hint follows the
+ * name only where it tells two tabs on the same host apart (`tabHints.ts`).
  *
  * Accessibility (UT15): a tablist of `role=tab` elements with roving tabindex
  * (the selected tab is the one tab stop), ArrowLeft/Right/Home/End moving focus,
@@ -20,8 +23,8 @@ import { DropdownMenu, IconButton, MovableActions, PointMenu, cn, type MenuEntry
 import { HARNESS_IDS, HARNESS_LABELS, type HarnessId } from '@shared/agent/types';
 import { HarnessIcon } from '../agent/HarnessIcon';
 import { ChevronDownIcon, CloseIcon, PlusIcon, TerminalIcon } from '../ui/icons';
-import type { NewTabKind, StripTab, TabContext } from './useUnifiedStrip';
-import { HARNESS_TAB_SHORTCUTS, ariaShortcut, isMacPlatform, newWindowAriaShortcut, newWindowShortcutLabel, shortcutLabel } from './tabShortcuts';
+import type { StripTab } from './useUnifiedStrip';
+import { ariaShortcut, isMacPlatform, shortcutLabel } from './tabShortcuts';
 import { HostChip, hostStateWord, type HostChipModel } from '../hosts/HostChip';
 import { useHostsStore } from '../hosts/hostsStore';
 import { LOCAL_HOST_ID, LOCAL_HOST_NAME, LOCAL_SHORT_CODE } from '@shared/hosts';
@@ -80,7 +83,7 @@ function AttentionMark({ tab }: { tab: StripTab }): JSX.Element | null {
 }
 
 /**
- * The host chip of a tab in a project whose windows are on two or more hosts (step 4, P4.5): the host's code with the
+ * The host chip of a tab in a project whose windows are on two or more hosts: the host's code with the
  * state of the tab's own window (its attachment's, or the project's at its home). Native title: the tab has its own.
  */
 function TabHostChip({ hostId, state }: { hostId: string; state: ConnectionState | null }): JSX.Element {
@@ -89,14 +92,14 @@ function TabHostChip({ hostId, state }: { hostId: string; state: ConnectionState
     ? { ...host, state }
     : hostId === LOCAL_HOST_ID
       ? { name: LOCAL_HOST_NAME, shortCode: LOCAL_SHORT_CODE, hue: null, address: null, detail: null, since: null, state }
-      : { name: 'another host', shortCode: '?', hue: null, address: null, detail: null, since: null, state };
+      : { name: 'a host', shortCode: '?', hue: null, address: null, detail: null, since: null, state };
   return <HostChip host={model} tooltip={false} />;
 }
 
-/** Whether a tab's window is on a host that is not connected (P4.5): drawn struck through, named "offline". */
+/** Whether a tab's window is on a host that is not connected: drawn struck through, named "offline". */
 const isOfflineTab = (tab: StripTab): boolean => tab.offline === true;
 
-/** The label of a harness's new-session entry (the `+` menu and the empty strip). */
+/** The label of a harness's new-session entry (the chevron menu's "beside this pane" entries). */
 export const newSessionLabel = (harness: HarnessId): string => `New ${HARNESS_LABELS[harness]} session`;
 
 /** DOM id of a strip tab; bodies reference it via `aria-labelledby`. */
@@ -112,34 +115,33 @@ export interface UnifiedTabStripProps {
   onClose: (id: string) => void;
   onRename: (id: string, name: string) => void;
   onMove: (id: string, toIndex: number) => void;
-  onCreate: (kind: NewTabKind) => void;
-  /** Why the agent entries of the `+` menu are disabled (a project with no directory); absent = enabled. */
+  /** A terminal on the active tab's host, in its folder, at once (the `+` button, ⌘T). */
+  onNewTerminal: () => void;
+  /** Opens the New agent dialog (⇧⌘T); absent where no agent can start. */
+  onNewAgent?: () => void;
+  /** Why "New agent…" is disabled (a project with no directory); absent = enabled. */
   agentsDisabledReason?: string;
+  /** Opens "New terminal in another folder…" (the Host and Folder controls); absent where it is not offered. */
+  onNewTerminalIn?: () => void;
+  /**
+   * A tab's "New <kind> in…" (the same work elsewhere): the agent dialog with that tab's harness chosen, or the
+   * terminal's Host and Folder dialog, starting from the tab's own host and folder. Nothing moves: the new tab is a
+   * new session. Absent where it is not offered.
+   */
+  onNewLike?: (id: string) => void;
   /** Cockpit mux with agent panes: start an agent as a split beside the active terminal pane; absent elsewhere. */
   onCreateAgentBeside?: (harness: HarnessId) => void;
-  /** Opens the launcher dialog (directory, earlier session to resume); omitted for remote projects. */
-  onNewWithOptions?: () => void;
-  /** Opens the New window dialog (kind, host, directory; ⇧⌘O, step 4 P4.5); absent where it is not offered. */
-  onNewWindow?: () => void;
-  /**
-   * Reads the live directory and branch of a control-mode terminal tab (`contextOnDemand`): called once each time the
-   * pointer or keyboard focus lands on such a tab, never on a timer.
-   */
-  onDescribeTab?: (id: string) => Promise<TabContext | null>;
   /**
    * The pane actions of the terminal on screen (an element the terminal backend portals its buttons into),
    * placed at the right end of the strip; they collapse behind one "More pane actions" button before any tab is
    * hidden. `null` while no terminal body is shown (an agent tab is in front).
    */
   actionsNode?: HTMLElement | null;
-  /**
-   * The project the tabs belong to. The strip instance is shared across projects and control-mode tab ids collide
-   * across tmux servers (`term:control:$0:@0` exists on every server), so what was read for a tab is kept per project.
-   */
+  /** The project the tabs belong to (the strip instance is shared across projects). */
   projectId: string;
   /**
-   * Whether the tab menu offers "Move to project…" for a tab (step 4, P4.6): null for a window that never moves (a tmux
-   * window, T18: no item); `{ disabled }` with the reason when it cannot move now. Absent: no item at all.
+   * Whether the tab menu offers "Move to project…" for a tab: null for a window that never moves (no
+   * item); `{ disabled }` with the reason when it cannot move now. Absent: no item at all.
    */
   moveMenu?: (tab: StripTab) => { disabled?: string } | null;
   /** Opens the Move to project dialog for the tab. */
@@ -147,22 +149,20 @@ export interface UnifiedTabStripProps {
 }
 
 /** The tooltip: the label (with an agent's state words), then where the tab runs (directory, branch). */
-function tabTitle(tab: StripTab, live: TabContext | undefined): string {
+function tabTitle(tab: StripTab): string {
   const head =
     tab.type === 'agent' && tab.restoring
       ? `${tab.label} (restoring: the session is being started again)`
       : tab.type === 'agent' && tab.attention && ATTENTION_WORDS[tab.attention]
       ? `${tab.label} (${ATTENTION_WORDS[tab.attention]}${tab.attention === 'needs-you' && tab.attentionTitle ? `: ${tab.attentionTitle}` : ''})`
       : tab.label;
-  const directory = live?.directory ?? tab.directory ?? null;
-  const branch = live ? live.branch : (tab.branch ?? null);
+  const directory = tab.directory ?? null;
+  const branch = tab.branch ?? null;
   const where = [tab.type === 'agent' && tab.harness ? HARNESS_LABELS[tab.harness] : null, directory, branch ? `branch ${branch}` : null]
     .filter(Boolean)
     .join(' · ');
   return where ? `${head}\n${where}` : head;
 }
-
-const NO_LIVE: Record<string, TabContext> = {};
 
 export function UnifiedTabStrip({
   tabs,
@@ -171,51 +171,18 @@ export function UnifiedTabStrip({
   onClose,
   onRename,
   onMove,
-  onCreate,
+  onNewTerminal,
+  onNewAgent,
   agentsDisabledReason,
+  onNewTerminalIn,
+  onNewLike,
   onCreateAgentBeside,
-  onNewWithOptions,
-  onNewWindow,
-  onDescribeTab,
   projectId,
   actionsNode = null,
   moveMenu,
   onMoveToProject,
 }: UnifiedTabStripProps): JSX.Element {
-  // What the last on-demand read said, per tab (control-mode terminals only); replaced by the next hover. Tagged
-  // with its project: another project's reads are never shown (nor kept) when the strip is reused for it.
-  const [liveRead, setLive] = useState<{ projectId: string; byTab: Record<string, TabContext> }>({
-    projectId,
-    byTab: {},
-  });
-  const projectRef = useRef(projectId);
-  projectRef.current = projectId;
-  const live = liveRead.projectId === projectId ? liveRead.byTab : NO_LIVE;
-  const describeTab = (tab: StripTab): void => {
-    if (!tab.contextOnDemand || !onDescribeTab) return;
-    const askedFor = projectId;
-    void onDescribeTab(tab.id)
-      .then((ctx) => {
-        // The answer of a project that is no longer shown is dropped.
-        if (!ctx || projectRef.current !== askedFor) return;
-        setLive((l) => ({
-          projectId: askedFor,
-          byTab: { ...(l.projectId === askedFor ? l.byTab : {}), [tab.id]: ctx },
-        }));
-      })
-      .catch(() => {});
-  };
-  // A tab that is gone must not leave its read behind for a later tab that gets the same id.
   const tabIdsKey = tabs.map((t) => t.id).join('\n');
-  useEffect(() => {
-    setLive((l) => {
-      const ids = new Set(tabIdsKey.split('\n'));
-      const kept = Object.entries(l.byTab).filter(([id]) => l.projectId === projectId && ids.has(id));
-      return kept.length === Object.keys(l.byTab).length && l.projectId === projectId
-        ? l
-        : { projectId, byTab: Object.fromEntries(kept) };
-    });
-  }, [tabIdsKey, projectId]);
   // A window drag of a tab that leaves the strip (closed, moved) or of a strip that unmounts ends here: the gone
   // tab's own `dragend` never fires.
   useEffect(() => {
@@ -370,6 +337,18 @@ export function UnifiedTabStrip({
               },
             ]
           : []),
+        // The same work elsewhere. A tab that is not a session yet (pending, waiting for its host) has no kind to repeat.
+        ...(onNewLike && !menuTab.pending && !menuTab.waiting && (menuTab.type === 'terminal' || menuTab.harness)
+          ? [
+              {
+                label: `New ${menuTab.type === 'agent' && menuTab.harness ? HARNESS_LABELS[menuTab.harness] : 'terminal'} in…`,
+                onSelect: () => {
+                  menuTookFocus.current = true;
+                  onNewLike(menuTab.id);
+                },
+              },
+            ]
+          : []),
         { type: 'separator' },
         {
           label: 'Close tab',
@@ -412,14 +391,14 @@ export function UnifiedTabStrip({
                 aria-controls={stripPanelDomId(tab)}
                 tabIndex={active || (!hasActive && i === 0) ? 0 : -1}
                 data-tab-type={tab.type}
-                title={tabTitle(tab, live[tab.id])}
+                title={tabTitle(tab)}
                 draggable={editing !== tab.id}
                 style={{ gridColumn: i + 1, gridRow: 1 }}
                 onDragStart={(e) => {
                   setDragId(tab.id);
                   e.dataTransfer?.setData('text/plain', tab.id);
-                  // A drop on a project tab moves the window there (P4.6); the menu is the keyboard path. A tab that
-                  // can never move (a tmux window, T18: no menu item) starts no window drag, so no project tab offers
+                  // A drop on a project tab moves the window there; the menu is the keyboard path. A tab that
+                  // can never move (no menu item) starts no window drag, so no project tab offers
                   // itself as a target.
                   if (onMoveToProject && (!moveMenu || moveMenu(tab) !== null)) {
                     e.dataTransfer?.setData(WINDOW_DRAG_TYPE, tab.id);
@@ -438,11 +417,7 @@ export function UnifiedTabStrip({
                   setDragId(null);
                   endWindowDrag();
                 }}
-                onMouseEnter={() => {
-                  setHoverId(tab.id);
-                  describeTab(tab);
-                }}
-                onFocus={() => describeTab(tab)}
+                onMouseEnter={() => setHoverId(tab.id)}
                 onMouseLeave={() => setHoverId((h) => (h === tab.id ? null : h))}
                 onClick={() => onSelect(tab.id)}
                 onDoubleClick={() => startRename(tab)}
@@ -474,6 +449,12 @@ export function UnifiedTabStrip({
                 >
                   {tab.label}
                 </span>
+                {tab.folderHint && editing !== tab.id ? (
+                  <span className="shrink-0 text-[11px] text-dim" data-tab-folder-hint>
+                    <span className="sr-only">, in </span>
+                    {tab.folderHint}
+                  </span>
+                ) : null}
                 {tab.host && editing !== tab.id ? (
                   <>
                     <span className="sr-only">, on </span>
@@ -557,55 +538,59 @@ export function UnifiedTabStrip({
           }))}
         />
       ) : null}
-      <DropdownMenu
-        trigger={
-          <IconButton label="New tab" size="sm">
-            <PlusIcon />
-          </IconButton>
-        }
-        items={[
-          {
-            label: 'New terminal',
-            onSelect: () => onCreate('terminal'),
-            shortcut: shortcutLabel('new-terminal', isMacPlatform()),
-            ariaShortcut: ariaShortcut('new-terminal', isMacPlatform()),
-          },
-          // One entry per harness, in `HARNESS_IDS` order: an id added there gets its entry with no edit here.
-          ...HARNESS_IDS.map((harness): MenuEntry => {
-            const action = HARNESS_TAB_SHORTCUTS[harness];
-            return {
-              label: newSessionLabel(harness),
-              onSelect: () => onCreate(harness),
-              ...(action
-                ? { shortcut: shortcutLabel(action, isMacPlatform()), ariaShortcut: ariaShortcut(action, isMacPlatform()) }
-                : {}),
-              ...(agentsDisabledReason ? { disabled: true, title: agentsDisabledReason } : {}),
-            };
-          }),
-          ...(onCreateAgentBeside
-            ? HARNESS_IDS.map(
-                (harness): MenuEntry => ({
-                  label: `${newSessionLabel(harness)} beside this pane`,
-                  onSelect: () => onCreateAgentBeside(harness),
-                }),
-              )
-            : []),
-          ...(onNewWithOptions
-            ? [{ label: 'New session with options…', onSelect: onNewWithOptions }]
-            : []),
-          ...(onNewWindow
-            ? [
-                { type: 'separator' as const },
-                {
-                  label: 'New window…',
-                  onSelect: onNewWindow,
-                  shortcut: newWindowShortcutLabel(isMacPlatform()),
-                  ariaShortcut: newWindowAriaShortcut(isMacPlatform()),
-                },
-              ]
-            : []),
-        ]}
-      />
+      {/* `+` is the common case (a terminal here, no dialog); the chevron beside it holds the other ways to start. */}
+      <div className="flex shrink-0 items-center" data-new-tab>
+        <IconButton
+          label="New terminal"
+          size="sm"
+          title={`New terminal here (${shortcutLabel('new-terminal', isMacPlatform())})`}
+          aria-keyshortcuts={ariaShortcut('new-terminal', isMacPlatform())}
+          onClick={onNewTerminal}
+        >
+          <PlusIcon />
+        </IconButton>
+        <DropdownMenu
+          trigger={
+            <IconButton label="More ways to open a tab" size="sm">
+              <ChevronDownIcon size={10} />
+            </IconButton>
+          }
+          items={[
+            {
+              label: 'New terminal',
+              onSelect: onNewTerminal,
+              shortcut: shortcutLabel('new-terminal', isMacPlatform()),
+              ariaShortcut: ariaShortcut('new-terminal', isMacPlatform()),
+            },
+            ...(onNewAgent || agentsDisabledReason
+              ? [
+                  {
+                    label: 'New agent…',
+                    onSelect: () => onNewAgent?.(),
+                    shortcut: shortcutLabel('new-agent', isMacPlatform()),
+                    ariaShortcut: ariaShortcut('new-agent', isMacPlatform()),
+                    ...(agentsDisabledReason || !onNewAgent
+                      ? { disabled: true, title: agentsDisabledReason ?? 'No agent can be started here.' }
+                      : {}),
+                  } satisfies MenuEntry,
+                ]
+              : []),
+            ...(onNewTerminalIn ? [{ label: 'New terminal in another folder…', onSelect: onNewTerminalIn }] : []),
+            ...(onCreateAgentBeside
+              ? [
+                  { type: 'separator' as const },
+                  // One entry per harness, in `HARNESS_IDS` order: an id added there gets its entry with no edit here.
+                  ...HARNESS_IDS.map(
+                    (harness): MenuEntry => ({
+                      label: `${newSessionLabel(harness)} beside this pane`,
+                      onSelect: () => onCreateAgentBeside(harness),
+                    }),
+                  ),
+                ]
+              : []),
+          ]}
+        />
+      </div>
     </div>
   );
 }

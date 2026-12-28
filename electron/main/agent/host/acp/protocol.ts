@@ -1,6 +1,6 @@
 /**
  * What the cockpit's ACP client knows of the Agent Client Protocol (JSON-RPC 2.0, one message per line) and of the
- * helper broker's ACP proxy (docs/proposals/_active_agy-harness.md "The broker's ACP proxy"). Written for agy alone,
+ * helper broker's ACP proxy (docs/design/agent-pane-controls.md "The broker's ACP proxy"). Written for agy alone,
  * not offered as a general "any ACP agent" client.
  *
  * The proxy's own frames (`_cockpit/...`) are the frame contract P1 builds in `remote-helper/agent_acp.go`; their

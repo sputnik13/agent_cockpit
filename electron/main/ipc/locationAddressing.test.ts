@@ -1,5 +1,5 @@
 /**
- * Location-addressed IPC (step 4, P4.2), through the real `registerIpc`: a read naming `{hostId, root}` is served by
+ * Location-addressed IPC, through the real `registerIpc`: a read naming `{hostId, root}` is served by
  * the location service and never by a project's provider; a location no record owns, on another host, or not the
  * named project's is refused before anything reads; `watch:set-active-worktree` accepts a location; `evt:watch`
  * carries the batch's location. A request without a location still goes to the project's provider (1:1 unchanged).
@@ -13,7 +13,7 @@ import { HostNotConnectedError } from '../locations/errors';
 const h = vi.hoisted(() => {
   const state = {
     handlers: new Map<string, (e: unknown, req?: unknown) => Promise<unknown>>(),
-    settings: { deterministicSessionNames: false, tmuxPauseMode: false },
+    settings: {},
     saved: [] as unknown[],
     sessions: new Map<string, unknown>(),
     watchListener: null as null | ((...args: unknown[]) => void),
@@ -69,9 +69,9 @@ vi.mock('../providers', () => ({
       h.panelHolds.push([projectId, location]);
       return Promise.resolve();
     },
+    panelLocationUnwatched: () => false,
     onEviction: () => () => undefined,
     get: (id: string) => h.sessions.get(id),
-    getActive: () => undefined,
     callbackReady: () => Promise.resolve(),
     touch: () => undefined,
   },
@@ -81,7 +81,6 @@ vi.mock('../providers', () => ({
   // A distinct source per call, tagged with the project it was built for.
   localCallbackEnvironment: (projectId: string) => Object.assign(() => undefined, { projectId }),
 }));
-vi.mock('../providers/local/controlManager', () => ({ createLocalControlManager: () => ({}) }));
 vi.mock('../providers/remote', () => ({ RemoteProvider: h.RemoteProvider }));
 vi.mock('../store/projects', () => ({
   addProject: () => undefined,
@@ -116,12 +115,6 @@ vi.mock('../config', () => ({
   },
 }));
 vi.mock('../fonts', () => ({ listSystemFonts: async () => [] }));
-vi.mock('../sessions', () => ({
-  killCockpitSession: () => undefined,
-  killDetachedCockpitSessions: () => undefined,
-  listCockpitSessions: () => [],
-}));
-
 import Database from 'better-sqlite3';
 import { runMigrations } from '../store/sqlite';
 import { createNoteOn, listNotesOn } from '../store/notes';
@@ -304,7 +297,7 @@ describe('watch by location', () => {
   });
 });
 
-describe('panel location hold and notes by location (P4.3)', () => {
+describe('panel location hold and notes by location', () => {
   it('watch:hold-panel-location resolves the project\'s own location and hands it to the session; null releases', async () => {
     await call(Channels.watchHoldPanelLocation, { projectId: 'A', location: { hostId: 'local', root: '/repo/A/' } });
     await call(Channels.watchHoldPanelLocation, { projectId: 'A', location: null });
@@ -335,7 +328,7 @@ describe('panel location hold and notes by location (P4.3)', () => {
   });
 });
 
-describe('notes:list and notes:export by location (P4.3)', () => {
+describe('notes:list and notes:export by location', () => {
   /** Register again with panel deps over a real in-memory db: A's home is /repo/A, and A has a window at /agent-dir. */
   function withNotesDb(): { db: Database.Database; ids: { home: number; away: number; awayLine: number } } {
     const db = new Database(':memory:');

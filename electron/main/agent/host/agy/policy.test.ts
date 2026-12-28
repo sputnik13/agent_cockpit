@@ -34,7 +34,8 @@ describe('modes', () => {
     expect([...watchedKinds('plan')]).toEqual(['execute', 'edit', 'delete', 'move']);
     expect([...watchedKinds('default')]).toEqual(['execute', 'edit', 'delete', 'move']);
     expect([...watchedKinds('accept-edits')]).toEqual(['execute', 'delete', 'move']);
-    expect([...watchedKinds('auto')]).toEqual(['execute', 'delete', 'move']);
+    // At Auto agy's own reviewer decides what runs un-asked: nothing proves agy's settings decided (probed, agy 1.6.4).
+    expect([...watchedKinds('auto')]).toEqual([]);
     expect([...watchedKinds('skip-permissions')]).toEqual([]);
   });
 });

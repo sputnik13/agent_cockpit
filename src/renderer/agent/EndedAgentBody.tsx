@@ -1,11 +1,14 @@
 import { useState } from 'react';
 import { HARNESS_LABELS, isConsentRequired } from '@shared/agent/types';
+import { claudeSdkStateOf, isClaudeSdkRequired, withoutSdkCode } from '@shared/agent/claudeSdk';
+import { ClaudeSdkAction } from './ClaudeSdkAction';
 import { agentCockpit } from '../providerClient';
 import { Button } from '../ui';
 import { useWorkspaceTabsStore } from '../workspace/workspaceTabsStore';
 import { tabLabelsOf, useTerminalTabLabelsStore } from '../workspace/terminalTabLabelsStore';
 import { useHarnessStore } from './harnessStore';
 import { useAgentPanesStore } from './agentPanesStore';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 const RESUME_ID = /^[A-Za-z0-9_-]{8,128}$/;
 
@@ -19,7 +22,9 @@ const RESUME_ID = /^[A-Za-z0-9_-]{8,128}$/;
  * Resume starts a NEW session that resumes the harness's own session as a split of this pane, then closes this
  * one, and only once that close succeeded does the new session take this tab's place in the strip. A close that
  * fails leaves both tabs (the new one added at the end) and says why, so the strip is never half switched.
- * `agent:start` re-checks consent for the directory in main.
+ * `agent:start` re-checks consent for the directory in main. The resume names no approval: main starts it at the
+ * level it recorded for that harness session (never one this renderer names), and a new session at the Preferences
+ * default.
  *
  * A harness reports its session id before any turn, and resuming a session that never had a turn finds no
  * conversation. So Resume is the primary action only when main saw a turn in it (`resume.conversed`); otherwise
@@ -72,7 +77,7 @@ export function EndedAgentBody({ projectId, agentId }: { projectId: string; agen
       useWorkspaceTabsStore.getState().replaceKey(projectId, `agent:${agentId}`, `agent:${newId}`);
     })()
       .catch((e: unknown) =>
-        setError(isConsentRequired(e) ? 'This directory is not approved for this agent.' : e instanceof Error ? e.message : String(e)),
+        setError(isConsentRequired(e) ? 'This directory is not approved for this agent.' : ipcErrorText(e)),
       )
       .finally(() => setBusy(false));
   };
@@ -83,7 +88,7 @@ export function EndedAgentBody({ projectId, agentId }: { projectId: string; agen
     void agentCockpit.agent
       .close({ projectId, agentId })
       .then(() => useHarnessStore.getState().removeTab(projectId, agentId))
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      .catch((e: unknown) => setError(ipcErrorText(e)))
       .finally(() => setBusy(false));
   };
 
@@ -101,8 +106,12 @@ export function EndedAgentBody({ projectId, agentId }: { projectId: string; agen
       </div>
       {error ? (
         <div role="alert" className="text-removed">
-          {error}
+          {withoutSdkCode(error)}
         </div>
+      ) : null}
+      {/* Anthropic's SDK is missing: Install asks in main's own dialog; the action above can then be pressed again. */}
+      {error && harness === 'claude' && isClaudeSdkRequired(error) ? (
+        <ClaudeSdkAction state={claudeSdkStateOf(error)} onInstalled={() => setError(null)} />
       ) : null}
       <div className="flex gap-2">
         {conversed ? (

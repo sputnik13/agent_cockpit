@@ -15,7 +15,8 @@ import {
   imagesPhrase,
   type AgentImage,
 } from '@shared/agent/images';
-import type { HarnessAdapter, StartOptions } from './adapter';
+import { ChangeDirectoryStranded, type HarnessAdapter, type StartOptions } from './adapter';
+import { checkSessionTitle } from '@shared/agent/sessionTitle';
 import { EventLog } from './log';
 import { shortReason } from './historyFailure';
 
@@ -35,6 +36,10 @@ const refused = (error: string): AgentReply => ({ ok: false, error });
 export const IMAGES_REFUSED = 'This session cannot take images with the model in use';
 /** Refused while another queued message is on its way into the running turn. */
 export const STEER_BUSY = 'A message is already being added to the running turn: try again when it has been';
+/** Refused once the session is moving to another directory (`cd`): it is restarted there next. */
+export const MOVING = 'The session is moving to another directory';
+/** The notice of a move the harness could not take back (`ChangeDirectoryStranded`): the session was stopped. */
+export const CD_STRANDED_CODE = 'cd-stranded';
 
 interface Queued {
   id: string;
@@ -95,6 +100,14 @@ export class HostSession {
    * puts its messages back where they were, so nothing may go ahead of them.
    */
   private steering = 0;
+  /**
+   * A `cd` handed the adapter: its directory and its answer (pending while the harness moves; once it moved, the
+   * harness is about to be restarted there). Every command but `stop` and `cd` is refused from here, so nothing starts
+   * a turn that the restart would cut. A `cd` to the same directory gets the same answer (main asks again when it got
+   * none, or when its restart failed); a `cd` elsewhere goes to the harness only once this one moved. Cleared only
+   * when the adapter refused the move (nothing changed: back to the move before it, if any).
+   */
+  private move: { path: string; settled: boolean; reply: Promise<AgentReply> } | null = null;
   /**
    * The log sequences of the `user` events of messages handed the adapter whose rewind point it has not reported yet.
    * The adapter is given the sequence with the message and names it with the point, so a point that arrives late (a
@@ -159,6 +172,7 @@ export class HostSession {
   async handle(cmd: SessionCommand): Promise<AgentReply> {
     if (cmd.op === 'stop') return (this.stopRequest ??= this.explicitStop());
     if (this.ending || this.stopRequest) return refused('the session has ended');
+    if (this.move && cmd.op !== 'cd') return refused(MOVING);
     switch (cmd.op) {
       case 'send': {
         if (this.queue.length >= QUEUE_LIMIT) {
@@ -236,13 +250,17 @@ export class HostSession {
           return refused(`Could not change the model: ${errorText(err)}`);
         }
         return OK;
-      case 'rename':
+      case 'rename': {
+        // The one title rule for every harness (defense in depth: the renderer, main and the parser already cleaned it).
+        const checked = checkSessionTitle(cmd.name);
+        if ('refused' in checked) return refused(checked.text);
         try {
-          await this.adapter.rename(cmd.name);
+          await this.adapter.rename(checked.title);
         } catch (err) {
           return refused(`Could not rename the session: ${errorText(err)}`);
         }
         return OK;
+      }
       case 'compact':
         if (!this.adapter.compact || this.adapter.capabilities().compact !== true) {
           return refused('This session cannot compact from the pane');
@@ -329,6 +347,8 @@ export class HostSession {
         return OK;
       case 'shell':
         return this.shell(cmd.command, cmd.excludeFromContext === true);
+      case 'cd':
+        return this.changeDirectory(cmd.path);
       case 'rewind':
         return this.rewind(cmd);
       case 'approve':
@@ -366,6 +386,48 @@ export class HostSession {
       return refused(`Could not run the command: ${errorText(err)}`);
     }
     return OK;
+  }
+
+  /**
+   * The first step of a `/cd` (main checked the directory's consent and restarts the harness there next): the harness
+   * moves itself and its session record, only while nothing runs, waits or is queued. From the hand-off on, every
+   * command but `stop` and `cd` is refused (`move`); a refused move changes nothing and the session goes on. The same
+   * directory asked again gets the first answer, so main may repeat a `cd` whose answer it never got. A harness that
+   * moved elsewhere than asked and could not be moved back (`ChangeDirectoryStranded`) is stopped here: it never goes
+   * on in a directory main did not check.
+   */
+  private async changeDirectory(path: string): Promise<AgentReply> {
+    const prev = this.move;
+    if (prev?.path === path) return prev.reply;
+    if (prev && !prev.settled) return refused(MOVING);
+    const adapter = this.adapter;
+    if (!adapter.changeDirectory || adapter.capabilities().changeDirectory !== 'relocate') {
+      return refused('This session cannot move to another directory');
+    }
+    if (!this.ready || this.turnRunning || this.pending.size > 0 || this.queue.length > 0 || this.steering > 0) {
+      return refused('Change the directory only while the session is idle, with nothing waiting or queued');
+    }
+    if (this.rewinding || this.compacting || this.goalChanges > 0) {
+      return refused('Change the directory once the rewind, compaction or goal change has ended');
+    }
+    const move = { path, settled: false, reply: Promise.resolve(OK) };
+    this.move = move;
+    move.reply = (async (): Promise<AgentReply> => {
+      try {
+        await adapter.changeDirectory!(path);
+        move.settled = true;
+        return OK;
+      } catch (err) {
+        // Nothing changed: back to the move before this one (still owed its restart), or to none.
+        if (this.move === move) this.move = prev;
+        if (err instanceof ChangeDirectoryStranded) {
+          this.note('warn', CD_STRANDED_CODE, err.message);
+          await (this.stopRequest ??= this.explicitStop());
+        }
+        return refused(errorText(err));
+      }
+    })();
+    return move.reply;
   }
 
   /**

@@ -9,7 +9,7 @@ export interface ProviderInput {
   projectId: string;
   spec: ConnectionSpec;
   /**
-   * The session is a project's attachment to a host other than its home (step 4, P4.5), not the project's own
+   * The session is a project's attachment to a host other than its home, not the project's own
    * session. An attachment serves NO terminal callback: no socket is bound or injected for it, local or remote, and no
    * callback request is handled for it (a request would be attributed to the project and classified against the
    * home's root). Absent: the project's home session.

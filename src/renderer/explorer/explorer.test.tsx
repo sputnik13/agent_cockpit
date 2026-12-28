@@ -18,7 +18,7 @@ import {
 Element.prototype.scrollIntoView = vi.fn();
 
 const PROJECT = 'test-project';
-/** The project's home location key (step 4, P4.3): the worktree and Explorer state are keyed by it. */
+/** The project's home location key: the worktree and Explorer state are keyed by it. */
 const K = locationKey('local', '/repo/agent_cockpit');
 const WT: WorktreeRecord = {
   path: '/repo/agent_cockpit',
@@ -176,6 +176,55 @@ describe('ExplorerPanel root browsing', () => {
 
     await screen.findByText('README.md');
     expect(useExplorerStore.getState().isRootBrowse(K)).toBe(false);
+  });
+});
+
+describe('ExplorerPanel while the project\'s own presence connects', () => {
+  const status = (state: string) => ({ state, detail: null });
+  async function seed(state: string) {
+    const mods = await loadModules();
+    const { usePresenceStore } = await import('@renderer/providerClient');
+    usePresenceStore.setState({ statuses: { [PROJECT]: status(state) } } as never);
+    return { ...mods, usePresenceStore };
+  }
+
+  it('lists nothing and shows no error while connecting, then lists once at connected', async () => {
+    const listDir = vi.fn(() => Promise.resolve([dir('README.md')]));
+    const api = installApi(listDir);
+    const { ExplorerPanel, useWorktreeStore, usePresenceStore } = await seed('connecting');
+    render(<ExplorerPanel />);
+    await act(async () => {
+      await useWorktreeStore.getState().loadWorktrees(K);
+    });
+    expect(screen.getByText('Reading files…')).toBeInTheDocument();
+    expect(listDir).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).toBeNull();
+    await act(async () => {
+      usePresenceStore.setState({ statuses: { [PROJECT]: status('connected') } } as never);
+    });
+    expect(await screen.findByText('README.md')).toBeInTheDocument();
+    expect(listDir).toHaveBeenCalledTimes(1);
+    expect(listDir).toHaveBeenCalledWith('', '/repo/agent_cockpit', PROJECT);
+    expect(api.logs.append.mock.calls.filter(([e]) => (e as { event?: string }).event === 'explorer.read.failed')).toHaveLength(0);
+  });
+
+  it('with no worktree selection, a listing refused while connecting never leaves an error behind', async () => {
+    let connected = false;
+    const listDir = vi.fn(() =>
+      connected ? Promise.resolve([dir('README.md')]) : Promise.reject(new Error('not connected (helper RPC unavailable)')),
+    );
+    installApi(listDir);
+    const { ExplorerPanel, usePresenceStore } = await seed('connecting');
+    render(<ExplorerPanel />);
+    await act(async () => {});
+    expect(screen.queryByRole('alert')).toBeNull();
+    connected = true;
+    await act(async () => {
+      usePresenceStore.setState({ statuses: { [PROJECT]: status('connected') } } as never);
+    });
+    expect(await screen.findByText('README.md')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 });
 
@@ -934,3 +983,35 @@ describe('Explorer filter, change marks and footer (UX revamp package 13)', () =
 const useProjectsStoreRef: {
   current: typeof import('@renderer/providerClient').useProjectsStore | null;
 } = { current: null };
+
+describe('the log scope of a failed listing names the location host', () => {
+  it('a listing that fails at a location on another host is logged against that host, not the project folder host', async () => {
+    const listDir = vi.fn(() => Promise.reject(new Error('permission denied')));
+    const api = installApi(listDir);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { ExplorerPanel, useWorktreeStore } = await loadModules();
+    const { localProject, seedProjects, keyAt } = await import('@renderer/testing/locationFixtures');
+    const { useHostsStore } = await import('@renderer/hosts/hostsStore');
+    useHostsStore.setState({
+      hosts: [
+        { hostId: 'local', kind: 'local', name: 'This computer', projectIds: [PROJECT], addressFields: null },
+        { hostId: 'host-b-id', kind: 'remote', name: 'host-b', projectIds: [], addressFields: { user: 'me', host: 'host-b.example', port: 22 } },
+      ] as never,
+    });
+    seedProjects([localProject(PROJECT, '/repo/agent_cockpit', { mode: 'pinned', hostId: 'host-b-id', root: '/srv/app' })], PROJECT);
+    const { applyScopeStatus } = await import('@renderer/windows/scopeStatusStore');
+    applyScopeStatus({
+      scopeId: `${PROJECT}\u0000host-b-id`,
+      projectId: PROJECT,
+      hostId: 'host-b-id',
+      status: { state: 'connected', since: 't' } as never,
+    });
+    render(<ExplorerPanel />);
+    await act(async () => {
+      await useWorktreeStore.getState().loadWorktrees(keyAt('/srv/app', 'host-b-id'));
+    });
+    await screen.findByRole('alert');
+    const entry = api.logs.append.mock.calls.map(([e]) => e as { event?: string; scope?: Record<string, string> }).find((e) => e.event === 'explorer.read.failed');
+    expect(entry?.scope).toMatchObject({ project: PROJECT, hostId: 'host-b-id', hostName: 'host-b', host: 'host-b.example' });
+  });
+});

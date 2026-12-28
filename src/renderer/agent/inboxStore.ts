@@ -7,6 +7,7 @@
 import { create } from 'zustand';
 import { EMPTY_INBOX, type InboxItem, type InboxSnapshot, type InboxUncovered } from '@shared/agent/inbox';
 import { agentCockpit } from '../providerClient';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 interface InboxState {
   rev: number;
@@ -48,7 +49,7 @@ export async function loadInbox(): Promise<void> {
   try {
     useInboxStore.getState().apply(await api.list());
   } catch (err) {
-    if (!useInboxStore.getState().loaded) useInboxStore.setState({ error: err instanceof Error ? err.message : String(err) });
+    if (!useInboxStore.getState().loaded) useInboxStore.setState({ error: ipcErrorText(err) });
   }
 }
 

@@ -29,6 +29,7 @@ import { RenderedMarkdown } from '../content';
 import { MoreIcon, PlusIcon } from '../ui/icons';
 import { ExtraWaitBadges, ShortId, StateBadge, TypeTag } from './StateBadge';
 import { useActiveKey, useActiveProjectId } from '../workspace/navigationStore';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 /** Shared inline error line (D-2: br's message shown verbatim next to the
  *  control that failed). */
@@ -202,7 +203,7 @@ function TaskActions({ graph, issue }: { graph: BeadsTaskGraph; issue: BeadsIssu
       await navigator.clipboard.writeText(text);
       showToast({ tone: 'success', message: `Copied ${what}` });
     } catch (err) {
-      showToast({ tone: 'error', message: `Could not copy ${what}`, detail: err instanceof Error ? err.message : String(err) });
+      showToast({ tone: 'error', message: `Could not copy ${what}`, detail: ipcErrorText(err) });
     }
   };
 

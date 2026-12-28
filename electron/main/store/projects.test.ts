@@ -352,6 +352,30 @@ describeDb('relabelRemoteProjectsOn', () => {
     expect(labels).toContain('myrepo (dev@host2.example)');
   });
 
+  it('relabels every legacy form: user@host:basename, host or user@host with the whole path, the raw path', () => {
+    const conn: RemoteConnectionSpec = {
+      kind: 'remote', host: 'box.example', user: 'dev', port: 22, remotePath: '/srv/myrepo',
+    };
+    for (const legacy of ['dev@box.example:myrepo', 'box.example:/srv/myrepo', 'dev@box.example:/srv/myrepo', '/srv/myrepo']) {
+      db.exec('DELETE FROM agent_cockpit_projects');
+      addProjectOn(db, { label: legacy, connection: conn });
+      expect(relabelRemoteProjectsOn(db)).toBe(1);
+      expect(listProjectsOn(db)[0]?.label).toBe('myrepo');
+    }
+  });
+
+  it('never relabels a name the user gave a remote project (a rename survives every launch)', () => {
+    const conn: RemoteConnectionSpec = {
+      kind: 'remote', host: 'box.example', user: 'dev', port: 22, remotePath: '/srv/myrepo',
+    };
+    addProjectOn(db, { label: 'Billing service', connection: conn });
+    addProjectOn(db, { label: 'box.example:myrepo', connection: { ...conn, remotePath: '/srv/other/myrepo' } });
+
+    expect(relabelRemoteProjectsOn(db)).toBe(1);
+    expect(relabelRemoteProjectsOn(db)).toBe(0);
+    expect(listProjectsOn(db).map((p) => p.label)).toEqual(['Billing service', 'myrepo']);
+  });
+
   it('does not touch local project labels', () => {
     const localConn: LocalConnectionSpec = { kind: 'local', rootPath: '/repos/alpha' };
     addProjectOn(db, { label: 'host:project', connection: localConn });

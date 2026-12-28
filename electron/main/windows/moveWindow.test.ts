@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * `windows:move` (step 4, P4.6) over fakes of its seams: every refusal changes nothing, an agent move writes only the
+ * `windows:move` over fakes of its seams: every refusal changes nothing, an agent move writes only the
  * app's memory (record, tab memory, view) and never the host, and a mux terminal move goes through the daemon's
  * `window.move` with its refusals typed (an older daemon: reconnect to update).
  */
@@ -56,7 +56,6 @@ interface Log {
 function deps(over: {
   homes?: Record<string, string>;
   nameOnly?: string[];
-  backend?: 'cockpit-mux' | 'control-mode' | 'session-per-tab';
   records?: Record<string, WindowRecord>;
   moveTab?: () => boolean;
   scope?: Partial<MoveScope> | null;
@@ -78,6 +77,9 @@ function deps(over: {
           directory: '/w/a',
           spec: { kind: 'local', rootPath: '/w/a' },
           listMuxTopology: async () => over.topo ?? topology([{ key: 'k-1' }, { key: 'k-2' }]),
+          destroyPane: async (sessionId) => {
+            log.calls.push(`destroy ${sessionId}`);
+          },
           moveMuxWindow: async (windowId, target) => {
             log.calls.push(`daemon.move ${windowId} ${target}`);
             const r = over.daemon ? await over.daemon() : { movedKeys: ['k-1', 'k-2'] };
@@ -98,7 +100,6 @@ function deps(over: {
       delete homes[p];
       return over.demoteOk ?? true;
     },
-    backend: () => over.backend ?? 'cockpit-mux',
     agents: {
       record: (id) => records[id] ?? null,
       moveRecord: (id, to) => {
@@ -143,12 +144,11 @@ describe('windows:move', () => {
     expect(log.calls.some((c) => c.startsWith('daemon'))).toBe(false);
   });
 
-  it('refuses, changing nothing: same project, unknown target, unknown window, a target homed on another host', async () => {
+  it('refuses, changing nothing: same project, unknown target, unknown window', async () => {
     for (const [req, reason] of [
       [agentMove('p-a'), 'same-project'],
       [agentMove('p-none'), 'unknown-project'],
       [agentMove('p-b', 'agent-x'), 'unknown-window'],
-      [agentMove('p-box'), 'other-host'],
       [{ projectId: 'p-a', window: { kind: 'shell' }, targetProjectId: 'p-b' }, 'invalid'],
       [{ projectId: 'p-a', window: { kind: 'agent', agentId: 'a\0b' }, targetProjectId: 'p-b' }, 'invalid'],
     ] as const) {
@@ -157,6 +157,23 @@ describe('windows:move', () => {
       expect(result).toMatchObject({ ok: false, reason });
       expect(log.calls).toEqual([]);
     }
+  });
+
+  it('an agent window moves into a project whose folder is on another host: it stays on its own host (record, tab memory and view only)', async () => {
+    const { deps: d, log } = deps();
+    const result = await moveWindow(d, agentMove('p-box'));
+    // The window's host is unchanged (`local`); only the project it belongs to changes.
+    expect(result).toMatchObject({ ok: true, kind: 'agent', windowId: 'agent-1', targetProjectId: 'p-box', hostId: 'local', promoted: false });
+    expect(log.calls).toEqual(['record agent-1 p-box', 'tab agent-1 p-a->p-box @local', 'view agent-1 p-a->p-box', 'reconcile p-a', 'reconcile p-box', 'changed p-a', 'changed p-box']);
+    expect(log.calls.some((c) => c.startsWith('daemon') || c.startsWith('destroy'))).toBe(false);
+    // A target the tab memory cannot place on the window's host is refused with the record put back.
+    const refused = deps({
+      moveTab: () => {
+        throw new Error("the target project cannot be placed on the window's host");
+      },
+    });
+    expect(await moveWindow(refused.deps, agentMove('p-box'))).toMatchObject({ ok: false, reason: 'failed' });
+    expect(refused.log.calls).toEqual(['record agent-1 p-box', 'tab agent-1 p-a->p-box @local', 'record agent-1 p-a']);
   });
 
   it('an agent window of another project, or one marked closed, is not this project\'s', async () => {
@@ -205,15 +222,56 @@ describe('windows:move', () => {
     expect(log.calls).toContain('view agent-1 p-a->p-b');
   });
 
-  it('refuses a terminal move: tmux backends, a host not connected, a pane no window holds, another host', async () => {
+  it('a mux terminal window moves into a project homed on another host: it becomes that project\'s window here', async () => {
+    const { deps: d, log } = deps();
+    const result = await moveWindow(d, termMove('p-box'));
+    expect(result).toMatchObject({ ok: true, kind: 'terminal', hostId: 'local', targetProjectId: 'p-box', scopes: ['p-a', 'p-box\0local'] });
+    expect(log.calls).toEqual(['daemon.move w-2 p-box', 'out p-a k-1,k-2', 'in p-box local /w/a k-1', 'changed p-a', 'changed p-box']);
+    // The same from a window on another host (h-box) into p-b, homed on local, is an off-home window of p-b there.
+    const off = deps({ scope: { hostId: 'h-box' } });
+    expect(await moveWindow(off.deps, termMove('p-b'))).toMatchObject({ ok: true, hostId: 'h-box', scopes: ['p-a', 'p-b\0h-box'] });
+  });
+
+  it('a terminal window showing an agent moves into a project homed on another host: the agent is taken out of the window first and arrives as a tab', async () => {
+    const { deps: d, log } = deps({ topo: topology([{ key: 'k-1' }, { key: 'agent:agent-1', kind: 'agent' }]) });
+    expect(await moveWindow(d, termMove('p-box', 'k-1'))).toMatchObject({ ok: true, kind: 'terminal', targetProjectId: 'p-box' });
+    // The agent's pane (a view only the project folder's host places) is destroyed BEFORE the host moves the window.
+    expect(log.calls.indexOf('destroy session-11')).toBeGreaterThanOrEqual(0);
+    expect(log.calls.indexOf('destroy session-11')).toBeLessThan(log.calls.indexOf('daemon.move w-2 p-box'));
+    expect(log.calls.filter((c) => c.startsWith('destroy'))).toEqual(['destroy session-11']);
+    // The session itself moves by its own route and stays on its host.
+    expect(log.calls).toContain('record agent-1 p-box');
+    expect(log.calls).toContain('tab agent-1 p-a->p-box @local');
+    // Into a project on the window's own host nothing is taken out: the split moves with the window.
+    const same = deps({ topo: topology([{ key: 'k-1' }, { key: 'agent:agent-1', kind: 'agent' }]) });
+    expect(await moveWindow(same.deps, termMove('p-b', 'k-1'))).toMatchObject({ ok: true });
+    expect(same.log.calls.some((c) => c.startsWith('destroy'))).toBe(false);
+  });
+
+  it('a view that cannot be taken out refuses the move with nothing moved; a host refusal after it places the view again', async () => {
+    const topo = topology([{ key: 'k-1' }, { key: 'agent:agent-1', kind: 'agent' }]);
+    const stuck = deps({ topo, scope: { destroyPane: async () => Promise.reject(new Error('daemon gone')) } });
+    const r = await moveWindow(stuck.deps, termMove('p-box', 'k-1'));
+    expect(r).toMatchObject({ ok: false, reason: 'failed', message: expect.stringContaining('could not be taken out') });
+    expect(stuck.log.calls).toEqual(['reconcile p-a']);
+    // The host refuses the move after the view was taken out: the source's reconcile places it again.
+    const refusedByHost = deps({ topo, daemon: async () => Promise.reject(new Error('mux window is not found')) });
+    expect(await moveWindow(refusedByHost.deps, termMove('p-box', 'k-1'))).toMatchObject({ ok: false });
+    expect(refusedByHost.log.calls).toEqual(['destroy session-11', 'daemon.move w-2 p-box', 'reconcile p-a']);
+  });
+
+  it('a harness terminal window moves into a project homed on another host like any terminal window', async () => {
+    const { deps: d, log } = deps();
+    expect(await moveWindow(d, termMove('p-box'))).toMatchObject({ ok: true, kind: 'terminal', hostId: 'local', scopes: ['p-a', 'p-box\0local'] });
+    expect(log.calls[0]).toBe('daemon.move w-2 p-box');
+  });
+
+  it('refuses a terminal move: a host not connected, a pane no window holds', async () => {
     const cases: Array<[ReturnType<typeof deps>, unknown, string]> = [
-      [deps({ backend: 'control-mode' }), termMove(), 'tmux-window'],
-      [deps({ backend: 'session-per-tab' }), termMove(), 'tmux-window'],
       [deps({ scope: null }), termMove(), 'host-not-connected'],
       [deps({ scope: { connected: false } }), termMove(), 'host-not-connected'],
       [deps(), termMove('p-b', 'k-none'), 'unknown-window'],
       [deps(), termMove('p-b', 'agent:agent-1'), 'unknown-window'],
-      [deps({ scope: { hostId: 'h-box' } }), termMove(), 'other-host'],
       [deps({ scope: { projectId: 'p-c' } }), termMove(), 'invalid'],
     ];
     for (const [{ deps: d, log }, req, reason] of cases) {

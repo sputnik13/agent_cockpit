@@ -8,16 +8,11 @@ import {
   selectRecent,
   useRunHistoryStore,
 } from './runHistoryStore';
+import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 // This setup has no usable localStorage, so install a Map-backed fake (as workspaceTabsStore.test.ts does).
 function installFakeStorage(): void {
-  const store = new Map<string, string>();
-  (globalThis as unknown as { localStorage: Storage }).localStorage = {
-    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-    setItem: (k: string, v: string) => void store.set(k, String(v)),
-    removeItem: (k: string) => void store.delete(k),
-    clear: () => store.clear(),
-  } as unknown as Storage;
+    installFakeLocalStorage();
 }
 
 beforeEach(() => {

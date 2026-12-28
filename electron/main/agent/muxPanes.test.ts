@@ -1005,7 +1005,7 @@ describe("the project's memory of its agent tabs lives in the same entries (rest
   });
 });
 
-describe('an agent whose window moved to another project (P4.6)', () => {
+describe('an agent whose window moved to another project', () => {
   it("its pane here is never reported and the next reconcile destroys it; the session is never stopped", async () => {
     const d = fakeDaemon();
     d.terminalWindow();
@@ -1056,7 +1056,7 @@ describe('an agent whose window moved to another project (P4.6)', () => {
   });
 });
 
-describe('an agent whose window moved, when its old pane cannot be destroyed (P4.6)', () => {
+describe('an agent whose window moved, when its old pane cannot be destroyed', () => {
   it('is still never reported here', async () => {
     const d = fakeDaemon();
     d.terminalWindow();
@@ -1074,5 +1074,90 @@ describe('an agent whose window moved, when its old pane cannot be destroyed (P4
     const report = await panes.reconcile('p');
     expect(report.panes).toEqual([]);
     expect(d.agentPanes().map((p) => p.key)).toEqual(['agent:a-moved']);
+  });
+});
+
+describe('an agent on another host than the project folder’s is a tab only: no pane, its facts in that host’s memory', () => {
+  /** `far-aaaa-1` runs on another host (its own tab memory); every other agent on the project folder's. */
+  function awaySetup(d: ReturnType<typeof fakeDaemon>) {
+    const home = memoryResumeFacts();
+    const far = memoryResumeFacts();
+    const closeHost = vi.fn(async () => undefined);
+    const published: AgentPanesReport[] = [];
+    const panes = new MuxAgentPanes({
+      profileHash: () => PROFILE,
+      mux: () => d.api,
+      // The project's pane listing is the project folder's host only.
+      hosts: async () => [host('near-aaaa-1')],
+      closeHost,
+      publish: (r) => published.push(r),
+      resume: home,
+      awayFacts: (r) => (r.agentId === 'far-aaaa-1' ? far : null),
+    });
+    return { panes, home, far, closeHost, published };
+  }
+  const facts = { harness: 'codex' as const, cwd: '/srv/app', sessionId: null };
+
+  it('bind places nothing on the project’s mux for it, with or without a split target', async () => {
+    const d = fakeDaemon();
+    const w = d.terminalWindow();
+    const { panes } = awaySetup(d);
+    await panes.bind(ref('far-aaaa-1'), undefined, facts);
+    await panes.bind(ref('far-aaaa-1'), { paneId: d.snapshot().sessions[0]!.windows.find((x) => x.windowId === w)!.panes[0]!.paneId }, facts);
+    expect(d.calls.create).toEqual([]);
+    expect(d.agentPanes()).toEqual([]);
+    // One on the project folder's host is placed as before.
+    await panes.bind(ref('near-aaaa-1'), undefined, { ...facts, cwd: '/r' });
+    expect(d.calls.create).toHaveLength(1);
+    expect(d.agentPanes().map((p) => p.hostRef)).toEqual([hostRefOf(PROFILE, 'near-aaaa-1')]);
+  });
+
+  it('its session id and its first turn are noted in THAT host’s memory, never the project folder’s', () => {
+    const d = fakeDaemon();
+    const { panes, home, far } = awaySetup(d);
+    far.openTab('p', 'far-aaaa-1', { ...facts, title: 'Far work' }, 'new');
+    panes.noteSession(ref('far-aaaa-1'), 'thread-far-0001');
+    panes.noteTurn(ref('far-aaaa-1'));
+    expect(far.entry('p', 'far-aaaa-1')).toMatchObject({ sessionId: 'thread-far-0001', conversed: true });
+    expect(home.agents('p')).toEqual([]);
+  });
+
+  it('a reconcile neither places it nor prunes it: its entry is not the project folder’s to judge', async () => {
+    const d = fakeDaemon();
+    d.terminalWindow();
+    const { panes, far } = awaySetup(d);
+    far.openTab('p', 'far-aaaa-1', { ...facts, title: 'Far work' }, 'new');
+    const report = await panes.reconcile('p');
+    expect(report.panes.map((p) => p.agentId)).toEqual(['near-aaaa-1']);
+    expect(d.agentPanes().map((p) => p.hostRef)).toEqual([hostRefOf(PROFILE, 'near-aaaa-1')]);
+    expect(far.entry('p', 'far-aaaa-1')).toMatchObject({ tab: true });
+  });
+
+  it('close stops the session first, then removes its entry from that host’s memory; no pane is looked for or destroyed', async () => {
+    const d = fakeDaemon();
+    d.terminalWindow();
+    const { panes, home, far, closeHost } = awaySetup(d);
+    await panes.reconcile('p');
+    far.openTab('p', 'far-aaaa-1', { ...facts, title: 'Far work' }, 'new');
+    const order: string[] = [];
+    closeHost.mockImplementation(async () => {
+      order.push(`stop (entry ${far.entry('p', 'far-aaaa-1') ? 'kept' : 'gone'})`);
+    });
+    await panes.close(ref('far-aaaa-1'));
+    expect(order).toEqual(['stop (entry kept)']);
+    expect(far.entry('p', 'far-aaaa-1')).toBeNull();
+    expect(d.calls.destroy).toEqual([]);
+    // The project folder's agent and its pane are untouched.
+    expect(d.agentPanes()).toHaveLength(1);
+    expect(home.agents('p')).toEqual(['near-aaaa-1']);
+  });
+
+  it('a session that refuses to stop keeps its entry (and so its tab)', async () => {
+    const d = fakeDaemon();
+    const { panes, far, closeHost } = awaySetup(d);
+    far.openTab('p', 'far-aaaa-1', { ...facts, title: 'Far work' }, 'new');
+    closeHost.mockRejectedValueOnce(new Error('the session refused to stop'));
+    await expect(panes.close(ref('far-aaaa-1'))).rejects.toThrow('refused');
+    expect(far.entry('p', 'far-aaaa-1')).toMatchObject({ tab: true });
   });
 });

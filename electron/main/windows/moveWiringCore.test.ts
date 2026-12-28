@@ -1,13 +1,13 @@
 // @vitest-environment node
 /**
- * The decisions of the P4.6 production wiring, over fakes: `cockpit open` from a moved window is redirected only to a
+ * The decisions of the production wiring, over fakes: `cockpit open` from a moved window is redirected only to a
  * project homed on the same host, a delete never disposes of the Run panel's terminal, and a window of a scope that
  * is not connected is never closed.
  */
 import { describe, expect, it, vi } from 'vitest';
 import type { MuxTopologySnapshot } from '../providers/types';
 import type { WindowRecord } from '../store/windows';
-import { closeProjectWindow, forgetOrphanRecord, listProjectWindows, muxPaneOwner } from './moveWiringCore';
+import { closeProjectWindow, forgetOrphanRecord, listProjectWindows, muxPaneOwner, recordKeptHomeWindows } from './moveWiringCore';
 
 const pane = (key: string, kind: 'agent' | 'terminal' = 'terminal') => ({ sessionId: 's', paneId: `p-${key}`, key, exited: false, cols: 80, rows: 24, actualCols: 80, actualRows: 24, kind, hostRef: null });
 const topo = (windows: Array<{ windowId: string; keys: Array<[string, ('agent' | 'terminal')?]> }>, sessionId = 'session-2'): MuxTopologySnapshot =>
@@ -44,7 +44,6 @@ describe('muxPaneOwner (cockpit open from a moved window)', () => {
 describe('listProjectWindows (what a delete disposes of)', () => {
   const base = {
     agentWindowIds: () => ['agent-1'],
-    muxBackend: () => true,
     homeTopology: async () =>
       topo([
         { windowId: 'w-1', keys: [['k-1']] },
@@ -68,11 +67,6 @@ describe('listProjectWindows (what a delete disposes of)', () => {
     ]);
   });
 
-  it('under a tmux backend lists only the agent windows (the home is not read)', async () => {
-    const homeTopology = vi.fn(base.homeTopology);
-    expect(await listProjectWindows({ ...base, muxBackend: () => false, homeTopology }, 'p-a')).toEqual([{ kind: 'agent', windowId: 'agent-1', agentId: 'agent-1' }]);
-    expect(homeTopology).not.toHaveBeenCalled();
-  });
 });
 
 describe('closeProjectWindow (close disposition)', () => {
@@ -140,5 +134,37 @@ describe('forgetOrphanRecord', () => {
   it('a record already gone is not-found', () => {
     const forget = forgetOrphanRecord({ forgetTab: () => true, deleteRecord: () => false, warn: () => undefined });
     expect(forget(rec('terminal'))).toBe('not-found');
+  });
+});
+
+describe('recordKeptHomeWindows (keep disposition)', () => {
+  const windows = [
+    { kind: 'agent' as const, windowId: 'agent-1', agentId: 'agent-1' },
+    { kind: 'terminal' as const, windowId: 'w1', scopeId: 'p', paneKey: 'k1' },
+    { kind: 'terminal' as const, windowId: 'rec-2', scopeId: 'p\0h-other', paneKey: 'k2' },
+    { kind: 'terminal' as const, windowId: 'w3', scopeId: 'p', paneKey: 'k3' },
+  ];
+  const remote = { kind: 'remote' as const, user: 'me', host: 'box', port: 22, remotePath: '/srv/p' };
+
+  it("records the home scope's terminal windows in one call, at the spec's directory", () => {
+    const keptAtHome = vi.fn(() => 2);
+    recordKeptHomeWindows({ homeOf: () => ({ hostId: 'me@box:22', root: '/srv/p' }), specOf: () => remote, recorder: { keptAtHome } })('p', windows);
+    expect(keptAtHome).toHaveBeenCalledWith('p', 'me@box:22', remote, '/srv/p', ['k1', 'k3']);
+  });
+
+  it('throws when the project has no home location, recording nothing', () => {
+    const keptAtHome = vi.fn(() => 0);
+    const record = recordKeptHomeWindows({ homeOf: () => null, specOf: () => remote, recorder: { keptAtHome } });
+    expect(() => record('p', windows)).toThrow('the project has no home location');
+    expect(keptAtHome).not.toHaveBeenCalled();
+  });
+
+  it("passes the recorder's failure on (the delete refuses)", () => {
+    const keptAtHome = vi.fn((): number => {
+      throw new Error('database is locked');
+    });
+    const record = recordKeptHomeWindows({ homeOf: () => ({ hostId: 'local', root: '/w' }), specOf: () => null, recorder: { keptAtHome } });
+    expect(() => record('p', windows)).toThrow('database is locked');
+    expect(keptAtHome).toHaveBeenCalledWith('p', 'local', null, '/w', ['k1', 'k3']);
   });
 });

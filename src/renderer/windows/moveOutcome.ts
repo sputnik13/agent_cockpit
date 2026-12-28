@@ -1,5 +1,5 @@
 /**
- * What the user is told after asking to move a window (step 4, P4.6), shared by the Move to project dialog and a drop
+ * What the user is told after asking to move a window, shared by the Move to project dialog and a drop
  * on a project tab: the follow-up a refusal offers ({@link runRefusalAction}) and the drop's whole flow
  * ({@link moveByDrop}), which reports every outcome in a toast, a refusal with its reason and its follow-up. A drop
  * never fails silently.
@@ -11,8 +11,6 @@ import { showToast, type ToastAction } from '../ui/Toast';
 import { requestUnifiedNewTab, requestUnifiedSelect } from '../workspace/unifiedTabNav';
 import type { StripTab } from '../workspace/useUnifiedStrip';
 import {
-  OTHER_HOST_REASON,
-  currentMoveTargets,
   movedTabId,
   moveAvailability,
   moveWindowToProject,
@@ -53,8 +51,7 @@ export interface RefusalContext {
 
 /** Do what a refusal's follow-up says. */
 export function runRefusalAction(action: RefusalAction, ctx: RefusalContext): void {
-  if (action.kind === 'new-there') openNewTabIn(ctx.targetProjectId, action.newTab);
-  else if (action.kind === 'reconnect') void useProjectsStore.getState().reconnect(ctx.projectId).catch(() => {});
+  if (action.kind === 'reconnect') void useProjectsStore.getState().reconnect(ctx.projectId).catch(() => {});
   else if (action.kind === 'refresh') void refreshWindowsOf(ctx.projectId, ctx.scopeId ?? null).catch(() => {});
   else if (action.kind === 'choose-another') ctx.chooseAnother?.();
   else useHostsStore.getState().setDialogOpen(true);
@@ -89,7 +86,7 @@ function toastRefused(message: string, action: RefusalAction | null, ctx: Refusa
 
 /**
  * A strip tab of `projectId` was dropped on the project tab of `targetProjectId`: check what can be checked here (a
- * tmux window, a tab that cannot move now, a target on another host), then ask main, and say what happened.
+ * tab that cannot move now), then ask main, and say what happened.
  * `chooseAnother` opens the Move to project dialog for the tab (the follow-up of a target that cannot take it).
  */
 export async function moveByDrop(
@@ -108,25 +105,19 @@ export async function moveByDrop(
   if (!avail.offered) {
     // Not reached from the strip (a tab that can never move starts no window drag); kept so a caller is never silent.
     toastRefused(avail.reason, null, ctx);
-    return { ok: false, reason: 'tmux-window', message: avail.reason };
+    return { ok: false, reason: 'invalid', message: avail.reason };
   }
   if (avail.disabled) {
-    const action = avail.refusal ? refusalAction(avail.refusal, tab, avail.scopeId === projectId) : null;
+    const action = avail.refusal ? refusalAction(avail.refusal, avail.scopeId === projectId) : null;
     toastRefused(avail.disabled, action, ctx);
     return { ok: false, reason: avail.refusal ?? 'invalid', message: avail.disabled };
-  }
-  const option = currentMoveTargets(projectId, avail.hostId).find((t) => t.projectId === targetProjectId);
-  if (option?.refusal) {
-    const message = `${projectLabel(targetProjectId)}: ${OTHER_HOST_REASON}`;
-    toastRefused(message, refusalAction('other-host', tab, avail.scopeId === projectId), ctx);
-    return { ok: false, reason: 'other-host', message };
   }
   const result = await moveWindowToProject(projectId, tab, targetProjectId);
   if (result.ok) toastMoved(result, tab.label);
   else {
     toastRefused(
       refusalSentence(result.reason, result.message),
-      refusalAction(result.reason, tab, avail.scopeId === null || avail.scopeId === projectId),
+      refusalAction(result.reason, avail.scopeId === null || avail.scopeId === projectId),
       ctx,
     );
   }

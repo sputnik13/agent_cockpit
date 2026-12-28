@@ -12,7 +12,7 @@ const state = vi.hoisted(() => ({ profile: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.profile, getVersion: () => 'older-build' }, shell: {} }));
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 
@@ -41,6 +41,16 @@ const OPS = {
   noteEdited: 1,
   noteDeleted: 4,
 };
+
+/**
+ * An agent the new build started for a LOCAL project on another host, and the stand-in host ids of the fixture
+ * (must match AWAY and `hostIdOf` in electron/main/store/step4Migration.test.ts).
+ */
+const AWAY = { projectId: 'p-local-1', agentId: 'agent-x1', hostId: 'h-build' };
+/** A tab the version-2 reader opens itself for the same project, so that it rewrites both files. */
+const V2_WRITE = { agentId: 'agent-v2w', sessionId: 'sess-v2w0-aaaa' };
+type Conn = { kind: 'local' } | { kind: 'remote'; user: string; host: string; port: number };
+const hostIdOf = (c: Conn): string => (c.kind === 'local' ? 'local' : `h:${c.user}@${c.host}:${c.port}`);
 
 const sha = (file: string): string | null => (existsSync(file) ? createHash('sha256').update(readFileSync(file)).digest('hex') : null);
 const readJson = (file: string): unknown => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null);
@@ -94,6 +104,28 @@ for (const vintage of VINTAGES) {
     };
     const listed = listOn(db).map((p) => p.id);
     obs.listed = listed;
+
+    // ---- a panel pin on another host, as this build shows it ----
+    // The current build stored p-local-2's panels pinned to a location on a host other than its folder's (must
+    // match the fixture in electron/main/store/step4Migration.test.ts). A build that has panel locations reads the
+    // setting with its own store code and shows what its own `shownLocationOf` answers, with no window and with a
+    // window at that very location; a build without them shows the project folder by construction.
+    const PM = await optional<Record<string, Fn>>('store/projectMeta');
+    const sharedPanel = join(MAIN, '..', '..', 'src', 'shared', 'hostProject', 'panelLocation.ts');
+    const PL = existsSync(sharedPanel) ? ((await import(/* @vite-ignore */ sharedPanel)) as Record<string, Fn>) : null;
+    if (PM?.getProjectMetaOn && PL?.shownLocationOf) {
+      const row = (listOn(db) as Array<{ id: string; connection?: { kind: string; rootPath?: string } }>).find((p) => p.id === 'p-local-2');
+      const home = { hostId: 'local', root: row?.connection?.rootPath ?? '' };
+      const stored = (PM.getProjectMetaOn(db, 'p-local-2') as { panelLocation: unknown } | null)?.panelLocation ?? null;
+      obs.panelPin = {
+        stored,
+        home,
+        shown: stored ? PL.shownLocationOf(stored, home, null) : null,
+        shownWithWindowThere: stored ? PL.shownLocationOf(stored, home, { hostId: 'h-build', root: '/home/dev/svc' }) : null,
+      };
+    } else {
+      obs.panelPin = 'no panel locations at this commit';
+    }
 
     // ---- the resume file as this build's start-up opens it (its prune), then a tab close ----
     const RF = await optional<{ fileResumeFacts: (...a: unknown[]) => Record<string, Fn> }>('agent/resumeFacts');
@@ -191,6 +223,73 @@ for (const vintage of VINTAGES) {
     };
 
     sqlite.closeDb();
+
+    // ---- a build that READS the version-2 agent tab memory: its own store over a copy of this profile ----
+    // The copy keeps the profile above as the builds without that store leave it (the reopen phase compares the new
+    // tables of the profile itself; this store writes its mirror mark there).
+    const WF = await optional<{ agentWindowFacts: (o: unknown) => Record<string, Fn> }>('agent/agentWindowFacts');
+    if (WF) {
+      const copy = join(base, 'v2-reader');
+      mkdirSync(copy, { recursive: true });
+      for (const f of ['store.db', 'store.db-wal', 'store.db-shm', 'agent-windows.json', 'agent-pane-resume.json']) {
+        if (existsSync(join(DIR, f))) copyFileSync(join(DIR, f), join(copy, f));
+      }
+      const WR = (await import(/* @vite-ignore */ join(MAIN, 'agent/windowRegistry.ts'))) as { WindowRegistry: new (o: unknown) => unknown };
+      const AH = (await import(/* @vite-ignore */ join(MAIN, 'agent/agentHome.ts'))) as { typedAddress: (c: unknown) => unknown };
+      const MM = (await import(/* @vite-ignore */ join(MAIN, 'store/modelMeta.ts'))) as {
+        MODEL_META_KEYS: { agentResumeMirror: string };
+        getModelMetaOn: (db: DB, key: string) => string | null;
+        setModelMetaOn: (db: DB, key: string, value: string) => void;
+      };
+      const cdb = new Database(join(copy, 'store.db'), { fileMustExist: true });
+      const projects = new Map((listOn(cdb) as unknown as Array<{ id: string; connection: Conn }>).map((p) => [p.id, p]));
+      const v2Path = join(copy, 'agent-windows.json');
+      const v1Path = join(copy, 'agent-pane-resume.json');
+      // Wired as this build's own agent/index.ts wires it (and as its own step4Migration.test.ts does).
+      const store = WF.agentWindowFacts({
+        path: () => v2Path,
+        legacyPath: () => v1Path,
+        profileHash: () => manifest.profileA,
+        homeOf: (id: string) => {
+          const p = projects.get(id);
+          if (!p) return null;
+          return { hostId: hostIdOf(p.connection), conn: p.connection.kind === 'local' ? null : AH.typedAddress(p.connection) };
+        },
+        windows: new WR.WindowRegistry({ db: () => cdb, warn: () => undefined }),
+        mirrorMark: {
+          get: () => MM.getModelMetaOn(cdb, MM.MODEL_META_KEYS.agentResumeMirror),
+          set: (h: string) => MM.setModelMetaOn(cdb, MM.MODEL_META_KEYS.agentResumeMirror, h),
+        },
+        warn: () => undefined,
+      });
+      store.open!();
+      // What its restore pass would start per project, and what its Restart would start from.
+      const tabs = Object.fromEntries(
+        [...projects.keys()].map((id) => [id, (store.tabs!(id) as Array<{ agentId: string }>).map((t) => t.agentId).sort()]),
+      );
+      const awayGet = store.get!(AWAY.projectId, AWAY.agentId) ?? null;
+      // A write of its own for the same project: the whole version-2 file is rewritten and the project is mirrored.
+      const cwd = (store.get!(AWAY.projectId, 'agent-n1') as { cwd: string } | null)?.cwd ?? '/work';
+      store.openTab!(AWAY.projectId, V2_WRITE.agentId, { harness: 'claude', cwd, sessionId: V2_WRITE.sessionId, title: 'By the version-2 reader' });
+      const v2 = readJson(v2Path) as { profiles: Record<string, Record<string, Record<string, Record<string, unknown>>>> };
+      const v1 = readJson(v1Path) as { profiles?: Record<string, Record<string, Record<string, unknown>>> } | null;
+      const inOldFile: string[] = [];
+      for (const [profile, section] of Object.entries(v1?.profiles ?? {})) {
+        for (const [projectId, agents] of Object.entries(section ?? {})) if (agents && AWAY.agentId in agents) inOldFile.push(`${profile}/${projectId}`);
+      }
+      obs.v2Reader = {
+        tabs,
+        awayGet,
+        entry: v2.profiles[manifest.profileA]?.[AWAY.hostId]?.[AWAY.agentId] ?? null,
+        inOldFile,
+        record: cdb.prepare('SELECT * FROM agent_cockpit_windows WHERE id = ?').get(AWAY.agentId) ?? null,
+        wrote:
+          v2.profiles[manifest.profileA]?.['local']?.[V2_WRITE.agentId]?.['sessionId'] === V2_WRITE.sessionId &&
+          v1?.profiles?.[manifest.profileA]?.[AWAY.projectId]?.[V2_WRITE.agentId] !== undefined,
+      };
+      cdb.close();
+    }
+
     obs.otherFilesUntouched = Object.fromEntries(untouched.map((f) => [f, sha(join(DIR, f)) === shas0[f]]));
     writeFileSync(join(base, 'old-build.json'), JSON.stringify(obs, null, 2) + '\n');
 

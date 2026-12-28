@@ -11,6 +11,7 @@ import type { MentionFile } from '@shared/agent/types';
 import type { AgentPaneRef } from '@shared/ipc/channels';
 import { agentCockpit } from '../providerClient';
 import { cn } from '../ui';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 /** How long typing pauses before a search is asked for. */
 export const MENTION_DEBOUNCE_MS = 150;
@@ -106,7 +107,7 @@ export function useFileMentions({
     };
     agentCockpit.agent.searchFiles(job.target, job.query).then(
       (r) => settle({ files: checkMentionFiles(r?.files), truncated: r?.truncated === true, error: null }),
-      (err: unknown) => settle({ files: [], truncated: false, error: err instanceof Error ? err.message : String(err) }),
+      (err: unknown) => settle({ files: [], truncated: false, error: ipcErrorText(err) }),
     );
   };
 

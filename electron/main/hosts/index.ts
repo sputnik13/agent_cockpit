@@ -57,7 +57,7 @@ export function createHostsService(projectsChanged: () => void): HostsService {
       forgetActive: (projectIds) => forgetPersistedActive(getActiveProjectId, setActiveProjectId, projectIds),
     },
     projectsChanged,
-    // Windows of existing projects on hosts other than their home (P4.5): those hosts are listed and connected too.
+    // Windows of existing projects on hosts other than their home: those hosts are listed and connected too.
     windowUses: () => {
       const projects = new Set(listProjects().map((p) => p.id));
       return listWindowsOn(getDb()).records.flatMap((r) => {

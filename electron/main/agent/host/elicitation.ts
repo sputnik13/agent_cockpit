@@ -13,11 +13,12 @@
  * in-memory frame ring for reattaching views. The cockpit never writes it to a log line, a notice, an error, a file or
  * a stored record; a notice or error shows an origin at most.
  */
+import { CHOICE_LABEL_LIMIT, clipText, HIDDEN_CONTROL, HIDDEN_FORMAT, labelChoices } from '@shared/agent/choiceLabels';
 import type { AgentPageLink, AgentQuestion } from '@shared/agent/types';
 
 /** Bounds of what a server's form may show. */
 export const ELICIT_MESSAGE_LIMIT = 2000;
-export const ELICIT_LABEL_LIMIT = 120;
+export const ELICIT_LABEL_LIMIT = CHOICE_LABEL_LIMIT;
 export const ELICIT_DESCRIPTION_LIMIT = 500;
 export const ELICIT_FIELDS_LIMIT = 20;
 export const ELICIT_OPTIONS_LIMIT = 50;
@@ -26,22 +27,10 @@ export const ELICIT_ANSWER_LIMIT = 4000;
 /** Longest address a URL request may give. */
 export const ELICIT_URL_LIMIT = 8192;
 
-// eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
-/**
- * Every Unicode format character (bidi controls, zero-width characters, word joiners, tags, BOM, soft hyphen), a lone
- * surrogate, and the letters that draw as nothing (Hangul fillers, the braille blank, the Mongolian vowel separator).
- */
-const FORMAT = /[\p{Cf}\p{Cs}\u115f\u1160\u180e\u2800\u3164\uffa0]/gu;
+const CONTROL = HIDDEN_CONTROL;
+const FORMAT = HIDDEN_FORMAT;
 
-/** `s` cut to at most `limit` UTF-16 units with an ellipsis, never between the two halves of a character. */
-export function clipText(s: string, limit: number): string {
-  if (s.length <= limit) return s;
-  let cut = Math.max(0, limit - 1);
-  const last = s.charCodeAt(cut - 1);
-  if (cut > 0 && last >= 0xd800 && last <= 0xdbff) cut -= 1;
-  return `${s.slice(0, cut)}…`;
-}
+export { clipText };
 
 /**
  * A server's text as plain text: control and format characters removed (a tab becomes a space; a line break is kept
@@ -95,20 +84,7 @@ function choicesOf(p: Obj): { value: string; label: string }[] | null {
     raw = ((p['oneOf'] ?? p['anyOf']) as unknown[]).map((o) => (isObj(o) ? { value: o['const'], label: o['title'] ?? o['const'] } : { value: null, label: null }));
   }
   if (!raw || raw.length === 0 || raw.length > ELICIT_OPTIONS_LIMIT) return null;
-  const out: { value: string; label: string }[] = [];
-  const labels = new Set<string>();
-  const values = new Set<string>();
-  for (const r of raw) {
-    if (typeof r.value !== 'string' || values.has(r.value)) return null;
-    values.add(r.value);
-    let label = cleanServerText(r.label, ELICIT_LABEL_LIMIT) || cleanServerText(r.value, ELICIT_LABEL_LIMIT);
-    // Two choices that read the same are told apart by their value; two that still read the same cannot be offered.
-    if (labels.has(label)) label = cleanServerText(`${label} (${r.value})`, ELICIT_LABEL_LIMIT);
-    if (!label || labels.has(label)) return null;
-    labels.add(label);
-    out.push({ value: r.value, label });
-  }
-  return out;
+  return labelChoices(raw);
 }
 
 /**

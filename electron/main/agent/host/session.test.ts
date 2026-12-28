@@ -167,6 +167,16 @@ describe('HostSession', () => {
     expect(await session.handle({ op: 'rename', name: 'bad' })).toMatchObject({ ok: false, error: expect.stringContaining('Could not rename') });
   });
 
+  it('cleans a rename by the one title rule before any harness sees it, and refuses what it cannot take', async () => {
+    const { adapter, session } = await setup();
+    expect(await session.handle({ op: 'rename', name: ' fix\u202e  login\u200b now ' })).toEqual({ ok: true });
+    expect(adapter.calls).toEqual([['rename', 'fix login now']]);
+    adapter.calls.length = 0;
+    expect(await session.handle({ op: 'rename', name: '\u200b\u202e' })).toEqual({ ok: false, error: 'Give the session a name' });
+    expect(await session.handle({ op: 'rename', name: 'x'.repeat(201) })).toMatchObject({ ok: false, error: expect.stringContaining('at most 200') });
+    expect(adapter.calls).toEqual([]);
+  });
+
   it('passes settings and MCP actions to the harness and reports a refusal', async () => {
     const { adapter, session } = await setup();
     expect(await session.handle({ op: 'setting', setting: 'effort', value: 'high' })).toEqual({ ok: true });

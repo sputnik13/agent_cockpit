@@ -31,13 +31,13 @@ fi
 mkdir -p release
 build_dir="$(mktemp -d "${root_dir}/release/isolated-current.XXXXXX")"
 profile_dir="$(mktemp -d "${TMPDIR:-/tmp}/agent-cockpit-isolated.XXXXXX")"
-tmux_socket="ac-isolated-${$}-${RANDOM}"
-launcher_started="$(ps -o lstart= -p "$$")"
+# lstart is locale-formatted and space-padded: read it in the C locale, as the guardian does.
+launcher_started="$(LC_ALL=C LANG=C ps -o lstart= -p "$$")"
 
-# The guardian survives this launcher and cleans only this run's isolated app,
-# profile, and tmux server after the app exits or the launcher dies during build.
+# The guardian survives this launcher and cleans only this run's isolated app
+# and profile after the app exits or the launcher dies during build.
 node "${root_dir}/scripts/start-isolated-run-guardian.mjs" \
-  "${profile_dir}" "${build_dir}" "${tmux_socket}" "$$" "${launcher_started}" \
+  "${profile_dir}" "${build_dir}" "$$" "${launcher_started}" \
   >"${profile_dir}/guardian.log" 2>&1 </dev/null &
 guardian_pid=$!
 version="$(node scripts/release-version.mjs)"
@@ -54,9 +54,8 @@ if [[ ! -x "${app_path}" ]]; then
 fi
 
 BYOBU_DISABLE=1 \
+AC_ISOLATED_RUN=1 \
 COCKPIT_MUX_HOME="${profile_dir}/mux-home" \
-AC_TMUX_SOCKET="${tmux_socket}" \
-AC_TMUX_EPHEMERAL=1 \
 COCKPIT_MUX_EPHEMERAL=1 \
 "${app_path}" --user-data-dir="${profile_dir}" "$@" >"${profile_dir}/app.log" 2>&1 &
 app_pid=$!

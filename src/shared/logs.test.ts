@@ -7,8 +7,6 @@ describe('sourceOfContext', () => {
     expect(sourceOfContext('conn-machine[0f3a]')).toBe('connection');
     expect(sourceOfContext('dev-env')).toBe('connection');
     expect(sourceOfContext('session-reaper')).toBe('connection');
-    expect(sourceOfContext('tmux-control')).toBe('terminal');
-    expect(sourceOfContext('remote-tmux-control')).toBe('terminal');
     expect(sourceOfContext('mux')).toBe('terminal');
     expect(sourceOfContext('callback')).toBe('terminal');
     expect(sourceOfContext('remote-helper')).toBe('helper');
@@ -23,11 +21,11 @@ describe('sourceOfContext', () => {
 
 describe('parseLogLine', () => {
   it('reads a line an older build wrote (no source; context only)', () => {
-    const line = '{"ts":"2026-11-01T10:47:33.871Z","level":"error","context":"remote-tmux-control","message":"reattach failed"}';
+    const line = '{"ts":"2026-11-01T10:47:33.871Z","level":"error","context":"callback","message":"reattach failed"}';
     expect(parseLogLine(line)).toEqual({
       ts: '2026-11-01T10:47:33.871Z',
       level: 'error',
-      context: 'remote-tmux-control',
+      context: 'callback',
       message: 'reattach failed',
       source: 'terminal',
     });
@@ -48,9 +46,9 @@ describe('parseLogLine', () => {
       level: 'debug',
       message: 'Terminal panes marked stale',
       source: 'renderer',
-      context: 'control-terminal',
+      context: 'terminal',
       event: 'terminal.stale',
-      scope: { host: 'host-b', project: 'p1', projectName: 'billing', window: '@3', session: 's' },
+      scope: { host: 'host-b', project: 'p1', projectName: 'billing', window: 'window-3', session: 's' },
       fields: { attempt: 1, ok: false, code: 'ECONNRESET', none: null },
     };
     expect(parseLogLine(JSON.stringify(entry))).toEqual(entry);

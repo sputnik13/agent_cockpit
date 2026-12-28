@@ -14,7 +14,7 @@
  *   authentication; a failure rejects every waiter with the same error. The
  *   target is resolved once per link and every connection is opened to it.
  * - Budget: a connection carries at most `budget()` long-lived channels (helper
- *   RPC, control PTY, mux bridge, agent attach, shells), leaving headroom for
+ *   RPC, mux bridge, agent attach, shells), leaving headroom for
  *   short-lived ones (exec probes, SFTP) under the server's session limit. When no
  *   live connection has room, another connection is opened.
  * - Refusal: a capacity refusal (reason administratively-prohibited, connect-failed or
@@ -599,7 +599,19 @@ export class HostLink {
       `ssh pool ${this.label}: connection ${conn.id} ${how}; ${affected.size} consumer(s) disconnected`,
       'remote-connect',
     );
-    for (const consumer of affected) consumer.connectionLost();
+    // Each consumer on its own: the others are told whatever one of them throws
+    // (a consumer closes channels of the dead connection while it handles this).
+    for (const consumer of affected) {
+      try {
+        consumer.connectionLost();
+      } catch (err) {
+        logger.error(
+          `ssh pool ${this.label}: a consumer of connection ${conn.id} failed while handling its loss: ` +
+            `${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
+          'remote-connect',
+        );
+      }
+    }
   }
 
   private lingerIfIdle(conn: PooledConnection): void {

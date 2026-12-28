@@ -19,7 +19,6 @@
  */
 import { execFile, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
 import type {
   CanUseTool,
   ElicitationRequest,
@@ -49,7 +48,7 @@ import {
   type HarnessCapabilities,
   type MentionSearch,
 } from '@shared/agent/types';
-import type { Emit, HarnessAdapter, StartOptions } from '../adapter';
+import { ChangeDirectoryStranded, type Emit, type HarnessAdapter, type StartOptions } from '../adapter';
 import { DropCounter, setCapped } from '../bounded';
 import { spawnGroup, STOP_TIMES, stopGroup } from '../processGroup';
 import type { BrokerClient } from '../broker';
@@ -57,11 +56,15 @@ import { brokerProcess } from './brokerProcess';
 import { limitsFromClaudeUsage } from '@shared/agent/limits';
 import type { AgentImage } from '@shared/agent/images';
 import type { AgentSessionAction } from '@shared/agent/sessionActions';
+import { checkSessionTitle } from '@shared/agent/sessionTitle';
 import { rejectedMcpServers } from './rejected';
 import { configLayersOf, configuredEffort, configuredFast, type ClaudeSettingsLayer } from './configured';
 import { effortShown } from '../levelShown';
-import { unpackedAsarPath } from './binaryPath';
+import { firstLineVersion } from '../versionProbe';
+import { CLAUDE_MIN_VERSION, claudeVersionAtLeast } from '@shared/agent/claude';
 import { historyEvents, sdkSessions, type ClaudeSessions, type StoredMessage } from './history';
+import { claudeSdkState, loadClaudeSdk } from '../../claudeSdk/loader';
+import { claudeSdkReason, type ClaudeSdkState } from '@shared/agent/claudeSdk';
 import { reportHistoryFailure } from '../historyFailure';
 import {
   CLAUDE_PERMISSION_MODES,
@@ -72,6 +75,7 @@ import {
   permissionTone,
   type ClaudePermissionMode,
 } from '@shared/agent/permissions';
+import { CD_COMMAND } from '@shared/agent/changeDirectory';
 import { ClaudeMapper, LAUNCH_PERMISSION_MODE, formatFullInput, toAgentCommands, type LiveTask } from './mapper';
 import { ClaudeFlagChoices, FLAG_SETTING_IDS } from './flagChoices';
 import {
@@ -97,21 +101,28 @@ export type ClaudeQueryFn = (args: {
   options: Options;
 }) => Query | Promise<Query>;
 
+/** The SDK's `query`, from the install in the app's profile (the repository's `node_modules` in development). */
 const sdkQueryFn: ClaudeQueryFn = async (args) => {
-  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  const { query } = await loadClaudeSdk();
   return query(args);
 };
 
-const nativeCli = (): string =>
-  createRequire(__filename).resolve(`@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}/claude`);
+/**
+ * The Claude CLI is never shipped with the app: every session runs the `claude` on the login PATH of the host it runs
+ * on (the helper finds it and checks its version, `CLAUDE_MIN_VERSION`). The SDK still wants an executable to name,
+ * and with none set it looks for its own platform package (which the app does not ship) and throws; so it is given
+ * the bare name. The helper's broker spawns the binary (`spawnClaudeCodeProcess` is the broker's view), so this name
+ * is never run by the SDK; it must not end in `.js`/`.mjs`, or the SDK would run it with node.
+ */
+export const CLAUDE_EXECUTABLE = 'claude';
 
 /** Whether the CLI reports a login; null when it cannot be told. */
 export type ClaudeAuthCheck = () => Promise<boolean | null>;
 
 const cliAuth: ClaudeAuthCheck = () =>
   new Promise((resolve) => {
-    // Exits non-zero when signed out, with the same JSON on stdout.
-    execFile(unpackedAsarPath(nativeCli()) ?? nativeCli(), ['auth', 'status', '--json'], { timeout: 10_000 }, (_e, out) => {
+    // Exits non-zero when signed out, with the same JSON on stdout. The CLI on this computer's PATH.
+    execFile(CLAUDE_EXECUTABLE, ['auth', 'status', '--json'], { timeout: 10_000 }, (_e, out) => {
       try {
         const loggedIn = (JSON.parse(out) as { loggedIn?: unknown }).loggedIn;
         resolve(typeof loggedIn === 'boolean' ? loggedIn : null);
@@ -120,6 +131,8 @@ const cliAuth: ClaudeAuthCheck = () =>
       }
     });
   });
+
+const claudeVersion = (): Promise<string> => firstLineVersion(CLAUDE_EXECUTABLE);
 
 const SIGNED_OUT = 'Claude is signed out (run `claude auth login`)';
 const PROMPT_LIMIT = 20;
@@ -135,6 +148,48 @@ const INTERRUPT_STOPS: ReadonlySet<string> = new Set(['local_agent', 'local_work
 export const TRUE_UP_WAIT_MS = 3000;
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+/** An SDK whose runtime has no `setCwd` (older than the binary's `set_cwd` control request). */
+export const SET_CWD_UNSUPPORTED = 'This Claude version cannot move a running session to another directory';
+
+/** Claude Code asks for its own trust of the directory first: the pane never accepts it (that writes Claude's config). */
+export const needsTrustText = (dir: string): string =>
+  `Claude Code has not trusted ${dir}, and moving there would make it record that trust in its own settings, which ` +
+  'this app never writes. Open Claude Code in a terminal there once and accept its trust prompt, or start a new ' +
+  'session in that directory from the launcher.';
+
+/** A move that went wrong and could not be taken back: the session is stopped (never left running there). */
+export const strandedText = (landed: string, asked: string, from: string): string =>
+  (landed === asked
+    ? `Claude moved to ${asked} without its conversation and could not be moved back to ${from}`
+    : `Claude moved to ${landed} instead of ${asked} and could not be moved back to ${from}`) +
+  ', so the session was stopped rather than left running where this app did not check. Its conversation may now be ' +
+  `kept under ${landed}; restarting the tab starts it in ${from}.`;
+
+/** The binary's answer to `set_cwd`, read field by field (its shape is not in the SDK's types). */
+export function parseSetCwd(v: unknown):
+  | { status: 'ok'; cwd: string; changed: boolean; transcriptRelocated: boolean | null }
+  | { status: 'needs_trust'; directory: string }
+  | { status: 'rejected'; message: string }
+  | { status: 'unknown' } {
+  const o = v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+  const text = (k: string): string => (typeof o[k] === 'string' ? (o[k] as string) : '');
+  switch (o['status']) {
+    case 'ok':
+      return {
+        status: 'ok',
+        cwd: text('cwd'),
+        changed: o['changed'] !== false,
+        transcriptRelocated: typeof o['transcript_relocated'] === 'boolean' ? (o['transcript_relocated'] as boolean) : null,
+      };
+    case 'needs_trust':
+      return { status: 'needs_trust', directory: text('directory') };
+    case 'rejected':
+      return { status: 'rejected', message: text('message') };
+    default:
+      return { status: 'unknown' };
+  }
+}
+
 /**
  * A prompt's content: the text alone, or each image as a base64 content block followed by the text (Claude reads an
  * image before the words about it). The bytes go to the SDK only.
@@ -146,6 +201,9 @@ export function promptContent(text: string, images?: readonly AgentImage[]): SDK
     { type: 'text' as const, text },
   ];
 }
+
+/** The harness rejected a `setPermissionMode` control: the mode it runs in did not change. */
+class ModeRefused extends Error {}
 
 /** Bounded FIFO of user prompts, consumed by the SDK as its streaming input. */
 class PromptQueue implements AsyncIterable<SDKUserMessage> {
@@ -252,11 +310,16 @@ function parseQuestions(input: Record<string, unknown>): AgentQuestion[] | null 
 
 const mcpState = (status: string): string => (status === 'needs-auth' ? 'needs sign-in' : status);
 
+/** The least time between plan-window reads that rate-limit events cause. */
+const LIMITS_NUDGE_MS = 15_000;
+
 export class ClaudeAdapter implements HarnessAdapter {
   readonly harness = 'claude' as const;
   private readonly queryFn: ClaudeQueryFn;
   private readonly auth: ClaudeAuthCheck;
+  private readonly version: () => Promise<string>;
   private readonly sessions: ClaudeSessions;
+  private readonly sdkState: () => ClaudeSdkState;
   /** Opens an MCP server's page in the system browser; null: this adapter opens none (a URL request is declined). */
   private readonly openUrl: OpenUrl | null;
   /** Ids of the page requests (URL elicitations) this session showed, so only their `elicitation_complete` is told. */
@@ -328,6 +391,7 @@ export class ClaudeAdapter implements HarnessAdapter {
   private stopped = false;
   private sessionId = '';
   private lastLimits = '';
+  private limitsReadAt = 0;
   private cwd = '';
   /** The permission mode the session runs in, as asked for here and confirmed by the harness. */
   private mode: ClaudePermissionMode = LAUNCH_PERMISSION_MODE;
@@ -358,8 +422,14 @@ export class ClaudeAdapter implements HarnessAdapter {
       sessions?: ClaudeSessions;
       openUrl?: OpenUrl;
       trueUpWaitMs?: number;
+      /** The first line of `claude --version` on this computer (tests give a stand-in). */
+      version?: () => Promise<string>;
+      /** Whether the Claude Agent SDK is installed in the app's profile (the loader's answer by default). */
+      sdkState?: () => ClaudeSdkState;
     } = {},
   ) {
+    // A test with a fake query must not run the real CLI.
+    this.version = opts.version ?? (opts.queryFn ? async () => CLAUDE_MIN_VERSION : claudeVersion);
     this.trueUpWaitMs = opts.trueUpWaitMs ?? TRUE_UP_WAIT_MS;
     // A test with a fake query opens nothing unless it gives an opener.
     this.openUrl = opts.openUrl ?? (opts.queryFn ? null : openUrlExternally);
@@ -371,15 +441,26 @@ export class ClaudeAdapter implements HarnessAdapter {
     this.debug = opts.debug ?? (() => {});
     this.dropped = new DropCounter(this.debug);
     this.statusDelayMs = opts.statusDelayMs ?? 2000;
+    this.sdkState = opts.sdkState ?? claudeSdkState;
   }
 
+  /**
+   * Anthropic's Claude Agent SDK in the app's profile, then this computer's Claude CLI (the one on the PATH): there,
+   * at least the floor, signed in. Until the SDK is installed that is the reason, whatever the CLI.
+   */
   async probe(): Promise<HarnessAvailability> {
+    const sdk = this.sdkState();
+    if (sdk.status !== 'installed') return { available: false, reason: claudeSdkReason(sdk), sdk };
+    let version: string;
     try {
-      nativeCli();
+      version = await this.version();
     } catch {
-      return { available: false, reason: 'the Claude Agent SDK runtime for this platform is not installed' };
+      return { available: false, reason: 'claude was not found on PATH' };
     }
-    return (await this.auth()) === false ? { available: false, reason: SIGNED_OUT } : { available: true };
+    if (!claudeVersionAtLeast(version, CLAUDE_MIN_VERSION)) {
+      return { available: false, ...(version ? { version } : {}), reason: `Claude Code ${CLAUDE_MIN_VERSION} or newer is required` };
+    }
+    return (await this.auth()) === false ? { available: false, version, reason: SIGNED_OUT } : { available: true, version };
   }
 
   capabilities(): HarnessCapabilities {
@@ -405,7 +486,17 @@ export class ClaudeAdapter implements HarnessAdapter {
       // Over a helper only: it searches the session's directory on the session's host.
       fileMentions: this.broker !== null,
       ...(this.checkpoints ? { rewind: 'files' as const } : {}),
+      // `/cd`: the binary moves its session there first (`set_cwd`), then main restarts it there resuming.
+      ...(this.movesDirectory() ? { changeDirectory: 'relocate' as const } : {}),
     };
+  }
+
+  /**
+   * `/cd` is on offer: over a helper (main restarts the session in the new directory) with an SDK whose runtime can ask
+   * the binary to move its session record (`setCwd`). The binary's own `/cd` is a terminal dialog and never offered.
+   */
+  private movesDirectory(): boolean {
+    return this.broker !== null && typeof (this.query as unknown as { setCwd?: unknown } | null)?.setCwd === 'function';
   }
 
   /** `@` mention: the files of the session's directory matching `query` (paths only; Claude reads `@path` itself). */
@@ -437,7 +528,8 @@ export class ClaudeAdapter implements HarnessAdapter {
     },
     emit: Emit,
   ): Promise<void> {
-    this.emit = emit;
+    // The pane's own `/cd` heads every command list where the session can move (`movesDirectory`).
+    this.emit = (e) => emit(e.type === 'commands' && this.movesDirectory() ? { ...e, commands: [CD_COMMAND, ...e.commands] } : e);
     if (opts.broker) this.broker = { client: opts.broker.client, id: opts.broker.id };
     const wanted = opts.permissions?.permissionMode ?? LAUNCH_PERMISSION_MODE;
     if (!isClaudePermissionMode(wanted)) throw new Error('that permission mode is not on offer');
@@ -478,13 +570,6 @@ export class ClaudeAdapter implements HarnessAdapter {
     this.setup = { ...this.setup, notLoaded: rejected.map((n) => `MCP server ${n}: rejected in your settings`) };
     this.cwd = opts.cwd;
     this.sessionId = opts.resume ?? opts.broker?.sessionId ?? randomUUID();
-    // Redirect the native CLI out of a packaged app's asar (which cannot be exec'd).
-    let override: string | undefined;
-    try {
-      override = unpackedAsarPath(nativeCli());
-    } catch {
-      override = undefined; // let the SDK resolve (and report) it
-    }
     const query = await this.queryFn({
       prompt: this.prompts,
       options: {
@@ -510,7 +595,8 @@ export class ClaudeAdapter implements HarnessAdapter {
         // invisible there; a pane is an interactive session, so it records what a terminal does.
         env: { ...process.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1', CLAUDE_CODE_ENTRYPOINT: 'cli' },
         systemPrompt: { type: 'preset', preset: 'claude_code' },
-        ...(override ? { pathToClaudeCodeExecutable: override } : {}),
+        // The host's own CLI, never a shipped one (`CLAUDE_EXECUTABLE`).
+        pathToClaudeCodeExecutable: CLAUDE_EXECUTABLE,
         canUseTool: this.canUseTool,
         // Its own process group, so its MCP servers and hooks end with it.
         spawnClaudeCodeProcess: (o: ClaudeSpawnOptions): SpawnedProcess => {
@@ -553,7 +639,7 @@ export class ClaudeAdapter implements HarnessAdapter {
         this.emit({ type: 'notice', level: 'warn', code: 'permission-mode', text: `${BYPASS_NEEDS_START}. The session asks instead.` });
         if (this.mode !== LAUNCH_PERMISSION_MODE) await this.applyMode(LAUNCH_PERMISSION_MODE);
       } else {
-        await this.applyMode(wanted);
+        await this.applyStartMode(wanted);
       }
     }
     this.flagChoices.init(init);
@@ -595,12 +681,17 @@ export class ClaudeAdapter implements HarnessAdapter {
   /**
    * Titles the session where its transcript is: the host's helper for a remote session (this
    * machine has no such file), else the SDK. A session with no saved turn has no transcript to
-   * hold a title yet: the title is kept and written when the next turn ends.
+   * hold a title yet: the title is kept and written when the next turn ends. Both writes take the
+   * title cleaned by the one rule (`checkSessionTitle`), so a local and a remote session store the
+   * same text (the SDK itself only trims).
    */
   async rename(name: string): Promise<void> {
+    const checked = checkSessionTitle(name);
+    if ('refused' in checked) throw new Error(checked.text);
+    const title = checked.title;
     this.pendingTitle = null;
-    if (await this.writeTitle(name)) return;
-    this.pendingTitle = name;
+    if (await this.writeTitle(title)) return;
+    this.pendingTitle = title;
     this.emit({ type: 'notice', level: 'info', code: 'rename', text: 'The session takes this name when its first turn is saved' });
   }
 
@@ -627,6 +718,41 @@ export class ClaudeAdapter implements HarnessAdapter {
       this.pendingTitle = null;
       this.emit({ type: 'notice', level: 'warn', code: 'rename', text: `The session could not be renamed: ${(err as Error).message}` });
     }
+  }
+
+  /**
+   * The first step of a `/cd` (docs/design/agent-pane-controls.md "Change directory"): the binary's own `set_cwd`
+   * control request (the SDK's runtime has `setCwd`; its types do not list it, as `getSettings`) moves the running
+   * session and its transcript to `path`, so a resume there finds the conversation. The binary refuses while a turn
+   * runs, a path that is not a directory, one a `Cd(...)` rule blocks, and a directory Claude Code has not trusted
+   * (`needs_trust`): the pane never accepts trust for it (that writes Claude's own config). A move to another directory
+   * than `path`, or one that left the transcript behind, is moved back and refused; a move back that the binary does
+   * not confirm (any other answer than "in `from`, transcript with it", or no answer) is `ChangeDirectoryStranded`, and
+   * the host stops the session. The same directory asked again (the binary is there already) answers `changed: false`.
+   */
+  async changeDirectory(path: string): Promise<void> {
+    const query = this.query as unknown as { setCwd?: (path: string) => Promise<unknown> } | null;
+    if (!query || typeof query.setCwd !== 'function') throw new Error(SET_CWD_UNSUPPORTED);
+    const from = this.cwd;
+    const answer = parseSetCwd(await query.setCwd(path));
+    if (answer.status === 'needs_trust') throw new Error(needsTrustText(answer.directory || path));
+    if (answer.status === 'rejected') throw new Error(answer.message || `Claude refused to move to ${path}`);
+    if (answer.status !== 'ok') throw new Error('Claude did not say whether it moved; the directory is unchanged');
+    if (answer.cwd !== path || answer.transcriptRelocated === false) {
+      // Never left somewhere main did not check, nor with the conversation in the old directory: moved back.
+      if (answer.changed) {
+        const back = await query.setCwd(from).then(parseSetCwd, () => ({ status: 'unknown' as const }));
+        if (back.status !== 'ok' || back.cwd !== from || back.transcriptRelocated === false) {
+          throw new ChangeDirectoryStranded(strandedText(answer.cwd || path, path, from));
+        }
+      }
+      throw new Error(
+        answer.cwd !== path
+          ? `Claude moved to ${answer.cwd || 'another directory'} instead of ${path}, so it was moved back`
+          : 'Claude could not move the conversation with the session, so it was moved back',
+      );
+    }
+    this.cwd = path;
   }
 
   async setModel(model: string): Promise<void> {
@@ -754,8 +880,29 @@ export class ClaudeAdapter implements HarnessAdapter {
   }
 
   /**
+   * The start's own set of the mode a new session is asked to run in. A binary or an account that does not take it
+   * (the SDK rejects the control: `auto`, the shipped default, is not available everywhere) leaves the session in the
+   * launch mode, which asks, and says so: a start never fails because a looser mode is not available, and the session
+   * never runs in a mode other than the one shown. A report of another mode afterwards still ends the session.
+   */
+  private async applyStartMode(wanted: ClaudePermissionMode): Promise<void> {
+    try {
+      await this.applyMode(wanted);
+    } catch (err) {
+      if (!(err instanceof ModeRefused)) throw err;
+      this.emit({
+        type: 'notice',
+        level: 'warn',
+        code: 'permission-mode',
+        text: `Claude did not take the ${PERMISSION_LABELS[wanted] ?? wanted} mode (${err.message.replace(/\s+/g, ' ').trim().slice(0, 160) || 'no reason given'}): this session asks before tools that are not already allowed (Ask).`,
+      });
+    }
+  }
+
+  /**
    * Put the session in `target` with the SDK's own control (session only; nothing is written). The
    * harness answers with the mode now in effect: anything but `target` or `default` ends the session.
+   * A control the harness rejects changes nothing and throws {@link ModeRefused}.
    */
   private async applyMode(target: ClaudePermissionMode): Promise<void> {
     const query = this.query;
@@ -765,6 +912,8 @@ export class ClaudeAdapter implements HarnessAdapter {
     let now: string;
     try {
       now = (await query.setPermissionMode(target))?.mode ?? target;
+    } catch (err) {
+      throw new ModeRefused(err instanceof Error ? err.message : String(err));
     } finally {
       this.accepting.delete(target);
     }
@@ -1353,6 +1502,7 @@ export class ClaudeAdapter implements HarnessAdapter {
       this.emit({ type: 'commands', commands: toAgentCommands(commands, init.terminal_slash_commands) });
       return true;
     }
+    if (mapped.limitsChanged) this.limitsNudged(query);
     if (mapped.commands && this.flagChoices.commands(mapped.commands)) this.publishSettings();
     if (mapped.model && mapped.model !== this.setup.model) {
       // The binary moved the session to its fallback model after a refusal.
@@ -1460,6 +1610,14 @@ export class ClaudeAdapter implements HarnessAdapter {
     } catch {
       this.debug('could not read plan limits');
     }
+  }
+
+  /** A rate-limit event from the binary: read the plan windows again, at most once in a while (the events can come in bursts). */
+  private limitsNudged(query: Query): void {
+    const now = Date.now();
+    if (now - this.limitsReadAt < LIMITS_NUDGE_MS) return;
+    this.limitsReadAt = now;
+    void this.refreshLimits(query);
   }
 
   /** Context fill and the instruction files the session actually loaded. */

@@ -22,7 +22,6 @@ const h = vi.hoisted(() => ({
   harnessSupport: vi.fn(),
   harnessInfo: vi.fn(),
   harnessResume: vi.fn(),
-  currentDir: vi.fn(),
   mounts: { terminal: 0, agent: {} as Record<string, number> },
 }));
 
@@ -51,27 +50,27 @@ vi.mock('../providerClient', async () => {
       terminal: { harnessSupport: h.harnessSupport, harnessInfo: h.harnessInfo, harnessResume: h.harnessResume },
     },
     useSessionStore,
+    usePresenceStore: useSessionStore,
     useProjectsStore,
   };
 });
 
 vi.mock('./terminalTabsSource', () => ({
-  terminalTabsSource: (_b: string, projectId: string): TerminalTabsSource => ({
-    backend: 'control',
+  terminalTabsSource: (projectId: string): TerminalTabsSource => ({
+    backend: 'mux',
     projectId,
     get authoritative() {
       return h.auth;
     },
     list() {
       const tabs: TerminalTab[] = h.ids.map((id, i) => {
-        const key = { kind: 'terminal' as const, backend: 'control' as const, epoch: 'e', id };
-        return { key, id: `term:control:e:${id}`, label: `T${i}`, active: i === h.activeIdx };
+        const key = { kind: 'terminal' as const, backend: 'mux' as const, epoch: 'e', id };
+        return { key, id: `term:mux:e:${id}`, label: `T${i}`, active: i === h.activeIdx };
       });
       return { tabs, keys: tabs.map((t) => t.key), authoritative: h.auth };
     },
     select: h.select,
     create: h.termCreate,
-    currentDirectory: h.currentDir,
     rename: vi.fn().mockResolvedValue(undefined),
     close: h.termClose,
     subscribe: (l) => {
@@ -118,7 +117,6 @@ vi.mock('../agent/AgentPane', async () => {
   };
 });
 
-import { useSettingsStore } from '../settings';
 import { useProjectsStore } from '../providerClient';
 import { useHarnessStore } from '../agent/harnessStore';
 import { resetAgentStoreForTest } from '../agent/agentStore';
@@ -129,6 +127,7 @@ import { FOCUS_TERMINAL_EVENT } from '../terminal/terminalRegistry';
 import { useDraftStore } from '../agent/draftStore';
 import { handoffHost, requestAskAgent, useAskAgentStore } from './handoff';
 import { useAttentionJumpShortcut } from './useAttentionJumpShortcut';
+import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 beforeEach(() => {
   resetHarnessTerminalSupportCache();
@@ -136,21 +135,12 @@ beforeEach(() => {
   h.harnessInfo.mockReset().mockResolvedValue(null);
   h.harnessResume.mockReset().mockResolvedValue(undefined);
   cleanup();
-  const store = new Map<string, string>();
-  (globalThis as unknown as { localStorage: Storage }).localStorage = {
-    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-    setItem: (k: string, v: string) => void store.set(k, String(v)),
-    removeItem: (k: string) => void store.delete(k),
-    clear: () => store.clear(),
-  } as unknown as Storage;
+  installFakeLocalStorage();
   useWorkspaceTabsStore.setState({ byProject: {} });
   useHarnessStore.setState({ byProject: {} });
   useHarnessStore
     .getState()
     .addTab('p1', { agentId: 'a1', title: 'Fix login', harness: 'claude', sessionId: null }, false);
-  useSettingsStore.setState((s) => ({
-    settings: { ...s.settings, terminalBackend: 'control-mode' },
-  }));
   h.ids = ['@1', '@2'];
   h.auth = true;
   h.activeIdx = 0;
@@ -164,7 +154,6 @@ beforeEach(() => {
   h.consentCheck.mockReset().mockResolvedValue({ consented: true, path: '/repo' });
   h.consentRecord.mockReset().mockResolvedValue('/repo');
   h.termCreate.mockReset().mockResolvedValue(null);
-  h.currentDir.mockReset().mockResolvedValue(null);
   resetAgentStoreForTest();
   useAttentionStore.setState({ byProject: {} });
   useDraftStore.setState({ byKey: {} });
@@ -175,7 +164,7 @@ beforeEach(() => {
 
 
 const tab = (name: string) => screen.getByRole('tab', { name: new RegExp(name) });
-const T = (id: string) => `term:control:e:${id}`;
+const T = (id: string) => `term:mux:e:${id}`;
 const host = () => handoffHost('p1')!;
 const removeTerminal = (id: string): void => {
   h.ids = h.ids.filter((x) => x !== id);
@@ -202,7 +191,7 @@ describe('hand-off host: command into a terminal tab (UT8)', () => {
     expect(typed.typeAtPrompt).toHaveBeenCalledTimes(1);
     const [projectId, key, text] = typed.typeAtPrompt.mock.calls[0]!;
     expect(projectId).toBe('p1');
-    expect(key).toMatchObject({ kind: 'terminal', backend: 'control', id: '@2' });
+    expect(key).toMatchObject({ kind: 'terminal', backend: 'mux', id: '@2' });
     expect(text).toBe('git status');
     // Selected through the strip's own path and focused.
     expect(h.select).toHaveBeenLastCalledWith('@2');
@@ -275,7 +264,6 @@ describe('hand-off host: command into a terminal tab (UT8)', () => {
 
   it('"New terminal" for an agent opens in THAT agent\'s directory, not the launching tab\'s', async () => {
     useHarnessStore.getState().addTab('p1', { agentId: 'a2', title: 'Other', harness: 'codex', sessionId: null, cwd: '/repo/agent-dir' }, false);
-    h.currentDir.mockResolvedValue('/elsewhere'); // the showing terminal tab is somewhere else
     h.termCreate.mockImplementation(async () => {
       h.ids = [...h.ids, '@3'];
       setTimeout(() => h.listeners.forEach((l) => l()), 60);
@@ -447,12 +435,11 @@ describe('hand-off host: selection into a composer (UT9)', () => {
     expect(h.consentRecord).not.toHaveBeenCalled();
   });
 
-  it('a new session opens in the launching tab\'s directory, the same one the + menu uses', async () => {
-    h.currentDir.mockResolvedValue('/repo/x');
-    h.consentCheck.mockResolvedValue({ consented: false, path: '/repo/x' });
+  it('a new session from a terminal tab opens in the project directory, the same one the + menu uses', async () => {
+    h.consentCheck.mockResolvedValue({ consented: false, path: '/repo' });
     render(<TerminalWorkspace />);
     await act(() => host().attachToAgent({ newHarness: 'claude' }, 'block'));
-    await waitFor(() => expect(h.consentCheck).toHaveBeenCalledWith('claude', '/repo/x', 'p1'));
+    await waitFor(() => expect(h.consentCheck).toHaveBeenCalledWith('claude', '/repo', 'p1'));
   });
 
   it('a new session in a consented directory starts at once and the draft follows it to the real tab', async () => {

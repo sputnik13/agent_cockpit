@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * Projects as names (step 4, P4.6) over fakes: a name-only create, a delete whose disposition is explicit and that
+ * Projects as names over fakes: a name-only create, a delete whose disposition is explicit and that
  * deletes nothing while a window remains, merge as delete-with-move, and the orphan notice.
  */
 import { describe, expect, it } from 'vitest';
@@ -13,6 +13,7 @@ import {
   forgetOrphan,
   listOrphans,
   mergeProjects,
+  renameProject,
   type ProjectLifecycleDeps,
   type ProjectWindow,
 } from './projectLifecycle';
@@ -57,6 +58,11 @@ function rig(over: {
     removeNameOnly: (p) => {
       calls.push(`remove-name ${p}`);
       nameOnly.delete(p);
+    },
+    rename: (p, label) => {
+      if (!listed.has(p) && !nameOnly.has(p)) return false;
+      calls.push(`rename ${p} ${label}`);
+      return true;
     },
     openRecordCount: (p) => over.records?.[p] ?? 0,
     removeListed: async (p) => {
@@ -107,6 +113,25 @@ describe('projects:create', () => {
     for (const label of ['', '   ', 'a\nb', 'x'.repeat(201), 7]) {
       expect(createNameOnlyProject(deps, { label })).toMatchObject({ ok: false, reason: 'invalid' });
     }
+  });
+});
+
+describe('projects:rename', () => {
+  it('renames a listed or a name-only project to one trimmed line, and says the projects changed', () => {
+    const { deps, calls } = rig();
+    expect(renameProject(deps, { projectId: 'p-a', label: '  Web app ' })).toEqual({ ok: true, label: 'Web app' });
+    expect(renameProject(deps, { projectId: 'p-n', label: 'Notes' })).toEqual({ ok: true, label: 'Notes' });
+    expect(calls).toEqual(['rename p-a Web app', 'changed', 'rename p-n Notes', 'changed']);
+  });
+
+  it('refuses a bad name or no project, and an unknown project, changing nothing', () => {
+    const { deps, calls } = rig();
+    for (const label of ['', '   ', 'a\nb', 'tab\there', 'x'.repeat(201), 7, undefined]) {
+      expect(renameProject(deps, { projectId: 'p-a', label })).toMatchObject({ ok: false, reason: 'invalid' });
+    }
+    expect(renameProject(deps, { label: 'x' })).toMatchObject({ ok: false, reason: 'invalid' });
+    expect(renameProject(deps, { projectId: 'p-gone', label: 'x' })).toMatchObject({ ok: false, reason: 'unknown-project' });
+    expect(calls).toEqual([]);
   });
 });
 

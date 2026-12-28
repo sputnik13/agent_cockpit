@@ -1,15 +1,14 @@
 /**
  * RemoteProvider wiring of the terminal callback socket (scenarios 8 and 13, TS
  * side): the project binds its socket on its host's helper (`callback.bind`), the
- * reported socket and CLI become the project's injected environment (control-mode
- * `set-environment` and mux operands), forwarded `callback` events naming the
+ * reported socket and CLI become the project's injected environment (the mux
+ * pane's operands), forwarded `callback` events naming the
  * project are answered through its decision function, and its socket is unbound
  * (and, as the last project on the host, the helper ended) on disconnect. A fake
  * transport and a fake helper process over real framing; no live SSH.
  */
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { setSessionEnvironment } from '@shared/tmux';
 import { errorReply, okReply, type CallbackReply } from '@shared/callback/protocol';
 import type { RemoteConnectionSpec } from '../types';
 import { subscribe, type LogEntry } from '../../logger';
@@ -18,11 +17,9 @@ import type { LaunchedHelper } from './helper';
 
 const hoisted = vi.hoisted(() => ({
   settings: {
-    deterministicSessionNames: false,
     muxPersistScrollback: true,
     muxScrollbackLines: 10_000,
-    terminalBackend: 'tmux',
-    devEnv: { mode: 'tmux', memoryMaxMb: 16384 },
+    devEnv: { mode: 'none', memoryMaxMb: 16384 },
   },
   transport: null as unknown,
   nextHelper: null as null | (() => unknown),
@@ -64,7 +61,7 @@ vi.mock('./helper', () => ({
   },
 }));
 
-import { controlSessionName, RemoteProvider } from './index';
+import { RemoteProvider } from './index';
 import { ProviderRegistry } from '../registry';
 import { SessionManager } from '../sessionManager';
 
@@ -78,7 +75,6 @@ const SPEC: RemoteConnectionSpec = {
 const SOCK = '/run/user/1000/agent-cockpit/callback/aaaaaaaa-bbbbbbbbbbbb.sock';
 const CLI = '/home/deploy/.agent-cockpit/bin/linux-amd64/cockpit';
 const GOOD: HandshakeResult = { protocolVersion: 2, pid: 9, callbackSock: SOCK, cliPath: CLI };
-const SESSION = controlSessionName('proj-r');
 
 interface FakeHelper {
   launched: LaunchedHelper;
@@ -130,38 +126,16 @@ function fakeHelper(handshake: HandshakeResult): FakeHelper {
   };
 }
 
-class FakePty {
-  readonly written: string[] = [];
-  private onDataCb: ((chunk: Uint8Array) => void) | null = null;
-  private seq = 1;
-  write(data: string | Uint8Array): void {
-    this.written.push(String(data).replace(/\n$/, ''));
-    this.seq += 1;
-    const block = `%begin 1700000000 ${this.seq} 1\r\n%end 1700000000 ${this.seq} 1\r\n`;
-    this.onDataCb?.(new Uint8Array(Buffer.from(block, 'latin1')));
-  }
-  onData(cb: (chunk: Uint8Array) => void): void {
-    this.onDataCb = cb;
-    cb(new Uint8Array(Buffer.from('%begin 1699999999 1 0\r\n%end 1699999999 1 0\r\n', 'latin1')));
-  }
-  onClose(): void {}
-  close(): void {}
-  resize(): void {}
-}
-
 let logs: LogEntry[];
 let unsubscribe: () => void;
-let ptys: FakePty[];
 const providers: RemoteProvider[] = [];
 
 beforeEach(() => {
-  hoisted.settings.deterministicSessionNames = false;
   hoisted.launcherCalls.length = 0;
   hoisted.nextHelper = null;
   hoisted.duringHandshake = null;
   hoisted.duringBind = null;
   hoisted.failAfterHook = false;
-  ptys = [];
   hoisted.transport = () => {
     let onState: ((state: string) => void) | null = null;
     return {
@@ -176,11 +150,6 @@ beforeEach(() => {
         onState?.('connected');
       }),
       disconnect: vi.fn(async () => undefined),
-      openPty: vi.fn(async () => {
-        const pty = new FakePty();
-        ptys.push(pty);
-        return pty;
-      }),
       exec: vi.fn(async () => ({ stdout: '', stderr: '', code: 0 })),
     };
   };
@@ -191,7 +160,7 @@ beforeEach(() => {
   }
 });
 afterEach(() => {
-  for (const p of providers.splice(0)) p.tmuxControl().close();
+  providers.length = 0;
   unsubscribe();
   vi.restoreAllMocks();
 });
@@ -255,9 +224,6 @@ describe('the project binds its socket on the host helper only when something ca
         params: { connId: 1, reply: errorReply(0, 'not-connected', 'project is not connected') },
       },
     ]);
-    expect(
-      (provider.tmuxControl() as unknown as { injection?: unknown }).injection,
-    ).toBeUndefined();
     expect(muxArgs(provider, 't1')).toEqual([
       'BYOBU_DISABLE=1',
       '/bin/sh',
@@ -395,33 +361,22 @@ describe('a request that arrives before the bind answers', () => {
 });
 
 describe('the bind becomes the injected environment', () => {
-  it('applies the helper-reported socket and CLI to the control session before attached', async () => {
+  it('gives the mux manager the helper-reported socket and CLI, plus the per-terminal key', async () => {
     const { provider } = await connected(GOOD);
-    await provider.tmuxControl().open();
-    expect(ptys[0]!.written).toEqual([
-      setSessionEnvironment(SESSION, 'COCKPIT_CALLBACK_SOCK', SOCK),
-      setSessionEnvironment(SESSION, 'COCKPIT_CALLBACK_VERSION', '1'),
-      setSessionEnvironment(SESSION, 'COCKPIT_CLI', CLI),
+    expect(muxArgs(provider, 't1')).toEqual([
+      'BYOBU_DISABLE=1',
+      `COCKPIT_CALLBACK_SOCK=${SOCK}`,
+      'COCKPIT_CALLBACK_VERSION=1',
+      `COCKPIT_CLI=${CLI}`,
+      'COCKPIT_CALLBACK_MUX_KEY=t1',
+      '/bin/sh',
+      '-c',
+      'exec "${SHELL:-/bin/sh}"',
     ]);
-  });
-
-  it('gives the mux manager the same values, plus the per-terminal key', async () => {
-    const { provider } = await connected(GOOD);
-    const args = muxArgs(provider, 't1');
-    expect(args).toEqual(
-      expect.arrayContaining([
-        `COCKPIT_CALLBACK_SOCK=${SOCK}`,
-        'COCKPIT_CALLBACK_VERSION=1',
-        `COCKPIT_CLI=${CLI}`,
-        'COCKPIT_CALLBACK_MUX_KEY=t1',
-      ]),
-    );
   });
 
   it('supplies nothing before the project is bound', async () => {
     const provider = make(() => okReply(1, {}));
-    await provider.tmuxControl().open();
-    expect(ptys[0]!.written).toEqual([]);
     expect(muxArgs(provider, 't1')).toEqual([
       'BYOBU_DISABLE=1',
       '/bin/sh',
@@ -432,8 +387,12 @@ describe('the bind becomes the injected environment', () => {
 
   it('supplies nothing, and says why once, when the helper reported no socket', async () => {
     const { provider } = await connected({ protocolVersion: 2, pid: 9 });
-    await provider.tmuxControl().open();
-    expect(ptys[0]!.written).toEqual([]);
+    expect(muxArgs(provider, 't1')).toEqual([
+      'BYOBU_DISABLE=1',
+      '/bin/sh',
+      '-c',
+      'exec "${SHELL:-/bin/sh}"',
+    ]);
     const unavailable = logs.filter((l) =>
       /callback unavailable project=proj-r reason=helper-reported-none/.test(l.message),
     );
@@ -445,8 +404,6 @@ describe('the bind becomes the injected environment', () => {
     const { provider, helper } = await connected(GOOD);
     helper.endStream();
     await tick();
-    await provider.tmuxControl().open();
-    expect(ptys[0]!.written).toEqual([]);
     expect(muxArgs(provider, 't1')).toEqual([
       'BYOBU_DISABLE=1',
       '/bin/sh',
@@ -455,20 +412,6 @@ describe('the bind becomes the injected environment', () => {
     ]);
   });
 
-  it('never writes to a session shared across installs, but mux injection stays on', async () => {
-    hoisted.settings.deterministicSessionNames = true;
-    const { provider } = await connected(GOOD);
-    await provider.tmuxControl().open();
-    expect(ptys[0]!.written).toEqual([]);
-    expect(
-      logs.some((l) =>
-        /callback injection disabled project=proj-r .*reason=deterministic-session-names/.test(
-          l.message,
-        ),
-      ),
-    ).toBe(true);
-    expect(muxArgs(provider, 't1')).toContain(`COCKPIT_CALLBACK_SOCK=${SOCK}`);
-  });
 });
 
 describe('connection status', () => {

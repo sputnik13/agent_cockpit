@@ -12,7 +12,7 @@
  *   means the helper RPC is proven and the dev environment ensured;
  * - ONE helper process (`LaunchedHelper`), whose callback events are demultiplexed
  *   by project (`demuxRemoteCallbacks`, registered BEFORE the handshake), and
- * - ONE `EnvLauncher` (the dev-environment cap and the terminal backend switch), and
+ * - ONE `EnvLauncher` (the dev-environment cap of the host's mux daemon), and
  * - ONE mux bridge (`HostMuxBridge`, ./hostMux.ts, step 3b): one channel to the
  *   host's daemon for every project, each request naming its project; closed with
  *   the host, never reattached across a host loss.
@@ -30,7 +30,6 @@
  * disconnect), never as a stale `connected`. A pooled drop is a disconnect, never a
  * transparent reconnect (step 1); a reconnect is a new connect.
  */
-import { tmuxServerOptionShell } from '@shared/tmux';
 import { RemoteBrokerSpawn, type BrokerSpawn } from '../../agent/host/broker/spawn';
 import {
   demuxRemoteCallbacks,
@@ -39,22 +38,15 @@ import {
 } from '../../callback/remoteBridge';
 import type { HelperCallbackValues } from '../../callback/remoteEnvironment';
 import { loadSettings } from '../../config';
-import { tmuxSocket } from '../../instanceConfig';
 import { logger } from '../../logger';
 import { createConnectionMachine, type ConnectionMachine } from '../connectionMachine';
 import type { ConnectionStatus, RemoteConnectionSpec } from '../types';
-import {
-  createEnvLauncher,
-  DEV_ENV_SCOPE_UNIT,
-  EnvLauncherError,
-  type EnvLauncher,
-} from './envLauncher';
+import { createEnvLauncher, DEV_ENV_SCOPE_UNIT, type EnvLauncher } from './envLauncher';
 import {
   RemoteHelperLauncher,
   type LaunchedHelper,
   type RemoteHelperLauncherOptions,
 } from './helper';
-import { backendForSetting, type BackendSwitchInfo } from './hostBackend';
 import { hostLinkKey } from './hostLink';
 import { HostMuxBridge } from './hostMux';
 import { RemoteMuxLauncher } from './mux';
@@ -66,9 +58,6 @@ import type { DuplexChannel, ExecOptions, ExecResult, RemoteTransport } from './
 export const HOST_CONNECTION_LOST = 'host connection lost';
 
 const LOG_CONTEXT = 'remote-host';
-
-/** Asked before a connect ends the OTHER terminal backend running on the host. */
-export type ConfirmBackendSwitch = (info: BackendSwitchInfo) => Promise<boolean>;
 
 /** Something that provisions, launches and handshakes the host's helper. */
 export interface HostHelperLauncher {
@@ -115,13 +104,9 @@ export interface HostCallbackBinding {
   unbind(): void;
 }
 
-/** Shared tmux socket of the cockpit server on every host (same as local). */
-const CONTROL_SOCKET = tmuxSocket();
-
 /** The settings a dev-environment ensure() was run for; a change runs it again. */
 function ensureSettingsKey(): string {
-  const settings = loadSettings();
-  return JSON.stringify([settings.devEnv, backendForSetting(settings.terminalBackend)]);
+  return JSON.stringify(loadSettings().devEnv);
 }
 
 /** The message of a transport or launch failure, as the project used to report it. */
@@ -247,11 +232,10 @@ export class HostConnection {
   /**
    * Make the host connected: one SSH connect, one helper launch and one dev-env
    * ensure() however many projects ask at once (a failure rejects them all with
-   * the same error). On a connected host this is a no-op, unless the dev-env or
-   * terminal backend settings changed since the last ensure(), which is then run
-   * again (a declined backend switch rejects only this call; the host stays up).
+   * the same error). On a connected host this is a no-op, unless the dev-env
+   * settings changed since the last ensure(), which is then run again.
    */
-  ensure(confirmBackendSwitch?: ConfirmBackendSwitch): Promise<void> {
+  ensure(): Promise<void> {
     const current = this.ensuring;
     if (current && !current.stale) return current.run;
     // A run a disconnect or loss made stale is never handed out: it can only fail
@@ -261,7 +245,7 @@ export class HostConnection {
     const entry: { run: Promise<void>; stale: boolean } = { run: Promise.resolve(), stale: false };
     entry.run = (async () => {
       if (prior) await prior.catch(() => undefined);
-      await this.runEnsure(confirmBackendSwitch);
+      await this.runEnsure();
     })().finally(() => {
       if (this.ensuring === entry) this.ensuring = null;
     });
@@ -274,22 +258,21 @@ export class HostConnection {
     if (this.ensuring) this.ensuring.stale = true;
   }
 
-  private async runEnsure(confirmBackendSwitch: ConfirmBackendSwitch | undefined): Promise<void> {
+  private async runEnsure(): Promise<void> {
     if (this.closing) await this.closing;
     if (!this.isUp()) {
-      await this.connectHost(confirmBackendSwitch);
+      await this.connectHost();
       return;
     }
     const want = ensureSettingsKey();
-    if (want !== this.ensuredWith)
-      await this.ensureEnvironment(confirmBackendSwitch, want, this.generation);
+    if (want !== this.ensuredWith) await this.ensureEnvironment(want, this.generation);
   }
 
   private current(generation: number): void {
     if (generation !== this.generation) throw new StaleHostConnect(this.label);
   }
 
-  private async connectHost(confirmBackendSwitch: ConfirmBackendSwitch | undefined): Promise<void> {
+  private async connectHost(): Promise<void> {
     const generation = ++this.generation;
     logger.info(`SSH connect start: ${this.label}`, LOG_CONTEXT);
     try {
@@ -340,43 +323,29 @@ export class HostConnection {
     this.offHelperClosed = helper.client.onClosed(() => this.helperStopped(helper));
     logger.info(`Helper provision ok: ${this.label} (version=${helper.version})`, LOG_CONTEXT);
 
-    await this.ensureEnvironment(confirmBackendSwitch, ensureSettingsKey(), generation);
+    await this.ensureEnvironment(ensureSettingsKey(), generation);
     this.current(generation);
     // `connected` means the helper RPC is proven: a read issued on this edge works.
     this.machine.toConnected();
   }
 
   /**
-   * Dev-environment cap and terminal backend (per host): resolve the launcher from
-   * the settings and ensure() it. systemd-scope self-degrades to uncapped with a
-   * WARN; only a declined backend switch fails (nothing killed).
+   * Dev-environment cap (per host): resolve the launcher from the settings and
+   * ensure() it. systemd-scope self-degrades to uncapped with a WARN; nothing here
+   * stops what runs on the host or asks which terminal backend it runs.
    */
-  private async ensureEnvironment(
-    confirmBackendSwitch: ConfirmBackendSwitch | undefined,
-    want: string,
-    generation: number,
-  ): Promise<void> {
+  private async ensureEnvironment(want: string, generation: number): Promise<void> {
     const settings = loadSettings();
     const launcher = (this.deps.createEnvLauncher ?? createEnvLauncher)(settings.devEnv, {
       transport: this.transport,
       scopeUnit: DEV_ENV_SCOPE_UNIT,
       hostLabel: `${this.spec.user}@${this.spec.host}`,
-      serverStartCmd: `tmux -L ${CONTROL_SOCKET} start-server \\; ${tmuxServerOptionShell()}`,
-      backend: backendForSetting(settings.terminalBackend),
-      tmuxSocket: CONTROL_SOCKET,
-      confirmBackendSwitch,
     });
     try {
       await launcher.ensure();
     } catch (err) {
-      if (err instanceof EnvLauncherError && err.phase === 'backend-switch-declined') {
-        // The user declined ending the other backend's panes: nothing was killed.
-        // A host already up for other projects stays up; only this connect fails.
-        if (this.machine.current().state !== 'connected') await this.fail(generation, err.message);
-        throw err;
-      }
-      // Shipped modes never throw from ensure(). A throw here is the reserved
-      // devcontainer / unexpected mode: log and run uncapped rather than block.
+      // Shipped modes never throw from ensure(). A throw here is unexpected: log
+      // and run uncapped rather than block.
       logger.warn(`dev-env ensure failed, running uncapped: ${String(err)}`, 'dev-env');
       this.current(generation);
       this.envLauncher = null;
@@ -539,11 +508,27 @@ export class HostConnection {
 
   // ---- Teardown ---------------------------------------------------------------
 
-  /** Close the helper and forget everything tied to it. */
+  /**
+   * Close the helper and forget everything tied to it. On a lost connection the two
+   * channels closed here (the mux bridge's, the helper's) are already dead, and
+   * closing a dead channel can throw; the host's `disconnected` edge is reported
+   * right after this. So each of those closes runs on its own: one that throws is
+   * logged and stops nothing after it.
+   */
   private dropResources(): void {
+    const close = (what: string, run: () => void): void => {
+      try {
+        run();
+      } catch (err) {
+        logger.warn(
+          `closing the ${what} of ${this.label} failed: ${err instanceof Error ? err.message : String(err)}`,
+          LOG_CONTEXT,
+        );
+      }
+    };
     // The bridge's channel ran over the host's transport: close it, nothing reattaches
     // (the projects on the host see the host's own edge, not a bridge cycle).
-    this.mux?.close();
+    close('mux bridge', () => this.mux?.close());
     this.demux?.stop();
     this.demux = null;
     this.binds.clear();
@@ -551,7 +536,7 @@ export class HostConnection {
     this.offHelperClosed = null;
     const helper = this.helper;
     this.helper = null;
-    helper?.channel.close();
+    close('helper channel', () => helper?.channel.close());
     this.envLauncher = null;
     this.ensuredWith = null;
   }

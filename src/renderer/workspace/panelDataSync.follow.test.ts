@@ -61,7 +61,6 @@ vi.mock('@renderer/watch/hub', () => ({
     return () => {};
   }),
 }));
-vi.mock('@renderer/tmux/controlSession', () => ({ teardownControlSession: vi.fn() }));
 vi.mock('@renderer/terminal/terminalRegistry', () => ({ disposeProject: vi.fn() }));
 
 import { initPanelDataSync } from './panelDataSync';

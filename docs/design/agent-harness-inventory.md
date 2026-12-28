@@ -108,7 +108,8 @@ flowchart LR
   [MC](../../src/renderer/agent/modelCommand.ts) typed `/model` (Pi),
   [TK](../../src/renderer/agent/thinkingCommand.ts) typed `/thinking` (Pi),
   [TC](../../src/renderer/agent/threadCommands.ts) typed `/compact` and `/goal`,
-  [SC](../../src/renderer/agent/shellCommand.ts) typed `!command` (Codex, Pi).
+  [SC](../../src/renderer/agent/shellCommand.ts) typed `!command` (Codex, Pi),
+  [CD](../../src/renderer/agent/cdCommand.ts) typed `/cd` (Claude, Codex; refused elsewhere).
   Tests: [CAT](../../electron/main/agent/host/claude/adapter.test.ts),
   [XAT](../../electron/main/agent/host/codex/adapter.test.ts),
   [XRT](../../electron/main/agent/host/codex/review.test.ts),
@@ -121,7 +122,8 @@ flowchart LR
   [PIT](../../electron/main/agent/piManager.test.ts) (Pi through the manager and the real helper),
   [PMT](../../src/renderer/agent/piModel.test.tsx),
   [PCT](../../src/renderer/agent/piControls.test.tsx) (Pi thinking, `/compact`, `/` list, Send now),
-  [SET](../../src/renderer/agent/shellEscape.test.tsx) (the shell escape's confirm in the pane).
+  [SET](../../src/renderer/agent/shellEscape.test.tsx) (the shell escape's confirm in the pane),
+  [CDT](../../src/renderer/agent/changeDirectory.test.tsx) (the typed `/cd` and its approval in the pane).
 
 ## Version basis
 
@@ -148,12 +150,15 @@ port) of `thread/shellCommand` (idle, during a turn, with `timeoutMs`, interrupt
 The Antigravity surface and agy's ranks 28 to 42 were inventoried on 2026-12-22 against `main` at `2fd788a0` and agy
 1.6.1, with no model quota: a signed-in session with no prompt, and the fake-endpoint method for prompts
 (see [agy surface probed for the controls](#agy-surface-probed-for-the-controls)).
+agy's Auto level (rank 39) was probed on 2026-12-25 against agy 1.6.4 with a real model
+(see [agy Auto, probed with a real model](#agy-auto-probed-with-a-real-model)).
 
 | Item | Version | Evidence |
 | --- | --- | --- |
-| `@anthropic-ai/claude-agent-sdk` (pinned in `package.json`) | 0.3.335 | (S) `package.json` |
-| Claude Code CLI bundled with that SDK (`claudeCodeVersion`) | 2.1.335 | (S) SDK `package.json` |
-| Standalone `claude` on the inventory host (not used by the pane) | 2.1.347 | (P) `claude --version` |
+| `@anthropic-ai/claude-agent-sdk` (devDependency in `package.json`, pinned in `electron/main/agent/claudeSdk/pin.json`) | 0.3.335 | (S) `package.json` |
+| Claude Code CLI that SDK was built against (`claudeCodeVersion`; the app ships no CLI) | 2.1.335 | (S) SDK `package.json` |
+| Cockpit Claude floor `CLAUDE_MIN_VERSION` (equal to `claudeCodeVersion`, checked by a test) | 2.1.335 | (S) [claude.ts](../../src/shared/agent/claude.ts) |
+| `claude` on the inventory host's PATH (what a session runs) | 2.1.347 | (P) `claude --version` |
 | Claude Code command docs read | site as of 2026-12-19 (describes up to 2.1.349) | (D) |
 | `codex-cli` on the inventory host | 0.178.0 | (P) `codex --version` |
 | Cockpit Codex floor `CODEX_MIN_VERSION` | 0.173.0 | (S) [protocol.ts](../../electron/main/agent/host/codex/protocol.ts) |
@@ -168,13 +173,15 @@ The Antigravity surface and agy's ranks 28 to 42 were inventoried on 2026-12-22 
 | `agy` on the inventory host (Antigravity CLI, `agy acp`) | 1.6.1 (ACP protocol 1) | (P) `agy --version`, `initialize` |
 | Cockpit agy floor `AGY_MIN_VERSION` | 1.5.30 | (S) [agy.ts](../../src/shared/agent/agy.ts) |
 
-The Claude docs describe a newer CLI than the one the SDK bundles; a command the docs list may be
-absent from 2.1.335. The pane only offers what the running binary lists, so this skew cannot make a
-command appear that the binary lacks.
+The Claude docs describe a newer CLI than the SDK's `claudeCodeVersion`, and a session runs whatever
+`claude` the host has (at least 2.1.335); a command the docs list may be absent from the host's CLI. The
+pane only offers what the running binary lists, so this skew cannot make a command appear that the
+binary lacks.
 
 ## Claude (Claude Agent SDK)
 
-The adapter starts one `query()` with a never-ending prompt iterable (streaming input), applies
+The CLI is never shipped with the app: a session runs the `claude` on the login PATH of the host it
+runs on, at least `CLAUDE_MIN_VERSION` (see "Version check" below). The adapter starts one `query()` with a never-ending prompt iterable (streaming input), applies
 controls through `Query` methods, and folds the `SDKMessage` stream into pane events. The binary
 loads the user's own settings, skills, hooks, plugins and MCP servers (`settingSources: user,
 project, local`); the cockpit writes none of them.
@@ -232,7 +239,7 @@ project, local`); the cockpit writes none of them.
 
 | Capability | Mechanism | Cockpit state | Where | Notes |
 | --- | --- | --- | --- | --- |
-| Permission mode `default`, `acceptEdits`, `auto`, `plan`, `bypassPermissions` | `setPermissionMode()`; option `permissionMode` (S) | control | CA `applyMode`; Permissions picker; SP `CLAUDE_PERMISSION_MODES` | binary starts in `default`, then the chosen mode is applied; a report other than asked ends the session; any mode, `auto` included, can be the Preferences default; CAT |
+| Permission mode `default`, `acceptEdits`, `auto`, `plan`, `bypassPermissions` | `setPermissionMode()`; option `permissionMode` (S) | control | CA `applyMode`; Permissions picker; SP `CLAUDE_PERMISSION_MODES` | binary starts in `default`, then the chosen mode is applied; a report other than asked ends the session; any mode can be the Preferences default, and `auto` is the shipped one (a start mode the binary rejects leaves Ask with a notice); CAT |
 | Permission mode `dontAsk` | `setPermissionMode('dontAsk')` (S, P) | control | CA `applyMode`; Permissions picker; SP | "Don't ask": denies anything not already allowed, so it never asks (stricter than `default`); `changed` tone, never `danger`; also a Preferences default. Probed: answers `{mode: 'dontAsk'}` and reports it in `status` |
 | Bypass needs an allowed binary | option `allowDangerouslySkipPermissions` (S) | control | CA `start`; helper `allowBypass` | only for a session started in bypass |
 | Plan mode entered by the model | tool `EnterPlanMode` (S) | hidden | CA `disallowedTools` | the model cannot enter plan mode on its own; the user can pick `plan` |
@@ -341,7 +348,7 @@ project, local`); the cockpit writes none of them.
 
 | Capability | Mechanism | Cockpit state | Where | Notes |
 | --- | --- | --- | --- | --- |
-| Rename | `renameSession()` (local), helper `agent-rename` (remote) (S) | handled by the pane (`/rename`) | AP `send`; CA `rename` | names the tab too; a session with no transcript takes the name when a turn ends; APT, CAT |
+| Rename | `renameSession()` (local), helper `agent-rename` (remote) (S) | handled by the pane (`/rename`) and the tab strip's rename, one call | AP `send`; [renameAgentTab.ts](../../src/renderer/agent/renameAgentTab.ts); CA `rename` | names the tab and the session with one cleaned title (`src/shared/agent/sessionTitle.ts`; the helper replays its fixture); a session that keeps its own name leaves the tab renamed and says why; a session with no transcript takes the name when a turn ends; APT, CAT |
 | Fork | `forkSession()`; option `forkSession` with `resume` (S) | control | BM `fork`; helper `forkFrom`; SH Fork | a new tab and session id from the whole conversation, same directory, consent and permissions; `resumeSessionAt` not used; see [agent-pane-controls.md](agent-pane-controls.md#fork-and-stopping-one-subagent) |
 | Archive, unarchive, delete | `archiveSession`, `unarchiveSession`, `deleteSession` (S) | control (local) | AL resume list ("Show archived", Archive, Unarchive, Delete… with a confirm); CH `sdkSessions.action`; [sessionActions.ts](../../electron/main/agent/sessionActions.ts) | this machine only (no remote: the SDK's own mark and deletion records); `dir` reaches every git worktree of the repository, so never a session held anywhere in the profile; delete confirmed in main's own dialog |
 | Tag | `tagSession` (S) | not offered | | |
@@ -357,7 +364,7 @@ project, local`); the cockpit writes none of them.
 | `@` file mention | terminal picker (D); text `@path` expanded by the CLI at turn start unless `client_composed: true` (S: `sdk.d.ts` `clientComposed`) | control | AP `useFileMentions`; the helper's `agent-files` | the session directory's files, searched by the helper (never through a link, no dot-names but `.github` and three git/editor files, no colon); the chosen path goes into the text as `@path`, which the CLI then reads into the prompt (the cockpit does not set `client_composed`); residuals in the design; see [agent-pane-controls.md](agent-pane-controls.md#file-mentions) |
 | Read a file through the session | `readFile()` (S) | not offered | | the Content viewer reads files directly |
 | Files persisted | `system/files_persisted` (S) | not offered | | |
-| File links in replies | cockpit | handled by the pane | [ARCHITECTURE.md](../ARCHITECTURE.md) "Link routing (single authority)" | confined to project, worktree or session dir |
+| File links in replies | cockpit | handled by the pane | [ARCHITECTURE.md](../ARCHITECTURE.md) "Link routing (single authority)" | any existing file opens (outside the project as an external file); other schemes refused |
 
 ### Shell escape and terminal-UI features
 
@@ -375,9 +382,11 @@ project, local`); the cockpit writes none of them.
 | Capability | Mechanism | Cockpit state | Where | Notes |
 | --- | --- | --- | --- | --- |
 | Working directory | option `cwd` (S) | plumbing | CA `start` | the consented, resolved root |
+| Move the session's directory | `Query.setCwd` → control request `set_cwd` (runtime only, not in the SDK's types; binary 2.1.335, D) | handled by the pane (`/cd`) | CA `changeDirectory`, `BrokerAgentManager.changeDirectory` | moves the session and its transcript, then main restarts it in the new directory resuming it; `needs_trust` is refused, never accepted (accepting writes Claude's config); see [Change directory](agent-pane-controls.md#change-directory) |
 | Environment | option `env` (S) | plumbing | CA `start` | process env plus two flags |
 | System prompt | option `systemPrompt` (S) | plumbing | CA `start` | `claude_code` preset |
-| Binary path, runtime | options `pathToClaudeCodeExecutable`, `executable`, `executableArgs`, `extraArgs`, `spawnClaudeCodeProcess` (S) | plumbing | CA `start` | own process group; broker process over the helper |
+| Binary path, runtime | options `pathToClaudeCodeExecutable`, `executable`, `executableArgs`, `extraArgs`, `spawnClaudeCodeProcess` (S) | plumbing | CA `start` | always the bare `claude` (`CLAUDE_EXECUTABLE`), which the SDK never runs: the broker's process is the view, and the helper runs the host's own `claude` from its login PATH; the app ships no CLI (without a path the SDK would look for its own platform package and throw) |
+| Version check | `claude --version` against `CLAUDE_MIN_VERSION`, the SDK's `claudeCodeVersion` (S) | plumbing | helper `checkClaude`; CA `probe` | refused before any broker exists, in plain words naming the host (`claudeRefusal`); this computer's launcher greys Claude out below the floor |
 | Abort and timeouts | options `abortController`, `loadTimeoutMs` (S) | not offered | | |
 | Project config root | option `projectConfigRoot` (S) | not offered | | |
 | Debug output | options `debug`, `debugFile`, `stderr` (S) | not offered | | stderr is ignored |
@@ -407,7 +416,8 @@ docs (D).
 | Plan mode, sign-in, exit | `/plan`, `/ultraplan` (removed), `/login`, `/logout`, `/exit` (D) | hidden | CM `NEVER_OFFERED` | plan is a Permissions choice |
 | Goal | `/goal` (D) | typed command if listed (U) | | Claude Code has goals too |
 | Review and other bundled skills | `/code-review` (`/review`, `/ship:review`), `/security-review`, `/simplify`, `/loop`, `/batch`, `/debug`, `/doctor`, `/claude-api`, `/claude-approvals`, `/claude-in-chrome`, `/dataviz`, `/design`, `/design-sync`, `/eval-builder`, `/fewer-permission-prompts`, `/motion`, `/run`, `/run-skill-generator`, `/verify`, `/ship`, `/steward`, `/slides`, `/whiteboard`, `/update-config`, `/workflow-authoring`, `/plugin-authoring`, `/artifact-capabilities`, `/artifact-diagramming`, `/deep-research`, `/skill-doctor` (D) | typed command if listed (U) | CM `toAgentCommands` | skills, not settings |
-| Session actions | `/branch`, `/fork`, `/subtask`, `/rewind`, `/resume`, `/recap`, `/export`, `/copy`, `/diff`, `/btw`, `/tasks`, `/workflows`, `/list-agents`, `/add-dir`, `/cd`, `/memory`, `/hooks`, `/permissions`, `/skills`, `/plugin`, `/reload-skills`, `/reload-plugins`, `/status`, `/notifications`, `/help`, `/sandbox`, `/rate-limit-options`, `/insights`, `/team-onboarding` (D) | typed command if listed and not terminal-bound (U) | CM `toAgentCommands` | many open dialogs: the binary's `terminal_slash_commands` hides those it tags |
+| Session actions | `/branch`, `/fork`, `/subtask`, `/rewind`, `/resume`, `/recap`, `/export`, `/copy`, `/diff`, `/btw`, `/tasks`, `/workflows`, `/list-agents`, `/add-dir`, `/memory`, `/hooks`, `/permissions`, `/skills`, `/plugin`, `/reload-skills`, `/reload-plugins`, `/status`, `/notifications`, `/help`, `/sandbox`, `/rate-limit-options`, `/insights`, `/team-onboarding` (D) | typed command if listed and not terminal-bound (U) | CM `toAgentCommands` | many open dialogs: the binary's `terminal_slash_commands` hides those it tags |
+| Change directory | `/cd` (`local-jsx`, a terminal dialog unavailable over the SDK, D) | handled by the pane | AP `send`, CA `changeDirectory` | the binary's own is hidden; the pane's `/cd` moves the session through `set_cwd` and restarts it there (see Config, "Move the session's directory") |
 | Cloud, account and product | `/access`, `/artifacts`, `/autofix-pr`, `/background`, `/schedule`, `/teleport`, `/remote-control`, `/remote-env`, `/desktop`, `/ultrareview`, `/web-setup`, `/install-github-app`, `/install-slack-app`, `/chrome`, `/ide`, `/mobile`, `/upgrade`, `/passes`, `/privacy-settings`, `/project`, `/tags`, `/setup-bedrock`, `/setup-vertex`, `/bug`, `/feedback`, `/changelog`, `/restart`, `/stop`, `/stickers`, `/buddy`, `/radio`, `/powerup` (D) | not applicable | | terminal or cloud product features; shown only if the binary lists them untagged (U) |
 | Terminal display | `/theme`, `/tui`, `/vim` (removed), `/voice`, `/keybindings`, `/terminal-setup`, `/statusline`, `/scroll-speed` (D) | not applicable | | |
 | Removed | `/pr-comments` (D) | not available | | |
@@ -466,7 +476,7 @@ rules, skill approval, request permissions, MCP elicitations); `SandboxMode` = `
 
 | Capability | Mechanism | Cockpit state | Where | Notes |
 | --- | --- | --- | --- | --- |
-| Permission presets (Ask, Auto-review, Full Access, Read Only) | `approvalPolicy`, `sandbox`, `approvalsReviewer` on start/resume; `sandboxPolicy` etc. on `turn/start` (P) | control | XA `permissionSettings`; SP `CODEX_PRESETS` | values matching none show as `Custom (...)`; any preset can be the Preferences default (Auto-review as the opt-in `approvalsReviewer`, after a confirm); XAT |
+| Permission presets (Ask, Auto-review, Full Access, Read Only) | `approvalPolicy`, `sandbox`, `approvalsReviewer` on start/resume; `sandboxPolicy` etc. on `turn/start` (P) | control | XA `permissionSettings`; SP `CODEX_PRESETS` | values matching none show as `Custom (...)`; any preset can be the Preferences default; Auto-review is the shipped one (in force unconfirmed where a new profile's first file or the one-time conversion wrote it; a confirm to go back to it), a codex without `auto_review` runs Ask for approval with a notice; XAT |
 | Granular approval policy | `AskForApproval.granular` (P) | not offered | | shows as `Custom` if reported (U) |
 | External sandbox | `SandboxPolicy.externalSandbox` (P) | not offered | | ranks looser than every known sandbox |
 | Applied settings report | `thread/settings/updated` (P) | handled by the pane | XA `notification` | a looser report ends the session; a stricter one is adopted |
@@ -615,7 +625,8 @@ reports it) and enabled skills; any other `/text` is sent to the model as text (
 | Status, usage, diff, recap, init | `/status`, `/usage`, `/diff`, `/recap`, `/init` | not offered | | usage meter and limits cover part of `/status`, `/usage` |
 | Memories, experimental, import, feedback | `/memories`, `/experimental`, `/import`, `/feedback` | not offered | | |
 | Background terminals, side chat, subagents | `/ps`, `/stop` (`/clean`), `/side` (`/btw`), `/subagents`, `/agents` | not offered | | |
-| Working directory and worktree | `/cd`, `/pwd` (`/cwd`), `/worktree` | not offered | | the session's root is fixed at start |
+| Change directory | `/cd` | handled by the pane (over a helper) | AP `send`, `BrokerAgentManager.changeDirectory` | a restart in the new directory resuming the thread (`thread/resume` with `cwd`); see [Change directory](agent-pane-controls.md#change-directory) |
+| Working directory and worktree | `/pwd` (`/cwd`), `/worktree` | not offered | | the pane header shows the directory |
 | Terminal and product UI | `/ide`, `/config`, `/keymap`, `/vim`, `/setup-default-sandbox`, `/copy`, `/exit`, `/quit`, `/logout`, `/presets`, `/daybreak`, `/voice`, `/app`, `/raw`, `/debug-config`, `/statusline`, `/title`, `/theme`, `/pets` (`/pet`), `/tui`, `/export`, `/daemon`, `/warnings` | not applicable | | |
 | `@` file search | TUI (U) | control | AP `useFileMentions`; the helper's `agent-files` | `@path` text through the helper's search, not `fuzzyFileSearch` (see [File mentions](agent-pane-controls.md#file-mentions)) |
 | Shell escape `!` | TUI (U) | handled by the pane | [Shell escape](agent-pane-controls.md#shell-escape) | over `thread/shellCommand` (row above); image paste is the `image` input (control) |
@@ -677,7 +688,7 @@ written by four RPC setters (`set_auto_compaction`, `set_auto_retry`, `set_steer
 
 | Capability | Mechanism | Cockpit state | Where | Notes |
 | --- | --- | --- | --- | --- |
-| Approval step, sandbox | none (D, P) | not available | | the setup panel says so |
+| Approval step, sandbox | none (D, P) | not available | | the setup panel says so; Preferences says "Pi never asks" in place of a default (no Auto mode is added: the full level already is one) |
 | Tool level: Pi's configured tools | launch with Pi's own selection (cockpit) | control | SP `PI_TOOL_ACCESS`; BM `piPermissions` | default; `danger` tone, `unsafe` badge |
 | Tool level: read-only | `--tools read,grep,find,ls --no-mcp --exclude-tools bash,edit,write` (P) | control | [pi.ts](../../src/shared/agent/pi.ts) | a change restarts Pi on the same session ([Pi tool access](agent-pane-controls.md#pi-tool-access)) |
 | Tool watch | system message `toolsAdded`; `tool_execution_start` (P) | handled by the pane | PA `watch` | read-only session stopped on a foreign tool; detection, not prevention |
@@ -800,6 +811,7 @@ Pi's built-in commands (D `slash-commands.md`) run only in its terminal UI. In t
 | Compact | `/compact [instructions]` | handled by the pane (`capabilities.compact`, `compactInstructions`) | TC; AP `send` | refused while a turn runs |
 | Session info | `/session` | not offered | | with the usage gap |
 | New, resume, tree, fork, clone, import | `/new`, `/resume`, `/tree`, `/fork`, `/clone`, `/import` | not offered | | each needs a decision (see invariants below) |
+| Change directory | `/cd` typed in the pane (Pi has none; `--fork <file>` into the current directory gives a new session id) | refused in the pane (`/cd` unless an extension lists one) | CD; AP `send` | a resume by `--session-id` in another directory starts an empty session; see [Change directory](agent-pane-controls.md#change-directory) |
 | Copy, export, share, bug | `/copy`, `/export`, `/share`, `/bug` | not applicable | | `/share` uploads the session |
 | Settings and terminal UI | `/settings`, `/scoped-models`, `/hotkeys`, `/changelog`, `/quit`, `/llama` | not applicable | | |
 | Sign-in, trust, MCP, reload | `/login`, `/logout`, `/trust`, `/mcp`, `/reload` | not applicable | | no RPC equivalent; `/trust` saves a decision; the bundled `mcp` extension command does run over RPC with dialogs but is not listed (not verified in the pane) |
@@ -831,7 +843,7 @@ the read-only commands only need the usual gap work.
 Status: **a harness**. `agy` is a harness id: the launcher starts a new session, the level picker, approvals,
 questions, interrupt, resume, restore and the transcript work, and so do the `/` list, the model and thinking
 pickers, the context meter and the plan (ranks 28, 29, 30, 32), Send now, images in a message and `@` file mentions
-(ranks 31, 33, 36), and the earlier-sessions list, plan limits and Fork (ranks 34, 35, 37), all verified with a stand-in agy over the real helper and unit tests (no real agy ran in the app, and no real
+(ranks 31, 33, 36), the earlier-sessions list, plan limits and Fork (ranks 34, 35, 37), and the Auto level as the default of a new session (rank 39), all verified with a stand-in agy over the real helper and unit tests (no real agy ran in the app, and no real
 `agy usage`). Still missing: the rest of
 [agy gaps](#agy-gaps-ranks-28-to-42), ranked from the surface probed below. agy has no column in the
 [cross-harness comparison](#cross-harness-comparison) yet.
@@ -843,7 +855,7 @@ What the adapter sends and how each of agy's messages maps (the probe record of 
 | --- | --- | --- |
 | `initialize` (protocol 1, form elicitation, no `fs`/`terminal` capability) | the start; refused for another protocol or an agy older than 1.5.30, naming both | built |
 | `session/new`, `session/load` | new session; resume and restore by session id; -32000 shows the sign-in text and stops agy; -32002 is `agy-session-gone` (main halts the tab); every failed start stops agy, except one that found the broker holding another session or naming a session id the cockpit does not accept; a start waiting on another window's load fails when that load fails | built |
-| `session/set_mode` | the level picker (Plan, Ask, Accept edits, only those agy reports) and the mode set after every new, load, attach and gap; a set that fails after the start ends the session; a pick agy refuses is judged by its report made meanwhile, one it does not answer ends the session | built |
+| `session/set_mode` | the level picker (Plan, Ask, Accept edits, Auto, only those agy reports; Auto is the default of a new session, Ask with a notice where agy does not list or take it) and the mode set after every new, load, attach and gap; a set that fails after the start ends the session; a pick agy refuses is judged by its report made meanwhile, one it does not answer ends the session | built |
 | `session/set_config_option` | the model picker (`model`) and the Thinking picker (`thought_level`, only with two levels or more), only a value agy last offered, only on a helper whose state line names `configIds`; agy's answer (the whole config) is adopted; a pick agy took is recorded in the app (`agy-session-choices.json`) and set again after this view's own `session/load`, the model first, holding the turn; one not taken again leaves agy's default with a notice; never `configId: mode` (refused by the client and the helper) | built (fake agy only) |
 | `session/prompt`, `session/cancel` | send, interrupt (every waiting request answered cancelled) | built |
 | `session/prompt` during a turn | Send now and Send all now: a second prompt while one is open, refused while the level or model is being set (a user's pick or the choice set again after a load), a gap or a load's replay holds the turn, or this view's last message has not reached agy; taken once the proxy's "prompt started" frame for it came; the turn runs until the last open prompt ended (the first prompt's answer carries no `usage`, the last one's does); agy reads it at its next step, never in the middle of a tool call (P, fake); an Interrupt ending both open prompts (U: the fake ends every open prompt on `session/cancel`) | built (fake agy only) |
@@ -889,7 +901,7 @@ that needs a prompt; the fake model answers text, or a tool call the probe scrip
 | Config options | three `select` options with `currentValue` and `options` (`value`, `name`): `model` (8 base models), `thought_level` (Low, Medium, High, Extra for Gemini Neon; 3 levels for Gemini Carbon), `mode` (the four modes) | (P) |
 | `session/set_config_option` | answers the whole `configOptions`; a model change replaces the `thought_level` options and resets it to the new model's default, and emits two `config_option_update` and two `available_commands_update`; an unknown value is -32602 with agy's text ("Unknown model ID", "Thinking level ... is not offered for model ..."); the next turn calls the chosen model; accepted during a turn; nothing written to agy's settings | (P); next turn, during a turn (P, fake) |
 | Choice across a reload | after `session/load` (or `session/resume`) in a new process the model and thinking level are agy's defaults again, not the session's last choice | (P, fake) |
-| Mode through the config option | `session/set_config_option` with `configId: mode` changes the mode **without** a `current_mode_update` | (P, fake) |
+| Mode through the config option | `session/set_config_option` with `configId: mode` changes the mode **without** a `current_mode_update` on 1.6.1; 1.6.4 sends one for it too (see [the Auto probe](#agy-auto-probed-with-a-real-model)). Never sent either way | (P, fake); 1.6.4 (P) |
 | `session/set_model` (ACP unstable) | accepted (empty answer) | (P) |
 | `available_commands_update` | after `session/new` and again after every config or mode change; each entry `name` and `description` only (no input hint); 53 on the probe account: agy's own and the user's skills (see [agy commands](#agy-commands)) | (P) |
 | `usage_update` | at `session/new` (`used: 0`, `size: 1048576`) and after each model call (`used`, `size`, `_meta.antigravity.turnUsage`: input, output, cached read and write, thought, total tokens) | (P); per call (P, fake) |
@@ -904,6 +916,24 @@ that needs a prompt; the fake model answers text, or a tool call the probe scrip
 | `invoke_subagent` | a `tool_call` of kind `other` with `TypeName`, `Role`, `Prompt` (and `Model`, `Workspace`); no update for another session id reached the client | row shape (P, fake); a subagent that runs (U) |
 | Tools declared to the model | `read_file`, `run_command`, `manage_task`, `update_steps`, `send_message`, `schedule`, `invoke_subagent`, `define_subagent`, `manage_subagents`, `write_file`, `edit_file`, `search_web`, `run_workflow`, `swarm`, `ask_question` | (P, fake) |
 | Plan limits | not over ACP; `agy usage --json` (outside ACP, no model call): groups ("Gemini Models", "Claude and GPT models"), each with a `weekly` and a `5h` bucket of `remaining_fraction` and `reset_time`; its answer also names a `conversation_id` | (P) |
+
+### agy Auto, probed with a real model
+
+Probed on 2026-12-25 against agy 1.6.4, a real signed-in session with model turns (the one probe in this section
+that spent quota). All (P) unless marked.
+
+| Surface | What agy does |
+| --- | --- |
+| Modes | `session/new` lists `default`, `accept-edits`, `auto` ("Approve edits and safe commands; ask before irreversible actions.") and `plan`, the same in `modes.availableModes` and in the `mode` config option; it always starts at `default` |
+| `session/set_mode auto` | answers `{}`, then `current_mode_update(auto)` and `config_option_update(auto)` |
+| Without asking, at Auto | edits; `ls`; an `rm` in the working directory; reads outside the working directory; a network `curl` (agy's sandbox blocked it, agy told the model to retry with `rawInput.BypassSandbox: true`, and that retry ran with no request) |
+| The one request seen | `rm -rf` with `BypassSandbox: true`: `session/request_permission` with allow and deny and `_meta.antigravity.autoReview` `{ decision: 'escalated', mode: 'auto' }`; a deny ended the turn |
+| Sandbox | Auto turns agy's sandbox on itself. Auto was still listed on a host whose sandbox could not start; plain commands then failed closed (exit 71). agy's documentation says Auto is not offered where unprivileged user namespaces are blocked (Linux) (D) |
+
+Not verified: whether the `rm -rf` request comes in a normal run (seen once); writes outside the workspace; Linux
+and a remote host; MCP tools and subagents under Auto; Auto after `session/load` or a resume; how Auto combines with
+the skip flag and with strict rules in agy's settings. What the cockpit does with these:
+[agent-pane-controls.md](agent-pane-controls.md#antigravity-agy-levels) "Auto".
 
 ### agy commands
 
@@ -1051,7 +1081,7 @@ status and control, archive and delete (only `agy conversations clean`, a CLI th
 | 36 | `@` file mentions (**built**: fake agy only) | a `resource_link` (or a `resource` with text) becomes an `@[path]` mention the model reads (P, fake); whether typed `@path` text is expanded is (U) | `@` file mentions (`fileMentions`, the helper's `agent-files` search); the chosen file sent as a `resource_link` block | S | rank 33's prompt blocks | the helper's path checks keep the file inside the session directory; agy reads it with its own read tool under the session's level |
 | 37 | Fork into a new tab (**built**: fake agy only) | `session/fork`: a new session id with the whole conversation, no model call; its title is its first message (P; with turns P, fake) | Fork in the pane header (offered only when agy announces `sessionCapabilities.fork`) and `fork.ts`'s rules (new agent id, `consentedRoot`); an agy fork always starts at Ask (owner decision D1), with agy's own model and thinking defaults | M | a fork made by a short `agy acp` in the helper (the source broker's proxy binds one session), then a new tab loading the fork's id; both allowlists | the source is only read by the fork, and whether a fork made while the source's broker writes a turn is consistent is (U): fork only an idle source; the fork is a new conversation for the one-writer guard |
 | 38 | Subagents | `invoke_subagent`, `swarm`, `run_workflow`, `manage_subagents` are tool calls of kind `other` (P, fake); no update of a child conversation reached the client (P, fake); their approvals reach the parent session (D) | the Subagents area, once agy reports children | L | agy reporting child conversations over ACP (U) | until then they stay tool rows; `/browser`, `/swarm`, `/teamwork`, `/boost` start them |
-| 39 | Auto level | `auto` mode, offered by a signed-in session ("approve edits and safe commands; ask before irreversible actions") (P); depends on agy's terminal sandbox (P) | the level picker, danger tone | S | the owner's decision; a real-model check of what Auto approves | withheld (proposal A11); if offered: `isDangerousPermission`, never a default, the helper's `acpModes` gains it |
+| 39 | Auto level (**built**: the default of a new session; real agy 1.6.4 probed, the adapter checked against the fake agy only) | `auto` mode, offered by a signed-in session ("approve edits and safe commands; ask before irreversible actions") and set by `session/set_mode` (P); turns agy's terminal sandbox on itself (P); see [the Auto probe](#agy-auto-probed-with-a-real-model) | the level picker (`changed` tone, `AGY_AUTO_TONE`), the Preferences default, the helper's `acpModes` | S | none (the owner decided: Auto is the default on every harness) | offered only when the session lists it; not listed, refused or an older helper is Ask with a notice; a resume and a fork still start at Ask; nothing is watched for un-asked actions at Auto; agy's reviewer is opaque and granted a network command outside the sandbox with no request; "offered" does not prove the sandbox works |
 | 40 | `/goal` | agy's own stop hook: up to 10 continuations per prompt until the model writes `<!-- GOAL_COMPLETE -->`, on for every later prompt; no ACP read or clear; `/goal clear` did not clear it (P, fake) | the `/` list only (no goal row: nothing to read) | S | the owner's decision | quota: up to 11 model calls per message for the rest of the session; listing it as is, refusing it, or listing it with the cost stated is the decision |
 | 41 | Account tier | `_meta.antigravity.tier` (plan name, upgrade address) on `session/new` (P) | a line in the setup panel | S | none | display only; the upgrade address is never opened by the pane |
 | 42 | Background work outside a prompt | a one-shot `schedule` kept its prompt open until it fired (P, fake); a recurring or daemon schedule, `manage_task` background tasks and subagent wake-ups outside a prompt are (U) | the broker's prompt bookkeeping and idle reaper | L | a probe of a daemon schedule (no quota on the fake endpoint) | today a request raised outside a prompt with no view attached is declined, and the idle reaper stops an agy with no open prompt, which may end its schedules |
@@ -1116,7 +1146,7 @@ session, calls a model, or writes harness config. In a shell where `codex` is al
   modes and compatibility.
 - [ui-subagents-area.md](ui-subagents-area.md) — the Subagents area and per-subagent stop.
 - [unified-tabs.md](unified-tabs.md) — launch, consent, resume and remembered sessions.
-- [The Pi harness proposal](../proposals/pi-harness.md) — launch, tool access, events and the probes behind them.
+- [Pi tool access, model and commands](agent-pane-controls.md) — launch, tool access, events and the probes behind them.
 - Claude Code commands reference: `https://code.claude.com/docs/en/commands` (D).
 - Codex CLI slash commands: `https://learn.chatgpt.com/docs/cli/slash-commands` (D).
 - Pi RPC reference, events and slash commands: the `docs/` directory shipped in the installed

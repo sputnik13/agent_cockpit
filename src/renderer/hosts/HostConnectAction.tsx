@@ -3,6 +3,7 @@ import type { HostInfo } from '@shared/hosts';
 import { useProjectsStore } from '../providerClient';
 import { Button } from '../ui';
 import { useHostsStore } from './hostsStore';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 /**
  * A host row's one connection action, shared by the Hosts dialog and the All projects area's Hosts panel
@@ -72,7 +73,7 @@ export function useHostConnectAction(
         announce(kind === 'connect' ? `Connected ${host.name}` : `Disconnected ${host.name}`);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = ipcErrorText(err);
       setProblem(`Could not ${kind} ${host.name}: ${msg}`);
       announce(`${host.name}: ${kind} failed`);
     } finally {

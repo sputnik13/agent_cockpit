@@ -14,11 +14,9 @@ import type { RemoteConnectionSpec } from '@shared/providers/types';
 
 const hoisted = vi.hoisted(() => ({
   settings: {
-    deterministicSessionNames: false,
     muxPersistScrollback: true,
     muxScrollbackLines: 10_000,
-    terminalBackend: 'tmux',
-    devEnv: { mode: 'tmux', memoryMaxMb: 16384 },
+    devEnv: { mode: 'none', memoryMaxMb: 16384 },
   },
   pool: null as unknown,
 }));
@@ -238,7 +236,6 @@ describeDb('hosts over the real connection owners', () => {
   });
   afterEach(async () => {
     for (const p of providers.splice(0)) {
-      p.tmuxControl().close();
       await p.disconnect().catch(() => undefined);
     }
     db.close();

@@ -6,12 +6,19 @@
 
 **Implemented, with the differences listed below.** The [Attention inbox](#attention-inbox), the
 [host chip](#host-chip), the [Hosts dialog](#hosts-dialog) (edit address and Add host included),
-[the location chip](#panels-and-the-location-chip) with panels that follow or pin, terminal windows
-on other hosts with their offline card and the New window dialog, and moving windows between
+[the location chip](#panels-and-the-location-chip) with panels that follow or pin on any host, terminal windows
+on other hosts with their offline card, and moving windows between
 projects, projects as names, the delete and merge dialogs, the orphan notice and Go to are in the
-app. Not built: the first-run screen after the upgrade, the New window dialog's directory tree and
-recent directories, the project tab's `! host` badge and aggregate status, panels following a window
-on another host, agent windows on other hosts, and OS notifications for finished and problem events
+app. Creating a window is built differently from this record: one create path (⌘T and `+` at once,
+the New agent dialog on ⇧⌘T, "New terminal in another folder…" with the shared Host and Folder
+controls, their completion, Browse tree and recent folders) replaced the New window dialog and its
+⇧⌘O chord; the dialog is removed, and a project's first tab comes from the New project dialog (a name
+and a folder, with the same controls; see "What the projects-as-names-in-the-UI build does" below); see
+[unified-tabs.md](unified-tabs.md) "Creating a tab" and "Choosing a folder". The status bar's active tab line and host list, the project tab's `! host` badge and a terminal
+tab that waits for a host that is down are in the app
+([docs/ARCHITECTURE.md](../ARCHITECTURE.md) "One Status per Presence"), and so are folder listing and checking on any connected host and agent windows on other hosts
+([docs/ARCHITECTURE.md](../ARCHITECTURE.md) "Agents on Any Host"). Not built: the
+first-run screen after the upgrade, and OS notifications for finished and problem events
 (descoped; the existing opt-in notification for a new need is unchanged). Where this record says
 "today", that is the app before the attention inbox. The architecture is in
 [docs/ARCHITECTURE.md](../ARCHITECTURE.md) ("Hosts (first-class, derived from projects)", "Panels by
@@ -24,7 +31,9 @@ What the inbox build does differently from this record:
 - The coverage line is grouped by host and names the projects there: "<host> is not connected: its
   agents are not listed (<projects>)" with "Connect <host>"; a local project with remembered agent
   tabs that is not open yet reads "This computer: <project> is not open; its agents are not listed"
-  with "Open". Connect opens those projects without switching to them.
+  with "Open". Connect opens those projects without switching to them. A project whose folder's host
+  is up but whose agent tabs are on a host that is down is named on that host's line, and its Connect
+  is that presence's own Reconnect. A row's host chip is the host the agent runs on.
 - Loading reads "Checking agent sessions…"; an error reads "Could not read the attention inbox"
   with Retry (there is no per-host error yet).
 - The docked panel marks items seen when focus enters it, not when it is shown, because a hidden
@@ -35,12 +44,16 @@ What the panels build does differently from this record:
 - The chip sits at the left of each panel's first toolbar row (Changes and Explorer: the worktree
   row; Workgraph: the search row, shown also while the graph loads or is empty), not in the dock
   tab header, which Dockview owns.
-- Following goes only to a window on the project's own host; a window on another host leaves the
-  panels on the project's directory. A terminal tab is
-  always at the project's directory.
-- The menu's "Pin to" list holds the project's directory and the other directories of its agent
-  windows on the project's own host (terminal windows have no recorded directory yet). A window on
-  another host is not offered, and main refuses such a pin, as following does not go there.
+- Following goes to the active tab's location on whichever host it runs: an agent window's, a
+  terminal window's on another host, and the folder a terminal on the project's own host was
+  started in. A terminal whose folder was never kept, and a tab that waits for its host, leave the
+  panels on the project's directory.
+- The menu's "Pin to" list holds the project's directory and the other locations of its windows on
+  every host (agent windows, terminal windows on other hosts, the folders of its terminals on its
+  own host). An entry on another host than the shown location's names that host. Main accepts a pin
+  wherever the project owns a record, and refuses one it does not own.
+- A location on a host that is down stays the shown one: the three panels show that host's
+  not-connected block (its reason, Reconnect, Show in Logs) in place of any data.
 - The tooltip is the native `title` (the full directory, the host and the mode; when pinned with
   the active window elsewhere, "Pinned: the active window is in <directory>."). The announcer is
   one `aria-live="polite"` region owned by the first mounted chip and placed at the end of the
@@ -88,30 +101,114 @@ What the hosts build does differently from this record:
   or another known host the projects move to); "Disconnect and change" (or "Change address" when
   nothing is open) applies it, Back returns to the form, Escape leaves it. Each project keeps its
   own key file. Nothing reconnects; agents ask for consent again at the new address. A project's
-  own Edit in Manage projects still changes just that project; its dialog is titled "Edit the
-  connection of <project>" (no "remote project") and says so.
+  own project folder is changed from its folder list in Manage projects ("Change…"), which still changes
+  just that project; the dialog is titled "Edit the project folder of <project>" (no "remote project")
+  and says so, and that the change disconnects the project on every host it uses.
 - Connect connects every project of the host without switching to any; Disconnect first says that
   the host's N projects disconnect while sessions keep running on the host.
 - The host chip replaces the kind badge in the status bar, and the status bar's chip opens the
   dialog. Project tabs and Manage projects rows show no host chip, host code or `user@host` (a
-  project is a named group whose home host is only a default); a tab keeps its own connection dot
-  and its tooltip gives the full connection, and every Manage projects row looks the same. The
-  inbox row keeps its interim chip.
+  project is a named group, and the host of its project folder is only a default); a tab's tooltip gives the full
+  connection, and every Manage projects row looks the same (the folder list under a row names the hosts
+  the project uses). The inbox row keeps its interim chip.
+- The project tab keeps a dot, which this record removes: it is every connection of the project
+  together (connected on every host it uses, connecting, some hosts down, failed, or not
+  connected), beside the `! host` badge. The badge reads `! host`, or `! N hosts` for several, and
+  names the hosts in its tooltip and accessible name; it shows for a host that is down while the
+  project is otherwise connected or connecting, and for a failed connection. A project that is
+  simply not connected (by the user or the idle limit) shows no badge.
+- The status bar's host list is inline in the bar, shown once the project is on two or more
+  hosts: a "Hosts" button (the dialog) and one chip per host with this project's state there and
+  Reconnect where it is down. Disconnect is in the bar only for a remote project's own folder's
+  host; another host is disconnected from the Hosts dialog.
+- A new terminal on a host that is down is accepted as a tab that waits with the offline card
+  ([unified-tabs.md](unified-tabs.md) "A tab that waits for its host"); an agent tab waits the
+  same way and asks for the folder's approval in the tab once its host is connected.
+- Panels at a location on a host that is down show that host's not-connected state, with its
+  reason and the same Reconnect, on the project folder's host and on any other.
+
+What the projects-as-names-in-the-UI build does (the wording, a new project, a project's folders
+and hand-offs by host):
+
+- **Words.** The UI has no "home" and names no "other host". A project's stored connection is its
+  **project folder**: a host and a folder on it, where a new tab opens when nothing else decides. A
+  host is named by its name ("This computer" for this one). `src/renderer/wording.static.test.ts`
+  reads every string, template and JSX text of the renderer's non-test sources and fails on "home
+  host", "its/the/a project's home", "at home", "homed", "off-home", "other host(s)", "another host"
+  and "default place"; two Preferences sentences about applying a terminal setting "on every other
+  host" are the only exemptions, listed in the test. Code identifiers, stored keys and channel names
+  keep their names (`home`, `homeless`, `pinned-home`).
+- **New project.** "New project…" (the Add project menu and Manage projects) opens one dialog: Name
+  (optional; empty means the folder's name, told apart from a project that already has it with a
+  counter) and the shared Host and Folder controls, with every listed host and this computer to
+  choose from. The keyboard starts in the name; ↵ there goes on to the folder. The folder is checked
+  before Create project is enabled: a folder that is not there keeps it disabled with the reason, a
+  host that cannot be asked now (not connected) does not, and the folder is then checked when the
+  project is created. Create makes the project and asks main for its first terminal on that host
+  and folder; main places the project there (the project folder), connects the host, checks the
+  folder and creates the terminal, and the project is shown (Manage projects, when it was open
+  behind the dialog, closes). A first tab main refuses stays in the
+  dialog with main's sentence; trying again asks for the tab in the same project (renamed when the
+  name was changed meanwhile, never created twice); closing the dialog removes the project it
+  created, and says so in a toast, with where the project is listed, when it could not be removed.
+- **"New project from folder…"** is the one-step shortcut on this computer: the system's folder
+  dialog, then the project, named after the folder. "Remote (SSH)…" stays for a project on a host
+  that is not listed yet (it asks for the host's address, a folder and an optional name).
+- **Choose folder…** on a project with a name and no tab (Manage projects, "No windows yet") is the
+  same dialog without the name; its first tab opens in the folder chosen and Manage projects closes
+  once the project is shown. Cancelling leaves that project as it was.
+- **The folders a project uses.** Under each project in Manage projects: one group per host the
+  project uses, the project folder's host first with the project folder first (tagged "project
+  folder"), then the folder of every tab the app remembers there, once each, with what runs in it
+  ("2 terminals, 1 agent"). The list is read from main's memory when it is shown and again when the
+  project's window records change: agent tabs on every host, terminal tabs on hosts other than the
+  project folder's, and the folder each terminal on the project folder's host was started in.
+  Nothing is connected to list it. A read that fails keeps what could be read and says "The folders
+  of this project's tabs could not all be read."
+- **Changing the project folder.** "Change…" beside the project folder (the row itself has no Edit).
+  For a project on a host over SSH it is the project's connection edit, prefilled, titled "Edit the
+  project folder of <project>" with the field named Folder; for a project on this computer it is a
+  Folder field with completion, Browse and the check, on this computer only. Both save through the
+  existing project edit with its consequences, which the dialog states: the project is disconnected
+  on every host it uses, what runs in its tabs keeps running, and Run and `cockpit open` follow the
+  new folder. Save is off until the folder differs and (on this computer) was found.
+- **Hand-offs by host.** "Type in terminal tab" lists the terminal tabs on the host of the agent
+  the command comes from, and says "Only terminal tabs on <host> are listed: the agent runs there,
+  and the paths in its command are paths on that host." when the project has others. "New terminal"
+  there opens on that agent's host in its folder. See [unified-tabs.md](unified-tabs.md)
+  "Hand-offs".
+- **"New <kind> in…"** on a tab's menu was already in the app (the agent dialog with that tab's
+  harness chosen, or the terminal's Host and Folder dialog, from the tab's host and folder); nothing
+  in the UI is called a move of a session.
+
+Built differently from the journey first planned for it, or not built:
+
+- The edit of a project folder on a host over SSH keeps the typed address fields (host, user, port,
+  key) with a Folder text field: no completion, Browse or check there, because the edit may name a
+  host that is not listed or connected yet. A project keeps the kind of connection it was created
+  with, so a project on this computer cannot be given a folder on a host over SSH (or the reverse)
+  by an edit; main refuses it. Moving its tabs to a new project there is the way.
+- A new project's first tab is always a terminal; an agent is started from it with ⇧⌘T. The earlier
+  dialog's choice of kind went with the dialog.
+- The folder check of a project that does not exist yet is the host's folder listing (the folder
+  can be listed), so it shows no git branch.
+- A terminal on the project folder's host that was started before folders were kept has no folder
+  on record and is not listed.
 
 What the move and projects-as-names build does differently from this record:
 
 - "Move to project…" in a tab's menu opens a dialog (the menus have no submenus): every other
-  project as a radio with nothing chosen, then "New project…" with a name field. A project homed on
-  another host is listed disabled with the reason and an "Open a new terminal there" (or "Start a
-  new <harness> session there") button. Main's refusal shows in the dialog with its sentence and,
+  project as a radio with nothing chosen, then "New project…" with a name field. A Cockpit mux
+  terminal window or an agent window can go to any project: into one whose project folder is on another host it
+  becomes that project's window on this host (a tab with its host chip); an agent shown as a split
+  in a moved terminal window arrives there as a tab of its own. Main's refusal shows in the dialog with its sentence and,
   for an older daemon, "Reconnect to update"; for a window whose terminal session has ended,
   "Refresh tabs"; for a target whose terminal tabs have all ended, "Choose another project" (the
   dialog stays, that project is then disabled with the reason, and nothing is chosen). The Run
   panel's terminal is refused with its sentence and no follow-up. A window refusal (the first tab of
   its session, the recovered legacy window, an older daemon, the Run panel's terminal, an ended
   session) then disables the item with that sentence until the window's host or topology changes.
-  A tmux terminal tab has no item at all, rather than a disabled one, and dragging it is only a
-  reorder (no project tab offers itself as a target). "New project…" creates the project once; it
+  "New project…" creates the project once; it
   is then the chosen target, so a retry never creates a second one.
 - When the moved tab was the shown one, its neighbour is shown; it takes the keyboard only if the
   user has not gone elsewhere meanwhile (the All projects area, another panel).
@@ -119,20 +216,29 @@ What the move and projects-as-names build does differently from this record:
   <project>." with "Go to <project>". A drop on a project tab says every outcome the same way, a
   refusal with its follow-up. An "Open a new terminal there" that the other project does not take
   within 10 s (it did not connect) is said in a toast, as is a Go to jump to a tab that is gone.
-- Delete and Merge are in Manage projects (rows: Edit, Merge into…, Delete…), not in a project tab
-  menu, and there is no project tab menu or tab rename. Delete asks for one of three choices with
+- Delete and Merge are in Manage projects (rows: Rename…, Merge into…, Delete…), not in a
+  project tab menu; there is no project tab menu. A project is renamed by a double-click or F2 on
+  its tab, or Rename… in Manage projects: a dialog with the name selected; only the name changes
+  (nothing disconnects), and it stays across restarts. Remote (SSH)… takes an optional name when a
+  project is added (empty: named after the folder); New project from folder… names it after the folder.
+  Delete and Merge offer every other project as a target, whichever host its project folder is on.
+  Delete asks for one of three choices with
   none chosen and the safe button focused: move the windows to a project, close them (destructive;
   the consequence is spelled out), or keep them without a project (they are listed under "Windows
-  from deleted projects"). Its count is the renderer's ("N agent windows and M terminal windows");
-  with tmux it says that tmux windows are left as removing a project always left them. Closing waits
+  from deleted projects"). Its count is the renderer's ("N agent windows and M terminal windows").
+  Closing waits
   until the windows have been counted (a failed count offers Retry). When some
   windows cannot be moved or closed, the dialog stays open, says how many had already moved or
   closed before it stopped (they stay where they went) and how many remain, and lists each with
   main's reason ("Terminal window 2 of 3 (web)" when several are alike); the project is not deleted.
-- "New project…" is in the Add project menu (`+`) and in Manage projects; "New project from
-  folder…" is the existing Local folder… and Remote (SSH)… items. A name-only project has no
-  project tab: Manage projects lists it under "No windows yet", it is a move target, and its first
-  window gives it a tab.
+- "New project…" is in the Add project menu (`+`) and in Manage projects; see "What the
+  projects-as-names-in-the-UI build does" below for the dialog and for "New project from folder…". A
+  project that has a name and no tab yet has no project tab: Manage projects lists it under "No windows
+  yet" with Choose folder…, Rename… and Delete…, and it is a move target. Its first window, opened by
+  Choose folder… or moved into it, places it on that window's host and folder and gives it a tab; a first
+  window that is refused leaves it with its name only. A project with a project folder but no tabs shows
+  New terminal, New agent… and New terminal in another folder… (as built: the same three entries as the
+  strip's `+` and its menu).
 - The orphan notice is a one-line bar under the top bar ("N windows from a deleted project are
   still on their hosts, with no project.", Review… and Dismiss); the list is a dialog from the
   notice and from Manage projects, where an agent window moves to a project and any window is
@@ -233,17 +339,16 @@ flowchart TB
 - **Go to** (⇧⌘P, or the top-bar button) is a filterable list of windows first, then projects.
   A window row shows kind icon, name, project, host chip and attention mark; a row whose host is
   offline says so and still jumps. ↑ and ↓ move, ↵ opens, Esc closes and returns focus.
-- **Create:** the `+` after the tabs opens a menu: "New project" (asks only for a name; the
-  project starts empty with a prompt to add its first window) and "New project from folder…"
-  (today's one-step flow: pick a host and a directory; the project is named after the directory
-  and gets one terminal window there).
+- **Create:** the `+` after the tabs opens a menu: "New project…" (a name and, with the Host and
+  Folder controls, a folder: the project folder, where the first tab opens) and "New project from
+  folder…" (the one-step shortcut on this computer: pick a folder; the project is named after it). As
+  built; this record first asked for a name alone, with the first window added afterwards.
 - **Rename:** double-click the project tab, or "Rename" in its menu. Enter commits, Esc cancels.
 - **Reorder:** drag the tab (existing behaviour).
 - **Delete:** the tab menu's "Delete project…". An empty project is deleted after one confirm. A
   project with windows asks what to do with them: "Move the N windows to" another project
   (default), or "Close the N windows" (destructive; lists how many terminals and agent sessions
-  end). Legacy tmux terminal windows cannot move, so with those present the dialog says which
-  ones will be closed either way.
+  end).
 - **Merge:** the tab menu's "Merge into…" picks a target project; all windows move to the end of
   the target's strip and the emptied project is deleted. It is "delete, moving the windows" under
   a clearer name, with one confirm that states the count.
@@ -257,16 +362,18 @@ flowchart TB
   the trailing tabs collapse into an "N more ▾" button at the right of the strip (a menu of the
   same rows). The overflow button carries the strongest attention mark of the tabs inside it, and
   the active tab is never collapsed.
-- The strip's `+ ▾` menu: "New terminal here" (⌘T), "New Claude here" (⇧⌘T), "New Codex here"
-  (⇧⌘X), then "New window…" (⇧⌘O). "Here" means the active window's host and directory, so the
-  three existing chords keep their meaning and need no dialog. In an empty project they open the
-  dialog.
+- The strip's `+` button opens a terminal "here" at once (⌘T), and the chevron beside it holds
+  "New terminal", "New agent…" (⇧⌘T: the New agent dialog) and "New terminal in another folder…".
+  "Here" means the active window's host and folder, so ⌘T needs no dialog on any host. (As built.
+  This record first asked for "New Claude here" (⇧⌘T), "New Codex here" (⇧⌘X) and "New window…"
+  (⇧⌘O); the per-harness chords and ⇧⌘O are retired, the agent is chosen in the dialog.)
 - A tab's menu: Rename, Duplicate in same directory, **Move to project ▸** (the other projects,
   then "New project…"), Pin panels to this window's directory, Close window. Dragging a tab onto a
   project tab is the pointer shortcut for the same move; the menu is the keyboard path.
 - Moving a window keeps its session running; only the tab changes project. It lands at the end of
-  the target strip and the source project selects its neighbour. A terminal window on a tmux
-  host shows "Move to project" disabled with the reason.
+  the target strip and the source project selects its neighbour. A window that cannot move (the
+  first tab of its session, the Run panel's terminal, an older daemon) shows "Move to project"
+  disabled with the reason.
 - Tab order within a project stays a saved order owned by the strip, as today.
 
 ### Host chip
@@ -292,6 +399,11 @@ flowchart TB
   same frame, and a polite live region announces "Panels now show <directory> on <host>".
 - **Pinned:** the panels stay put whatever window is selected. The chip is filled so the state is
   visible, and when the active window is elsewhere the chip's tooltip says so.
+- **Not live:** a shown location that is too broad to watch (`/`, a home directory, a directory
+  that contains a project folder) is read and shown like any other, but nothing watches it. The
+  chip then ends with "not live" in the warning colour, its accessible name ends ", not updated
+  live", and its tooltip and the first line of its menu say "Not updated live: this folder is too
+  broad to watch. The panels are read again when you come back to it or refresh a panel."
 - One location per project, not per panel: the three panels never disagree with each other.
 - The Content panel keeps its open tabs when the location changes. A tab whose file is on a host
   other than the current location shows that host's chip beside its name.
@@ -307,7 +419,8 @@ flowchart TB
   host, and the actions Reconnect, Open Hosts, plus a pointer to Logs. While the host is
   connecting the card says "Connecting to <host>…" with a spinner and no failure line.
 - Panels showing a location on that host show the same reason and a Reconnect button in place of
-  data. They never keep showing the last data, and never show another location's.
+  data. They never keep showing the last data, and never show another location's. While that host
+  is connecting they show "Connecting to <host>…" with the directory, in place of an empty list.
 - Windows and panels on other hosts are unaffected and stay interactive.
 - The project tab shows `! host`; the status bar shows the host chip in its offline form and
   "host-x not connected".
@@ -336,22 +449,23 @@ flowchart TB
 
 ### New window dialog
 
-- ⇧⌘O or "New window…". Three fields, top to bottom: **Kind** (segmented: Terminal, Claude,
-  Codex), **Host** (a select of hosts with their state; "Add host…" at the end), **Directory**
-  (a path field with the existing directory tree for that host under it, and recent directories
-  on that host as chips).
-- Defaults come from the active window: same host, same directory, kind Terminal. So ⇧⌘O then ↵
-  equals ⌘T.
-- Choosing a host that is not connected connects it; the tree shows "Connecting to <host>…" and
-  then loads. A failure shows the reason and Retry in the tree area; the rest of the dialog stays
-  usable.
-- For Claude or Codex in a directory that harness has not been approved for **on that host**, the
-  dialog shows the existing consent text and the primary button reads "Approve and start". The
-  approval covers that host and directory only.
-- An agent window also offers "Session: New ▾" (new, or resume a previous session in that
-  directory), reusing the existing picker.
-- The primary button is disabled, with the reason beside it, when the directory does not exist or
-  when the project already has terminal windows on a different tmux host.
+Removed. No chord opens one: ⇧⌘O, first recorded for it, is retired. Every create goes through the
+one create path, whose Host and Folder controls carry the path field with completion, the tree and
+the recent folders ([unified-tabs.md](unified-tabs.md) "Creating a tab", "Choosing a folder"); a
+project's first tab comes from the New project dialog or from Choose folder… in Manage projects,
+which use the same controls. What follows in this section is the record as first written.
+
+- Three fields, top to bottom: **Kind** (segmented: Terminal, then each agent), **Host** (a
+  select of this computer and the listed hosts with their state), **Directory** (an absolute path
+  on that host, typed; no tree and no recent folders here).
+- The project has no folder yet, so there is no active window to take defaults from: the dialog
+  opens on Terminal with the host and directory its opener passes.
+- Choosing a host that is not connected connects it on Open. A failure shows the reason in the
+  dialog, which stays open.
+- For an agent, main checks the approval for that host and directory; the session itself is
+  started from the project's own tab, where the existing consent text is shown when the directory
+  is not approved **on that host**. The approval covers that host and directory only.
+- A directory that does not exist is refused by main with the reason shown in the dialog.
 
 ### Attention inbox
 
@@ -434,7 +548,7 @@ you are elsewhere appear here."
 | Surface | Loading | Empty | Error | Offline or partial |
 | --- | --- | --- | --- | --- |
 | Project tabs | restored from the store before first paint | "New project" prompt in the workspace | store unreadable: existing recovery screen | `! host` badge per affected project |
-| Window strip | recorded tabs render at once; live state fills in | "This project has no windows" with the three "new" actions and "New window…" | a window that failed to start shows the existing failed body | tabs struck through with the offline chip |
+| Window strip | recorded tabs render at once; live state fills in | "No tabs yet" with New terminal, New agent… and New terminal in another folder… | a window that failed to start shows the existing failed body | tabs struck through with the offline chip |
 | Window body | existing spinner or history replay | not applicable | existing ended or failed bodies | offline card |
 | Panels | that location's own spinner on a cold load only | existing empty states | reason and Retry | reason and Reconnect; never stale data |
 | Hosts dialog | list from the store at once; state live | only "This computer", with an "Add host…" prompt | per-row failure reason | per-row state |
@@ -456,12 +570,13 @@ you are elsewhere appear here."
 | --- | --- | --- |
 | ⌘1 … ⌘9 | Select project | existing |
 | ⇧⌘[ and ⇧⌘] | Previous and next window | existing |
-| ⌘T, ⇧⌘T, ⇧⌘X | New terminal, Claude, Codex in the active window's host and directory | existing; "here" now includes the host |
+| ⌘T | New terminal on the active window's host, in its folder | existing; "here" now includes the host |
+| ⇧⌘T | New agent… (the New agent dialog; ⌥1 to ⌥4 choose the agent there) | built; replaced the per-harness chords ⇧⌘T (Claude) and ⇧⌘X (Codex) |
 | ⇧⌘J | Next window that needs you; continues into other projects | existing, extended (built) |
 | ⇧⌘A | Open or close the inbox | built |
 | ⇧⌘P | Go to project or window | built |
 | ⇧⌘H | Hosts | built |
-| ⇧⌘O | New window… | built |
+| ⇧⌘O | New window… | retired: no chord; the one create path replaced it |
 
 The new chords were checked against the chords the app binds today (project and tab shortcuts,
 view switches, split and close, the Subagents and broadcast chords, reload and developer tools)
@@ -622,8 +737,9 @@ Other transitions:
 
 No project user-journey document exists. Following the Subagents area record, the journeys this
 design serves are recorded here. The steps were written before the build and the captures are the
-mockup files named in each step; no journey has been walked in the launched app (see "Gaps" after
-the journeys).
+mockup files named in each step; no journey has been walked end to end in the launched app as
+written, and two were walked in part in the agent-driven live runs (see "Gaps" after the
+journeys).
 
 **Work on several projects on one host without reconnecting.** A user with five projects, four on
 one host, starts the app.
@@ -650,8 +766,9 @@ one host, starts the app.
 **One piece of work across two hosts.** The user is in a project on host-a and needs an agent in
 a repository on host-b.
 
-1. Press ⇧⌘O ([04-add-window](../../design/mockups/host-project-model/04-add-window.html)): kind
-   Claude, host host-b, pick the directory in the tree.
+1. Open the New agent dialog (⇧⌘T; the mockup
+   [04-add-window](../../design/mockups/host-project-model/04-add-window.html) shows the earlier
+   New window dialog): Claude, host host-b, pick the directory in the tree.
 2. The dialog shows that Claude has not run in that directory on host-b; choose "Approve and
    start".
 3. The new tab appears at the end of the strip with the host-b chip; now that the project spans
@@ -690,10 +807,12 @@ a repository on host-b.
 
 **Gaps against the requested outcome.** Every journey's steps are built except the first-run
 screen (journey 1, step 1: an existing profile opens with its projects pinned as before, and no
-screen says so), the New window dialog's directory tree and recent directories (journey 3), and the
-project tab's `! host` badge (journey 4). None was walked end to end in the launched app or against
-a real remote host; what each was verified with is in [docs/TEST_PLAN.md](../TEST_PLAN.md) ("Host
-and Project Model Scenarios" and the known verification gaps).
+screen says so). In journey 4 the panels' reason and Reconnect cover whichever host the
+shown location is on. None was walked end to end as written. "One piece of work across two
+hosts" and "A host goes down while I work" were walked in part in the launched app against real
+hosts, in agent-driven live runs (server-side link drops only; TEST_PLAN.md "Cross-Host
+Scenarios"); what each journey was verified with is in [docs/TEST_PLAN.md](../TEST_PLAN.md)
+("Host and Project Model Scenarios" and the known verification gaps).
 
 ## State Ownership
 
@@ -747,7 +866,7 @@ The design-level choices, each as built (the first-run screen is not built, so 6
 5. New projects follow the active window; a project an existing profile had starts pinned to its
    directory, or following when "Follow terminal cwd" was on.
 6. Open: the first-run screen is not built, and the migration is automatic and additive.
-7. The four chords ⇧⌘A, ⇧⌘P, ⇧⌘H, ⇧⌘O are bound.
+7. The chords ⇧⌘A, ⇧⌘P and ⇧⌘H are bound; ⇧⌘O was bound and is retired (one create path).
 
 ## References
 

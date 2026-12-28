@@ -10,7 +10,8 @@ import { Button, cn } from '../ui';
 import { MinusIcon, PlusIcon } from '../ui/icons';
 import { useSettingsStore } from './settingsStore';
 import { CATEGORY_LABEL, isChanged, queryTerms, resetPatch, SETTING_BY_ID, TAG_LABEL, type SettingDef, type SettingTag } from './settingsCatalog';
-import { DEFAULT_AGENT_PERMISSIONS } from '@shared/agent/permissions';
+import { DEFAULT_AGENT_PERMISSIONS, newlyDangerous } from '@shared/agent/permissions';
+import { requestPermissionDefaultsReset } from './AgentPermissionDefaults';
 
 /** What the dialog tells every row: the search being shown, and where a field reports it holds a refused value. */
 export interface RowContextValue {
@@ -62,11 +63,17 @@ export function TagChip({ tag }: { tag: SettingTag }): JSX.Element {
   );
 }
 
-/** Put one setting back to its default; the permission defaults go through their own channel. */
+/**
+ * Put one setting back to its default; the permission defaults go through their own channel. Their shipped default
+ * holds a dangerous value (Codex Auto-review): a profile that moved off it is asked in the row's own confirm before
+ * it goes back (main refuses the change without it), like any other change to a dangerous default.
+ */
 export function resetSetting(def: SettingDef): void {
   const store = useSettingsStore.getState();
-  if (def.id === 'agentPermissions') void store.setAgentPermissions(DEFAULT_AGENT_PERMISSIONS, false);
-  else void store.set(resetPatch(def, store.settings));
+  if (def.id !== 'agentPermissions') return void store.set(resetPatch(def, store.settings));
+  const dangerous = newlyDangerous(DEFAULT_AGENT_PERMISSIONS, store.settings.agentPermissions).length > 0;
+  if (dangerous && requestPermissionDefaultsReset()) return;
+  void store.setAgentPermissions(DEFAULT_AGENT_PERMISSIONS, false);
 }
 
 export interface SettingRowProps {
@@ -76,11 +83,11 @@ export interface SettingRowProps {
   children: (ids: RowIds) => ReactNode;
   /** Shown under the description: a field's error, a confirm in place. */
   below?: ReactNode | ((ids: RowIds) => ReactNode);
-  /** The description, when it needs more than the catalog's text (the backend in force). */
+  /** The description, when it needs more than the catalog's text. */
   description?: ReactNode;
   /** Put the control under the text instead of beside it (a list). */
   stacked?: boolean;
-  /** The tags to show, when they depend on another setting (the renderer's tag holds on one backend only). */
+  /** The tags to show, when they depend on another setting. */
   tags?: SettingTag[];
   /**
    * The catalog row whose changed-from-default mark and Reset this row shows, when its control edits that setting

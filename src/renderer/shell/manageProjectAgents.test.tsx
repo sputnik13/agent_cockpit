@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * Projects as names (step 4, P4.6; docs/design/ui-host-project-model.md "Project tabs and switching"): Manage
+ * Projects as names (step 4; docs/design/ui-host-project-model.md "Project tabs and switching"): Manage
  * projects, New project, Delete with an explicit choice for the windows (no default; HT12: a deleted project's agent
  * sessions are counted and asked about, never left without a way to reach them), Merge, and a window dropped on a
  * project tab.
@@ -12,13 +12,17 @@ import '@testing-library/jest-dom/vitest';
 const api = vi.hoisted(() => {
   const fake = {
     agent: { list: vi.fn(), close: vi.fn() },
-    projects: { openDialog: vi.fn() },
+    projects: { openDialog: vi.fn(), list: vi.fn(), getActive: vi.fn(), activate: vi.fn(), update: vi.fn() },
+    folders: { check: vi.fn(), recent: vi.fn(), list: vi.fn() },
     windows: {
       list: vi.fn(),
       listTerminals: vi.fn(),
+      terminalFolders: vi.fn(),
       deleteProject: vi.fn(),
       mergeProjects: vi.fn(),
       createProject: vi.fn(),
+      renameProject: vi.fn(),
+      create: vi.fn(),
       listNameOnlyProjects: vi.fn(),
       listOrphans: vi.fn(),
       acknowledgeOrphans: vi.fn(),
@@ -36,17 +40,24 @@ import type { MuxTopologySnapshot } from '@shared/providers/types';
 import { useProjectsStore, useSessionStore } from '../providerClient';
 import { TooltipProvider } from '../ui';
 import { useToastStore } from '../ui/Toast';
-import { useSettingsStore } from '../settings';
 import { useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { useHarnessStore } from '../agent/harnessStore';
+import { useHostsStore } from '../hosts/hostsStore';
 import { useNameOnlyProjectsStore, useOrphansStore } from '../windows/projectsAsNames';
 import { beginWindowDrag, registerWindowMover, resetWindowDragForTest } from '../windows/windowDrag';
 import { resetInboxForTest } from '../agent/inboxStore';
 import { installFakeLocalStorage, removeFakeLocalStorage } from '../testing/dockviewHarness';
 import { recomputeNavigation } from '../workspace/navigationStore';
 import { ManageProjectRow, ProjectTabs } from './ProjectTabs';
-import { DeleteProjectDialog, MergeProjectDialog, NewProjectDialog, partialDeleteProgress, remainingLabels } from './ProjectLifecycleDialogs';
+import {
+  DeleteProjectDialog,
+  MergeProjectDialog,
+  RenameProjectDialog,
+  partialDeleteProgress,
+  remainingLabels,
+} from './ProjectLifecycleDialogs';
 import { registerUnifiedSelect, resetUnifiedSelectForTest } from '../workspace/unifiedTabNav';
+import { muxPane, muxSession, muxSnapshot, muxWindow } from '../testing/muxFixtures';
 
 const project = (id: string, label: string, over: Record<string, unknown> = {}): ProjectInfo =>
   ({
@@ -66,25 +77,22 @@ const far = project('p3', 'far', {
 });
 
 const muxWith = (n: number): MuxTopologySnapshot =>
-  ({
-    epoch: 'e',
-    revision: 1,
-    activeSessionId: 's',
+  muxSnapshot({
     sessions: [
-      {
+      muxSession({
         sessionId: 's',
         windowOrder: [],
         activeWindowId: null,
-        windows: Array.from({ length: n }, (_, i) => ({
-          windowId: `w${i}`,
-          panes: [{ paneId: `%${i}`, key: `k${i}`, kind: 'terminal' }],
-          activePaneId: null,
-          zoomedPaneId: null,
-          layout: null,
-        })),
-      },
+        windows: Array.from({ length: n }, (_, i) =>
+          muxWindow({
+            windowId: `w${i}`,
+            activePaneId: null,
+            panes: [muxPane({ sessionId: 's', paneId: `%${i}`, key: `k${i}` })],
+          }),
+        ),
+      }),
     ],
-  }) as unknown as MuxTopologySnapshot;
+  });
 
 const flush = async () => {
   for (let i = 0; i < 6; i += 1) await act(async () => Promise.resolve());
@@ -99,20 +107,29 @@ beforeEach(() => {
   useProjectsStore.setState({ projects: [alpha, beta, far], activeId: 'p1', loaded: true });
   recomputeNavigation();
   useSessionStore.setState({ statuses: {} });
-  useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: 'cockpit-mux' } }));
   useMuxTopologyStore.getState().resetAll();
   useMuxTopologyStore.getState().commit('p1', muxWith(1));
   useHarnessStore.setState({ byProject: {} });
   useNameOnlyProjectsStore.setState({ projects: [{ id: 'n1', label: 'release', sortOrder: 9 }], loaded: true, error: null });
   useOrphansStore.setState({ windows: [], notice: false, loaded: true, error: null, dialogOpen: false });
   useToastStore.setState({ toasts: [] });
+  useHostsStore.setState({ hosts: [] });
   for (const fn of Object.values(api.windows)) fn.mockReset();
   api.windows.onChanged.mockImplementation(() => () => {});
   api.windows.list.mockResolvedValue([{ id: 'a1' }, { id: 'a2' }]);
   api.windows.listTerminals.mockResolvedValue([]);
+  api.windows.terminalFolders.mockResolvedValue({});
+  for (const fn of Object.values(api.folders)) fn.mockReset();
+  api.folders.list.mockResolvedValue({ ok: true, folders: [], truncated: null });
+  api.folders.check.mockResolvedValue({ ok: true, git: null });
+  api.folders.recent.mockResolvedValue([]);
+  api.projects.update.mockReset();
   api.windows.listNameOnlyProjects.mockResolvedValue([{ id: 'n1', label: 'release', sortOrder: 9 }]);
   api.windows.listOrphans.mockResolvedValue({ windows: [], notice: false });
   api.agent.list.mockReset().mockResolvedValue([]);
+  api.projects.list.mockReset().mockResolvedValue([alpha, beta, far]);
+  api.projects.getActive.mockReset().mockResolvedValue('p1');
+  api.projects.activate.mockReset().mockResolvedValue(undefined);
 });
 afterEach(() => {
   cleanup();
@@ -124,7 +141,7 @@ describe('a Manage projects row', () => {
     render(
       <ul>
         <ManageProjectRow project={alpha} onDelete={vi.fn()} onMerge={vi.fn()} />
-        <ManageProjectRow project={far} onDelete={vi.fn()} onMerge={vi.fn()} onEdit={vi.fn()} />
+        <ManageProjectRow project={far} onDelete={vi.fn()} onMerge={vi.fn()} />
       </ul>,
       { wrapper: TooltipProvider },
     );
@@ -134,7 +151,8 @@ describe('a Manage projects row', () => {
       expect(row.textContent).not.toMatch(/bui|build|alice/);
     }
     expect(localRow).toHaveTextContent(/^alphaMerge into…Delete…$/);
-    expect(remoteRow).toHaveTextContent(/^farEditMerge into…Delete…$/);
+    // The row has no edit of its own: a project folder is changed in the folder list under it.
+    expect(remoteRow).toHaveTextContent(/^farMerge into…Delete…$/);
   });
 });
 
@@ -148,9 +166,9 @@ describe('Manage projects', () => {
   it('lists the projects, then the name-only ones apart; the footer has New project… and the deleted projects’ windows', () => {
     useOrphansStore.setState({ windows: [{ id: 'o1' } as never, { id: 'o2' } as never] });
     const dialog = openManage();
-    expect(within(within(dialog).getByRole('list', { name: 'Projects' })).getAllByRole('listitem')).toHaveLength(3);
+    expect(within(dialog).getByRole('list', { name: 'Projects' }).querySelectorAll('[data-manage-project]')).toHaveLength(3);
     const named = within(dialog).getByRole('list', { name: 'Projects with no windows' });
-    expect(within(named).getByRole('listitem')).toHaveTextContent(/^releaseDelete…$/);
+    expect(within(named).getByRole('listitem')).toHaveTextContent(/^releaseChoose folder…Rename…Delete…$/);
     expect(within(dialog).getByRole('button', { name: 'New project…' })).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Windows from deleted projects (2)…' }));
     expect(useOrphansStore.getState().dialogOpen).toBe(true);
@@ -167,38 +185,241 @@ describe('Manage projects', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Delete beta' }));
     expect(await screen.findByRole('alertdialog', { name: 'Delete “beta”?' })).toBeInTheDocument();
   });
+});
 
-  it('New project… is in the Add project menu too', async () => {
+describe('Rename a project', () => {
+  it('renames a project with main (trimmed), and only its name', async () => {
+    api.windows.renameProject.mockResolvedValue({ ok: true, label: 'Web app' });
+    const onOpenChange = vi.fn();
+    render(<RenameProjectDialog project={{ id: 'p1', label: 'alpha' }} onOpenChange={onOpenChange} />);
+    const box = screen.getByRole('textbox', { name: 'Name' });
+    expect(box).toHaveValue('alpha');
+    fireEvent.change(box, { target: { value: '  Web app ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Rename' }));
+    await flush();
+    expect(api.windows.renameProject).toHaveBeenCalledWith('p1', 'Web app');
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("refuses an empty name before asking main, and shows main's refusal under the field", async () => {
+    api.windows.renameProject.mockResolvedValue({ ok: false, reason: 'unknown-project', message: 'That project does not exist.' });
+    render(<RenameProjectDialog project={{ id: 'p1', label: 'alpha' }} onOpenChange={vi.fn()} />);
+    const box = screen.getByRole('textbox', { name: 'Name' });
+    fireEvent.change(box, { target: { value: '   ' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Rename' }));
+    expect(box).toHaveAccessibleDescription('Enter a name for the project.');
+    expect(api.windows.renameProject).not.toHaveBeenCalled();
+    fireEvent.change(box, { target: { value: 'beta2' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Rename' }));
+    await flush();
+    expect(box).toHaveAccessibleDescription('That project does not exist.');
+  });
+
+  it('opens from a double-click (or F2) on a project tab, and from Rename… in Manage projects for every project', async () => {
     render(<ProjectTabs />, { wrapper: TooltipProvider });
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'Add project' }), { button: 0, ctrlKey: false });
-    fireEvent.click(await screen.findByRole('menuitem', { name: /New project…/ }));
-    expect(await screen.findByRole('dialog', { name: 'New project' })).toBeInTheDocument();
+    fireEvent.doubleClick(screen.getByRole('tab', { name: /beta/ }));
+    expect(await screen.findByRole('dialog', { name: 'Rename “beta”' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.keyDown(screen.getByRole('tab', { name: /alpha/ }), { key: 'F2' });
+    expect(await screen.findByRole('dialog', { name: 'Rename “alpha”' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Manage projects' }));
+    const dialog = screen.getByRole('dialog', { name: 'Manage projects' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Rename far' }));
+    expect(await screen.findByRole('dialog', { name: 'Rename “far”' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Rename release' }));
+    expect(await screen.findByRole('dialog', { name: 'Rename “release”' })).toBeInTheDocument();
   });
 });
 
-describe('New project', () => {
-  it('asks for a name, creates it, and says how to give it a window', async () => {
-    api.windows.createProject.mockResolvedValue({ ok: true, project: { id: 'n2', label: 'triage', sortOrder: 10 } });
-    const onOpenChange = vi.fn();
-    render(<NewProjectDialog open onOpenChange={onOpenChange} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
-    expect(screen.getByRole('textbox', { name: 'Name' })).toHaveAccessibleDescription('Enter a name for the project.');
-    expect(api.windows.createProject).not.toHaveBeenCalled();
-    fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), { target: { value: '  triage ' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
-    await flush();
-    expect(api.windows.createProject).toHaveBeenCalledWith('triage');
-    expect(onOpenChange).toHaveBeenCalledWith(false);
-    expect(toasts().at(-1)).toMatchObject({ tone: 'success', message: 'Created “triage”.', detail: expect.stringMatching(/Move to project…/) });
+describe('Manage projects: the folders a project uses, and its project folder', () => {
+  const field = (dialog: HTMLElement): HTMLInputElement => within(dialog).getByRole('combobox', { name: 'Folder' });
+  const checked = (state: string): Promise<void> =>
+    waitFor(() => expect(document.querySelector(`[data-folder-check="${state}"]`)).not.toBeNull());
+  const openManage = (): HTMLElement => {
+    render(<ProjectTabs />, { wrapper: TooltipProvider });
+    fireEvent.click(screen.getByRole('button', { name: 'Manage projects' }));
+    return screen.getByRole('dialog', { name: 'Manage projects' });
+  };
+
+  it('each project lists the folders it uses on every host, its own project folder first; each is read for its own project', async () => {
+    api.windows.list.mockImplementation(async (id: string) => (id === 'p1' ? [{ id: 'a1', hostId: 'h9', directory: '/srv/shared' }] : []));
+    api.windows.terminalFolders.mockImplementation(async (id: string) => (id === 'p2' ? { k1: '/p2/docs' } : {}));
+    useHostsStore.setState({ hosts: [{ hostId: 'h9', name: 'build-box', state: 'connected' }] as never });
+    const dialog = openManage();
+    const rowOf = (id: string): HTMLElement => dialog.querySelector(`[data-manage-project="${id}"]`) as HTMLElement;
+    const folders = (id: string): string[] => [...rowOf(id).querySelectorAll('[data-folder]')].map((f) => f.getAttribute('data-folder')!);
+    await waitFor(() => expect(folders('p1')).toEqual(['/p1', '/srv/shared']));
+    await waitFor(() => expect(folders('p2')).toEqual(['/p2', '/p2/docs']));
+    expect(folders('p3')).toEqual(['/srv/far']);
+    for (const id of ['p1', 'p2', 'p3']) {
+      expect(rowOf(id).querySelectorAll('[data-project-folder]')).toHaveLength(1);
+      expect(api.windows.list).toHaveBeenCalledWith(id);
+      expect(api.windows.listTerminals).toHaveBeenCalledWith(id);
+      expect(api.windows.terminalFolders).toHaveBeenCalledWith(id);
+    }
+    // alpha's agent on the host of far's project folder is listed under alpha, on that host.
+    expect(within(rowOf('p1')).getByRole('group', { name: 'Folders of alpha on build-box' })).toBeInTheDocument();
+    expect(dialog.textContent).not.toMatch(/\bhome\b/i);
   });
 
-  it("shows main's refusal under the field", async () => {
-    api.windows.createProject.mockResolvedValue({ ok: false, reason: 'invalid', message: 'A name is one line.' });
-    render(<NewProjectDialog open onOpenChange={vi.fn()} />);
-    fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), { target: { value: 'x' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
+  it('Change… on a project folder on a host over SSH is the project edit, prefilled; saving updates that project only and returns to Manage', async () => {
+    api.projects.update.mockResolvedValue(far);
+    const dialog = openManage();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Change the project folder of far' }));
+    const edit = await screen.findByRole('dialog', { name: 'Edit the project folder of far' });
+    expect(edit).toHaveTextContent('Changing it disconnects this project on every host it uses; what runs in its tabs keeps running on its host.');
+    expect(within(edit).getByRole('textbox', { name: 'Host' })).toHaveValue('build.example');
+    expect(within(edit).getByRole('textbox', { name: 'Folder' })).toHaveValue('/srv/far');
+    fireEvent.change(within(edit).getByRole('textbox', { name: 'Folder' }), { target: { value: '/srv/far2' } });
+    fireEvent.click(within(edit).getByRole('button', { name: 'Save' }));
     await flush();
-    expect(screen.getByRole('alert')).toHaveTextContent('A name is one line.');
+    expect(api.projects.update).toHaveBeenCalledTimes(1);
+    expect(api.projects.update).toHaveBeenCalledWith('p3', {
+      connection: expect.objectContaining({ kind: 'remote', host: 'build.example', user: 'alice', port: 22, remotePath: '/srv/far2' }),
+      label: 'far',
+    });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Edit the project folder of far' })).toBeNull());
+    expect(screen.getByRole('dialog', { name: 'Manage projects' })).toBeInTheDocument();
+  });
+
+  it('Change… on a project folder on this computer asks for another folder here and saves it through the same project edit', async () => {
+    api.projects.update.mockResolvedValue(alpha);
+    const dialog = openManage();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Change the project folder of alpha' }));
+    const edit = await screen.findByRole('dialog', { name: 'Edit the project folder of alpha' });
+    expect(field(edit)).toHaveValue('/p1');
+    fireEvent.change(field(edit), { target: { value: '/p1b' } });
+    await checked('ok');
+    fireEvent.click(within(edit).getByRole('button', { name: 'Save' }));
+    await flush();
+    expect(api.projects.update).toHaveBeenCalledWith('p1', { connection: { kind: 'local', rootPath: '/p1b' } });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Edit the project folder of alpha' })).toBeNull());
+    expect(screen.getByRole('dialog', { name: 'Manage projects' })).toBeInTheDocument();
+  });
+
+  it('cancelling a change asks main for nothing', async () => {
+    const dialog = openManage();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Change the project folder of alpha' }));
+    const edit = await screen.findByRole('dialog', { name: 'Edit the project folder of alpha' });
+    fireEvent.change(field(edit), { target: { value: '/p1b' } });
+    fireEvent.click(within(edit).getByRole('button', { name: 'Cancel' }));
+    await flush();
+    expect(api.projects.update).not.toHaveBeenCalled();
+  });
+});
+
+describe('A project with a name and no tab yet: its folder', () => {
+  const chooseFolder = async (): Promise<HTMLElement> => {
+    render(<ProjectTabs />, { wrapper: TooltipProvider });
+    fireEvent.click(screen.getByRole('button', { name: 'Manage projects' }));
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Manage projects' })).getByRole('button', { name: 'Choose a folder for release' }));
+    return screen.findByRole('dialog', { name: 'Choose a folder for “release”' });
+  };
+  const checked = (state: string): Promise<void> =>
+    waitFor(() => expect(document.querySelector(`[data-folder-check="${state}"]`)).not.toBeNull());
+
+  it('Choose folder… asks for a host and a folder; main places the project and creates its first terminal there, and the project opens', async () => {
+    api.windows.create.mockResolvedValue({ ok: true, kind: 'terminal', hostId: 'local', scopeId: 'n1', directory: '/srv/rel', terminalId: 't1' });
+    const located = project('n1', 'release');
+    api.projects.list.mockResolvedValue([alpha, beta, far, located]);
+    const dialog = await chooseFolder();
+    fireEvent.change(within(dialog).getByRole('combobox', { name: 'Folder' }), { target: { value: '/srv/rel' } });
+    await checked('ok');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Open first tab' }));
+    await flush();
+    expect(api.windows.create).toHaveBeenCalledTimes(1);
+    expect(api.windows.create).toHaveBeenCalledWith({ projectId: 'n1', hostId: 'local', kind: 'terminal', directory: '/srv/rel' });
+    // The project already existed: none is created, and it is shown.
+    expect(api.windows.createProject).not.toHaveBeenCalled();
+    await waitFor(() => expect(api.projects.activate).toHaveBeenCalledWith('n1'));
+    // The project is on screen now: both dialogs are gone.
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('a refusal stays in the dialog, nothing opens, and cancelling returns to Manage with the project still listed', async () => {
+    api.windows.create.mockResolvedValue({ ok: false, reason: 'directory-missing', message: '/nope is not a directory on This computer.' });
+    const dialog = await chooseFolder();
+    fireEvent.change(within(dialog).getByRole('combobox', { name: 'Folder' }), { target: { value: '/nope' } });
+    await checked('ok');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Open first tab' }));
+    await flush();
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('/nope is not a directory on This computer.');
+    expect(api.projects.activate).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await flush();
+    expect(api.windows.deleteProject).not.toHaveBeenCalled();
+    expect(within(screen.getByRole('dialog', { name: 'Manage projects' })).getByRole('button', { name: 'Choose a folder for release' })).toBeInTheDocument();
+  });
+});
+
+describe('The Add project menu', () => {
+  const openMenu = async (): Promise<void> => {
+    render(<ProjectTabs />, { wrapper: TooltipProvider });
+    fireEvent.pointerDown(screen.getByRole('button', { name: 'Add project' }), { button: 0, ctrlKey: false });
+    await screen.findByRole('menu');
+  };
+
+  it('offers a new project (a name and a folder on any listed host), the one-step shortcut for a folder here, and a host not listed yet', async () => {
+    await openMenu();
+    expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual([
+      expect.stringMatching(/^New project…/),
+      expect.stringMatching(/^New project from folder…/),
+      expect.stringMatching(/^Remote \(SSH\)…/),
+    ]);
+    expect(screen.getByRole('menu').textContent).not.toMatch(/\bhome\b|other host/i);
+  });
+
+  it('New project… opens the name and folder dialog; from Manage projects too', async () => {
+    await openMenu();
+    fireEvent.click(screen.getByRole('menuitem', { name: /^New project…/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'New project' });
+    expect(within(dialog).getByRole('textbox', { name: /Name/ })).toBeInTheDocument();
+    expect(within(dialog).getByRole('combobox', { name: 'Folder' })).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New project' })).toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Manage projects' }));
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Manage projects' })).getByRole('button', { name: 'New project…' }));
+    expect(await screen.findByRole('dialog', { name: 'New project' })).toBeInTheDocument();
+  });
+
+  it('a project created from Manage projects is shown: both dialogs close; a cancelled one returns to Manage', async () => {
+    api.windows.createProject.mockResolvedValue({ ok: true, project: { id: 'n7', label: 'notes', sortOrder: 11 } });
+    api.windows.create.mockResolvedValue({ ok: true, kind: 'terminal', hostId: 'local', scopeId: 'n7', directory: '/work/notes', terminalId: 't1' });
+    api.windows.deleteProject.mockResolvedValue({ ok: true });
+    render(<ProjectTabs />, { wrapper: TooltipProvider });
+    const fromManage = async (): Promise<HTMLElement> => {
+      fireEvent.click(screen.getByRole('button', { name: 'Manage projects' }));
+      fireEvent.click(within(screen.getByRole('dialog', { name: 'Manage projects' })).getByRole('button', { name: 'New project…' }));
+      return screen.findByRole('dialog', { name: 'New project' });
+    };
+    let dialog = await fromManage();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New project' })).toBeNull());
+    expect(screen.getByRole('dialog', { name: 'Manage projects' })).toBeInTheDocument();
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Manage projects' })).getByRole('button', { name: 'Done' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    api.projects.list.mockResolvedValue([alpha, beta, far, project('n7', 'notes')]);
+    dialog = await fromManage();
+    fireEvent.change(within(dialog).getByRole('combobox', { name: 'Folder' }), { target: { value: '/work/notes' } });
+    await waitFor(() => expect(document.querySelector('[data-folder-check="ok"]')).not.toBeNull());
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Create project' }));
+    await waitFor(() => expect(api.projects.activate).toHaveBeenCalledWith('n7'));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('New project from folder… is the one-step shortcut: the folder chosen in the system dialog is added on this computer, named after it', async () => {
+    api.projects.openDialog.mockResolvedValue('/Users/me/code/notes');
+    const add = vi.fn(async () => project('p9', 'notes'));
+    (api.projects as unknown as { add: unknown }).add = add;
+    await openMenu();
+    fireEvent.click(screen.getByRole('menuitem', { name: /^New project from folder…/ }));
+    await waitFor(() => expect(add).toHaveBeenCalledWith({ label: 'notes', connection: { kind: 'local', rootPath: '/Users/me/code/notes' } }));
+    await waitFor(() => expect(api.projects.activate).toHaveBeenCalledWith('p9'));
+    // No dialog of ours: one step.
+    expect(screen.queryByRole('dialog')).toBeNull();
+    delete (api.projects as unknown as { add?: unknown }).add;
   });
 });
 
@@ -231,12 +452,12 @@ describe('Delete project', () => {
     expect(toasts().at(-1)).toMatchObject({ message: 'Deleted “alpha”.', detail: '3 windows closed.' });
   });
 
-  it('move: needs a target; a project of another host is off; deletes with the chosen one', async () => {
+  it('move: needs a target; a project whose folder is on another host can take the windows too; deletes with the chosen one', async () => {
     api.windows.deleteProject.mockResolvedValue({ ok: true, moved: 3, closed: 0, kept: 0 });
     const dialog = await open();
     fireEvent.click(within(dialog).getByRole('radio', { name: 'Move them to another project' }));
     expect(within(dialog).getByRole('button', { name: 'Move windows and delete' })).toBeDisabled();
-    expect(within(dialog).getByRole('radio', { name: 'far' })).toBeDisabled();
+    expect(within(dialog).getByRole('radio', { name: 'far' })).toBeEnabled();
     fireEvent.click(within(dialog).getByRole('radio', { name: 'release' }));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Move windows and delete' }));
     await flush();
@@ -260,7 +481,7 @@ describe('Delete project', () => {
       ok: false,
       reason: 'windows-remain',
       message: 'Some windows could not move, so the project was not deleted.',
-      remaining: [{ windowId: 'a2', reason: 'other-host', message: 'Its host differs.' }],
+      remaining: [{ windowId: 'a2', reason: 'host-not-connected', message: 'Its host is not connected.' }],
     });
     const onOpenChange = vi.fn();
     render(<DeleteProjectDialog project={asLifecycle(alpha)} onOpenChange={onOpenChange} />, { wrapper: TooltipProvider });
@@ -272,7 +493,7 @@ describe('Delete project', () => {
     await flush();
     const alert = within(dialog).getByRole('alert');
     expect(alert).toHaveTextContent('Some windows could not move, so the project was not deleted.');
-    expect(within(alert).getByRole('list', { name: 'Windows that stayed in the project' })).toHaveTextContent('Agent window (Review bot): Its host differs.');
+    expect(within(alert).getByRole('list', { name: 'Windows that stayed in the project' })).toHaveTextContent('Agent window (Review bot): Its host is not connected.');
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
   });
 
@@ -391,7 +612,7 @@ describe('Merge into another project', () => {
     await flush();
     const dialog = screen.getByRole('dialog', { name: 'Merge “alpha” into another project' });
     expect(within(dialog).getByRole('button', { name: 'Merge' })).toBeDisabled();
-    expect(within(dialog).getByRole('radio', { name: 'far' })).toBeDisabled();
+    expect(within(dialog).getByRole('radio', { name: 'far' })).toBeEnabled();
     fireEvent.click(within(dialog).getByRole('radio', { name: 'release' }));
     expect(dialog.querySelector('[data-merge-consequence]')).toHaveTextContent('3 windows move to release, then “alpha” is deleted.');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Merge into release' }));

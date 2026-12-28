@@ -140,6 +140,7 @@ describe('formatQuotedSelection', () => {
 describe('requestAskAgent', () => {
   const host = (label: string | null): HandoffHost => ({
     terminalTabs: () => [],
+    terminalHostNote: () => null,
     agentTabs: () => [],
     activeTerminalLabel: () => label,
     canStartAgent: () => true,

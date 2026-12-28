@@ -11,13 +11,6 @@ const ROOT = join(__dirname, '..', '..');
 const APP =
   process.env['COCKPIT_E2E_APP'] ??
   join(ROOT, 'release', 'mac-arm64', 'Agent Cockpit.app', 'Contents', 'MacOS', 'Agent Cockpit');
-const requestedTmuxSocket = process.env['AC_TMUX_SOCKET'];
-if (requestedTmuxSocket && !/^ac-e2e-[a-zA-Z0-9_-]+$/.test(requestedTmuxSocket)) {
-  throw new Error(
-    `refusing non-isolated E2E tmux socket ${requestedTmuxSocket}; use an ac-e2e-* socket`,
-  );
-}
-const TEST_TMUX_SOCKET = requestedTmuxSocket ?? `ac-e2e-${process.pid}-${randomBytes(4).toString('hex')}`;
 
 // A valid, deterministic 1×1 opaque-red RGBA PNG. Keeping this as protocol
 // payload instead of a fixture file exercises the real direct Kitty transfer
@@ -83,8 +76,7 @@ async function launch(muxLifecycle: 'inherit' | 'production' = 'inherit'): Promi
     ...process.env,
     HOME: userDataDir,
     COCKPIT_MUX_HOME: join(userDataDir, 'mux-home'),
-    AC_TMUX_EPHEMERAL: '1',
-    AC_TMUX_SOCKET: TEST_TMUX_SOCKET,
+    AC_ISOLATED_RUN: '1',
     // Electron has no true headless mode; keep the real window hidden while
     // Playwright drives the packaged renderer over Chromium DevTools.
     COCKPIT_PLAYWRIGHT_HEADLESS: '1',
@@ -784,6 +776,21 @@ async function scrollWtermToMarker(terminal: Locator, marker: string): Promise<v
     .toBe(true);
 }
 
+async function newFirstTerminal(): Promise<void> {
+  await page
+    .locator('[data-panel-id="terminal"] [data-empty-strip]')
+    .getByRole('button', { name: 'New terminal', exact: true })
+    .click();
+}
+
+/** The `n`th (1-based) tab of the terminal strip; a window tab is labelled "shell" (or its own name), not by its number. */
+function terminalTab(n: number): Locator {
+  return page
+    .getByRole('tablist', { name: 'Terminal and agent tabs' })
+    .getByRole('tab')
+    .nth(n - 1);
+}
+
 test.describe('packaged Cockpit mux topology', () => {
   // Each scenario owns a fresh Electron profile and daemon home. Topology,
   // renderer attachment, and persistence are deliberately tested inside an
@@ -824,9 +831,9 @@ test.describe('packaged Cockpit mux topology', () => {
         terminalRenderer: 'dom',
       });
     await page.locator('.dv-tab', { hasText: 'Terminal' }).first().click();
-    // The Cockpit mux terminal dock follows tmux's invariant: it owns at
-    // least one live default-shell pane and never requires a renderer toolbar
-    // click to bootstrap it.
+    // A project opens with no terminal: the empty strip's New terminal makes
+    // the first live default-shell pane.
+    await newFirstTerminal();
     await expect(activeWindowTerminals().locator('.xterm')).toHaveCount(1);
     await expect(activeWindowTerminals().locator('textarea')).toHaveCount(1);
     // The supervisor's SIGKILL regression waits for a real renderer-owned mux
@@ -1054,7 +1061,7 @@ test.describe('packaged Cockpit mux topology', () => {
       const initialWindows = (await activeTopologySession()).windows;
       for (let index = 0; index < initialWindows.length; index += 1) {
         const source = initialWindows[index]!;
-        await page.getByText(`Window ${index + 1}`, { exact: true }).click();
+        await terminalTab(index + 1).click({ position: { x: 12, y: 8 } });
         await expect
           .poll(async () => (await activeTopologySession()).activeWindowId)
           .toBe(source.windowId);
@@ -1081,7 +1088,7 @@ test.describe('packaged Cockpit mux topology', () => {
           await typeComposedMarker(activeWindowTerminal(targetPane.key), outboundMarker);
           const sourcePane = source.panes.find((pane) => pane.paneId === source.activePaneId)!;
           await expect(anyWindowTerminal(sourcePane.key)).not.toContainText(outboundMarker);
-          await page.getByText(`Window ${index + 1}`, { exact: true }).click();
+          await terminalTab(index + 1).click({ position: { x: 12, y: 8 } });
           await expect
             .poll(async () => (await activeTopologySession()).activeWindowId)
             .toBe(source.windowId);
@@ -1146,7 +1153,7 @@ test.describe('packaged Cockpit mux topology', () => {
         // the actual DOM/renderer proof that detached panes retained the right
         // screen, rather than merely an inspection of catalog IDs.
         for (const [index, expected] of shapedWindows.entries()) {
-          await page.getByText(`Window ${index + 1}`, { exact: true }).click();
+          await terminalTab(index + 1).click({ position: { x: 12, y: 8 } });
           await expect
             .poll(async () => (await activeTopologySession()).activeWindowId)
             .toBe(expected.windowId);
@@ -1161,7 +1168,7 @@ test.describe('packaged Cockpit mux topology', () => {
         const activeIndex = shapedWindows.findIndex(
           (candidate) => candidate.windowId === shapedActiveWindowId,
         );
-        await page.getByText(`Window ${activeIndex + 1}`, { exact: true }).click();
+        await terminalTab(activeIndex + 1).click({ position: { x: 12, y: 8 } });
         await expect
           .poll(async () => (await activeTopologySession()).activeWindowId)
           .toBe(shapedActiveWindowId);
@@ -1189,7 +1196,7 @@ test.describe('packaged Cockpit mux topology', () => {
       // the hand-authored two-pane scenario below. A disposable split gives
       // the root shape a legal resize/zoom/close target; for the other shapes
       // it verifies the recursive tree still accepts a fourth transient leaf.
-      await page.getByText('Window 1', { exact: true }).click();
+      await terminalTab(1).click({ position: { x: 12, y: 8 } });
       const lifecycleWindow = await activeWindow();
       const baselinePaneIDs = lifecycleWindow.panes.map((pane) => pane.paneId);
       await page.keyboard.press(MUX_SHORTCUT.splitRight);
@@ -1274,6 +1281,7 @@ test.describe('packaged Cockpit mux topology', () => {
       await page.reload();
       await page.waitForLoadState('domcontentloaded');
       await page.locator('.dv-tab', { hasText: 'Terminal' }).first().click();
+      await newFirstTerminal();
       await expect(activeWindowTerminals().locator('textarea')).toHaveCount(1);
       await activeWindowTerminals().first().click();
 
@@ -1511,9 +1519,9 @@ test.describe('packaged Cockpit mux topology', () => {
     await expect(activeWindowTerminal(terminalPane.key).locator('textarea')).toBeFocused();
 
     // A retained Run TTY is not a Terminal tab. Exercise the hard edge where
-    // it is the only remaining daemon session. The terminal workspace must
-    // immediately replace its exited root, then reload without mounting Run
-    // into the interactive workspace.
+    // it is the only remaining daemon session. The terminal workspace shows
+    // its empty strip (no terminal is made on its own), then reload without
+    // mounting Run into the interactive workspace.
     await page.evaluate(async (key) => {
       const projectId = await window.api.projects.getActive();
       if (projectId === null) throw new Error('no active project to close the terminal in');
@@ -1531,6 +1539,7 @@ test.describe('packaged Cockpit mux topology', () => {
     await page.reload();
     await page.waitForLoadState('domcontentloaded');
     await page.locator('.dv-tab', { hasText: 'Terminal' }).first().click();
+    await newFirstTerminal();
     await expect
       .poll(() =>
         page.evaluate(async () => {
@@ -1776,7 +1785,7 @@ test.describe('packaged Cockpit mux topology', () => {
     // A mux window belongs to the current logical session; Cmd+T must not
     // leave an unowned root session behind while its window is being attached.
     expect(await topology()).toHaveLength(1);
-    await expect(page.getByText('Window 2', { exact: true })).toBeVisible();
+    await expect(terminalTab(2)).toBeVisible();
     await page.keyboard.press('Meta+Shift+BracketLeft');
     await expect
       .poll(async () => (await topology())[0]?.activeWindowId)
@@ -1906,7 +1915,7 @@ test.describe('packaged Cockpit mux topology', () => {
     await page.keyboard.press(MUX_SHORTCUT.zoom);
     await expect(activeWindowTerminals().locator('textarea')).toHaveCount(3);
     expect(await topology()).toHaveLength(1);
-    await page.getByText('Window 1', { exact: true }).click();
+    await terminalTab(1).click({ position: { x: 12, y: 8 } });
     await expect(activeWindowTerminals().locator('textarea')).toHaveCount(2);
     state = await topology();
     expect(state).toHaveLength(1);
@@ -1941,10 +1950,12 @@ test.describe('packaged Cockpit mux topology', () => {
       .toBe(1);
     page.off('console', onCloseWindowConsole);
     await page.keyboard.press(MUX_SHORTCUT.closeWindow);
-    await expect.poll(async () => (await topology()).length).toBe(1);
+    // Closing the last window leaves no terminal: nothing replaces it by itself.
+    await expect.poll(async () => (await topology()).length).toBe(0);
     await page.reload();
     await page.waitForLoadState('domcontentloaded');
     await page.locator('.dv-tab', { hasText: 'Terminal' }).first().click();
+    await newFirstTerminal();
     await expect
       .poll(async () => {
         const sessions = await topology();
@@ -2087,10 +2098,13 @@ test.describe('packaged Cockpit mux topology', () => {
     const input = terminal.locator('textarea');
     await input.pressSequentially(`printf '${marker}\\n'`);
     await input.press('Enter');
-    await expect(terminal).toContainText(marker);
+    const rows = async (): Promise<string[]> =>
+      terminal.locator('.xterm-rows > div').allTextContents();
+    // The echoed command line contains the marker before the shell has run it: wait for the
+    // OUTPUT row (the marker alone on its row), or `before` misses it and the split looks like a replay.
+    await expect.poll(async () => (await rows()).some((row) => row.trim() === marker)).toBe(true);
     const occurrences = async (): Promise<number> =>
-      (await terminal.locator('.xterm-rows > div').allTextContents()).join('\n').split(marker)
-        .length - 1;
+      (await rows()).join('\n').split(marker).length - 1;
     const before = await occurrences();
     expect(before).toBeGreaterThan(0);
     await page.keyboard.press(MUX_SHORTCUT.splitRight);
@@ -2710,6 +2724,8 @@ test.describe('packaged Cockpit mux topology', () => {
           )?.windows.length,
       )
       .toBe(1);
+    // The closed window's pane held the keyboard; focus the surviving terminal.
+    await activeWindowTerminals().first().click();
     await page.keyboard.press(MUX_SHORTCUT.closeWindow);
     await expect
       .poll(async () =>
@@ -3040,6 +3056,8 @@ test.describe('packaged Cockpit mux topology', () => {
     };
     const exerciseProject = async (label: string) => {
       await page.locator('.dv-tab', { hasText: 'Terminal' }).first().click();
+      // The primary project already has its terminal; the secondary opens empty.
+      if (label === 'secondary') await newFirstTerminal();
       await expect(activeWindowTerminals().locator('textarea')).toHaveCount(1);
       const session = await activeTopologySession();
       const window = session.windows.find(
@@ -3131,11 +3149,6 @@ test.describe('packaged Cockpit mux topology', () => {
       await closeApp();
       await stopProfileMuxDaemon();
     } finally {
-      try {
-        execFileSync('tmux', ['-L', TEST_TMUX_SOCKET, 'kill-server'], { stdio: 'ignore' });
-      } catch {
-        // An absent server is already clean.
-      }
       rmSync(projectRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
       try {
         if (process.env['COCKPIT_E2E_PRESERVE_PROFILE'] !== '1')

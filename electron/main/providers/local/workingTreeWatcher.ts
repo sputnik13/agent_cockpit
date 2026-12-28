@@ -6,8 +6,8 @@
  *
  * Why two mechanisms:
  *
- * - **macOS / Windows** have a true single-handle recursive FS watch
- *   (`fs.watch(root, {recursive:true})` → FSEvents / ReadDirectoryChangesW). It
+ * - **macOS** has a true single-handle recursive FS watch
+ *   (`fs.watch(root, {recursive:true})` → FSEvents). It
  *   watches the whole subtree with ONE handle, no upfront tree walk, and holds no
  *   per-file descriptor. This is the path that fixes large-repo load: chokidar v4
  *   dropped its FSEvents backend and recurses by walking the tree and opening an
@@ -54,10 +54,10 @@ export interface WorkingTreeWatcherOptions {
 }
 
 /** Whether the platform provides a single-handle recursive FS watch (FSEvents on
- *  macOS, ReadDirectoryChangesW on Windows). Linux's recursive watch is emulated
- *  per-directory, so it does not qualify. */
+ *  macOS). Linux's recursive watch is emulated per-directory, so it does not
+ *  qualify. */
 export function hasNativeRecursiveWatch(platform: NodeJS.Platform): boolean {
-  return platform === 'darwin' || platform === 'win32';
+  return platform === 'darwin';
 }
 
 export function createWorkingTreeWatcher(opts: WorkingTreeWatcherOptions): WorkingTreeWatcher {

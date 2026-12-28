@@ -4,59 +4,17 @@
  * (docs/design/agent-harness-inventory.md gaps 18, 22, 25). Each is generic pane plumbing fed by the adapter's events;
  * a view without the new fields (an older host) shows none of it.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, renderHook } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { render, renderHook } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { emptyAgentView, foldAgentEvent, type AgentSnapshot, type AgentView } from '@shared/agent/fold';
+import { LOCAL, agentApi as api, mountAgentPane, setupAgentPaneTest } from '../testing/agentPaneHarness';
+import type { AgentView } from '@shared/agent/fold';
 import type { StatusSection } from '@shared/agent/harnessStatus';
 import type { AgentEvent, HarnessCapabilities } from '@shared/agent/types';
 
-// `agentCockpit` captures `window.api` at import time: install the fake first.
-const api = vi.hoisted(() => {
-  const fake = {
-    homeDir: vi.fn(),
-    provider: { listDir: vi.fn().mockResolvedValue([]), resolvePath: vi.fn() },
-    agent: {
-      attach: vi.fn(),
-      close: vi.fn(),
-      send: vi.fn(),
-      rename: vi.fn(),
-      compact: vi.fn(),
-      goal: vi.fn(),
-      interrupt: vi.fn(),
-      setModel: vi.fn(),
-      setSetting: vi.fn(),
-      sendQueuedNow: vi.fn(),
-      cancelQueued: vi.fn(),
-      harnessStatus: vi.fn(),
-      snapshot: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
-
-import { useProjectsStore } from '../providerClient';
-import { resetAgentStoreForTest } from './agentStore';
-import { AgentPane } from './AgentPane';
 import { useHarnessStatusStore } from './harnessStatusStore';
 import { tabLabelsOf, useTerminalTabLabelsStore } from '../workspace/terminalTabLabelsStore';
 import { resetHarnessSessionNames, useHarnessSessionName } from './useHarnessSessionName';
-
-const LOCAL = 'p-local';
-
-const flush = async (): Promise<void> => {
-  await act(async () => {
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-  });
-};
 
 const piSession: AgentEvent = {
   type: 'session',
@@ -70,32 +28,16 @@ const IDLE: AgentEvent = { type: 'status', state: 'idle' };
 const USAGE: AgentEvent = { type: 'usage', input: 1700, output: 300, cachedInput: 4000, contextUsed: 6000, contextWindow: 100000, costUsd: 0.033 };
 const section = (...lines: StatusSection['lines']): StatusSection => ({ colors: true, separator: ' | ', lines });
 
-async function mount(events: AgentEvent[], edit: (v: Partial<AgentView>) => void = () => {}) {
-  let view = emptyAgentView('e');
-  events.forEach((event, i) => (view = foldAgentEvent(view, { epoch: 'e', seq: i + 1, event })));
-  const snap = { ...view, agentId: 'ag', cwd: '/repo', harness: 'pi', link: 'attached', linkDetail: null } as AgentSnapshot;
-  edit(snap);
-  api.agent.snapshot.mockResolvedValue(snap);
-  const r = render(<AgentPane projectId={LOCAL} agentId="ag" active />);
-  await flush();
-  return r;
-}
+const mount = (events: AgentEvent[], edit: (v: Partial<AgentView>) => void = () => {}) => mountAgentPane(events, { harness: 'pi', strip: edit });
 
 const label = (): string | undefined => tabLabelsOf(useTerminalTabLabelsStore.getState(), LOCAL)['agent:ag'];
 
-beforeEach(() => {
-  for (const fn of Object.values(api.agent)) {
-    fn.mockReset();
-    fn.mockResolvedValue(undefined);
-  }
-  resetAgentStoreForTest();
-  resetHarnessSessionNames();
-  useTerminalTabLabelsStore.setState({ byProject: {} });
-  useHarnessStatusStore.setState({ byProject: {} });
-  useProjectsStore.setState({ projects: [{ id: LOCAL, label: LOCAL, kind: 'local', connection: { kind: 'local', rootPath: '/repo' } }] as never, activeId: LOCAL });
+setupAgentPaneTest({
+  reset: () => {
+    resetHarnessSessionNames();
+    useTerminalTabLabelsStore.setState({ byProject: {} });
+  },
 });
-
-afterEach(() => cleanup());
 
 describe('the Pi usage meter and cost (harness.yaml pi section)', () => {
   const meter = (r: ReturnType<typeof render>) => r.container.querySelector('[data-agent-usage]');

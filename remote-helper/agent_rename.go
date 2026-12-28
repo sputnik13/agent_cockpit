@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -22,14 +23,23 @@ import (
 // symlink, and writes no trust, settings or config. A session with no transcript yet (no turn has
 // been saved) answers `found: false`, so the app can apply the title once there is one.
 
-const maxRenameRunes = 200 // what the app's rename command accepts (src/shared/agent/hostProtocol.ts)
+// maxRenameUnits is the longest title taken, in UTF-16 units: the app's one title rule
+// (src/shared/agent/sessionTitle.ts, SESSION_TITLE_LIMIT), which the app applies before it sends one.
+const maxRenameUnits = 200
+
+var (
+	errTitleEmpty   = errors.New("the title is empty")
+	errTitleTooLong = fmt.Errorf("the title is longer than %d characters", maxRenameUnits)
+)
 
 // The SDK accepts only a UUID as a session id for a rename (its own check).
 var renameSessionRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // renameTitle is the title as stored: control and format characters (newlines, tabs, C1, bidi and
 // zero-width marks) become spaces, runs of white space one space, ends trimmed. Empty, invalid UTF-8
-// or longer than maxRenameRunes is refused rather than cut, so what is stored is what was asked for.
+// or longer than maxRenameUnits is refused rather than cut, so what is stored is what was asked for.
+// It is the app's cleanSessionTitle (src/shared/agent/sessionTitle.ts): both replay
+// src/shared/agent/fixtures/session-title.json, so a title the app cleaned is stored unchanged.
 func renameTitle(raw string) (string, error) {
 	if !utf8.ValidString(raw) {
 		return "", fmt.Errorf("the title is not valid UTF-8")
@@ -42,10 +52,10 @@ func renameTitle(raw string) (string, error) {
 	}, raw)
 	clean = oneLine(clean)
 	if clean == "" {
-		return "", fmt.Errorf("the title is empty")
+		return "", errTitleEmpty
 	}
-	if utf8.RuneCountInString(clean) > maxRenameRunes {
-		return "", fmt.Errorf("the title is longer than %d characters", maxRenameRunes)
+	if utf16Len(clean) > maxRenameUnits {
+		return "", errTitleTooLong
 	}
 	return clean, nil
 }

@@ -54,10 +54,6 @@ export function schemeKeyOf(id: AnySchemeId): string {
   return isUserSchemeId(id) ? `${id}@${getUserSchemesVersion()}` : id;
 }
 
-export function activeSchemeKey(choice: SchemeChoice): string {
-  return schemeKeyOf(activeSchemeId(choice));
-}
-
 export function activeScheme(choice: SchemeChoice): SchemeRecord {
   return resolveScheme(choice, systemIsDark());
 }

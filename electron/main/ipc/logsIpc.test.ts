@@ -14,7 +14,7 @@ import { Channels } from '@shared/ipc/channels';
 const h = vi.hoisted(() => {
   const state = {
     handlers: new Map<string, (e: unknown, req?: unknown) => Promise<unknown>>(),
-    settings: { deterministicSessionNames: false, tmuxPauseMode: false },
+    settings: {},
     saved: [] as unknown[],
     sessions: new Map<string, unknown>(),
     windows: [] as Array<{ isDestroyed: () => boolean; webContents: { isDestroyed: () => boolean; send: (...a: unknown[]) => void } }>,
@@ -45,7 +45,6 @@ vi.mock('../providers', () => ({
     setWatchListener: () => undefined,
     onEviction: () => () => undefined,
     get: (id: string) => h.sessions.get(id),
-    getActive: () => undefined,
     callbackReady: () => Promise.resolve(),
     touch: () => undefined,
   },
@@ -55,7 +54,6 @@ vi.mock('../providers', () => ({
   // A distinct source per call, tagged with the project it was built for.
   localCallbackEnvironment: (projectId: string) => Object.assign(() => undefined, { projectId }),
 }));
-vi.mock('../providers/local/controlManager', () => ({ createLocalControlManager: () => ({}) }));
 vi.mock('../providers/remote', () => ({ RemoteProvider: h.RemoteProvider }));
 vi.mock('../store/projects', () => ({
   addProject: () => undefined,
@@ -86,12 +84,6 @@ vi.mock('../config', () => ({
   },
 }));
 vi.mock('../fonts', () => ({ listSystemFonts: async () => [] }));
-vi.mock('../sessions', () => ({
-  killCockpitSession: () => undefined,
-  killDetachedCockpitSessions: () => undefined,
-  listCockpitSessions: () => [],
-}));
-
 import { registerIpc } from './index';
 import { getBuffer } from '../logger';
 import { MAX_EXPORT_CHARS } from '../logsExport';

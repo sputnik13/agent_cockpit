@@ -22,7 +22,7 @@ interface ProjectsState {
   update: (id: string, patch: { label?: string; connection?: ConnectionSpec }) => Promise<ProjectInfo>;
   activate: (id: string) => Promise<void>;
   /**
-   * Show project `id` at once and connect it in the background (step 4, P4.5, `nav:set`): `activeId` changes before
+   * Show project `id` at once and connect it in the background (`nav:set`): `activeId` changes before
    * main connects, so a project whose host is slow or down is shown with its own connecting or offline state rather
    * than blocking the switch. Connection outcomes arrive on `evt:status` like any other. Rejects (restoring the
    * previous `activeId`) only when main refused the navigation itself. A bridge without `nav` falls back to
@@ -33,7 +33,7 @@ interface ProjectsState {
   reorder: (orderedIds: string[]) => Promise<void>;
   /** Set (or clear) a project's Run-panel command, then refresh the list. */
   setRunCommand: (id: string, command: string | null) => Promise<void>;
-  /** Set where a project's panels look (step 4, P4.3): follow the active window, or pin to the home or a location
+  /** Set where a project's panels look: follow the active window, or pin to the home or a location
    *  of the project's. The project's `panel` changes in one `set`, so the panels and the chip move together. */
   setPanelLocation: (id: string, panel: PanelLocation) => Promise<void>;
   /** Disconnect a remote project's provider, keeping it selected (state=disconnected). */

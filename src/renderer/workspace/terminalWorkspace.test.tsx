@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 /** The terminal panel body: unified strip over keep-mounted terminal and agent bodies. */
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import { closeUnifiedHarnessTerminal } from './unifiedTabNav';
+import { closeUnifiedHarnessTerminal, requestUnifiedNewTab } from './unifiedTabNav';
 import { resetHarnessTerminalSupportCache, switchesIdleForTest, takeToggleNotice, twoViewsTiming } from './twoViews';
 import { reportMuxActionFailure, reportMuxCreateFailure } from '../terminal/muxTabActions';
 import type { TerminalTabsSource, TerminalTab } from './terminalTabsSource';
@@ -26,9 +26,12 @@ const h = vi.hoisted(() => ({
   harnessSupport: vi.fn(),
   harnessInfo: vi.fn(),
   harnessResume: vi.fn(),
-  currentDir: vi.fn(),
+  /** `windows:create`: main creates the terminal and answers with it. */
+  windowsCreate: vi.fn(),
+  topology: vi.fn(),
+  folderCheck: vi.fn(),
+  startSession: vi.fn(),
   boom: null as string | null,
-  backendId: 'control' as 'control' | 'mux',
   mounts: { terminal: 0, agent: {} as Record<string, number> },
   /** Agents whose stand-in body shows a waiting request card. */
   requests: new Set<string>(),
@@ -50,6 +53,8 @@ vi.mock('../providerClient', async () => {
         close: h.agentClose,
         list: vi.fn(),
         start: h.start,
+        startSession: h.startSession,
+        startChoices: vi.fn().mockResolvedValue({ models: [], efforts: [] }),
         availability: vi.fn().mockResolvedValue({ claude: { available: true }, codex: { available: true } }),
         listSessions: h.listSessions,
         consentCheck: h.consentCheck,
@@ -57,15 +62,19 @@ vi.mock('../providerClient', async () => {
         chooseDir: vi.fn(),
       },
       terminal: { harnessSupport: h.harnessSupport, harnessInfo: h.harnessInfo, harnessResume: h.harnessResume },
+      windows: { create: h.windowsCreate },
+      muxSessions: { topology: h.topology },
+      folders: { check: h.folderCheck, recent: vi.fn().mockResolvedValue([]), list: vi.fn().mockResolvedValue({ ok: true, folders: [], truncated: null }) },
     },
     useSessionStore,
+    usePresenceStore: useSessionStore,
     useProjectsStore,
   };
 });
 
 vi.mock('./terminalTabsSource', () => ({
-  terminalTabsSource: (_b: string, projectId: string): TerminalTabsSource => ({
-    backend: h.backendId,
+  terminalTabsSource: (projectId: string): TerminalTabsSource => ({
+    backend: 'mux',
     projectId,
     get authoritative() {
       return h.termRead;
@@ -73,17 +82,16 @@ vi.mock('./terminalTabsSource', () => ({
     list() {
       if (h.boom) throw new Error(h.boom);
       const tabs: TerminalTab[] = h.ids.map((id, i) => {
-        const key = { kind: 'terminal' as const, backend: h.backendId, epoch: 'e', id };
-        return { key, id: `term:${h.backendId}:e:${id}`, label: `T${i}`, active: i === h.activeIdx };
+        const key = { kind: 'terminal' as const, backend: 'mux' as const, epoch: 'e', id };
+        return { key, id: `term:mux:e:${id}`, label: `T${i}`, active: i === h.activeIdx };
       });
       return { tabs, keys: tabs.map((t) => t.key), authoritative: h.termRead };
     },
     select: h.select,
     create: h.termCreate,
-    currentDirectory: h.currentDir,
     rename: vi.fn().mockResolvedValue(undefined),
     close: h.termClose,
-    tabIdFor: (keyId: string) => `term:${h.backendId}:e:${keyId}`,
+    tabIdFor: (keyId: string) => `term:mux:e:${keyId}`,
     health: () => ({ state: 'running' }),
     subscribe: (l) => {
       h.listeners.add(l);
@@ -151,9 +159,11 @@ import { goToInboxItem } from './attentionJump';
 import { useHarnessTabsStore } from './harnessTabsStore';
 import { useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { useWorktreeStore } from '../worktree/worktreeStore';
+import { useTerminalFoldersStore } from '../windows/terminalFoldersStore';
+import { useWaitingTabsStore } from '../windows/waitingTabsStore';
 import { keyAt, localProject, seedProjects } from '../testing/locationFixtures';
 
-/** p1's home location key (step 4, P4.3): its panels show it, pinned to the home. */
+/** p1's home location key: its panels show it, pinned to the home. */
 const K1 = keyAt('/repo');
 import { FOCUS_TERMINAL_EVENT } from '../terminal/terminalRegistry';
 import { useAgentPanesStore } from '../agent/agentPanesStore';
@@ -161,6 +171,8 @@ import { agentHostKey, useAgentPaneHosts } from '../agent/agentPaneHosts';
 import { PanelFocusProvider } from './panelFocusContext';
 import { PanelHeaderSlotProvider } from '../ui';
 import type { AgentPanesReport } from '@shared/agent/panes';
+import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
+import { muxPane, muxSession, muxSnapshot, muxWindow } from '../testing/muxFixtures';
 
 beforeEach(() => {
   // The navigation value (where p1's panels look) reads the real projects store.
@@ -170,25 +182,15 @@ beforeEach(() => {
   h.harnessInfo.mockReset().mockResolvedValue(null);
   h.harnessResume.mockReset().mockResolvedValue(undefined);
   cleanup();
-  const store = new Map<string, string>();
-  (globalThis as unknown as { localStorage: Storage }).localStorage = {
-    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-    setItem: (k: string, v: string) => void store.set(k, String(v)),
-    removeItem: (k: string) => void store.delete(k),
-    clear: () => store.clear(),
-  } as unknown as Storage;
+  installFakeLocalStorage();
   useWorkspaceTabsStore.setState({ byProject: {} });
   useHarnessStore.setState({ byProject: {} });
   useHarnessStore
     .getState()
     .addTab('p1', { agentId: 'a1', title: 'Fix login', harness: 'claude', sessionId: null }, false);
-  useSettingsStore.setState((s) => ({
-    settings: { ...s.settings, terminalBackend: 'control-mode' },
-  }));
   h.ids = ['@1', '@2'];
   h.termRead = true;
   h.boom = null;
-  h.backendId = 'control';
   h.activeIdx = 0;
   h.mounts = { terminal: 0, agent: {} };
   h.requests.clear();
@@ -200,9 +202,24 @@ beforeEach(() => {
   h.consentCheck.mockReset().mockResolvedValue({ consented: true, path: '/repo' });
   h.consentRecord.mockReset().mockResolvedValue('/repo');
   h.termCreate.mockReset().mockResolvedValue(null);
-  h.currentDir.mockReset().mockResolvedValue(null);
+  // Main answers a create with the pane it made; unless a test says so, the daemon lists its window only later
+  // (the read after the create fails).
+  h.windowsCreate.mockReset().mockImplementation(async (req: { hostId: string; directory: string }) => ({
+    ok: true,
+    kind: 'terminal',
+    hostId: req.hostId,
+    scopeId: 'p1',
+    directory: req.directory,
+    terminalId: NEW_KEY,
+  }));
+  h.topology.mockReset().mockRejectedValue(new Error('not read in this test'));
+  h.folderCheck.mockReset().mockImplementation(async () => ({ ok: true, git: null }));
+  h.startSession.mockReset();
   resetAgentStoreForTest();
   useAttentionStore.setState({ byProject: {} });
+  // Mux is the only backend: a topology or agent-pane report one test leaves would place another test's agents.
+  useMuxTopologyStore.getState().resetAll();
+  useAgentPanesStore.setState({ byProject: {}, pending: {} });
 });
 
 /** Give agent `a1` a live slot in the given run state, as AgentPane's view would. */
@@ -223,6 +240,63 @@ function setAgentState(state: 'idle' | 'running' | 'waiting', pending = 0): void
     },
   });
 }
+/** The pane key main answers a create with. */
+const NEW_KEY = 'k-new';
+/** The home daemon's topology with the two listed windows and a third (`@3`) holding the pane main created. */
+const topologyWithNew = () =>
+  muxSnapshot({
+    epoch: 'e',
+    revision: 50,
+    activeSessionId: 's',
+    sessions: [
+      muxSession({
+        sessionId: 's',
+        activeWindowId: '@3',
+        windows: [
+          muxWindow({ windowId: '@1', panes: [muxPane({ sessionId: 's', paneId: '%1', key: 'k1' })] }),
+          muxWindow({ windowId: '@2', panes: [muxPane({ sessionId: 's', paneId: '%2', key: 'k2' })] }),
+          muxWindow({ windowId: '@3', panes: [muxPane({ sessionId: 's', paneId: '%3', key: NEW_KEY })] }),
+        ],
+      }),
+    ],
+  });
+/** The daemon lists the created window (tab `T2`) and shows it. */
+const listNewWindow = (): void => {
+  h.ids = ['@1', '@2', '@3'];
+  h.activeIdx = 2;
+  h.topology.mockResolvedValue(topologyWithNew());
+  h.listeners.forEach((l) => l());
+};
+/** Main's create answers once the daemon lists the new window, as in the app. */
+const createListsAtOnce = (): void => {
+  h.windowsCreate.mockImplementation(async (req: { hostId: string; directory: string }) => {
+    listNewWindow();
+    return { ok: true, kind: 'terminal', hostId: req.hostId, scopeId: 'p1', directory: req.directory, terminalId: NEW_KEY };
+  });
+};
+const terminalAt = (directory: string) => ({ projectId: 'p1', hostId: 'local', kind: 'terminal', directory });
+/** The `+` button: a terminal here, at once. */
+const newTerminal = async (): Promise<void> => {
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'New terminal' }));
+  });
+};
+/** The chevron beside `+`: the other ways to open a tab. */
+const openCreateMenu = async (): Promise<void> => {
+  fireEvent.pointerDown(screen.getByRole('button', { name: 'More ways to open a tab' }), { button: 0, ctrlKey: false });
+  await screen.findByRole('menuitem', { name: 'New terminal' });
+};
+const openAgentDialog = async (): Promise<HTMLElement> => {
+  await openCreateMenu();
+  fireEvent.click(screen.getByRole('menuitem', { name: 'New agent…' }));
+  return screen.findByRole('dialog', { name: 'New agent' });
+};
+/** An agent tab opened with no dialog (what a refused move's "Open a new tab there" does): it asks in the tab. */
+const newAgentTab = async (harness: HarnessId): Promise<void> => {
+  await act(async () => {
+    requestUnifiedNewTab('p1', harness);
+  });
+};
 const closeBtn = (name: string) => screen.getByRole('button', { name: `Close tab ${name}` });
 
 const tab = (name: string) => screen.getByRole('tab', { name: new RegExp(name) });
@@ -264,19 +338,15 @@ describe('TerminalWorkspace', () => {
     expect((screen.getByLabelText('draft a1') as HTMLTextAreaElement).value).toBe('half typed');
   });
 
-  it('persists strip order and starts an agent from the + menu', async () => {
+  it('persists strip order, and an agent tab opened with no dialog starts in a new active tab', async () => {
     h.start.mockResolvedValue('a2');
     render(<TerminalWorkspace />);
     expect(JSON.parse(localStorage.getItem(tabsStorageKey('p1'))!).order).toEqual([
-      'term:control:e:@1',
-      'term:control:e:@2',
+      'term:mux:e:@1',
+      'term:mux:e:@2',
       'agent:a1',
     ]);
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), {
-      button: 0,
-      ctrlKey: false,
-    });
-    fireEvent.click(await screen.findByText('New Claude session'));
+    await newAgentTab('claude');
     await act(async () => {});
     expect(h.consentCheck).toHaveBeenCalledWith('claude', '/repo', 'p1');
     expect(h.start).toHaveBeenCalledWith({
@@ -421,42 +491,14 @@ describe('TerminalWorkspace', () => {
     });
   });
 
-  it('routes a control-mode terminal close through the Force close consent', async () => {
-    render(<TerminalWorkspace />);
-    fireEvent.click(closeBtn('T1'));
-    expect(await screen.findByText(/^Force close “.*”\?$/)).toBeInTheDocument();
-    expect(h.termClose).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Keep tab' }));
-    expect(h.termClose).not.toHaveBeenCalled();
-
-    fireEvent.click(closeBtn('T1'));
-    await act(async () => {
-      fireEvent.click(await screen.findByRole('button', { name: 'End its panes and close' }));
-    });
-    expect(h.termClose).toHaveBeenCalledWith('@2');
-  });
-
-  it('closing the last control-mode terminal asks with the respawn copy and then closes it', async () => {
-    h.ids = ['@1'];
-    render(<TerminalWorkspace />);
-    fireEvent.click(closeBtn('T0'));
-    expect(await screen.findByText(/^Force close “.*”\?$/)).toBeInTheDocument();
-    expect(screen.getByText(/A new tab opens on its own, because this is the last one/)).toBeInTheDocument();
-    await act(async () => {
-      fireEvent.click(await screen.findByRole('button', { name: 'End its panes and close' }));
-    });
-    expect(h.termClose).toHaveBeenCalledWith('@1');
-  });
-
-  it('offers the agent entries of the + menu for a remote project (its host runs them)', async () => {
+  it('offers New agent… in the create menu for a remote project (its host runs them)', async () => {
     useProjectsStore.setState({
       projects: [{ id: 'p1', connection: { kind: 'remote', host: 'h', remotePath: '/r' } }] as never,
     });
     try {
       render(<TerminalWorkspace />);
-      fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
-      const claude = await screen.findByRole('menuitem', { name: 'New Claude session' });
-      expect(claude).not.toHaveAttribute('data-disabled');
+      await openCreateMenu();
+      expect(screen.getByRole('menuitem', { name: 'New agent…' })).not.toHaveAttribute('data-disabled');
       expect(screen.getByRole('menuitem', { name: 'New terminal' })).not.toHaveAttribute('data-disabled');
     } finally {
       useProjectsStore.setState({
@@ -484,10 +526,7 @@ describe('TerminalWorkspace', () => {
     await act(async () => useProjectsStore.setState({ activeId: 'p1' }));
   });
 
-  it('closes a terminal tab of another backend at once', async () => {
-    useSettingsStore.setState((st) => ({
-      settings: { ...st.settings, terminalBackend: 'cockpit-mux' },
-    }));
+  it('closes a terminal tab at once, with no Force close consent', async () => {
     render(<TerminalWorkspace />);
     await act(async () => {
       fireEvent.click(closeBtn('T1'));
@@ -495,21 +534,33 @@ describe('TerminalWorkspace', () => {
     expect(screen.queryByText(/^Force close “.*”\?$/)).toBeNull();
   });
 
-  it('offers New session with options… and starts the chosen session in a new active tab', async () => {
-    h.start.mockResolvedValue('a2');
+  it('New agent… opens the one dialog, and Start starts the chosen session in a new active tab', async () => {
+    h.startSession.mockResolvedValue({ agentId: 'a2' });
     render(<TerminalWorkspace />);
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
-    fireEvent.click(await screen.findByText('New session with options…'));
-    const start = await screen.findByRole('button', { name: 'Start' });
+    const dialog = await openAgentDialog();
+    const start = within(dialog).getByRole('button', { name: 'Start' });
     await waitFor(() => expect(start).toBeEnabled());
     await act(async () => {
       fireEvent.click(start);
     });
-    expect(h.start).toHaveBeenCalledWith({ projectId: 'p1', cwd: '/repo', harness: 'claude', title: 'Claude' });
+    // The start names its project, the host and the folder; nothing else was chosen, so nothing else is named.
+    expect(h.startSession).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'local', cwd: '/repo', harness: 'claude', title: 'Claude' });
     expect(useWorkspaceTabsStore.getState().byProject.p1!.active).toBe('agent:a2');
+    // The dialog started it: no pending tab asked anything and nothing went through the tab's own start.
+    expect(h.start).not.toHaveBeenCalled();
   });
 
-  it('Show in the launcher activates the tab that holds a listed session', async () => {
+  it('Esc in the New agent dialog cancels: nothing starts and no tab opens', async () => {
+    render(<TerminalWorkspace />);
+    const dialog = await openAgentDialog();
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New agent' })).toBeNull());
+    expect(h.startSession).not.toHaveBeenCalled();
+    expect(h.start).not.toHaveBeenCalled();
+    expect(useHarnessStore.getState().byProject.p1!.tabs.map((t) => t.agentId)).toEqual(['a1']);
+  });
+
+  it('Show in the dialog activates the tab that holds a listed session', async () => {
     useHarnessStore.setState({
       byProject: {
         p1: {
@@ -520,12 +571,11 @@ describe('TerminalWorkspace', () => {
     });
     h.listSessions.mockResolvedValue([{ id: 'sess-1', title: 'Fix login', updatedAt: Date.now() - 3_600_000 }]);
     render(<TerminalWorkspace />);
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
-    fireEvent.click(await screen.findByText('New session with options…'));
+    await openAgentDialog();
     const show = await screen.findByRole('button', { name: 'Show' });
     fireEvent.click(show);
     expect(useWorkspaceTabsStore.getState().byProject.p1!.active).toBe('agent:a1');
-    expect(h.start).not.toHaveBeenCalled();
+    expect(h.startSession).not.toHaveBeenCalled();
   });
 });
 
@@ -622,16 +672,6 @@ describe('TerminalWorkspace keyboard navigation and accessibility', () => {
     expect(h.select).not.toHaveBeenCalled();
   });
 
-  it('handles the keys inside the scope for session-per-tab, which has no handler of its own', () => {
-    useSettingsStore.setState((st) => ({ settings: { ...st.settings, terminalBackend: 'session-per-tab' } }));
-    render(<TerminalWorkspace />);
-    const scope = document.createElement('div');
-    scope.setAttribute('data-terminal-shortcut-scope', '');
-    screen.getByTestId('terminal-body').appendChild(scope);
-    nav(scope, 'BracketRight');
-    expect(h.select).toHaveBeenLastCalledWith('@2');
-  });
-
   it('exposes the cycle to the backend handlers through the registry', () => {
     const { unmount } = render(<TerminalWorkspace />);
     expect(cycleUnifiedTab('p1', 1)).toBe(true);
@@ -681,11 +721,10 @@ describe('TerminalWorkspace strip in the group header', () => {
 });
 
 describe('TerminalWorkspace launch and consent (UT4, UT5, UT16, UT17)', () => {
+  /** `New terminal`: the `+` button. `New <harness> session`: an agent tab opened with no dialog. */
   const plus = async (item: string): Promise<void> => {
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
-    await act(async () => {
-      fireEvent.click(await screen.findByText(item));
-    });
+    if (item === 'New terminal') return newTerminal();
+    await newAgentTab(HARNESS_IDS.find((id) => item === `New ${HARNESS_LABELS[id]} session`)!);
   };
   const unconsented = (): void =>
     void h.consentCheck.mockResolvedValue({ consented: false, path: '/repo' });
@@ -797,44 +836,60 @@ describe('TerminalWorkspace launch and consent (UT4, UT5, UT16, UT17)', () => {
     await waitFor(() => expect(start).toHaveFocus());
   });
 
-  it('a new terminal from the menu focuses the terminal once the tab shows', async () => {
+  it('+ opens a terminal at once (main creates it) and it takes the keyboard once its tab shows', async () => {
     const focused = vi.fn();
     window.addEventListener(FOCUS_TERMINAL_EVENT, focused);
     try {
+      createListsAtOnce();
       render(<TerminalWorkspace />);
       await plus('New terminal');
+      // One request to main, with the active tab's host and folder; no panel creates anything, no dialog opens.
+      expect(h.windowsCreate).toHaveBeenCalledTimes(1);
+      expect(h.windowsCreate).toHaveBeenCalledWith(terminalAt('/repo'));
+      expect(h.termCreate).not.toHaveBeenCalled();
+      expect(screen.queryByRole('dialog')).toBeNull();
+      await waitFor(() => expect(tab('T2')).toHaveAttribute('aria-selected', 'true'));
       await waitFor(() => expect(focused).toHaveBeenCalled());
     } finally {
       window.removeEventListener(FOCUS_TERMINAL_EVENT, focused);
     }
   });
 
+  it('a create main refuses is said in the workspace, and nothing is selected or focused', async () => {
+    const focused = vi.fn();
+    window.addEventListener(FOCUS_TERMINAL_EVENT, focused);
+    try {
+      h.windowsCreate.mockResolvedValue({ ok: false, reason: 'directory-missing', message: 'There is no folder /repo on This computer.' });
+      render(<TerminalWorkspace />);
+      fireEvent.click(tab('Fix login'));
+      await plus('New terminal');
+      expect(await screen.findByRole('alert')).toHaveTextContent('There is no folder /repo on This computer.');
+      expect(tab('Fix login')).toHaveAttribute('aria-selected', 'true');
+      expect(focused).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener(FOCUS_TERMINAL_EVENT, focused);
+    }
+  });
+
   it('an adapter that cannot list its tabs shows an error and leaves the agent tabs working (UT17)', () => {
-    h.boom = 'tmux list failed';
+    h.boom = 'mux list failed';
     render(<TerminalWorkspace />);
-    expect(screen.getByText(/could not be read \(tmux list failed\)/)).toBeInTheDocument();
+    expect(screen.getByText(/could not be read \(mux list failed\)/)).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /Fix login/ })).toBeInTheDocument();
     expect(screen.getAllByRole('tab')).toHaveLength(1);
   });
 
-  it('a new terminal started from an agent tab is focused when ITS tab is shown, not only when it was created (UT12)', async () => {
+  it('a new terminal started from an agent tab leaves the agent tab and is focused once ITS tab is shown (UT12)', async () => {
     const focused = vi.fn();
     window.addEventListener(FOCUS_TERMINAL_EVENT, focused);
     try {
+      createListsAtOnce();
       render(<TerminalWorkspace />);
       fireEvent.click(tab('Fix login')); // an agent tab is showing: the terminal body is hidden
-      // The backend reports the new tab a beat after the create resolved (tmux, mux).
-      h.termCreate.mockResolvedValue(null); // control-mode cannot name the window it made
+      expect(screen.getByTestId('terminal-body').parentElement!.className).toContain('hidden');
       await plus('New terminal');
-      await waitFor(() => expect(focused).toHaveBeenCalledTimes(1)); // the creation-time request lands in a hidden body
-      focused.mockClear();
-      act(() => {
-        h.ids = ['@1', '@2', '@3'];
-        h.activeIdx = 2;
-        h.listeners.forEach((l) => l());
-      });
       await waitFor(() => expect(tab('T2')).toHaveAttribute('aria-selected', 'true'));
-      // Now the new tab is the shown one: focus is requested again, this time into a visible body.
+      // The new tab is the shown one: focus goes into a visible body.
       await waitFor(() => expect(focused).toHaveBeenCalled());
       expect(screen.getByTestId('terminal-body').parentElement!.className).not.toContain('hidden');
     } finally {
@@ -842,83 +897,132 @@ describe('TerminalWorkspace launch and consent (UT4, UT5, UT16, UT17)', () => {
     }
   });
 
-  it('a created terminal that never became the shown tab does not leave focus armed for a later unrelated terminal tab', async () => {
+  it('a created terminal the daemon lists only later is still shown and focused when a listing names it', async () => {
+    const focused = vi.fn();
+    window.addEventListener(FOCUS_TERMINAL_EVENT, focused);
+    try {
+      render(<TerminalWorkspace />);
+      fireEvent.click(tab('Fix login'));
+      await plus('New terminal'); // main answered; the read after the create failed
+      expect(h.windowsCreate).toHaveBeenCalledTimes(1);
+      expect(tab('Fix login')).toHaveAttribute('aria-selected', 'true');
+      expect(focused).not.toHaveBeenCalled();
+      act(() => {
+        listNewWindow();
+        useMuxTopologyStore.getState().commit('p1', topologyWithNew());
+      });
+      await waitFor(() => expect(tab('T2')).toHaveAttribute('aria-selected', 'true'));
+      await waitFor(() => expect(focused).toHaveBeenCalled());
+    } finally {
+      window.removeEventListener(FOCUS_TERMINAL_EVENT, focused);
+    }
+  });
+
+  it('a created terminal that was never listed does not leave focus armed for a later unrelated terminal tab', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
     const focused = vi.fn();
     window.addEventListener(FOCUS_TERMINAL_EVENT, focused);
     try {
       render(<TerminalWorkspace />);
-      h.termCreate.mockResolvedValue(null);
-      await plus('New terminal'); // the backend never reports the new tab (the user stays on a terminal tab)
+      fireEvent.click(tab('Fix login'));
+      await plus('New terminal'); // no listing ever names the pane main created
       await act(async () => {
-        vi.advanceTimersByTime(7000); // the request lapses
+        vi.advanceTimersByTime(7000); // the wait lapses
       });
       focused.mockClear();
       act(() => {
-        h.ids = ['@1', '@2', '@3']; // an unrelated window (made from inside the terminal) now appears and is shown
+        h.ids = ['@1', '@2', '@3']; // an unrelated window (made from inside the terminal) now appears
         h.activeIdx = 2;
         h.listeners.forEach((l) => l());
       });
-      await waitFor(() => expect(tab('T2')).toHaveAttribute('aria-selected', 'true'));
       await act(async () => {
         await new Promise((r) => setTimeout(r, 80)); // real frames pass while the clock auto-advances
       });
-      // The terminal panel's own focus on its active window change is the one request; the lapsed workspace request is not a second.
-      expect(focused).toHaveBeenCalledTimes(1);
+      // The lapsed wait neither selects the unrelated tab nor asks for focus.
+      expect(tab('Fix login')).toHaveAttribute('aria-selected', 'true');
+      expect(focused).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
       window.removeEventListener(FOCUS_TERMINAL_EVENT, focused);
     }
   });
 
-  it('a new terminal does not take focus from another panel the user moved to meanwhile', async () => {
+  /**
+   * Frames run only when the test says so, so a focus request queued before the user moved and one queued after are
+   * told apart whatever else ran before this test (REL-015: these tests once passed or failed by frame timing).
+   */
+  const holdFrames = () => {
+    const queued: FrameRequestCallback[] = [];
+    const spy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      queued.push(cb);
+      return queued.length;
+    });
+    const flush = (): void => {
+      act(() => {
+        for (let n = 0; n < 10 && queued.length > 0; n++) for (const cb of queued.splice(0)) cb(0);
+      });
+    };
+    return { queued, flush, restore: () => spy.mockRestore() };
+  };
+
+  it('a new terminal answered after the user moved to another panel is shown but takes no focus', async () => {
     const focused = vi.fn();
     window.addEventListener(FOCUS_TERMINAL_EVENT, focused);
     const outside = document.createElement('input');
     document.body.appendChild(outside);
+    const frames = holdFrames();
     try {
+      let answer!: () => void;
+      h.windowsCreate.mockImplementation(
+        (req: { hostId: string; directory: string }) =>
+          new Promise((resolve) => {
+            answer = () => {
+              listNewWindow();
+              resolve({ ok: true, kind: 'terminal', hostId: req.hostId, scopeId: 'p1', directory: req.directory, terminalId: NEW_KEY });
+            };
+          }),
+      );
       render(<TerminalWorkspace />);
       fireEvent.click(tab('Fix login'));
-      h.termCreate.mockResolvedValue(null);
+      frames.flush();
       await plus('New terminal');
-      outside.focus(); // another panel now holds focus
-      focused.mockClear();
-      act(() => {
-        h.ids = ['@1', '@2', '@3'];
-        h.activeIdx = 2;
-        h.listeners.forEach((l) => l());
-      });
+      outside.focus(); // another panel takes focus while main creates the terminal
+      await act(async () => answer());
       await waitFor(() => expect(tab('T2')).toHaveAttribute('aria-selected', 'true'));
-      await new Promise((r) => setTimeout(r, 50));
+      frames.flush();
       expect(focused).not.toHaveBeenCalled();
+      expect(outside).toHaveFocus();
     } finally {
+      frames.restore();
       outside.remove();
       window.removeEventListener(FOCUS_TERMINAL_EVENT, focused);
     }
   });
 
-  it('the options dialog does not open for a project the user already left (the directory read outlived the switch)', async () => {
-    let finish: (dir: string | null) => void = () => {};
-    h.currentDir.mockReturnValue(new Promise<string | null>((r) => (finish = r)));
-    useProjectsStore.setState({
-      projects: [
-        { id: 'p1', connection: { kind: 'local', rootPath: '/repo' } },
-        { id: 'p2', connection: { kind: 'local', rootPath: '/other' } },
-      ] as never,
-    });
+  it('a new terminal tab that shows does not take focus the user moved elsewhere before its frame ran', async () => {
+    const focused = vi.fn();
+    window.addEventListener(FOCUS_TERMINAL_EVENT, focused);
+    const outside = document.createElement('input');
+    document.body.appendChild(outside);
+    const frames = holdFrames();
     try {
-        render(<TerminalWorkspace />);
-      fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
-      await act(async () => {
-        fireEvent.click(await screen.findByText('New session with options…'));
-      });
-      act(() => useProjectsStore.setState({ activeId: 'p2' }));
-      await act(async () => finish('/repo/sub'));
-      expect(screen.queryByRole('dialog', { name: /Agent \(experimental\)/ })).toBeNull();
-      act(() => useProjectsStore.setState({ activeId: 'p1' }));
-      expect(screen.queryByRole('dialog', { name: /Agent \(experimental\)/ })).toBeNull();
+      createListsAtOnce();
+      render(<TerminalWorkspace />);
+      fireEvent.click(tab('Fix login'));
+      frames.flush();
+      focused.mockClear();
+      await plus('New terminal');
+      await waitFor(() => expect(tab('T2')).toHaveAttribute('aria-selected', 'true'));
+      // The tab showed while focus was free: its focus is queued for the next frame. The user moves first.
+      expect(frames.queued.length).toBeGreaterThan(0);
+      outside.focus();
+      frames.flush();
+      expect(focused).not.toHaveBeenCalled();
+      expect(outside).toHaveFocus();
     } finally {
-      act(() => useProjectsStore.setState({ activeId: 'p1', projects: [{ id: 'p1', connection: { kind: 'local', rootPath: '/repo' } }] as never }));
+      frames.restore();
+      outside.remove();
+      window.removeEventListener(FOCUS_TERMINAL_EVENT, focused);
     }
   });
 
@@ -974,38 +1078,49 @@ describe('TerminalWorkspace launch and consent (UT4, UT5, UT16, UT17)', () => {
     expect(h.start).not.toHaveBeenCalled();
   });
 
-  it('a new terminal takes the active terminal tab\'s current directory (UT16)', async () => {
-    h.currentDir.mockResolvedValue('/repo/packages/api');
+  it('a new terminal opens in the active tab’s folder: the one a terminal was started in, else the project folder, then the active worktree (UT16, D2)', async () => {
     render(<TerminalWorkspace />);
     await plus('New terminal');
-    expect(h.currentDir).toHaveBeenCalledWith('@1');
-    expect(h.termCreate).toHaveBeenCalledWith('/repo/packages/api');
-  });
-
-  it('falls back to the project directory, then the active worktree, when the tab has none (UT16)', async () => {
-    render(<TerminalWorkspace />);
-    await plus('New terminal');
-    expect(h.termCreate).toHaveBeenLastCalledWith('/repo');
-    useWorktreeStore.setState({ byLocation: { [K1]: { activeWorktree: '/repo-wt/feature' } } as never });
+    expect(h.windowsCreate).toHaveBeenLastCalledWith(terminalAt('/repo'));
+    act(() => useWorktreeStore.setState({ byLocation: { [K1]: { worktrees: [], activeWorktree: '/repo-wt/feature' } } as never }));
     try {
       await plus('New terminal');
-      expect(h.termCreate).toHaveBeenLastCalledWith('/repo-wt/feature');
+      expect(h.windowsCreate).toHaveBeenLastCalledWith(terminalAt('/repo-wt/feature'));
+      // The shown terminal tab (T0, window @1) was started in a folder main kept: that folder wins.
+      act(() => {
+        useMuxTopologyStore.getState().commit('p1', topologyWithNew());
+        useTerminalFoldersStore.getState().set('p1', { k1: '/repo/tools' });
+      });
+      await plus('New terminal');
+      expect(h.windowsCreate).toHaveBeenLastCalledWith(terminalAt('/repo/tools'));
     } finally {
       useWorktreeStore.setState({ byLocation: {} });
+      useTerminalFoldersStore.setState({ byProject: {} });
     }
   });
 
-  it('enables the agent entries for a remote project and gives a new terminal its path', async () => {
+  it('from an agent tab a new terminal opens in that agent’s folder', async () => {
+    setAgentState('idle');
+    useAgentStore.setState((s) => ({
+      bySlot: { ...s.bySlot, [agentSlotKey('p1', 'a1')]: { ...s.bySlot[agentSlotKey('p1', 'a1')]!, cwd: '/elsewhere/lib' } },
+    }));
+    render(<TerminalWorkspace />);
+    fireEvent.click(tab('Fix login'));
+    await plus('New terminal');
+    expect(h.windowsCreate).toHaveBeenLastCalledWith(terminalAt('/elsewhere/lib'));
+  });
+
+  it('enables New agent… for a remote project and gives a new terminal its path', async () => {
     useProjectsStore.setState({
       projects: [{ id: 'p1', connection: { kind: 'remote', host: 'h', remotePath: '/srv/r' } }] as never,
     });
     try {
       render(<TerminalWorkspace />);
       await plus('New terminal');
-      expect(h.termCreate).toHaveBeenLastCalledWith('/srv/r');
-      fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
-      expect(await screen.findByRole('menuitem', { name: 'New Claude session' })).not.toHaveAttribute('data-disabled');
-      expect(screen.getByText('New session with options…')).toBeInTheDocument();
+      expect(h.windowsCreate).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: 'p1', kind: 'terminal', directory: '/srv/r' }));
+      await openCreateMenu();
+      expect(screen.getByRole('menuitem', { name: 'New agent…' })).not.toHaveAttribute('data-disabled');
+      expect(screen.getByRole('menuitem', { name: 'New terminal in another folder…' })).toBeInTheDocument();
     } finally {
       useProjectsStore.setState({
         projects: [{ id: 'p1', connection: { kind: 'local', rootPath: '/repo' } }] as never,
@@ -1074,15 +1189,14 @@ describe('TerminalWorkspace launch and consent (UT4, UT5, UT16, UT17)', () => {
     }
   });
 
-  it('the options dialog opens on the launching tab\'s directory', async () => {
+  it('the New agent dialog opens on the launching tab\'s folder', async () => {
     setAgentState('idle');
     useAgentStore.setState((s) => ({
       bySlot: { ...s.bySlot, [agentSlotKey('p1', 'a1')]: { ...s.bySlot[agentSlotKey('p1', 'a1')]!, cwd: '/repo/sub' } },
     }));
     render(<TerminalWorkspace />);
     fireEvent.click(tab('Fix login'));
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
-    fireEvent.click(await screen.findByText('New session with options…'));
+    await openAgentDialog();
     await waitFor(() => expect((document.getElementById('agent-dir') as HTMLInputElement).value).toBe('/repo/sub'));
   });
 });
@@ -1091,33 +1205,76 @@ describe('TerminalWorkspace shortcuts (UT12)', () => {
   const key = (el: Element, init: KeyboardEventInit): boolean =>
     fireEvent.keyDown(el, { code: 'KeyT', key: 't', ...init });
 
-  it('lists the shortcuts in the + menu without changing the item names', async () => {
+  it('lists the shortcuts in the create menu without changing the item names', async () => {
     render(<TerminalWorkspace />);
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
-    const t = await screen.findByRole('menuitem', { name: 'New terminal' });
+    expect(screen.getByRole('button', { name: 'New terminal' })).toHaveAttribute('aria-keyshortcuts', 'Control+T');
+    await openCreateMenu();
+    const t = screen.getByRole('menuitem', { name: 'New terminal' });
     expect(t).toHaveTextContent('Ctrl+T');
     expect(t).toHaveAttribute('aria-keyshortcuts', 'Control+T');
-    expect(screen.getByRole('menuitem', { name: 'New Claude session' })).toHaveTextContent('Ctrl+Shift+T');
+    const a = screen.getByRole('menuitem', { name: 'New agent…' });
+    expect(a).toHaveTextContent('Ctrl+Shift+T');
+    expect(a).toHaveAttribute('aria-keyshortcuts', 'Control+Shift+T');
   });
 
-  it('primary+T creates a terminal tab from an agent body, in the launching directory', async () => {
-    h.currentDir.mockResolvedValue('/repo/x');
+  it('primary+T opens a terminal at once from an agent body, in that tab’s folder', async () => {
+    setAgentState('idle');
+    useAgentStore.setState((s) => ({
+      bySlot: { ...s.bySlot, [agentSlotKey('p1', 'a1')]: { ...s.bySlot[agentSlotKey('p1', 'a1')]!, cwd: '/repo/sub' } },
+    }));
     render(<TerminalWorkspace />);
     fireEvent.click(tab('Fix login'));
     await act(async () => {
       key(screen.getByLabelText('draft a1'), { ctrlKey: true });
     });
-    expect(h.termCreate).toHaveBeenCalledTimes(1);
+    expect(h.windowsCreate).toHaveBeenCalledTimes(1);
+    expect(h.windowsCreate).toHaveBeenCalledWith(terminalAt('/repo/sub'));
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('primary+Shift+T opens a Claude tab', async () => {
-    h.start.mockResolvedValue('a2');
+  it('primary+Shift+T opens the New agent dialog on the tab’s folder; nothing starts before Start', async () => {
+    setAgentState('idle');
+    useAgentStore.setState((s) => ({
+      bySlot: { ...s.bySlot, [agentSlotKey('p1', 'a1')]: { ...s.bySlot[agentSlotKey('p1', 'a1')]!, cwd: '/repo/sub' } },
+    }));
     render(<TerminalWorkspace />);
     fireEvent.click(tab('Fix login'));
     await act(async () => {
       key(screen.getByLabelText('draft a1'), { ctrlKey: true, shiftKey: true });
     });
-    await waitFor(() => expect(h.start).toHaveBeenCalledWith(expect.objectContaining({ harness: 'claude' })));
+    expect(await screen.findByRole('dialog', { name: 'New agent' })).toBeInTheDocument();
+    expect((document.getElementById('agent-dir') as HTMLInputElement).value).toBe('/repo/sub');
+    expect(h.start).not.toHaveBeenCalled();
+    expect(h.startSession).not.toHaveBeenCalled();
+    expect(useHarnessStore.getState().byProject.p1!.tabs.map((t) => t.agentId)).toEqual(['a1']);
+  });
+
+  it('the chords of older builds create nothing: no chord per harness (primary+Shift+X) and no New window chord (primary+Shift+O)', async () => {
+    render(<TerminalWorkspace />);
+    fireEvent.click(tab('Fix login'));
+    await act(async () => {
+      fireEvent.keyDown(screen.getByLabelText('draft a1'), { code: 'KeyX', key: 'x', ctrlKey: true, shiftKey: true });
+      fireEvent.keyDown(screen.getByLabelText('draft a1'), { code: 'KeyO', key: 'o', ctrlKey: true, shiftKey: true });
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(h.start).not.toHaveBeenCalled();
+    expect(h.windowsCreate).not.toHaveBeenCalled();
+    expect(useHarnessStore.getState().byProject.p1!.tabs.map((t) => t.agentId)).toEqual(['a1']);
+  });
+
+  it('with the New agent dialog open, neither chord creates anything behind it', async () => {
+    render(<TerminalWorkspace />);
+    fireEvent.click(tab('Fix login'));
+    await act(async () => {
+      key(screen.getByLabelText('draft a1'), { ctrlKey: true, shiftKey: true });
+    });
+    await screen.findByRole('dialog', { name: 'New agent' });
+    await act(async () => {
+      key(screen.getByLabelText('draft a1'), { ctrlKey: true });
+      key(screen.getByLabelText('draft a1'), { ctrlKey: true, shiftKey: true });
+    });
+    expect(h.windowsCreate).not.toHaveBeenCalled();
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
   });
 
   it('leaves primary+T to the shell inside the terminal scope, where a backend handler owns it', async () => {
@@ -1127,49 +1284,342 @@ describe('TerminalWorkspace shortcuts (UT12)', () => {
     screen.getByTestId('terminal-body').appendChild(scope);
     const notPrevented = key(scope, { ctrlKey: true });
     expect(notPrevented).toBe(true);
+    expect(h.windowsCreate).not.toHaveBeenCalled();
     expect(h.termCreate).not.toHaveBeenCalled();
     // The new-agent key still works there.
     key(scope, { ctrlKey: true, shiftKey: true });
-    await waitFor(() => expect(h.consentCheck).toHaveBeenCalled());
+    expect(await screen.findByRole('dialog', { name: 'New agent' })).toBeInTheDocument();
   });
 
-  it('ignores the keys when the focus is elsewhere or other modifiers are held', () => {
+  it('ignores the keys when other modifiers are held', () => {
     render(<TerminalWorkspace />);
-    key(document.body, { ctrlKey: true });
     key(screen.getByLabelText('draft a1'), { ctrlKey: true, altKey: true });
     key(screen.getByLabelText('draft a1'), { metaKey: true });
+    expect(h.windowsCreate).not.toHaveBeenCalled();
     expect(h.termCreate).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
-  it('delegates the backends\' new-tab shortcut to the strip so it takes the launching directory', async () => {
-    h.currentDir.mockResolvedValue('/repo/deep');
+  it('the backend\'s new-tab shortcut is delegated here, so it opens in the active tab’s folder through main', async () => {
     render(<TerminalWorkspace />);
     expect(createUnifiedTerminal('p1')).toBe(true);
-    await waitFor(() => expect(h.termCreate).toHaveBeenCalledWith('/repo/deep'));
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalledWith(terminalAt('/repo')));
+    expect(h.termCreate).not.toHaveBeenCalled();
+  });
+});
+
+describe('TerminalWorkspace create chords wherever the window has the keyboard (T-CH12)', () => {
+  const key = (el: Element, init: KeyboardEventInit): boolean => fireEvent.keyDown(el, { code: 'KeyT', key: 't', ...init });
+  const terminalKey = { ctrlKey: true };
+  const agentKey = { ctrlKey: true, shiftKey: true };
+  const added: Element[] = [];
+  /** An element of the window outside the workspace (another panel, the All projects area, a portaled menu). */
+  const outside = (html: string): HTMLElement => {
+    const holder = document.createElement('div');
+    holder.innerHTML = html;
+    const el = holder.firstElementChild as HTMLElement;
+    document.body.appendChild(el);
+    added.push(el);
+    return el;
+  };
+  afterEach(() => {
+    for (const el of added.splice(0)) el.remove();
+    useWaitingTabsStore.setState({ byProject: {} });
+  });
+  const noTabs = (): void => {
+    h.ids = [];
+    useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: true } } });
+  };
+  /** Focus nothing: what the page has once the last tab closed or a dialog gave the keyboard back to nothing. */
+  const focusNothing = (): HTMLElement => {
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    return document.body;
+  };
+  const press = async (el: Element, init: KeyboardEventInit): Promise<boolean> => {
+    let notPrevented = true;
+    await act(async () => {
+      notPrevented = key(el, init);
+    });
+    return notPrevented;
+  };
+  const nothingCreated = (): void => {
+    expect(h.windowsCreate).not.toHaveBeenCalled();
+    expect(h.termCreate).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: 'New agent' })).toBeNull();
+  };
+  /** The panel host's focusable root (`panels.tsx`): a click on a part of the panel that takes no focus lands here. */
+  const renderInPanelHost = (): HTMLElement => {
+    render(
+      <div tabIndex={-1} data-panel-id="terminal" data-testid="panel-host">
+        <TerminalWorkspace />
+      </div>,
+    );
+    return screen.getByTestId('panel-host');
+  };
+
+  it('with no tab open and nothing focused (the last tab closed), primary+T opens a terminal in the project folder', async () => {
+    noTabs();
+    render(<TerminalWorkspace />);
+    await screen.findByText('No tabs yet');
+    expect(await press(focusNothing(), terminalKey)).toBe(false);
+    expect(h.windowsCreate).toHaveBeenCalledTimes(1);
+    expect(h.windowsCreate).toHaveBeenCalledWith(terminalAt('/repo'));
+  });
+
+  it('with no tab open and nothing focused, primary+Shift+T opens the New agent dialog', async () => {
+    noTabs();
+    render(<TerminalWorkspace />);
+    await screen.findByText('No tabs yet');
+    expect(await press(focusNothing(), agentKey)).toBe(false);
+    expect(await screen.findByRole('dialog', { name: 'New agent' })).toBeInTheDocument();
+    expect(h.windowsCreate).not.toHaveBeenCalled();
+  });
+
+  it('with tabs open and nothing focused, both chords act', async () => {
+    render(<TerminalWorkspace />);
+    await press(focusNothing(), terminalKey);
+    expect(h.windowsCreate).toHaveBeenCalledWith(terminalAt('/repo'));
+    await press(focusNothing(), agentKey);
+    expect(await screen.findByRole('dialog', { name: 'New agent' })).toBeInTheDocument();
+  });
+
+  it('from the panel host root (a click on the empty strip’s text focuses it), primary+T opens a terminal', async () => {
+    noTabs();
+    const host = renderInPanelHost();
+    await screen.findByText('No tabs yet');
+    host.focus();
+    expect(document.activeElement).toBe(host);
+    expect(await press(host, terminalKey)).toBe(false);
+    expect(h.windowsCreate).toHaveBeenCalledWith(terminalAt('/repo'));
+  });
+
+  it('from the panel host root after a click on the offline card, both chords act', async () => {
+    const statuses = useSessionStore.getState().statuses;
+    useSessionStore.setState({ statuses: { ...statuses, p1: { state: 'disconnected' } } });
+    try {
+      const host = renderInPanelHost();
+      const card = await waitFor(() => {
+        const el = document.querySelector('[data-offline-card]');
+        expect(el).not.toBeNull();
+        return el as HTMLElement;
+      });
+      fireEvent.click(card);
+      // The card takes no focus: the click leaves the keyboard on the nearest focusable ancestor, the panel host.
+      host.focus();
+      expect(await press(host, terminalKey)).toBe(false);
+      // A host that is down: the terminal waits for it (and asks main to connect), never a refusal.
+      expect(useWaitingTabsStore.getState().byProject.p1).toHaveLength(1);
+      host.focus();
+      expect(await press(host, agentKey)).toBe(false);
+      expect(await screen.findByRole('dialog', { name: 'New agent' })).toBeInTheDocument();
+    } finally {
+      useSessionStore.setState({ statuses });
+    }
+  });
+
+  it('after a dialog is cancelled, wherever it gave the keyboard back, primary+Shift+T opens the New agent dialog', async () => {
+    noTabs();
+    render(<TerminalWorkspace />);
+    await screen.findByText('No tabs yet');
+    await openCreateMenu();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'New terminal in another folder…' }));
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    // The menu gives no focus back to its trigger and the dialog's return target (the menu item) is gone.
+    const at = document.activeElement ?? document.body;
+    expect(await press(at, agentKey)).toBe(false);
+    expect(await screen.findByRole('dialog', { name: 'New agent' })).toBeInTheDocument();
+    expect(h.windowsCreate).not.toHaveBeenCalled();
+  });
+
+  it('from a control in another panel, primary+T opens a terminal', async () => {
+    render(<TerminalWorkspace />);
+    const button = outside('<div data-panel-id="changes" tabindex="-1"><button type="button">Stage</button></div>').querySelector('button')!;
+    button.focus();
+    expect(await press(button, terminalKey)).toBe(false);
+    expect(h.windowsCreate).toHaveBeenCalledWith(terminalAt('/repo'));
+  });
+
+  it.each([
+    ['an input', '<input aria-label="filter" />'],
+    ['a textarea (a line note)', '<textarea aria-label="note"></textarea>'],
+    ['a contenteditable', '<div contenteditable="true" tabindex="0">words</div>'],
+    ['a text box', '<div role="textbox" tabindex="0"></div>'],
+    ['a select', '<select aria-label="pick"><option>a</option></select>'],
+    ['another panel’s terminal (the Run panel)', '<div class="ac-term"><textarea aria-label="run tty"></textarea></div>'],
+  ])('never takes a key typed in %s outside the workspace', async (_what, html) => {
+    render(<TerminalWorkspace />);
+    const root = outside(html);
+    const field = (root.matches('input, textarea, select, [contenteditable], [role="textbox"]') ? root : root.querySelector('textarea'))!;
+    expect(await press(field, terminalKey)).toBe(true);
+    expect(await press(field, agentKey)).toBe(true);
+    nothingCreated();
+  });
+
+  it('never acts while a dialog is open, wherever the key is', async () => {
+    render(<TerminalWorkspace />);
+    outside('<div role="dialog" data-state="open"><button type="button">OK</button></div>');
+    expect(await press(focusNothing(), terminalKey)).toBe(true);
+    expect(await press(document.body, agentKey)).toBe(true);
+    nothingCreated();
+  });
+
+  it('never takes a key from an open menu, nor from the page while one is open', async () => {
+    render(<TerminalWorkspace />);
+    const menu = outside('<div role="menu" data-state="open"><div role="menuitem" tabindex="-1">Copy</div></div>');
+    const item = menu.querySelector('[role="menuitem"]')!;
+    expect(await press(item, terminalKey)).toBe(true);
+    expect(await press(document.body, agentKey)).toBe(true);
+    nothingCreated();
+    // A menu that is not marked open still owns a key typed inside it.
+    menu.removeAttribute('data-state');
+    expect(await press(item, terminalKey)).toBe(true);
+    nothingCreated();
+  });
+
+  it('never takes a key from the All projects area', async () => {
+    render(<TerminalWorkspace />);
+    const button = outside('<section data-global-area><button type="button">Fix login</button></section>').querySelector('button')!;
+    button.focus();
+    expect(await press(button, terminalKey)).toBe(true);
+    expect(await press(button, agentKey)).toBe(true);
+    nothingCreated();
+  });
+
+  it('never takes a key from a hidden body (an agent tab that is not the shown one)', async () => {
+    useHarnessStore.getState().addTab('p1', { agentId: 'a2', title: 'Other', harness: 'claude', sessionId: null }, false);
+    render(<TerminalWorkspace />);
+    fireEvent.click(tab('Fix login'));
+    const hidden = screen.getByLabelText('draft a2');
+    expect(hidden.closest('[data-agent-body]')).toHaveClass('hidden');
+    expect(await press(hidden, terminalKey)).toBe(true);
+    expect(await press(hidden, agentKey)).toBe(true);
+    nothingCreated();
+    // The shown agent's composer still takes them.
+    expect(await press(screen.getByLabelText('draft a1'), terminalKey)).toBe(false);
+    expect(h.windowsCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves a key another handler already took, during IME composition, held, or with another modifier', async () => {
+    // An app-wide handler registered before the workspace's (the window's capture listeners run in that order).
+    const take = (e: Event): void => e.preventDefault();
+    window.addEventListener('keydown', take, true);
+    try {
+      render(<TerminalWorkspace />);
+      await press(focusNothing(), terminalKey);
+      await press(document.body, agentKey);
+      nothingCreated();
+    } finally {
+      window.removeEventListener('keydown', take, true);
+    }
+    const body = focusNothing();
+    await press(body, { ...terminalKey, isComposing: true });
+    await press(body, { ...terminalKey, repeat: true });
+    await press(body, { ...terminalKey, altKey: true });
+    await press(body, { ...terminalKey, metaKey: true });
+    await press(body, { ...agentKey, altKey: true });
+    nothingCreated();
+  });
+
+  it('brings the Terminal panel on screen before it opens what the key asked for, and only for a key it takes', async () => {
+    const { useWorkspaceControlsStore } = await import('./workspaceControlsStore');
+    const order: string[] = [];
+    const showPanel = vi.fn((id: string) => void order.push(`show:${id}`));
+    const before = useWorkspaceControlsStore.getState().showPanel;
+    useWorkspaceControlsStore.setState({ showPanel });
+    h.windowsCreate.mockImplementationOnce(async (req: { hostId: string; directory: string }) => {
+      order.push('create');
+      return { ok: true, kind: 'terminal', hostId: req.hostId, scopeId: 'p1', directory: req.directory, terminalId: NEW_KEY };
+    });
+    try {
+      render(<TerminalWorkspace />);
+      const field = outside('<input aria-label="filter" />');
+      await press(field, terminalKey);
+      expect(showPanel).not.toHaveBeenCalled();
+      await press(focusNothing(), terminalKey);
+      expect(order).toEqual(['show:terminal', 'create']);
+      await press(focusNothing(), agentKey);
+      expect(showPanel).toHaveBeenCalledTimes(2);
+      expect(showPanel).toHaveBeenLastCalledWith('terminal');
+    } finally {
+      useWorkspaceControlsStore.setState({ showPanel: before });
+    }
+  });
+
+  it('inside this workspace’s terminal the backend keeps primary+T and primary+Shift+T still opens the dialog', async () => {
+    render(<TerminalWorkspace />);
+    const term = document.createElement('div');
+    term.className = 'ac-term';
+    const input = document.createElement('textarea');
+    term.appendChild(input);
+    screen.getByTestId('terminal-body').appendChild(term);
+    expect(await press(input, terminalKey)).toBe(true);
+    nothingCreated();
+    expect(await press(input, agentKey)).toBe(false);
+    expect(await screen.findByRole('dialog', { name: 'New agent' })).toBeInTheDocument();
   });
 });
 
 describe('TerminalWorkspace empty start state (UT17)', () => {
-  const setBackend = (b: 'cockpit-mux' | 'session-per-tab' | 'control-mode'): void =>
-    useSettingsStore.setState((st) => ({ settings: { ...st.settings, terminalBackend: b } }));
+  const newTerminalIn = async (scope: ReturnType<typeof within>): Promise<void> => {
+    await act(async () => {
+      fireEvent.click(scope.getByRole('button', { name: 'New terminal' }));
+    });
+  };
 
-  it.each(['cockpit-mux', 'session-per-tab'] as const)(
-    'shows New terminal / Claude / Codex instead of a blank body with %s and no tabs',
-    async (backend) => {
-      setBackend(backend);
-      h.ids = [];
-      useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: true } } });
-      render(<TerminalWorkspace />);
-      expect(await screen.findByText('No tabs yet')).toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: 'New terminal' }));
-      await waitFor(() => expect(h.termCreate).toHaveBeenCalledWith('/repo'));
-      expect(screen.getByRole('button', { name: 'New Claude session' })).toBeEnabled();
-      expect(screen.getByRole('button', { name: 'New Codex session' })).toBeEnabled();
-    },
-  );
+  it('shows New terminal / New agent… / New terminal in another folder… instead of a blank body with no tabs', async () => {
+    h.ids = [];
+    useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: true } } });
+    render(<TerminalWorkspace />);
+    expect(await screen.findByText('No tabs yet')).toBeInTheDocument();
+    const empty = within(screen.getByText('No tabs yet').parentElement!);
+    expect(Array.from(document.querySelectorAll('[data-empty-strip] button')).map((b) => b.textContent)).toEqual([
+      'New terminal',
+      'New agent…',
+      'New terminal in another folder…',
+    ]);
+    fireEvent.click(empty.getByRole('button', { name: 'New terminal' }));
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalledWith(terminalAt('/repo')));
+    expect(empty.getByRole('button', { name: 'New agent…' })).toBeEnabled();
+  });
+
+  it('its New agent… and New terminal in another folder… open the same dialogs as the create menu', async () => {
+    h.ids = [];
+    useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: true } } });
+    render(<TerminalWorkspace />);
+    expect(await screen.findByText('No tabs yet')).toBeInTheDocument();
+    const empty = within(screen.getByText('No tabs yet').parentElement!);
+    fireEvent.click(empty.getByRole('button', { name: 'New terminal in another folder…' }));
+    const dialog = await screen.findByRole('dialog', { name: 'New terminal' });
+    // With no tab, it starts from the project's own folder.
+    expect(within(dialog).getByRole('combobox', { name: 'Folder' })).toHaveValue('/repo');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New terminal' })).toBeNull());
+    fireEvent.click(empty.getByRole('button', { name: 'New agent…' }));
+    expect(await screen.findByRole('dialog', { name: 'New agent' })).toBeInTheDocument();
+    expect(h.windowsCreate).not.toHaveBeenCalled();
+  });
+
+  it('a first terminal main refuses shows as the terminal error state with the reason, and Retry asks main again', async () => {
+    h.ids = [];
+    useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: true } } });
+    h.windowsCreate.mockResolvedValueOnce({ ok: false, reason: 'failed', message: 'The terminal could not be opened on This computer: daemon down' });
+    render(<TerminalWorkspace />);
+    expect(await screen.findByText('No tabs yet')).toBeInTheDocument();
+    await newTerminalIn(within(screen.getByText('No tabs yet').parentElement!));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('daemon down');
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    expect(screen.queryByText('No tabs yet')).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    });
+    expect(h.windowsCreate).toHaveBeenCalledTimes(2);
+  });
 
   it('shows a mux start failure as the terminal error state, with Retry and Show in Logs', async () => {
-    setBackend('cockpit-mux');
     h.ids = [];
     useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: true } } });
     render(<TerminalWorkspace />);
@@ -1181,16 +1631,15 @@ describe('TerminalWorkspace empty start state (UT17)', () => {
     expect(screen.getAllByRole('alert')).toHaveLength(1); // the inline error line does not repeat it
     expect(screen.queryByText('No tabs yet')).toBeNull();
     expect(screen.getByRole('button', { name: 'Show in Logs' })).toBeInTheDocument();
-    h.termCreate.mockClear();
+    h.windowsCreate.mockClear();
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     });
-    await waitFor(() => expect(h.termCreate).toHaveBeenCalledWith('/repo'));
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalledWith(terminalAt('/repo')));
     expect(screen.queryByText('The terminal could not start')).toBeNull();
   });
 
   it('shows the terminal error state while the mux has never answered, and Retry asks again', async () => {
-    setBackend('cockpit-mux');
     h.ids = [];
     h.termRead = false; // the mux never answered
     useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: true } } });
@@ -1208,8 +1657,23 @@ describe('TerminalWorkspace empty start state (UT17)', () => {
     useMuxTopologyStore.getState().evict('p1');
   });
 
+  it.each([
+    ['local', 'no valid local cockpit-mux artifact for darwin-amd64', 'darwin-amd64'],
+    ['remote', 'no mux artifact for freebsd-amd64', 'freebsd-amd64'],
+  ])('a %s platform with no mux artifact shows the terminal error naming the platform, never a blank panel', async (_where, message, platform) => {
+    h.ids = [];
+    h.termRead = false; // the mux never answered: there is no daemon for this platform
+    useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: true } } });
+    render(<TerminalWorkspace />);
+    act(() => useMuxTopologyStore.getState().failLoad('p1', message));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The terminal could not start');
+    expect(alert).toHaveTextContent(platform);
+    expect(screen.queryByText('No tabs yet')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+  });
+
   it('shows no mux error state while the project is not connected (the link, not the mux), and logs nothing', async () => {
-    setBackend('cockpit-mux');
     h.ids = [];
     h.termRead = false;
     useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: true } } });
@@ -1232,7 +1696,6 @@ describe('TerminalWorkspace empty start state (UT17)', () => {
   });
 
   it('a failure reported while tabs exist never shows as the start failure once the strip empties', async () => {
-    setBackend('cockpit-mux');
     h.ids = ['@1'];
     useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: true } } });
     render(<TerminalWorkspace />);
@@ -1250,7 +1713,6 @@ describe('TerminalWorkspace empty start state (UT17)', () => {
   });
 
   it('offers Show in Logs only for a start failure main logged', async () => {
-    setBackend('cockpit-mux');
     h.ids = [];
     useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: true } } });
     render(<TerminalWorkspace />);
@@ -1261,7 +1723,6 @@ describe('TerminalWorkspace empty start state (UT17)', () => {
   });
 
   it('shows it for an agent-only workspace that closed its last agent', async () => {
-    setBackend('cockpit-mux');
     h.ids = [];
     useHarnessStore.setState((st) => ({ byProject: { p1: { ...st.byProject.p1!, loaded: true } } }));
     render(<TerminalWorkspace />);
@@ -1272,20 +1733,12 @@ describe('TerminalWorkspace empty start state (UT17)', () => {
     expect(await screen.findByText('No tabs yet')).toBeInTheDocument();
   });
 
-  it('is not shown while any tab exists, and never for control-mode (its panel respawns)', () => {
-    setBackend('cockpit-mux');
-    render(<TerminalWorkspace />);
-    expect(screen.queryByText('No tabs yet')).toBeNull();
-    cleanup();
-    setBackend('control-mode');
-    h.ids = [];
-    useHarnessStore.setState({ byProject: {} });
+  it('is not shown while any tab exists', () => {
     render(<TerminalWorkspace />);
     expect(screen.queryByText('No tabs yet')).toBeNull();
   });
 
   it('does not flash before the agent registry was read (a listed host would be a tab)', async () => {
-    setBackend('cockpit-mux');
     h.ids = [];
     useHarnessStore.setState({ byProject: {} }); // local project, registry not loaded yet
     render(<TerminalWorkspace />);
@@ -1296,7 +1749,6 @@ describe('TerminalWorkspace empty start state (UT17)', () => {
   });
 
   it('shows it when the agent registry listing failed (not authoritative, but not hidden for good)', async () => {
-    setBackend('cockpit-mux');
     h.ids = [];
     useHarnessStore.setState({ byProject: {}, listFailed: {} });
     render(<TerminalWorkspace />);
@@ -1308,7 +1760,6 @@ describe('TerminalWorkspace empty start state (UT17)', () => {
   });
 
   it('enables the agent buttons for a remote project', async () => {
-    setBackend('cockpit-mux');
     h.ids = [];
     useHarnessStore.setState({ byProject: {} });
     useProjectsStore.setState({
@@ -1316,8 +1767,8 @@ describe('TerminalWorkspace empty start state (UT17)', () => {
     });
     try {
       render(<TerminalWorkspace />);
-      expect(await screen.findByRole('button', { name: 'New Claude session' })).toBeEnabled();
-      expect(screen.getByRole('button', { name: 'New terminal' })).toBeEnabled();
+      expect(await screen.findByRole('button', { name: 'New agent…' })).toBeEnabled();
+      expect(within(document.querySelector<HTMLElement>('[data-empty-strip]')!).getByRole('button', { name: 'New terminal' })).toBeEnabled();
     } finally {
       useProjectsStore.setState({
         projects: [{ id: 'p1', connection: { kind: 'local', rootPath: '/repo' } }] as never,
@@ -1386,11 +1837,14 @@ describe('closing an agent tab follows the per-host feed (UT6, UT18)', () => {
     expect(h.agentClose).not.toHaveBeenCalled();
   });
 
-  it('a terminal tab close is unchanged by the feed (control-mode keeps its Force close consent)', async () => {
+  it('a terminal tab close is unchanged by the feed: it closes at once, with no confirm', async () => {
     feed('a1', 'needs-you');
     render(<TerminalWorkspace />);
-    fireEvent.click(closeBtn('T1'));
-    expect(await screen.findByText(/^Force close “.*”\?$/)).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(closeBtn('T1'));
+    });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(h.termClose).toHaveBeenCalledWith('@2');
   });
 });
 
@@ -1502,8 +1956,6 @@ describe('two views of one session (UT10)', () => {
     useMuxTopologyStore.getState().evict('p1');
     useHarnessTabsStore.setState({ byProject: {} });
   });
-  const useBackend = (b: 'control-mode' | 'cockpit-mux' | 'session-per-tab'): void =>
-    useSettingsStore.setState((st) => ({ settings: { ...st.settings, terminalBackend: b } }));
   const knowSession = (): void =>
     useHarnessStore.setState((s) => ({
       byProject: { p1: { ...s.byProject.p1!, tabs: s.byProject.p1!.tabs.map((t) => ({ ...t, sessionId: SID, cwd: '/repo' })) } },
@@ -1511,20 +1963,13 @@ describe('two views of one session (UT10)', () => {
 
   it('offers the toggle only where a harness terminal window exists', async () => {
     knowSession();
-    // Control-mode never offers it, whatever main would say.
+    // Main reports a harness terminal window: offered.
     h.harnessSupport.mockResolvedValue({ open: true, resume: true });
-    const { unmount } = render(<TerminalWorkspace />);
-    await act(async () => {});
-    expect(screen.queryByLabelText('two views a1')).toBeNull();
-    expect(h.harnessSupport).not.toHaveBeenCalled();
-    unmount();
-    // mux where main reports a window: offered.
-    useBackend('cockpit-mux');
     const second = render(<TerminalWorkspace />);
     await act(async () => {});
     expect(screen.getByLabelText('two views a1')).toBeInTheDocument();
     second.unmount();
-    // mux where main reports none (remote project, old build): hidden.
+    // Main reports none (remote project, old build): hidden.
     resetHarnessTerminalSupportCache();
     h.harnessSupport.mockResolvedValue({ open: false, resume: false });
     render(<TerminalWorkspace />);
@@ -1534,7 +1979,6 @@ describe('two views of one session (UT10)', () => {
 
   it('is hidden for a remote project even when the backend could', async () => {
     knowSession();
-    useBackend('cockpit-mux');
     h.harnessSupport.mockResolvedValue({ open: true, resume: true });
     useProjectsStore.setState({
       projects: [{ id: 'p1', connection: { kind: 'remote', remotePath: '/r' } }] as never,
@@ -1547,7 +1991,6 @@ describe('two views of one session (UT10)', () => {
 
   it('is not offered on a mux project with no terminal window to start from, and is back once one exists', async () => {
     knowSession();
-    useBackend('cockpit-mux');
     h.harnessSupport.mockResolvedValue({ open: true, resume: true });
     const ids = h.ids;
     h.ids = [];
@@ -1563,7 +2006,6 @@ describe('two views of one session (UT10)', () => {
   });
 
   it('shows why a mux terminal could not be started, and keeps another project\'s failure for when the user is back', async () => {
-    useBackend('cockpit-mux');
     render(<TerminalWorkspace />);
     await act(async () => {});
     act(() => reportMuxCreateFailure('p2', 'p2 failed', true));
@@ -1575,7 +2017,6 @@ describe('two views of one session (UT10)', () => {
 
   it('switches an idle session at once: ends the host and opens the same session id in a terminal tab', async () => {
     knowSession();
-    useBackend('session-per-tab');
     h.harnessSupport.mockResolvedValue({ open: true, resume: false });
     setAgentState('idle');
     render(<TerminalWorkspace />);
@@ -1592,7 +2033,6 @@ describe('two views of one session (UT10)', () => {
     'confirms first while %s is pending, and Keep ends nothing',
     async (_name, state, pending) => {
       knowSession();
-      useBackend('cockpit-mux');
       h.harnessSupport.mockResolvedValue({ open: true, resume: true });
       setAgentState(state, pending);
       render(<TerminalWorkspace />);
@@ -1613,7 +2053,6 @@ describe('two views of one session (UT10)', () => {
 
   it('shows a refusal in the workspace and leaves the native tab alone', async () => {
     knowSession();
-    useBackend('cockpit-mux');
     h.harnessSupport.mockResolvedValue({ open: true, resume: true });
     h.consentCheck.mockResolvedValue({ consented: false, path: '/repo' });
     setAgentState('idle');
@@ -1631,10 +2070,9 @@ describe('two views of one session (UT10)', () => {
     const link = { harness: 'claude' as const, sessionId: SID, cwd: '/repo', title: 'Fix login', draft: 'held' };
 
     it('offers the switch back to the native view, which restarts a host with the same session id', async () => {
-      useBackend('session-per-tab');
       h.harnessSupport.mockResolvedValue({ open: true, resume: false });
       h.start.mockResolvedValue('a2');
-      useHarnessTabsStore.getState().set('p1', 'term:control:e:@1', link);
+      useHarnessTabsStore.getState().set('p1', 'term:mux:e:@1', link);
       // A close as the real backend does it: resolves late, and only then does the window leave the list.
       let startedAfterGone: boolean | null = null;
       h.termClose.mockImplementation(async (id: string) => {
@@ -1659,10 +2097,9 @@ describe('two views of one session (UT10)', () => {
     });
 
     it('a workspace unmounted while the terminal is being closed still completes the switch (nothing is left unlinked and neither view)', async () => {
-      useBackend('session-per-tab');
       h.harnessSupport.mockResolvedValue({ open: true, resume: false });
       h.start.mockResolvedValue('a2');
-      useHarnessTabsStore.getState().set('p1', 'term:control:e:@1', link);
+      useHarnessTabsStore.getState().set('p1', 'term:mux:e:@1', link);
       h.termClose.mockImplementation(async () => {
         await new Promise((r) => setTimeout(r, 60));
       });
@@ -1675,12 +2112,11 @@ describe('two views of one session (UT10)', () => {
       await waitFor(() => expect(h.start).toHaveBeenCalled());
       await waitFor(() => expect(switchesIdleForTest()).toBe(true));
       expect(useHarnessStore.getState().byProject.p1!.tabs.map((t) => t.agentId)).toContain('a2');
-      expect(useHarnessTabsStore.getState().byProject.p1?.['term:control:e:@1']).toBeUndefined();
+      expect(useHarnessTabsStore.getState().byProject.p1?.['term:mux:e:@1']).toBeUndefined();
     });
 
     it('a project switch during a switch to the terminal keeps its failure for when the user returns', async () => {
       knowSession();
-      useBackend('session-per-tab');
       h.harnessSupport.mockResolvedValue({ open: true, resume: false });
       setAgentState('idle');
       h.agentClose.mockImplementation(async () => {
@@ -1701,9 +2137,8 @@ describe('two views of one session (UT10)', () => {
     });
 
     it('the ⌘W hand-off claims only linked harness windows, and asks the same confirmation as the strip', async () => {
-      useBackend('session-per-tab');
       h.harnessSupport.mockResolvedValue({ open: true, resume: false });
-      useHarnessTabsStore.getState().set('p1', 'term:control:e:@1', link);
+      useHarnessTabsStore.getState().set('p1', 'term:mux:e:@1', link);
       render(<TerminalWorkspace />);
       await act(async () => {});
       expect(closeUnifiedHarnessTerminal('p1', '@2')).toBe(false); // a plain terminal: the backend closes it
@@ -1712,14 +2147,12 @@ describe('two views of one session (UT10)', () => {
     });
 
     it('shows no bar on a plain terminal tab', async () => {
-      useBackend('session-per-tab');
       render(<TerminalWorkspace />);
       await act(async () => {});
       expect(screen.queryByRole('button', { name: 'Native view' })).toBeNull();
     });
 
     it('recognises a harness window after a reload from the daemon’s stored spec, and not a plain terminal', async () => {
-      useBackend('cockpit-mux');
       h.harnessSupport.mockResolvedValue({ open: true, resume: true });
       h.harnessInfo.mockImplementation(async (key: string) =>
         key === 'k-tui' ? { harness: 'codex', sessionId: 'thread-9', cwd: '/repo', recovered: false } : null,
@@ -1729,11 +2162,10 @@ describe('two views of one session (UT10)', () => {
       await act(async () => {});
       expect(h.harnessInfo).toHaveBeenCalledWith('k-tui', 'p1');
       expect(await screen.findByRole('button', { name: 'Native view' })).toBeInTheDocument();
-      expect(useHarnessTabsStore.getState().byProject.p1!['term:control:e:@1']).toMatchObject({ harness: 'codex', sessionId: 'thread-9' });
+      expect(useHarnessTabsStore.getState().byProject.p1!['term:mux:e:@1']).toMatchObject({ harness: 'codex', sessionId: 'thread-9' });
     });
 
     it('stays a plain terminal when the daemon holds no spec for the window', async () => {
-      useBackend('cockpit-mux');
       h.harnessSupport.mockResolvedValue({ open: true, resume: true });
       useMuxTopologyStore.getState().commit('p1', exitedPaneSnapshot(false) as never);
       render(<TerminalWorkspace />);
@@ -1742,29 +2174,24 @@ describe('two views of one session (UT10)', () => {
       expect(screen.queryByRole('button', { name: 'Native view' })).toBeNull();
     });
 
-    const exitedPaneSnapshot = (exited: boolean, revision = 1) => ({
-      epoch: 'e',
-      revision,
-      activeSessionId: 's1',
-      sessions: [
-        {
-          sessionId: 's1',
-          windowOrder: ['@1'],
-          activeWindowId: '@1',
-          windows: [
-            { windowId: '@1', activePaneId: 'pn', zoomedPaneId: null, layout: null, panes: [{ sessionId: 's1', paneId: 'pn', key: 'k-tui', exited, cols: 80, rows: 24, actualCols: 80, actualRows: 24 }] },
-          ],
-        },
-      ],
-    });
+    const exitedPaneSnapshot = (exited: boolean, revision = 1) =>
+      muxSnapshot({
+        revision,
+        sessions: [
+          muxSession({
+            windows: [
+              muxWindow({ windowId: '@1', panes: [muxPane({ paneId: 'pn', key: 'k-tui', exited })] }),
+            ],
+          }),
+        ],
+      });
 
     it('offers Resume only for a recovered pane on a daemon that can respawn, and starts it by the pane key', async () => {
-      useBackend('cockpit-mux');
       h.harnessSupport.mockResolvedValue({ open: true, resume: true });
       h.harnessInfo.mockImplementation(async (key: string) =>
         key === 'k-tui' ? { harness: 'claude', sessionId: SID, cwd: '/repo', recovered: true } : null,
       );
-      useHarnessTabsStore.getState().set('p1', 'term:control:e:@1', link);
+      useHarnessTabsStore.getState().set('p1', 'term:mux:e:@1', link);
       useMuxTopologyStore.getState().commit('p1', exitedPaneSnapshot(true) as never);
       render(<TerminalWorkspace />);
       await act(async () => {});
@@ -1776,34 +2203,28 @@ describe('two views of one session (UT10)', () => {
     });
 
     /** A mux topology of one window per entry: `[windowId, paneKeys...]`, every pane exited. */
-    const windowsSnapshot = (revision: number, windows: Array<[string, ...string[]]>, exited = true) => ({
-      epoch: 'e',
-      revision,
-      activeSessionId: 's1',
-      sessions: [
-        {
-          sessionId: 's1',
-          windowOrder: windows.map(([w]) => w),
-          activeWindowId: windows[0]![0],
-          windows: windows.map(([windowId, ...keys]) => ({
-            windowId,
-            activePaneId: `pn-${keys[0]}`,
-            zoomedPaneId: null,
-            layout: null,
-            panes: keys.map((key) => ({ sessionId: 's1', paneId: `pn-${key}`, key, exited, cols: 80, rows: 24, actualCols: 80, actualRows: 24 })),
-          })),
-        },
-      ],
-    });
+    const windowsSnapshot = (revision: number, windows: Array<[string, ...string[]]>, exited = true) =>
+      muxSnapshot({
+        revision,
+        sessions: [
+          muxSession({
+            windows: windows.map(([windowId, ...keys]) =>
+              muxWindow({
+                windowId,
+                panes: keys.map((key) => muxPane({ paneId: `pn-${key}`, key, exited })),
+              }),
+            ),
+          }),
+        ],
+      });
 
     it('Resume targets the exited pane that has a recorded harness spec, not the first exited pane', async () => {
-      useBackend('cockpit-mux');
       h.harnessSupport.mockResolvedValue({ open: true, resume: true });
       // The window holds an exited plain shell pane first, then the exited harness pane.
       h.harnessInfo.mockImplementation(async (key: string) =>
         key === 'k-tui' ? { harness: 'claude', sessionId: SID, cwd: '/repo', recovered: true } : null,
       );
-      useHarnessTabsStore.getState().set('p1', 'term:control:e:@1', link);
+      useHarnessTabsStore.getState().set('p1', 'term:mux:e:@1', link);
       useMuxTopologyStore.getState().commit('p1', windowsSnapshot(1, [['@1', 'k-shell', 'k-tui']]) as never);
       render(<TerminalWorkspace />);
       const resume = await screen.findByRole('button', { name: 'Resume' });
@@ -1812,7 +2233,6 @@ describe('two views of one session (UT10)', () => {
     });
 
     it('recognises EVERY harness window after a reload, not only the one on screen', async () => {
-      useBackend('cockpit-mux');
       h.harnessSupport.mockResolvedValue({ open: true, resume: true });
       h.harnessInfo.mockImplementation(async (key: string) =>
         key === 'k2' ? { harness: 'codex', sessionId: 'thread-2', cwd: '/repo', recovered: false } : null,
@@ -1820,12 +2240,11 @@ describe('two views of one session (UT10)', () => {
       // @1 (on screen) is a plain terminal; the background window @2 runs a harness.
       useMuxTopologyStore.getState().commit('p1', windowsSnapshot(1, [['@1', 'k1'], ['@2', 'k2']], false) as never);
       render(<TerminalWorkspace />);
-      await waitFor(() => expect(useHarnessTabsStore.getState().byProject.p1?.['term:control:e:@2']).toMatchObject({ sessionId: 'thread-2' }));
-      expect(useHarnessTabsStore.getState().byProject.p1?.['term:control:e:@1']).toBeUndefined();
+      await waitFor(() => expect(useHarnessTabsStore.getState().byProject.p1?.['term:mux:e:@2']).toMatchObject({ sessionId: 'thread-2' }));
+      expect(useHarnessTabsStore.getState().byProject.p1?.['term:mux:e:@1']).toBeUndefined();
     });
 
     it('retries a lookup that FAILED on the next topology change, and never re-asks about a plain terminal', async () => {
-      useBackend('cockpit-mux');
       h.harnessSupport.mockResolvedValue({ open: true, resume: true });
       h.harnessInfo.mockRejectedValueOnce(new Error('mux busy')).mockImplementation(async (key: string) =>
         key === 'k1' ? { harness: 'claude', sessionId: SID, cwd: '/repo', recovered: false } : null,
@@ -1833,35 +2252,32 @@ describe('two views of one session (UT10)', () => {
       useMuxTopologyStore.getState().commit('p1', windowsSnapshot(1, [['@1', 'k1'], ['@2', 'k2']], false) as never);
       render(<TerminalWorkspace />);
       await waitFor(() => expect(h.harnessInfo).toHaveBeenCalledTimes(2)); // k1 failed, k2 answered null
-      expect(useHarnessTabsStore.getState().byProject.p1?.['term:control:e:@1']).toBeUndefined();
+      expect(useHarnessTabsStore.getState().byProject.p1?.['term:mux:e:@1']).toBeUndefined();
       await act(async () => {
         useMuxTopologyStore.getState().commit('p1', windowsSnapshot(2, [['@1', 'k1'], ['@2', 'k2']], false) as never);
       });
-      await waitFor(() => expect(useHarnessTabsStore.getState().byProject.p1?.['term:control:e:@1']).toMatchObject({ sessionId: SID }));
+      await waitFor(() => expect(useHarnessTabsStore.getState().byProject.p1?.['term:mux:e:@1']).toMatchObject({ sessionId: SID }));
       // k2 is a plain terminal (answered null): asked once only.
       expect(h.harnessInfo.mock.calls.filter((c) => c[0] === 'k2')).toHaveLength(1);
     });
 
     it('the picker knows a session open in a TERMINAL tab: Show selects it, and Resume / Open in terminal are disabled for it', async () => {
-      useBackend('session-per-tab');
       h.harnessSupport.mockResolvedValue({ open: true, resume: false });
       h.listSessions.mockResolvedValue([{ id: SID, title: 'Fix login', updatedAt: Date.now() - 3_600_000 }]);
-      useHarnessTabsStore.getState().set('p1', 'term:control:e:@2', link);
+      useHarnessTabsStore.getState().set('p1', 'term:mux:e:@2', link);
       render(<TerminalWorkspace />);
       await act(async () => {});
-      fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
-      fireEvent.click(await screen.findByText('New session with options…'));
+      await openAgentDialog();
       fireEvent.click(await screen.findByRole('radio', { name: /Fix login/ }));
       expect(screen.getByRole('button', { name: 'Resume' })).toBeDisabled();
       expect(screen.getByRole('button', { name: 'Open in terminal' })).toBeDisabled();
       fireEvent.click(await screen.findByRole('button', { name: 'Show' }));
       expect(h.select).toHaveBeenLastCalledWith('@2');
-      expect(h.start).not.toHaveBeenCalled();
+      expect(h.startSession).not.toHaveBeenCalled();
     });
 
     it('closing a harness terminal tab asks first (it cannot know a turn is running), then ends it', async () => {
-      useBackend('session-per-tab');
-      useHarnessTabsStore.getState().set('p1', 'term:control:e:@1', link);
+      useHarnessTabsStore.getState().set('p1', 'term:mux:e:@1', link);
       render(<TerminalWorkspace />);
       await act(async () => {});
       fireEvent.click(closeBtn('T0'));
@@ -1878,9 +2294,8 @@ describe('two views of one session (UT10)', () => {
     });
 
     it('offers no Resume for a live pane or a daemon without pane.respawn', async () => {
-      useBackend('cockpit-mux');
       h.harnessSupport.mockResolvedValue({ open: true, resume: true });
-      useHarnessTabsStore.getState().set('p1', 'term:control:e:@1', link);
+      useHarnessTabsStore.getState().set('p1', 'term:mux:e:@1', link);
       useMuxTopologyStore.getState().commit('p1', exitedPaneSnapshot(false) as never);
       const live = render(<TerminalWorkspace />);
       await act(async () => {});
@@ -1898,20 +2313,19 @@ describe('two views of one session (UT10)', () => {
 });
 
 describe('agent panes placed in the mux topology (inSplit, ended, focus, beside)', () => {
-  const muxPane = (paneId: string, key: string, kind: 'terminal' | 'agent') => ({
-    sessionId: `ps-${paneId}`, paneId, key, exited: false, cols: 80, rows: 24, actualCols: 80, actualRows: 24, kind, hostRef: kind === 'agent' ? 'h/x' : null,
-  });
+  const pane = (paneId: string, key: string, kind: 'terminal' | 'agent') =>
+    muxPane({ sessionId: `ps-${paneId}`, paneId, key, kind, hostRef: kind === 'agent' ? 'h/x' : null });
   /** `@1`: a terminal pane and agent a1's pane (a split). `w2`: agent a2 alone (its own tab). */
-  const topology = {
-    epoch: 'e', revision: 1, activeSessionId: 's1',
-    sessions: [{
-      sessionId: 's1', windowOrder: ['@1', 'w2'], activeWindowId: '@1',
-      windows: [
-        { windowId: '@1', activePaneId: 'pt', zoomedPaneId: null, layout: null, panes: [muxPane('pt', 'kt', 'terminal'), muxPane('pa1', 'agent:a1', 'agent')] },
-        { windowId: 'w2', activePaneId: 'pa2', zoomedPaneId: null, layout: null, panes: [muxPane('pa2', 'agent:a2', 'agent')] },
-      ],
-    }],
-  };
+  const topology = muxSnapshot({
+    sessions: [
+      muxSession({
+        windows: [
+          muxWindow({ windowId: '@1', activePaneId: 'pt', panes: [pane('pt', 'kt', 'terminal'), pane('pa1', 'agent:a1', 'agent')] }),
+          muxWindow({ windowId: 'w2', panes: [pane('pa2', 'agent:a2', 'agent')] }),
+        ],
+      }),
+    ],
+  });
   const report = (canCreate = true): AgentPanesReport => ({
     projectId: 'p1', supported: true, canCreate, created: [],
     panes: [
@@ -1921,8 +2335,6 @@ describe('agent panes placed in the mux topology (inSplit, ended, focus, beside)
   });
 
   beforeEach(() => {
-    useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: 'cockpit-mux' } }));
-    h.backendId = 'mux';
     h.ids = ['@1'];
     useMuxTopologyStore.getState().resetAll();
     useMuxTopologyStore.getState().commit('p1', topology as never);
@@ -2021,15 +2433,14 @@ describe('agent panes placed in the mux topology (inSplit, ended, focus, beside)
     const first = render(<TerminalWorkspace />);
     await act(async () => {});
     fireEvent.click(tab('T0'));
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
-    expect(await screen.findByRole('menuitem', { name: /^New Claude session/ })).toBeTruthy();
+    await openCreateMenu();
     expect(screen.queryByRole('menuitem', { name: /beside this pane/ })).toBeNull();
     first.unmount();
     useAgentPanesStore.getState().apply(report(true));
     render(<TerminalWorkspace />);
     await act(async () => {});
     fireEvent.click(tab('T0'));
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
+    await openCreateMenu();
     expect(await screen.findByRole('menuitem', { name: /New Claude session beside this pane/ })).toBeTruthy();
   });
 
@@ -2038,7 +2449,7 @@ describe('agent panes placed in the mux topology (inSplit, ended, focus, beside)
     render(<TerminalWorkspace />);
     await act(async () => {});
     fireEvent.click(tab('T0'));
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
+    await openCreateMenu();
     const beside = (await screen.findAllByRole('menuitem', { name: /beside this pane$/ })).map((el) => el.textContent);
     expect(beside).toEqual(HARNESS_IDS.map((id) => `New ${HARNESS_LABELS[id]} session beside this pane`));
     await act(async () => {
@@ -2057,47 +2468,32 @@ describe('agent panes placed in the mux topology (inSplit, ended, focus, beside)
   });
 });
 
-describe('a "New <harness> session" entry for every harness (tqme.49)', () => {
-  const openPlus = async (): Promise<void> => {
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'New tab' }), { button: 0, ctrlKey: false });
-    await screen.findByRole('menuitem', { name: 'New terminal' });
-  };
+describe('one way to start an agent with a choice, for every harness', () => {
   const emptyStrip = (): void => {
-    useSettingsStore.setState((st) => ({ settings: { ...st.settings, terminalBackend: 'cockpit-mux' } }));
     h.ids = [];
     useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: true } } });
   };
-  /** The new-session entries of the `+` menu, in order (the "beside" and "with options" entries excluded). */
-  const plusSessionEntries = (): string[] =>
-    screen
-      .getAllByRole('menuitem')
-      .map((el) => el.getAttribute('aria-label') ?? el.textContent ?? '')
-      .map((t) => /^New .* session/.exec(t)?.[0] ?? '')
-      .filter((t) => t && !t.endsWith('beside this pane'));
   const noDirectory = (): void =>
     void useProjectsStore.setState({ projects: [{ id: 'p1', connection: { kind: 'local', rootPath: '' } }] as never });
   const restoreProject = (): void =>
     void useProjectsStore.setState({ projects: [{ id: 'p1', connection: { kind: 'local', rootPath: '/repo' } }] as never });
 
-  it('the + menu lists New Pi session, with no shortcut, after Claude and Codex', async () => {
+  it('the create menu has no entry per harness: New terminal, New agent…, New terminal in another folder…', async () => {
     render(<TerminalWorkspace />);
-    await openPlus();
-    const pi = screen.getByRole('menuitem', { name: 'New Pi session' });
-    expect(pi).not.toHaveAttribute('data-disabled');
-    expect(pi).not.toHaveAttribute('aria-keyshortcuts');
-    expect(pi).toHaveTextContent(/^New Pi session$/);
-    // The existing chords stay on Claude and Codex.
-    expect(screen.getByRole('menuitem', { name: 'New Claude session' })).toHaveAttribute('aria-keyshortcuts', 'Control+Shift+T');
-    expect(screen.getByRole('menuitem', { name: 'New Codex session' })).toHaveAttribute('aria-keyshortcuts', 'Control+Shift+X');
+    await openCreateMenu();
+    const names = screen.getAllByRole('menuitem').map((el) => el.getAttribute('aria-label') ?? el.textContent ?? '');
+    expect(names.filter((n) => !/beside this pane$/.test(n)).map((n) => n.replace(/Ctrl\+(Shift\+)?T$/, ''))).toEqual([
+      'New terminal',
+      'New agent…',
+      'New terminal in another folder…',
+    ]);
+    for (const id of HARNESS_IDS) expect(screen.queryByRole('menuitem', { name: `New ${HARNESS_LABELS[id]} session` })).toBeNull();
   });
 
-  it('New Pi session from the + menu starts Pi through agent:start in the project directory', async () => {
+  it('an agent tab opened with no dialog starts Pi through agent:start in the project directory', async () => {
     h.start.mockResolvedValue('a2');
     render(<TerminalWorkspace />);
-    await openPlus();
-    await act(async () => {
-      fireEvent.click(screen.getByRole('menuitem', { name: 'New Pi session' }));
-    });
+    await newAgentTab('pi');
     expect(h.consentCheck).toHaveBeenCalledWith('pi', '/repo', 'p1');
     // The renderer names no tool level: main takes it from the session's record.
     await waitFor(() => expect(h.start).toHaveBeenCalledWith({ projectId: 'p1', cwd: '/repo', harness: 'pi', title: 'Pi' }));
@@ -2110,10 +2506,7 @@ describe('a "New <harness> session" entry for every harness (tqme.49)', () => {
     h.consentCheck.mockResolvedValue({ consented: false, path: '/repo' });
     h.start.mockResolvedValue('a2');
     render(<TerminalWorkspace />);
-    await openPlus();
-    await act(async () => {
-      fireEvent.click(screen.getByRole('menuitem', { name: 'New Pi session' }));
-    });
+    await newAgentTab('pi');
     expect(await screen.findByText('Start this session?')).toBeInTheDocument();
     expect(h.start).not.toHaveBeenCalled();
     await act(async () => {
@@ -2123,84 +2516,38 @@ describe('a "New <harness> session" entry for every harness (tqme.49)', () => {
     expect(h.start).toHaveBeenCalledWith({ projectId: 'p1', cwd: '/repo', harness: 'pi', title: 'Pi' });
   });
 
-  it('the empty strip shows New Pi session, which starts Pi in the project directory', async () => {
-    emptyStrip();
-    h.start.mockResolvedValue('a2');
-    render(<TerminalWorkspace />);
-    expect(await screen.findByText('No tabs yet')).toBeInTheDocument();
-    const pi = screen.getByRole('button', { name: 'New Pi session' });
-    expect(pi).toBeEnabled();
-    await act(async () => {
-      fireEvent.click(pi);
-    });
-    await waitFor(() => expect(h.start).toHaveBeenCalledWith({ projectId: 'p1', cwd: '/repo', harness: 'pi', title: 'Pi' }));
-  });
-
-  it('with no project directory every harness entry is disabled with the reason, Pi included', async () => {
+  it('with no project directory New agent… is disabled with the reason, in the menu and in the empty strip', async () => {
     noDirectory();
     try {
       const first = render(<TerminalWorkspace />);
-      await openPlus();
-      for (const id of HARNESS_IDS) {
-        const item = screen.getByRole('menuitem', { name: `New ${HARNESS_LABELS[id]} session` });
-        expect(item).toHaveAttribute('data-disabled');
-        expect(item).toHaveAttribute('title', 'This project has no directory to start an agent session in.');
-      }
+      await openCreateMenu();
+      const item = screen.getByRole('menuitem', { name: 'New agent…' });
+      expect(item).toHaveAttribute('data-disabled');
+      expect(item).toHaveAttribute('title', 'This project has no directory to start an agent session in.');
       first.unmount();
       emptyStrip();
       render(<TerminalWorkspace />);
       expect(await screen.findByText('No tabs yet')).toBeInTheDocument();
-      for (const id of HARNESS_IDS) {
-        const button = screen.getByRole('button', { name: `New ${HARNESS_LABELS[id]} session` });
-        expect(button).toBeDisabled();
-        expect(button).toHaveAttribute('title', 'This project has no directory to start an agent session in.');
-      }
+      const button = screen.getByRole('button', { name: 'New agent…' });
+      expect(button).toBeDisabled();
+      expect(button).toHaveAttribute('title', 'This project has no directory to start an agent session in.');
       expect(h.start).not.toHaveBeenCalled();
+      expect(h.startSession).not.toHaveBeenCalled();
     } finally {
       restoreProject();
     }
   });
 
-  it('primary+Shift+X still opens a Codex tab (the chord map moved to HARNESS_TAB_SHORTCUTS)', async () => {
-    h.start.mockResolvedValue('a2');
-    render(<TerminalWorkspace />);
-    fireEvent.click(tab('Fix login'));
-    await act(async () => {
-      fireEvent.keyDown(screen.getByLabelText('draft a1'), { code: 'KeyX', key: 'x', ctrlKey: true, shiftKey: true });
-    });
-    await waitFor(() => expect(h.start).toHaveBeenCalledWith(expect.objectContaining({ harness: 'codex' })));
-  });
-
-  describe('entries follow HARNESS_IDS', () => {
-    // A longer list, as when a new harness id lands: its entries appear with no UI edit.
-    const ids = HARNESS_IDS as HarnessId[];
-    const labels = HARNESS_LABELS as Record<string, string>;
-    beforeEach(() => {
-      ids.push('zed' as HarnessId);
-      labels.zed = 'Zed';
-    });
-    afterEach(() => {
-      ids.splice(ids.indexOf('zed' as HarnessId), 1);
-      delete labels.zed;
-    });
-
-    it('the + menu has one entry per id, in HARNESS_IDS order, and passes that id', async () => {
-      h.start.mockResolvedValue('a2');
+  it('with no project directory a new terminal still opens, where the backend starts a shell by default', async () => {
+    noDirectory();
+    try {
       render(<TerminalWorkspace />);
-      await openPlus();
-      expect(plusSessionEntries()).toEqual(['New Claude session', 'New Codex session', 'New Pi session', 'New Antigravity session', 'New Zed session']);
-      await act(async () => {
-        fireEvent.click(screen.getByRole('menuitem', { name: 'New Zed session' }));
-      });
-      await waitFor(() => expect(h.start).toHaveBeenCalledWith(expect.objectContaining({ harness: 'zed', cwd: '/repo' })));
-    });
-
-    it('the empty strip has one button per id, in HARNESS_IDS order', async () => {
-      emptyStrip();
-      render(<TerminalWorkspace />);
-      expect(await screen.findByText('No tabs yet')).toBeInTheDocument();
-      const names = Array.from(document.querySelectorAll('[data-empty-strip] button')).map((b) => b.textContent);
-      expect(names).toEqual(['New terminal', 'New Claude session', 'New Codex session', 'New Pi session', 'New Antigravity session', 'New Zed session']);
-    });
+      await newTerminal();
+      // No folder to name: main's create needs one, so the backend's own default stands.
+      expect(h.windowsCreate).not.toHaveBeenCalled();
+      expect(h.termCreate).toHaveBeenCalledTimes(1);
+    } finally {
+      restoreProject();
+    }
   });
 });

@@ -1,26 +1,10 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { MuxTopologySnapshot, MuxTopologyWindow } from '@shared/providers/types';
 import { muxBookkeeping, muxSliceOf, useMuxTopologyStore } from './muxTopologyStore';
+import { muxPane, muxWindow } from '../testing/muxFixtures';
 
 function win(windowId: string, key: string): MuxTopologyWindow {
-  return {
-    windowId,
-    activePaneId: `p-${key}`,
-    zoomedPaneId: null,
-    layout: null,
-    panes: [
-      {
-        sessionId: `ps-${key}`,
-        paneId: `p-${key}`,
-        key,
-        exited: false,
-        cols: 80,
-        rows: 24,
-        actualCols: 80,
-        actualRows: 24,
-      },
-    ],
-  };
+  return muxWindow({ windowId, panes: [muxPane({ sessionId: `ps-${key}`, paneId: `p-${key}`, key })] });
 }
 
 function snap(epoch: string, revision: number, windows: MuxTopologyWindow[]): MuxTopologySnapshot {

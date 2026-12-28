@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// PT15 (docs/proposals/pi-harness.md): every harness branch of the helper names each harness;
+// PT15 (docs/design/agent-pane-controls.md): every harness branch of the helper names each harness;
 // one it does not know is refused, never given another harness's argv, environment or reader.
 func TestUnknownHarnessIsRefusedEverywhere(t *testing.T) {
 	spec := agentSpec{Harness: "gemini"}

@@ -1,7 +1,7 @@
 /**
- * A project's terminal windows on hosts other than its home (step 4, P4.5): main's records (`windows:list-terminals`,
- * re-read on `evt:windows-changed`), plus the attachments the user opened from the New window dialog whose first
- * window main has not recorded yet (`opened`). The renderer never writes a record: main records a mux window on the
+ * A project's terminal windows on hosts other than its home: main's records (`windows:list-terminals`,
+ * re-read on `evt:windows-changed`), plus the attachments a create opened whose first window main has not recorded
+ * yet (`opened`). The renderer never writes a record: main records a mux window on the
  * first topology listing of its attachment and removes it only after a confirmed close (or `forgetTerminal`).
  *
  * Membership only, like `agentWindowsStore`: what the window shows is the attachment's mux topology
@@ -9,64 +9,16 @@
  * Records outlive a disconnect (a host that is down keeps its tabs, struck through); a slice leaves only with its
  * project. A read that fails leaves the slice as it was.
  */
-import { create } from 'zustand';
 import type { TerminalWindowInfo } from '@shared/windows';
 import { isOffHomeScope } from './scopes';
-import { evictProjectScopes, useScopeStatusStore } from './scopeStatusStore';
+import { evictProjectScopes, projectsWithOtherHostScopes } from './scopeStatusStore';
+import { useWaitingTabsStore } from './waitingTabsStore';
+import { useActiveTabPlaceStore } from '../presence/activeTabPlaceStore';
 import { useProjectsStore } from '@renderer/providerClient/projectsStore';
+import { refreshTerminalFolders, useTerminalFoldersStore } from './terminalFoldersStore';
+import { useTerminalWindowsStore, type OpenedScope, type TerminalWindowsState } from './terminalWindowsState';
 
-/** An attachment the renderer opened (the New window dialog) that main may not have a record for yet. */
-export interface OpenedScope {
-  scopeId: string;
-  hostId: string;
-  /** Where its first window opens. */
-  directory: string;
-}
-
-interface TerminalWindowsState {
-  /** Per project: the recorded windows off its home, oldest first. Absent until first read. */
-  byProject: Record<string, readonly TerminalWindowInfo[]>;
-  /** Per project: attachments opened from this renderer, kept until the project leaves (they hold no data). */
-  opened: Record<string, readonly OpenedScope[]>;
-  set: (projectId: string, windows: readonly TerminalWindowInfo[]) => void;
-  open: (projectId: string, scope: OpenedScope) => void;
-  evict: (projectId: string) => void;
-}
-
-const same = (a: readonly TerminalWindowInfo[] | undefined, b: readonly TerminalWindowInfo[]): boolean =>
-  a !== undefined &&
-  a.length === b.length &&
-  a.every(
-    (w, i) =>
-      w.id === b[i]!.id &&
-      w.scopeId === b[i]!.scopeId &&
-      w.hostId === b[i]!.hostId &&
-      w.backendRef === b[i]!.backendRef &&
-      w.title === b[i]!.title &&
-      w.directory === b[i]!.directory,
-  );
-
-export const useTerminalWindowsStore = create<TerminalWindowsState>((set) => ({
-  byProject: {},
-  opened: {},
-  set: (projectId, windows) =>
-    set((s) => (same(s.byProject[projectId], windows) ? s : { byProject: { ...s.byProject, [projectId]: windows } })),
-  open: (projectId, scope) =>
-    set((s) => {
-      const cur = s.opened[projectId] ?? [];
-      if (cur.some((o) => o.scopeId === scope.scopeId)) return s;
-      return { opened: { ...s.opened, [projectId]: [...cur, scope] } };
-    }),
-  evict: (projectId) =>
-    set((s) => {
-      if (!(projectId in s.byProject) && !(projectId in s.opened)) return s;
-      const byProject = { ...s.byProject };
-      delete byProject[projectId];
-      const opened = { ...s.opened };
-      delete opened[projectId];
-      return { byProject, opened };
-    }),
-}));
+export { useTerminalWindowsStore, type OpenedScope, type TerminalWindowsState } from './terminalWindowsState';
 
 const NONE: readonly TerminalWindowInfo[] = Object.freeze([]);
 const NO_SCOPES: readonly OpenedScope[] = Object.freeze([]);
@@ -104,6 +56,8 @@ export function scopesOf(
 
 /** Read the project's records now; null when they could not be read (a bridge without `listTerminals` included). */
 export async function refreshTerminalWindows(projectId: string): Promise<readonly TerminalWindowInfo[] | null> {
+  // The folders of the terminals on the project folder's host change with the same event; neither read waits for the other.
+  void refreshTerminalFolders(projectId);
   const api = (window as { api?: { windows?: unknown } }).api?.windows as { listTerminals?: (p: string) => Promise<TerminalWindowInfo[]> } | undefined;
   if (typeof api?.listTerminals !== 'function') return null;
   let windows: TerminalWindowInfo[];
@@ -158,12 +112,18 @@ export function initTerminalWindowsSync(): () => void {
     const gone = new Set([
       ...Object.keys(st.byProject),
       ...Object.keys(st.opened),
-      ...Object.values(useScopeStatusStore.getState().byScope).map((e) => e.projectId),
+      ...Object.keys(useTerminalFoldersStore.getState().byProject),
+      ...Object.keys(useWaitingTabsStore.getState().byProject),
+      ...Object.keys(useActiveTabPlaceStore.getState().byProject),
+      ...projectsWithOtherHostScopes(),
     ]);
     for (const projectId of gone) {
       if (ids.has(projectId)) continue;
       evictProjectScopes(projectId, scopesOf(st.byProject[projectId] ?? [], st.opened[projectId] ?? []).map((o) => o.scopeId));
       st.evict(projectId);
+      useTerminalFoldersStore.getState().evict(projectId);
+      useWaitingTabsStore.getState().evict(projectId);
+      useActiveTabPlaceStore.getState().evict(projectId);
     }
   };
   onProjects(useProjectsStore.getState());

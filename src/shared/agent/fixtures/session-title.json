@@ -1,0 +1,32 @@
+{
+  "comment": "Session title cleaning: src/shared/agent/sessionTitle.ts and remote-helper/agent_rename.go renameTitle both replay these. input is the text, or parts [text, count] joined; title is the stored result (same: true means the input itself); refused is empty or too-long.",
+  "limit": 200,
+  "cases": [
+    {"name": "plain", "input": "fix login", "same": true},
+    {"name": "markup and quotes are kept", "input": "fix <login> & \"auth\"", "same": true},
+    {"name": "ends trimmed, runs collapsed", "input": "  fix   login  ", "title": "fix login"},
+    {"name": "newline and tab", "input": "one\nline\ttwo\r\nthree", "title": "one line two three"},
+    {"name": "escape sequence", "input": "\u001b[31mred", "title": "[31mred"},
+    {"name": "DEL and C1", "input": "a\u007fb\u009bc", "title": "a b c"},
+    {"name": "next line", "input": "a\u0085b", "title": "a b"},
+    {"name": "bidi override and isolate", "input": "a\u202eb\u2066c\u061cd", "title": "a b c d"},
+    {"name": "zero width space, word joiner, soft hyphen", "input": "a\u200bb\u2060c\u00add", "title": "a b c d"},
+    {"name": "byte order mark", "input": "\ufeffa", "title": "a"},
+    {"name": "Mongolian vowel separator", "input": "a\u180eb", "title": "a b"},
+    {"name": "tag character", "input": "a\udb40\udc41b", "title": "a b"},
+    {"name": "zero width joiner splits an emoji sequence", "input": "\ud83d\udc69\u200d\ud83d\udcbb dev", "title": "\ud83d\udc69 \ud83d\udcbb dev"},
+    {"name": "line and paragraph separators", "input": "a\u2028b\u2029c", "title": "a b c"},
+    {"name": "no-break and wide spaces", "input": "a\u00a0b\u3000c\u2003d\u202fe\u205ff\u1680g", "title": "a b c d e f g"},
+    {"name": "both ends of the U+2000 space range", "input": "a\u2000b\u200ac", "title": "a b c"},
+    {"name": "a trimmed hair space at the end of the range", "input": "\u200atitle\u200a", "title": "title"},
+    {"name": "emoji and combining marks are kept", "input": "\ud83d\ude80 cafe\u0301", "same": true},
+    {"name": "nothing left", "input": " \n\t\u200b\u202e ", "refused": "empty"},
+    {"name": "empty", "input": "", "refused": "empty"},
+    {"name": "longest taken", "parts": [["\u00e9", 200]], "same": true},
+    {"name": "one too long", "parts": [["\u00e9", 201]], "refused": "too-long"},
+    {"name": "astral counts two units: longest taken", "parts": [["\ud83d\ude80", 100]], "same": true},
+    {"name": "astral counts two units: one too long", "parts": [["\ud83d\ude80", 101]], "refused": "too-long"},
+    {"name": "counted after collapsing", "parts": [["a", 1], [" ", 300], ["b", 1]], "title": "a b"},
+    {"name": "counted after trimming", "parts": [[" ", 50], ["x", 200], ["\n", 50]], "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
+  ]
+}

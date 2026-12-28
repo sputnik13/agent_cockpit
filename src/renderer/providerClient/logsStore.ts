@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { LogEntry, LogFields, LogLevel, LogScope, RendererLogInput } from '@shared/logs';
+import { ipcErrorText } from './ipcError';
 
 /** Entries the view keeps as they arrive (the main buffer holds the same number). */
 export const LIVE_CAP = 5000;
@@ -94,7 +95,7 @@ export const useLogsStore = create<LogsState>((set, get) => ({
         };
       });
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
+      const reason = ipcErrorText(err);
       set((cur) => ({ earlier: { ...cur.earlier, loading: false, error: reason } }));
     }
   },

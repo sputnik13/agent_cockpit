@@ -16,20 +16,23 @@ export class SharedListing<T> {
 
   constructor(
     private readonly deps: {
-      /** Which helper answers this project (projects with the same scope share a listing). */
-      scope: (projectId: string) => string;
-      /** List on that helper, through the project. */
-      list: (projectId: string) => Promise<T>;
+      /**
+       * Which helper answers this project (projects with the same scope share a listing). `hostId`: the helper of
+       * the project's presence on another host than its folder's.
+       */
+      scope: (projectId: string, hostId?: string) => string;
+      /** List on that helper, through the project's presence there. */
+      list: (projectId: string, hostId?: string) => Promise<T>;
     },
   ) {}
 
-  list(projectId: string): Promise<T> {
-    const scope = this.deps.scope(projectId);
+  list(projectId: string, hostId?: string): Promise<T> {
+    const scope = this.deps.scope(projectId, hostId);
     const running = this.inFlight.get(scope);
     if (running) return running;
     let run: Promise<T>;
     try {
-      run = this.deps.list(projectId);
+      run = this.deps.list(projectId, hostId);
     } catch (err) {
       return Promise.reject(err instanceof Error ? err : new Error(String(err)));
     }
@@ -47,10 +50,10 @@ export class SharedListing<T> {
  * manager's filter), taken from a helper listing it shares with the passes of the same scope that ask together.
  */
 export function sharedRestoreSessions<L, S>(deps: {
-  scope: (projectId: string) => string;
-  list: (projectId: string) => Promise<L>;
-  listed: (projectId: string, listing: () => Promise<L>) => Promise<S>;
-}): (projectId: string) => Promise<S> {
+  scope: (projectId: string, hostId?: string) => string;
+  list: (projectId: string, hostId?: string) => Promise<L>;
+  listed: (projectId: string, listing: () => Promise<L>, hostId?: string) => Promise<S>;
+}): (projectId: string, hostId?: string) => Promise<S> {
   const listings = new SharedListing<L>({ scope: deps.scope, list: deps.list });
-  return (projectId) => deps.listed(projectId, () => listings.list(projectId));
+  return (projectId, hostId) => deps.listed(projectId, () => listings.list(projectId, hostId), hostId);
 }

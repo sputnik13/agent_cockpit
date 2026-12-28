@@ -4,7 +4,7 @@
  *
  * These types are the vocabulary of the layered watch subsystem
  * (policy → mechanism → ingest → dispatch). See `policy.ts` for the single
- * source of "what to watch" and `docs/proposals/_active_watch-dispatch-layering.md`
+ * source of "what to watch" and docs/ARCHITECTURE.md "Filesystem Watch Subsystem"
  * for the layering rationale.
  */
 

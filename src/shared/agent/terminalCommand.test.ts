@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import {
   SESSION_ID_RE,
   encodeResumeSpec,
-  harnessShellCommand,
   harnessTerminalTail,
   parseResumeSpec,
 } from './terminalCommand';
@@ -17,7 +16,7 @@ describe('harnessTerminalTail', () => {
     expect(harnessTerminalTail({ harness: 'codex', cwd: '/w' })).toEqual(['codex']);
   });
 
-  // HT10: nothing with shell or tmux metacharacters reaches a command line.
+  // HT10: nothing with shell metacharacters reaches a command line.
   it.each([
     '$(touch /tmp/x)',
     '`id`',
@@ -83,17 +82,6 @@ describe('the Pi terminal view (PT19)', () => {
     expect(parseResumeSpec(encoded)).toEqual({ harness: 'pi', resume: PI, cwd: '/w' });
     const enc = (o: unknown): Uint8Array => new TextEncoder().encode(JSON.stringify(o));
     expect(parseResumeSpec(enc({ v: 1, harness: 'pi', sessionId: 'not-a-uuid', cwd: '/w' }))).toBeNull();
-  });
-});
-
-describe('harnessShellCommand (session-per-tab)', () => {
-  it('quotes every word, so no value is ever shell syntax', () => {
-    expect(harnessShellCommand({ harness: 'claude', cwd: '/w', resume: UUID })).toBe(`'claude' '--resume' '${UUID}'`);
-    expect(harnessShellCommand({ harness: 'codex', cwd: '/w' })).toBe(`'codex'`);
-  });
-
-  it('refuses a metacharacter id before building anything', () => {
-    expect(() => harnessShellCommand({ harness: 'claude', cwd: '/w', resume: "x';touch /tmp/y;'" })).toThrow('invalid session id');
   });
 });
 

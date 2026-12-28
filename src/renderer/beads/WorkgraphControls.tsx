@@ -1,7 +1,6 @@
 import type { KeyboardEvent } from 'react';
-import { DropdownMenu, cn } from '../ui';
+import { DropdownMenu, FilterChip, cn, filterChipClass } from '../ui';
 import {
-  CheckIcon,
   ChevronDownIcon,
   ColumnsIcon,
   GraphIcon,
@@ -105,37 +104,6 @@ export function ViewSwitch({
   );
 }
 
-const CHIP =
-  'inline-flex h-[22px] shrink-0 items-center gap-[4px] rounded-full border px-[8px] text-[12px] outline-none focus-ring transition-colors';
-const CHIP_ON = 'border-accent bg-accent/15 text-fg-strong';
-const CHIP_OFF = 'border-control-edge text-dim hover:text-fg';
-
-/** A state filter chip: a rounded toggle with its word and count; on carries a check and strong text. */
-function StateChip({
-  state,
-  count,
-  on,
-  onToggle,
-}: {
-  state: WorkgraphState;
-  count: number;
-  on: boolean;
-  onToggle: () => void;
-}): JSX.Element {
-  return (
-    <button
-      type="button"
-      aria-pressed={on}
-      onClick={onToggle}
-      className={cn(CHIP, on ? CHIP_ON : CHIP_OFF)}
-    >
-      {on ? <CheckIcon size={12} /> : null}
-      {WG_STATE_LABEL[state]}
-      <span className="font-semibold tabular-nums">{count}</span>
-    </button>
-  );
-}
-
 /**
  * The state filter: one row of chips with counts for the common states, the rest in a "More" menu of checked
  * items. The row never wraps; when the panel is narrower than the chips it scrolls sideways.
@@ -157,9 +125,9 @@ export function StateChips({
       className="flex min-h-[32px] shrink-0 flex-nowrap items-center gap-[6px] overflow-x-auto border-b border-edge bg-panel px-[8px] py-[4px] [scrollbar-width:none]"
     >
       {WG_PRIMARY_STATES.map((s) => (
-        <StateChip
+        <FilterChip
           key={s}
-          state={s}
+          label={WG_STATE_LABEL[s]}
           count={counts[s]}
           on={visibleStates.has(s)}
           onToggle={() => onToggle(s)}
@@ -177,7 +145,7 @@ export function StateChips({
                 ? `Shown: ${moreOn.map((s) => WG_STATE_LABEL[s]).join(', ')}`
                 : 'None shown'
             }
-            className={cn(CHIP, moreOn.length > 0 ? CHIP_ON : CHIP_OFF)}
+            className={filterChipClass(moreOn.length > 0)}
           >
             More
             <ChevronDownIcon size={12} />

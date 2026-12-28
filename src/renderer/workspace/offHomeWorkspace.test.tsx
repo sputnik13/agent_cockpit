@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 /**
- * The terminal workspace with a window on another host (step 4, P4.5): its own body (hidden unless shown), the
- * offline card while its host is not connected, "here" on that host, closing it while offline (forget, asked first),
- * and the New window dialog (⇧⌘O) and its routing.
+ * The terminal workspace with a window on another host: its own body (hidden unless shown), the
+ * offline card while its host is not connected, "here" on that host (main creates the terminal), closing it while
+ * offline (forget, asked first), and "New terminal in another folder…".
  */
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import '@testing-library/jest-dom/vitest';
 import type { TerminalWindowInfo, WindowCreateResult } from '@shared/windows';
@@ -23,6 +23,9 @@ const h = vi.hoisted(() => ({
   ids: ['w1'] as string[],
   active: 'w1',
   typeAtPrompt: vi.fn(),
+  topology: vi.fn(),
+  folderCheck: vi.fn(),
+  consentCheck: vi.fn(),
 }));
 
 vi.mock('../providerClient', async () => {
@@ -35,21 +38,24 @@ vi.mock('../providerClient', async () => {
   return {
     agentCockpit: {
       provider: { listDir: vi.fn().mockResolvedValue([]) },
-      agent: { close: vi.fn(), list: vi.fn(), availability: vi.fn().mockResolvedValue({}), listSessions: vi.fn().mockResolvedValue([]) },
+      agent: { close: vi.fn(), list: vi.fn(), availability: vi.fn().mockResolvedValue({}), listSessions: vi.fn().mockResolvedValue([]), consentCheck: h.consentCheck },
       terminal: {
         harnessSupport: vi.fn().mockResolvedValue({ open: false, resume: false }),
         harnessInfo: vi.fn().mockResolvedValue(null),
         harnessResume: vi.fn(),
       },
       windows: { create: h.windowsCreate, forgetTerminal: h.forget },
+      muxSessions: { topology: h.topology },
+      folders: { check: h.folderCheck, recent: vi.fn().mockResolvedValue([]), list: vi.fn().mockResolvedValue({ ok: true, folders: [], truncated: null }) },
     },
     useSessionStore,
+    usePresenceStore: useSessionStore,
     useProjectsStore,
   };
 });
 
 vi.mock('./terminalTabsSource', () => ({
-  terminalTabsSource: (_b: string, projectId: string): TerminalTabsSource => ({
+  terminalTabsSource: (projectId: string): TerminalTabsSource => ({
     backend: 'mux',
     projectId,
     authoritative: true,
@@ -64,7 +70,6 @@ vi.mock('./terminalTabsSource', () => ({
     },
     select: vi.fn().mockResolvedValue(undefined),
     create: h.termCreate,
-    currentDirectory: vi.fn().mockResolvedValue(null),
     rename: vi.fn().mockResolvedValue(undefined),
     close: vi.fn().mockResolvedValue(undefined),
     tabIdFor: (keyId: string) => `term:mux:e:${keyId}`,
@@ -86,25 +91,55 @@ vi.mock('../terminal/TerminalPanel', () => ({
     return <div data-testid="scoped-body" data-active={String(active)} />;
   },
 }));
-vi.mock('../agent/AgentLauncher', () => ({ AgentLauncher: () => null }));
+// The New agent dialog is its own test (AgentLauncher.test.tsx): here only whether it opens, and with what.
+vi.mock('../agent/AgentLauncher', () => ({
+  AgentLauncher: (p: {
+    controlled?: { open: boolean };
+    initialDirectory?: string | null;
+    initialHost?: string | null;
+    initialHarness?: string | null;
+    tabFolder?: unknown;
+    onWait?: (harness: string, hostId: string, cwd: string) => void;
+  }) =>
+    p.controlled?.open ? (
+      <div
+        data-testid="agent-dialog"
+        data-dir={p.initialDirectory ?? ''}
+        data-host={p.initialHost ?? ''}
+        data-harness={p.initialHarness ?? ''}
+        data-tab-folder={JSON.stringify(p.tabFolder ?? null)}
+      >
+        {/* What the dialog's Start does for a host that is not connected. */}
+        <button onClick={() => p.onWait?.('codex', p.initialHost ?? '', p.initialDirectory ?? '')}>start-waiting</button>
+      </div>
+    ) : null,
+}));
 vi.mock('./terminalInput', () => ({ typeAtPrompt: h.typeAtPrompt }));
 vi.mock('../agent/PendingAgentBody', () => ({ PendingAgentBody: () => <div data-testid="pending-agent" /> }));
+// An agent tab's own pane is its own test (agentPanes.test.tsx): here only that the tab is in the strip.
+vi.mock('../agent/AgentPane', () => ({ AgentPane: ({ agentId }: { agentId: string }) => <div data-testid={`agent-pane-${agentId}`} /> }));
 
 import { useSettingsStore } from '../settings';
 import { useHarnessStore } from '../agent/harnessStore';
+import { useAgentWindowsStore } from '../agent/agentWindowsStore';
+import { resetPendingAgentsForTest } from '../agent/pendingAgent';
 import { useWorkspaceTabsStore } from './workspaceTabsStore';
 import { TerminalWorkspace } from './TerminalWorkspace';
-import { closeUnifiedHarnessTerminal, createUnifiedTerminal } from './unifiedTabNav';
+import { closeUnifiedHarnessTerminal, createUnifiedTerminal, requestUnifiedNewTab } from './unifiedTabNav';
 import { useHarnessTabsStore } from './harnessTabsStore';
 import { localProject, seedProjects } from '../testing/locationFixtures';
 import { useTerminalWindowsStore } from '../windows/terminalWindowsStore';
-import { useScopeStatusStore } from '../windows/scopeStatusStore';
+import { useWaitingTabsStore } from '../windows/waitingTabsStore';
+import { useActiveTabPlaceStore } from '../presence/activeTabPlaceStore';
+import { applyScopeStatus } from '../windows/scopeStatusStore';
 import { useHostsStore } from '../hosts/hostsStore';
 import { useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { registerMuxTabActions } from '../terminal/muxTabActions';
 import { handoffHost } from './handoff';
-import { useProjectsStore } from '../providerClient';
+import { usePresenceStore, useProjectsStore } from '../providerClient';
 import { FOCUS_TERMINAL_EVENT } from '../terminal/terminalRegistry';
+import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
+import { muxPane, muxSession, muxSnapshot, muxWindow } from '../testing/muxFixtures';
 
 const S2 = terminalScopeId('p1', 'h2', 'local') as string;
 const HOST_TAB = 'term:host:h2:r1';
@@ -120,39 +155,34 @@ const rec = (over: Partial<TerminalWindowInfo> = {}): TerminalWindowInfo => ({
   ...over,
 });
 const scopeState = (state: 'connected' | 'disconnected' | 'connecting' | 'reconnecting' | 'failed'): void =>
-  useScopeStatusStore.getState().apply({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state, since: state, detail: state === 'disconnected' ? 'connection reset' : undefined } as never });
+  applyScopeStatus({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state, since: state, detail: state === 'disconnected' ? 'connection reset' : undefined } as never });
 const topo = (windowId: string, active: string): MuxTopologySnapshot =>
-  ({
-    epoch: 'e',
-    revision: 1,
+  muxSnapshot({
     activeSessionId: 's',
     sessions: [
-      {
+      muxSession({
         sessionId: 's',
         windowOrder: ['@9', windowId],
         activeWindowId: active,
         windows: [
-          { windowId: '@9', panes: [{ paneId: '%9', key: 'other', kind: 'terminal' }], activePaneId: '%9', zoomedPaneId: null, layout: null },
-          { windowId, panes: [{ paneId: '%1', key: 'key-r1', kind: 'terminal' }], activePaneId: '%1', zoomedPaneId: null, layout: null },
+          muxWindow({ windowId: '@9', panes: [muxPane({ sessionId: 's', paneId: '%9', key: 'other' })] }),
+          muxWindow({ windowId, panes: [muxPane({ sessionId: 's', paneId: '%1', key: 'key-r1' })] }),
         ],
-      },
+      }),
     ],
-  }) as unknown as MuxTopologySnapshot;
+  });
 
 beforeEach(() => {
   cleanup();
-  const store = new Map<string, string>();
-  (globalThis as unknown as { localStorage: Storage }).localStorage = {
-    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-    setItem: (k: string, v: string) => void store.set(k, String(v)),
-    removeItem: (k: string) => void store.delete(k),
-    clear: () => store.clear(),
-  } as unknown as Storage;
+  installFakeLocalStorage();
   seedProjects([localProject('p1', '/repo')], 'p1');
-  useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: 'cockpit-mux' } }));
   useWorkspaceTabsStore.setState({ byProject: {} });
   useHarnessStore.setState({ byProject: {} });
-  useScopeStatusStore.setState({ byScope: {} });
+  useAgentWindowsStore.setState({ byProject: {}, locations: {}, facts: {} });
+  resetPendingAgentsForTest();
+  usePresenceStore.setState({ statuses: { p1: { state: 'connected' } } } as never);
+  useWaitingTabsStore.setState({ byProject: {} });
+  useActiveTabPlaceStore.setState({ byProject: {} });
   useMuxTopologyStore.getState().resetAll();
   useHostsStore.setState({ hosts: [{ hostId: 'h2', name: 'build-box', shortCode: 'bb', hue: 2, address: 'me@b:22', detail: null, since: null, state: 'disconnected' } as never] });
   useTerminalWindowsStore.setState({ byProject: { p1: [rec(), rec({ id: 'r2', backendRef: 'key-r2', title: 'logs' })] }, opened: {} });
@@ -164,6 +194,9 @@ beforeEach(() => {
   h.homeActive.length = 0;
   h.termCreate.mockReset().mockResolvedValue(null);
   h.windowsCreate.mockReset();
+  h.topology.mockReset().mockRejectedValue(new Error('no topology in this test'));
+  h.folderCheck.mockReset().mockImplementation(async () => ({ ok: true, git: null }));
+  h.consentCheck.mockReset().mockResolvedValue({ consented: false });
   h.forget.mockReset().mockResolvedValue(undefined);
   h.listTerminals.mockReset().mockImplementation(async () => useTerminalWindowsStore.getState().byProject.p1 ?? []);
   (window as unknown as { api: unknown }).api = { windows: { listTerminals: h.listTerminals } };
@@ -188,7 +221,44 @@ describe('a window on another host in the workspace', () => {
     render(<TerminalWorkspace />);
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('build-box could not be reached.'));
-    expect(h.windowsCreate).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'h2', kind: 'terminal', directory: '/srv/app' });
+    // `connectOnly`: the attach a create does, and no terminal made.
+    expect(h.windowsCreate).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'h2', kind: 'terminal', directory: '/srv/app', connectOnly: true });
+  });
+
+  it('the project folder’s presence down: the SAME card over its tab, and Reconnect is the same connect-only call, for that host', async () => {
+    useWorkspaceTabsStore.getState().setActive('p1', 'term:mux:e:w1');
+    usePresenceStore.setState({ statuses: { p1: { state: 'disconnected', since: 'x', detail: 'idle limit reached' } } } as never);
+    scopeState('connected');
+    h.windowsCreate.mockResolvedValue({ ok: false, reason: 'host-not-connected', message: 'The project could not be opened.' } satisfies WindowCreateResult);
+    render(<TerminalWorkspace />);
+    const card = document.querySelector('[data-offline-card]') as HTMLElement;
+    expect(card.getAttribute('data-offline-card')).toBe('local');
+    // Its own reason, never the other host's.
+    expect(card).toHaveTextContent('idle limit reached');
+    fireEvent.click(within(card).getByRole('button', { name: 'Reconnect' }));
+    await waitFor(() => expect(within(card).getByRole('alert')).toHaveTextContent('The project could not be opened.'));
+    expect(h.windowsCreate).toHaveBeenCalledTimes(1);
+    expect(h.windowsCreate).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'local', kind: 'terminal', directory: '/repo', connectOnly: true });
+    // The tab on the other host is on a connected presence: showing it shows no card.
+    fireEvent.click(screen.getByRole('tab', { name: /shell/ }));
+    await waitFor(() => expect(document.querySelector('[data-offline-card]')).toBeNull());
+    expect(h.scoped.at(-1)).toEqual({ scopeId: S2, active: true });
+  });
+
+  it('the card goes by the SHOWN tab’s presence: another host down puts no card over a tab on the connected project folder’s host', () => {
+    useWorkspaceTabsStore.getState().setActive('p1', 'term:mux:e:w1');
+    scopeState('failed');
+    render(<TerminalWorkspace />);
+    expect(document.querySelector('[data-offline-card]')).toBeNull();
+    expect(screen.getByTestId('terminal-body').getAttribute('data-active')).toBe('true');
+  });
+
+  it('publishes where the shown tab runs (its name, host and folder) under its own project, for the status bar', async () => {
+    render(<TerminalWorkspace />);
+    await waitFor(() => expect(useActiveTabPlaceStore.getState().byProject.p1).toEqual({ label: 'shell', hostId: 'h2', directory: '/srv/app' }));
+    fireEvent.click(screen.getByRole('tab', { name: /web/ }));
+    await waitFor(() => expect(useActiveTabPlaceStore.getState().byProject.p1).toMatchObject({ label: 'web', hostId: 'local' }));
+    expect(Object.keys(useActiveTabPlaceStore.getState().byProject)).toEqual(['p1']);
   });
 
   it('connected: no card, its body takes the keyboard and shows the record’s daemon window', async () => {
@@ -207,31 +277,121 @@ describe('a window on another host in the workspace', () => {
     off();
   });
 
-  it('"here" on it: a terminal opens on that host in its directory; an agent is refused with the reason', async () => {
-    const create = vi.fn(async () => 'key-new');
-    const off = registerMuxTabActions(S2, { select: vi.fn(), create, close: vi.fn(async () => {}) });
+  it('"here" on it: main is asked for a terminal on that host in its folder, and the answered window is shown', async () => {
+    const made = rec({ id: 'r9', backendRef: 'key-new' });
+    h.windowsCreate.mockImplementation(async () => {
+      // Main recorded the window before it answered.
+      useTerminalWindowsStore.getState().set('p1', [rec(), rec({ id: 'r2', backendRef: 'key-r2', title: 'logs' }), made]);
+      return { ok: true, kind: 'terminal', hostId: 'h2', scopeId: S2, directory: '/srv/app', terminalId: 'key-new', window: made } satisfies WindowCreateResult;
+    });
     scopeState('connected');
     render(<TerminalWorkspace />);
     act(() => void createUnifiedTerminal('p1'));
-    await waitFor(() => expect(create).toHaveBeenCalledWith('/srv/app'));
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'h2', kind: 'terminal', directory: '/srv/app' }));
+    // Nothing is created by a panel: neither the home's nor the attachment's.
     expect(h.termCreate).not.toHaveBeenCalled();
-    // New Claude session here (⇧⌘T): agents start at the home only in this build, never silently there instead.
-    fireEvent.keyDown(screen.getByRole('tab', { name: /app/ }), { key: 'T', code: 'KeyT', ctrlKey: true, shiftKey: true });
-    expect(screen.getByRole('alert')).toHaveTextContent("Claude sessions start on this project's home host in this build, not on build-box.");
-    expect(useHarnessStore.getState().byProject.p1?.tabs ?? []).toEqual([]);
-    off();
+    await waitFor(() => expect(useWorkspaceTabsStore.getState().byProject.p1?.active).toBe('term:host:h2:r9'));
   });
 
-  it('"here" while its host is offline creates nothing and says so', () => {
+  it('a refused create on it is said in the workspace, and the shown tab stays', async () => {
+    h.windowsCreate.mockResolvedValue({ ok: false, reason: 'directory-missing', message: 'There is no folder /srv/app on build-box.' } satisfies WindowCreateResult);
+    scopeState('connected');
     render(<TerminalWorkspace />);
     act(() => void createUnifiedTerminal('p1'));
-    expect(screen.getByRole('alert')).toHaveTextContent('build-box is not connected. Reconnect it first.');
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('There is no folder /srv/app on build-box.'));
+    expect(useWorkspaceTabsStore.getState().byProject.p1?.active).toBe(HOST_TAB);
+  });
+
+  it('New agent from it opens the dialog on that tab’s folder and host; a direct start there opens the agent’s tab on that host, asking for that host’s approval', async () => {
+    h.consentCheck.mockResolvedValue({ consented: false });
+    scopeState('connected');
+    render(<TerminalWorkspace />);
+    fireEvent.keyDown(screen.getByRole('tab', { name: /shell/ }), { key: 'T', code: 'KeyT', ctrlKey: true, shiftKey: true });
+    const dialog = await screen.findByTestId('agent-dialog');
+    // The shown tab is on build-box in /srv/app: that is where a new agent is offered, never this computer's /srv/app.
+    expect(dialog.getAttribute('data-dir')).toBe('/srv/app');
+    expect(dialog.getAttribute('data-host')).toBe('h2');
+    expect(JSON.parse(dialog.getAttribute('data-tab-folder')!)).toMatchObject({ hostId: 'h2', path: '/srv/app' });
+    expect(useHarnessStore.getState().byProject.p1?.tabs ?? []).toEqual([]);
+    // A start with no dialog ("new agent here") opens the agent's own tab ON THAT HOST and asks main with the host named.
+    act(() => requestUnifiedNewTab('p1', 'claude'));
+    await waitFor(() => expect(h.consentCheck).toHaveBeenCalledWith('claude', '/srv/app', 'p1', 'h2'));
+    await waitFor(() => expect(useHarnessStore.getState().byProject.p1?.tabs[0]?.pending?.phase).toBe('asking'));
+    expect(useHarnessStore.getState().byProject.p1?.tabs).toMatchObject([{ harness: 'claude', hostId: 'h2', cwd: '/srv/app' }]);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('"here" while its host is offline is accepted: a tab that waits, with the same card, and the host is asked for (no terminal yet)', async () => {
+    h.windowsCreate.mockResolvedValue({ ok: false, reason: 'host-not-connected', message: 'build-box could not be reached.' } satisfies WindowCreateResult);
+    render(<TerminalWorkspace />);
+    act(() => void createUnifiedTerminal('p1'));
+    const [waiting] = useWaitingTabsStore.getState().byProject.p1 ?? [];
+    expect(waiting).toMatchObject({ hostId: 'h2', directory: '/srv/app', phase: 'waiting' });
+    // The tab is in the strip and shown; nothing refuses with "reconnect it first".
+    expect(useWorkspaceTabsStore.getState().byProject.p1?.active).toBe(waiting!.id);
+    expect(screen.queryByText(/Reconnect it first/)).toBeNull();
+    // The same card as every tab on that host, saying what it waits for.
+    const card = screen.getByRole('group', { name: 'build-box is offline' });
+    expect(card.querySelector('[data-offline-waiting]')).toHaveTextContent('A new terminal in /srv/app opens here when build-box is connected.');
+    // Only the connect was asked: no terminal is made while the host is down.
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'h2', kind: 'terminal', directory: '/srv/app', connectOnly: true }));
+    expect(h.windowsCreate).toHaveBeenCalledTimes(1);
     expect(h.termCreate).not.toHaveBeenCalled();
+    // A host that could not be reached leaves the tab waiting.
+    expect(useWaitingTabsStore.getState().byProject.p1?.[0]?.phase).toBe('waiting');
+  });
+
+  it('a waiting tab opens when ITS presence connects, never when another presence of the project does', async () => {
+    const made = rec({ id: 'r9', backendRef: 'key-new' });
+    h.windowsCreate.mockImplementation(async (req: { connectOnly?: boolean }) => {
+      if (req.connectOnly) return { ok: false, reason: 'host-not-connected', message: 'down' } satisfies WindowCreateResult;
+      useTerminalWindowsStore.getState().set('p1', [rec(), rec({ id: 'r2', backendRef: 'key-r2', title: 'logs' }), made]);
+      return { ok: true, kind: 'terminal', hostId: 'h2', scopeId: S2, directory: '/srv/app', terminalId: 'key-new', window: made } satisfies WindowCreateResult;
+    });
+    render(<TerminalWorkspace />);
+    act(() => void createUnifiedTerminal('p1'));
+    const waitingId = useWaitingTabsStore.getState().byProject.p1![0]!.id;
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalledTimes(1));
+    // The project folder's presence and a third host's change: this tab's host is still down.
+    act(() => usePresenceStore.setState((st) => ({ statuses: { ...st.statuses, p1: { state: 'connected', since: 'again' } } }) as never));
+    act(() => applyScopeStatus({ scopeId: 'p1\u0000h3', projectId: 'p1', hostId: 'h3', status: { state: 'connected', since: 'x' } as never }));
+    await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+    expect(h.windowsCreate).toHaveBeenCalledTimes(1);
+    expect(useWaitingTabsStore.getState().byProject.p1?.[0]?.phase).toBe('waiting');
+    // Its own host connects (by any route): main is asked for the terminal, which takes the tab's place.
+    act(() => scopeState('connected'));
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'h2', kind: 'terminal', directory: '/srv/app' }));
+    await waitFor(() => expect(useWorkspaceTabsStore.getState().byProject.p1?.active).toBe('term:host:h2:r9'));
+    expect(useWaitingTabsStore.getState().byProject.p1).toBeUndefined();
+    expect(useWorkspaceTabsStore.getState().byProject.p1?.order).not.toContain(waitingId);
+    // Asked once: the tab is never opened twice.
+    expect(h.windowsCreate.mock.calls.filter(([r]) => !(r as { connectOnly?: boolean }).connectOnly)).toHaveLength(1);
+  });
+
+  it('a waiting tab whose folder is missing on the host ends with the reason; closing it leaves nothing behind', async () => {
+    h.windowsCreate.mockResolvedValue({ ok: false, reason: 'directory-missing', message: 'There is no folder /srv/app on build-box.' } satisfies WindowCreateResult);
+    render(<TerminalWorkspace />);
+    act(() => void createUnifiedTerminal('p1'));
+    const waitingId = useWaitingTabsStore.getState().byProject.p1![0]!.id;
+    // The host connected, the folder is not there: the connect's own refusal keeps the tab waiting.
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalledTimes(1));
+    expect(useWaitingTabsStore.getState().byProject.p1?.[0]?.phase).toBe('waiting');
+    act(() => scopeState('connected'));
+    await waitFor(() => expect(useWaitingTabsStore.getState().byProject.p1?.[0]).toMatchObject({ phase: 'ended', message: 'There is no folder /srv/app on build-box.' }));
+    const body = document.querySelector('[data-waiting-tab="ended"]')!;
+    expect(body).toHaveTextContent('The terminal was not opened on build-box');
+    expect(body).toHaveTextContent('There is no folder /srv/app on build-box.');
+    // It stays where it is until the user closes it; no dialog (nothing runs on the host).
+    expect(useWorkspaceTabsStore.getState().byProject.p1?.active).toBe(waitingId);
+    fireEvent.click(within(body as HTMLElement).getByRole('button', { name: 'Close tab' }));
+    await waitFor(() => expect(useWaitingTabsStore.getState().byProject.p1).toBeUndefined());
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(h.forget).not.toHaveBeenCalled();
   });
 
   it('closing it while offline asks, then only forgets the record', async () => {
     render(<TerminalWorkspace />);
-    fireEvent.click(screen.getByRole('button', { name: 'Close tab app' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close tab shell' }));
     expect(h.forget).not.toHaveBeenCalled();
     const dialog = await screen.findByRole('alertdialog');
     expect(dialog).toHaveTextContent('may keep running on the host');
@@ -242,7 +402,7 @@ describe('a window on another host in the workspace', () => {
   it.each(['connecting', 'reconnecting'] as const)('closing it while its host is %s is refused with the reason: no dialog, nothing forgotten', async (state) => {
     scopeState(state);
     render(<TerminalWorkspace />);
-    fireEvent.click(screen.getByRole('button', { name: 'Close tab app' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close tab shell' }));
     await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(`Its host is ${state}. Try again once it is connected.`));
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(h.forget).not.toHaveBeenCalled();
@@ -252,7 +412,7 @@ describe('a window on another host in the workspace', () => {
   it('closing it while its host failed asks first, like disconnected', async () => {
     scopeState('failed');
     render(<TerminalWorkspace />);
-    fireEvent.click(screen.getByRole('button', { name: 'Close tab app' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close tab shell' }));
     expect(await screen.findByRole('alertdialog')).toHaveTextContent('may keep running on the host');
     expect(h.forget).not.toHaveBeenCalled();
   });
@@ -263,7 +423,7 @@ describe('a window on another host in the workspace', () => {
     scopeState('connected');
     useMuxTopologyStore.getState().commit(S2, topo('@4', '@4'));
     render(<TerminalWorkspace />);
-    fireEvent.click(screen.getByRole('button', { name: 'Close tab app' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close tab shell' }));
     await waitFor(() => expect(close).toHaveBeenCalledWith('@4'));
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(h.forget).not.toHaveBeenCalled();
@@ -279,57 +439,94 @@ describe('a window on another host in the workspace', () => {
     useHarnessTabsStore.setState({ byProject: {} });
   });
 
-  it('⇧⌘O opens New window with that window’s host and directory', async () => {
+  const openIn = async (): Promise<HTMLElement> => {
+    fireEvent.pointerDown(screen.getByRole('button', { name: 'More ways to open a tab' }), { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'New terminal in another folder…' }));
+    return screen.findByRole('dialog', { name: 'New terminal' });
+  };
+  /** The home daemon lists a second window holding pane `key` (what main created). */
+  const homeListsNew = (key: string): void => {
+    h.ids = ['w1', 'w2'];
+    h.active = 'w2';
+    h.topology.mockResolvedValue(
+      muxSnapshot({
+        epoch: 'e',
+        activeSessionId: 's',
+        sessions: [
+          muxSession({
+            sessionId: 's',
+            windows: [
+              muxWindow({ windowId: 'w1', panes: [muxPane({ sessionId: 's', paneId: '%1', key: 'k1' })] }),
+              muxWindow({ windowId: 'w2', panes: [muxPane({ sessionId: 's', paneId: '%2', key })] }),
+            ],
+          }),
+        ],
+      }),
+    );
+    h.listeners.forEach((l) => l());
+  };
+
+  it('"New terminal in another folder…" starts from that window’s host and folder, and opens there', async () => {
+    scopeState('connected');
     render(<TerminalWorkspace />);
-    const tab = screen.getByRole('tab', { name: /app/ });
-    tab.focus();
-    fireEvent.keyDown(tab, { key: 'O', code: 'KeyO', ctrlKey: true, shiftKey: true });
-    const dialog = await screen.findByRole('dialog', { name: 'New window' });
-    expect(dialog.querySelector('input')!.value).toBe('/srv/app');
+    const dialog = await openIn();
+    expect(within(dialog).getByRole('combobox', { name: 'Folder' })).toHaveValue('/srv/app');
+    // build-box is the chosen host: main checks the folder there, like on the project folder's host.
+    expect(within(dialog).getByRole('combobox', { name: 'Host' })).toHaveTextContent('build-box');
+    await waitFor(() => expect(dialog.querySelector('[data-folder-check]')).toHaveTextContent('Folder found'));
+    expect(h.folderCheck).toHaveBeenLastCalledWith({ projectId: 'p1', hostId: 'h2', path: '/srv/app' });
+    const made = rec({ id: 'r9', backendRef: 'key-new' });
+    h.windowsCreate.mockResolvedValue({ ok: true, kind: 'terminal', hostId: 'h2', scopeId: S2, directory: '/srv/app', terminalId: 'key-new', window: made } satisfies WindowCreateResult);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Open' }));
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'h2', kind: 'terminal', directory: '/srv/app' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New terminal' })).toBeNull());
   });
 
-  it('New window: a home terminal opens in the directory main resolved; an off-home one opens its attachment', async () => {
+  it('"New terminal in another folder…" from a home tab: main creates it in the folder it resolved, and its tab is shown', async () => {
     useWorkspaceTabsStore.getState().setActive('p1', 'term:mux:e:w1');
     render(<TerminalWorkspace />);
-    const tab = screen.getByRole('tab', { name: /web/ });
-    fireEvent.keyDown(tab, { key: 'O', code: 'KeyO', ctrlKey: true, shiftKey: true });
-    await screen.findByRole('dialog', { name: 'New window' });
-    h.windowsCreate.mockResolvedValueOnce({ ok: true, kind: 'terminal', hostId: 'local', scopeId: 'p1', directory: '/real/repo' });
-    fireEvent.change(screen.getByLabelText('Directory'), { target: { value: '/repo' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
-    await waitFor(() => expect(h.termCreate).toHaveBeenCalled());
-    expect(JSON.stringify(h.termCreate.mock.calls[0])).toContain('/real/repo');
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New window' })).toBeNull());
-
-    const S3 = terminalScopeId('p1', 'h3', 'local') as string;
-    fireEvent.keyDown(tab, { key: 'O', code: 'KeyO', ctrlKey: true, shiftKey: true });
-    await screen.findByRole('dialog', { name: 'New window' });
-    h.windowsCreate.mockResolvedValueOnce({ ok: true, kind: 'terminal', hostId: 'h3', scopeId: S3, directory: '/w' });
-    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
-    await waitFor(() => expect(useTerminalWindowsStore.getState().opened.p1?.map((o) => o.scopeId)).toEqual([S3]));
-  });
-
-  it('New window: a refusal stays in the dialog; an agent needing approval opens its tab, which asks', async () => {
-    useWorkspaceTabsStore.getState().setActive('p1', 'term:mux:e:w1');
-    render(<TerminalWorkspace />);
-    const tab = screen.getByRole('tab', { name: /web/ });
-    fireEvent.keyDown(tab, { key: 'O', code: 'KeyO', ctrlKey: true, shiftKey: true });
-    const dialog = await screen.findByRole('dialog', { name: 'New window' });
-    h.windowsCreate.mockResolvedValueOnce({ ok: false, reason: 'directory-missing', message: 'There is no /nope on this computer.' });
-    fireEvent.change(screen.getByLabelText('Directory'), { target: { value: '/nope' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
-    await waitFor(() => expect(dialog.querySelector('[data-new-window-error]')).toHaveTextContent('There is no /nope'));
+    const dialog = await openIn();
+    const field = within(dialog).getByRole('combobox', { name: 'Folder' });
+    expect(field).toHaveValue('/repo');
+    fireEvent.change(field, { target: { value: '/repo/sub' } });
+    await waitFor(() => expect(dialog.querySelector('[data-folder-check]')).toHaveTextContent('Folder found'));
+    expect(h.folderCheck).toHaveBeenLastCalledWith({ projectId: 'p1', hostId: 'local', path: '/repo/sub' });
+    h.windowsCreate.mockImplementation(async () => {
+      homeListsNew('key-sub');
+      return { ok: true, kind: 'terminal', hostId: 'local', scopeId: 'p1', directory: '/real/repo/sub', terminalId: 'key-sub' } satisfies WindowCreateResult;
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Open' }));
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'local', kind: 'terminal', directory: '/repo/sub' }));
+    // No panel creates anything: the tab of the window main answered is the shown one.
     expect(h.termCreate).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByRole('radio', { name: 'Claude' }));
-    fireEvent.change(screen.getByLabelText('Directory'), { target: { value: '/repo/sub' } });
-    h.windowsCreate.mockResolvedValueOnce({ ok: false, reason: 'agent-consent-required', message: 'Approve first.' });
-    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
-    await waitFor(() => expect(useHarnessStore.getState().byProject.p1?.tabs.some((t) => t.pending && t.cwd === '/repo/sub')).toBe(true));
-    expect(h.windowsCreate).toHaveBeenLastCalledWith({ projectId: 'p1', hostId: 'local', kind: 'agent', harness: 'claude', directory: '/repo/sub' });
+    await waitFor(() => expect(useWorkspaceTabsStore.getState().byProject.p1?.active).toBe('term:mux:e:w2'));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New terminal' })).toBeNull());
   });
 
-  it('hand-offs offer only home terminal tabs, and "type in a new terminal" waits for the new HOME tab', async () => {
+  it('"New terminal in another folder…": a missing folder keeps Open disabled; main’s refusal of a create stays in the dialog', async () => {
+    useWorkspaceTabsStore.getState().setActive('p1', 'term:mux:e:w1');
+    render(<TerminalWorkspace />);
+    const dialog = await openIn();
+    const field = within(dialog).getByRole('combobox', { name: 'Folder' });
+    h.folderCheck.mockResolvedValue({ ok: false, reason: 'missing', message: 'There is no folder /nope on This computer.' });
+    fireEvent.change(field, { target: { value: '/nope' } });
+    await waitFor(() => expect(dialog.querySelector('[data-folder-check]')).toHaveTextContent('There is no folder /nope'));
+    expect(within(dialog).getByRole('button', { name: 'Open' })).toBeDisabled();
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(h.windowsCreate).not.toHaveBeenCalled();
+
+    h.folderCheck.mockImplementation(async () => ({ ok: true, git: null }));
+    fireEvent.change(field, { target: { value: '/gone' } });
+    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Open' })).toBeEnabled());
+    // The folder went between the check and the create: main refuses, and the sentence stays in the dialog.
+    h.windowsCreate.mockResolvedValue({ ok: false, reason: 'directory-missing', message: 'There is no folder /gone on This computer.' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Open' }));
+    await waitFor(() => expect(dialog.querySelector('[data-new-terminal-error]')).toHaveTextContent('There is no folder /gone'));
+    expect(screen.getByRole('dialog', { name: 'New terminal' })).toBeInTheDocument();
+    expect(h.termCreate).not.toHaveBeenCalled();
+  });
+
+  it('a hand-off with no agent behind it offers the terminal tabs on the project folder’s host, and "type in a new terminal" waits for the new tab there', async () => {
     useWorkspaceTabsStore.getState().setActive('p1', 'term:mux:e:w1');
     scopeState('connected');
     render(<TerminalWorkspace />);
@@ -351,7 +548,7 @@ describe('a window on another host in the workspace', () => {
     expect(h.typeAtPrompt.mock.calls[0]![1]).toEqual({ kind: 'terminal', backend: 'mux', epoch: 'e', id: 'w2' });
   });
 
-  it('with a window on another host shown, a hand-off’s new terminal and new agent start in the HOME directory', async () => {
+  it('with a window on another host shown, a hand-off with no agent behind it starts its new terminal and new agent in the project folder', async () => {
     scopeState('connected');
     render(<TerminalWorkspace />);
     expect(useWorkspaceTabsStore.getState().byProject.p1?.active).toBe(HOST_TAB);
@@ -372,7 +569,7 @@ describe('a window on another host in the workspace', () => {
     expect((useHarnessStore.getState().byProject.p1?.tabs ?? []).map((t) => (t as { cwd?: string }).cwd)).toEqual(['/repo']);
   });
 
-  it('a hidden attachment body is hidden; under tmux no attachment body mounts; no scope id reaches the DOM', () => {
+  it("a hidden attachment body is hidden; an older build's stored backend changes nothing; no scope id reaches the DOM", () => {
     useWorkspaceTabsStore.getState().setActive('p1', 'term:mux:e:w1');
     const { container, unmount } = render(<TerminalWorkspace />);
     expect(screen.getByTestId('scoped-body').parentElement!.className).toContain('hidden');
@@ -382,31 +579,30 @@ describe('a window on another host in the workspace', () => {
     }
     expect(container.ownerDocument.body.innerHTML.includes('\0')).toBe(false);
     unmount();
-    useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: 'control-mode' } }));
+    // A profile an older build left on its own backend still shows Cockpit mux, attachments included (T-P5).
+    useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: "an older build's backend" as never } }));
     render(<TerminalWorkspace />);
-    expect(screen.queryByTestId('scoped-body')).toBeNull();
+    expect(screen.getByTestId('scoped-body')).toBeInTheDocument();
   });
 
-  it('a home create awaited while the user shows a window on another host still focuses the new home tab', async () => {
+  it('a home create answered while the user shows a window on another host still shows and focuses the new home tab', async () => {
     useWorkspaceTabsStore.getState().setActive('p1', 'term:mux:e:w1');
-    let resolve!: (id: string) => void;
-    h.termCreate.mockImplementation(() => new Promise<string>((r) => (resolve = r)));
+    let answer!: (r: WindowCreateResult) => void;
+    h.windowsCreate.mockImplementation(() => new Promise<WindowCreateResult>((r) => (answer = r)));
     let focuses = 0;
     const onFocus = (): void => void (focuses += 1);
     window.addEventListener(FOCUS_TERMINAL_EVENT, onFocus);
     render(<TerminalWorkspace />);
     act(() => void createUnifiedTerminal('p1'));
-    await waitFor(() => expect(h.termCreate).toHaveBeenCalled());
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'local', kind: 'terminal', directory: '/repo' }));
     // Meanwhile the user shows the window on the other host: it is not the create's tab.
-    fireEvent.click(screen.getByRole('tab', { name: /app/ }));
+    fireEvent.click(screen.getByRole('tab', { name: /shell/ }));
     await act(async () => void (await new Promise((r) => setTimeout(r, 30))));
     expect(useWorkspaceTabsStore.getState().byProject.p1?.active).toBe(HOST_TAB);
     focuses = 0;
-    h.ids = ['w1', 'w2'];
-    h.active = 'w2';
     await act(async () => {
-      resolve('w2');
-      for (const l of h.listeners) l();
+      homeListsNew('key-new');
+      answer({ ok: true, kind: 'terminal', hostId: 'local', scopeId: 'p1', directory: '/repo', terminalId: 'key-new' });
     });
     await waitFor(() => expect(useWorkspaceTabsStore.getState().byProject.p1?.active).toBe('term:mux:e:w2'));
     await act(async () => void (await new Promise((r) => setTimeout(r, 30))));
@@ -414,23 +610,295 @@ describe('a window on another host in the workspace', () => {
     window.removeEventListener(FOCUS_TERMINAL_EVENT, onFocus);
   });
 
-  it('a window opened on another host after a switch away selects nothing in the project now shown', async () => {
-    let finish!: (key: string) => void;
-    const create = vi.fn(() => new Promise<string>((r) => (finish = r)));
-    const off = registerMuxTabActions(S2, { select: vi.fn(), create, close: vi.fn(async () => {}) });
+  it('a window opened on another host after a switch away selects and lists nothing in the project now shown', async () => {
+    let answer!: (r: WindowCreateResult) => void;
+    h.windowsCreate.mockImplementation(() => new Promise<WindowCreateResult>((r) => (answer = r)));
     scopeState('connected');
     seedProjects([localProject('p1', '/repo'), localProject('p2', '/two')], 'p1');
     render(<TerminalWorkspace />);
     act(() => void createUnifiedTerminal('p1'));
-    await waitFor(() => expect(create).toHaveBeenCalled());
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalled());
     act(() => useProjectsStore.setState({ activeId: 'p2' }));
-    useTerminalWindowsStore.getState().set('p1', [rec(), rec({ id: 'r9', backendRef: 'key-new' })]);
+    const made = rec({ id: 'r9', backendRef: 'key-new' });
     await act(async () => {
-      finish('key-new');
+      answer({ ok: true, kind: 'terminal', hostId: 'h2', scopeId: S2, directory: '/srv/app', terminalId: 'key-new', window: made });
       await new Promise((r) => setTimeout(r, 150));
     });
     expect(useWorkspaceTabsStore.getState().byProject.p2?.active ?? '').not.toMatch(/^term:host:/);
     expect(useWorkspaceTabsStore.getState().byProject.p1?.active).toBe(HOST_TAB);
-    off();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+});
+
+describe('the hand-off’s host rule: a command is typed only into a terminal on the host it comes from', () => {
+  beforeEach(() => useProjectsStore.setState({ activeId: 'p1' }));
+
+  /** Two live agent tabs: one on the project folder's host, one on build-box (h2). */
+  const agents = (far: { cwd?: string } = { cwd: '/srv/app' }): void =>
+    useHarnessStore.setState({
+      byProject: {
+        p1: {
+          tabs: [
+            { agentId: 'a-near', title: 'Near work', harness: 'claude', sessionId: null, cwd: '/repo' },
+            { agentId: 'a-far', title: 'Far work', harness: 'codex', sessionId: null, hostId: 'h2', ...far },
+          ],
+          active: null,
+          loaded: true,
+        },
+      },
+    });
+  const NEAR = { agentId: 'a-near' };
+  const FAR = { agentId: 'a-far' };
+  const HOME_TAB = 'term:mux:e:w1';
+
+  it('lists only the terminal tabs on the agent’s own host, and says so when the project has terminals elsewhere', () => {
+    agents();
+    scopeState('connected');
+    render(<TerminalWorkspace />);
+    const host = handoffHost('p1')!;
+    expect(host.terminalTabs(NEAR).map((t) => t.id)).toEqual([HOME_TAB]);
+    expect(host.terminalHostNote(NEAR)).toBe(
+      'Only terminal tabs on This computer are listed: the agent runs there, and the paths in its command are paths on that host.',
+    );
+    expect(host.terminalTabs(FAR).map((t) => t.id)).toEqual([HOST_TAB, 'term:host:h2:r2']);
+    expect(host.terminalHostNote(FAR)).toBe(
+      'Only terminal tabs on build-box are listed: the agent runs there, and the paths in its command are paths on that host.',
+    );
+  });
+
+  it('says nothing about hosts when every terminal tab of the project is on the agent’s host', () => {
+    agents();
+    useTerminalWindowsStore.setState({ byProject: { p1: [] }, opened: {} });
+    useWorkspaceTabsStore.getState().setActive('p1', HOME_TAB);
+    render(<TerminalWorkspace />);
+    const host = handoffHost('p1')!;
+    expect(host.terminalTabs(NEAR).map((t) => t.id)).toEqual([HOME_TAB]);
+    expect(host.terminalHostNote(NEAR)).toBeNull();
+  });
+
+  it('a terminal tab whose host is not connected is not offered: nothing can be typed there now', () => {
+    agents();
+    // Main's record keeps the agent's tab (and says its host) while that host is down.
+    useAgentWindowsStore.getState().set('p1', new Set(['a-far']), {}, { 'a-far': { hostId: 'h2', directory: '/srv/app', harness: 'codex', title: 'Far work' } });
+    scopeState('disconnected');
+    render(<TerminalWorkspace />);
+    const host = handoffHost('p1')!;
+    expect(host.terminalTabs(FAR)).toEqual([]);
+    // Its terminals are not offered, and neither are another host's in their place.
+    expect(host.terminalTabs(NEAR).map((t) => t.id)).toEqual([HOME_TAB]);
+  });
+
+  it('an agent that nothing places on a host gets no terminal tab and types nothing (never the project folder’s host by default)', async () => {
+    agents();
+    scopeState('connected');
+    render(<TerminalWorkspace />);
+    const host = handoffHost('p1')!;
+    const GONE = { agentId: 'a-closed' };
+    expect(host.terminalTabs(GONE)).toEqual([]);
+    expect(host.terminalHostNote(GONE)).toBe('The agent this command comes from is not open, so no terminal tab is listed.');
+    expect(await host.typeInTerminal({ tabId: HOME_TAB }, 'ls', GONE)).toEqual({
+      ok: false,
+      reason: 'unavailable',
+      message: 'The agent this command comes from is not open any more, so nothing was typed.',
+    });
+    expect(await host.typeInTerminal('new', 'ls', GONE)).toMatchObject({ ok: false, reason: 'unavailable' });
+    expect(h.typeAtPrompt).not.toHaveBeenCalled();
+    expect(h.termCreate).not.toHaveBeenCalled();
+    expect(h.windowsCreate).not.toHaveBeenCalled();
+  });
+
+  it('typing into a tab on the agent’s host goes through that host’s own presence and the pane main recorded', async () => {
+    agents();
+    scopeState('connected');
+    render(<TerminalWorkspace />);
+    const result = await handoffHost('p1')!.typeInTerminal({ tabId: HOST_TAB }, 'ls /srv/app', FAR);
+    expect(result).toEqual({ ok: true });
+    expect(h.typeAtPrompt).toHaveBeenCalledTimes(1);
+    const [projectId, key, text, , away] = h.typeAtPrompt.mock.calls[0]!;
+    expect(projectId).toBe('p1');
+    expect(key).toEqual({ kind: 'terminal', backend: 'host', epoch: 'h2', id: 'r1' });
+    expect(text).toBe('ls /srv/app');
+    expect(away).toEqual({ scopeId: S2, paneKey: 'key-r1' });
+  });
+
+  it('a tab on the project folder’s host is typed as before: no presence is named for it', async () => {
+    agents();
+    scopeState('connected');
+    render(<TerminalWorkspace />);
+    expect(await handoffHost('p1')!.typeInTerminal({ tabId: HOME_TAB }, 'ls', NEAR)).toEqual({ ok: true });
+    expect(h.typeAtPrompt.mock.calls[0]![4]).toBeUndefined();
+  });
+
+  it('a tab on another host than the agent’s is refused when sending, whatever was listed, and nothing is typed', async () => {
+    agents();
+    scopeState('connected');
+    render(<TerminalWorkspace />);
+    const host = handoffHost('p1')!;
+    // A command of the agent on build-box, aimed at a terminal on this computer.
+    expect(await host.typeInTerminal({ tabId: HOME_TAB }, 'rm -r build', FAR)).toEqual({
+      ok: false,
+      reason: 'refused',
+      message: 'That terminal is on This computer and this command is for build-box. Choose a terminal tab on build-box.',
+    });
+    // And the reverse: the project folder being on this computer gives its agent no way onto build-box.
+    expect(await host.typeInTerminal({ tabId: HOST_TAB }, 'rm -r build', NEAR)).toEqual({
+      ok: false,
+      reason: 'refused',
+      message: 'That terminal is on build-box and this command is for This computer. Choose a terminal tab on This computer.',
+    });
+    expect(h.typeAtPrompt).not.toHaveBeenCalled();
+  });
+
+  it('"type in a new terminal" for an agent on another host: main creates the terminal on THAT host in the agent’s folder', async () => {
+    agents();
+    scopeState('connected');
+    const made = rec({ id: 'r9', backendRef: 'key-new' });
+    h.windowsCreate.mockImplementation(async () => {
+      useTerminalWindowsStore.getState().set('p1', [rec(), rec({ id: 'r2', backendRef: 'key-r2', title: 'logs' }), made]);
+      return { ok: true, kind: 'terminal', hostId: 'h2', scopeId: S2, directory: '/srv/app', terminalId: 'key-new', window: made } satisfies WindowCreateResult;
+    });
+    render(<TerminalWorkspace />);
+    const result = await handoffHost('p1')!.typeInTerminal('new', 'make test', FAR);
+    expect(result).toEqual({ ok: true });
+    expect(h.windowsCreate).toHaveBeenCalledTimes(1);
+    expect(h.windowsCreate).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'h2', kind: 'terminal', directory: '/srv/app' });
+    // Never a terminal on the project folder's host for a command of another host.
+    expect(h.termCreate).not.toHaveBeenCalled();
+    expect(h.typeAtPrompt).toHaveBeenCalledTimes(1);
+    expect(h.typeAtPrompt.mock.calls[0]![1]).toEqual({ kind: 'terminal', backend: 'host', epoch: 'h2', id: 'r9' });
+    expect(h.typeAtPrompt.mock.calls[0]![4]).toEqual({ scopeId: S2, paneKey: 'key-new' });
+  });
+
+  it('"type in a new terminal" for an agent on another host whose folder is not known opens nothing anywhere', async () => {
+    agents({});
+    scopeState('connected');
+    render(<TerminalWorkspace />);
+    expect(await handoffHost('p1')!.typeInTerminal('new', 'make test', FAR)).toEqual({
+      ok: false,
+      reason: 'unavailable',
+      message: 'The agent’s folder is not known, so a terminal was not opened on build-box.',
+    });
+    expect(h.windowsCreate).not.toHaveBeenCalled();
+    expect(h.termCreate).not.toHaveBeenCalled();
+    expect(h.typeAtPrompt).not.toHaveBeenCalled();
+  });
+
+  it('a refused create on the agent’s host is said, and nothing is typed', async () => {
+    agents();
+    scopeState('connected');
+    h.windowsCreate.mockResolvedValue({ ok: false, reason: 'directory-missing', message: 'There is no folder /srv/app on build-box.' } satisfies WindowCreateResult);
+    render(<TerminalWorkspace />);
+    expect(await handoffHost('p1')!.typeInTerminal('new', 'make test', FAR)).toEqual({
+      ok: false,
+      reason: 'failed',
+      message: 'There is no folder /srv/app on build-box.',
+    });
+    expect(h.typeAtPrompt).not.toHaveBeenCalled();
+  });
+
+  it('"type in a new terminal" for an agent on the project folder’s host opens it there, in the agent’s folder', async () => {
+    agents();
+    scopeState('connected');
+    render(<TerminalWorkspace />);
+    h.termCreate.mockImplementation(async () => {
+      setTimeout(() => {
+        h.ids = ['w1', 'w2'];
+        h.active = 'w2';
+        h.listeners.forEach((l) => l());
+      }, 30);
+      return null;
+    });
+    expect(await handoffHost('p1')!.typeInTerminal('new', 'ls', NEAR)).toEqual({ ok: true });
+    expect(h.termCreate).toHaveBeenCalledWith('/repo');
+    expect(h.windowsCreate).not.toHaveBeenCalled();
+    expect(h.typeAtPrompt.mock.calls[0]![1]).toEqual({ kind: 'terminal', backend: 'mux', epoch: 'e', id: 'w2' });
+    expect(h.typeAtPrompt.mock.calls[0]![4]).toBeUndefined();
+  });
+});
+
+describe('an agent on another host in the workspace', () => {
+  // The mocked projects store is not reset by the fixtures: an earlier test may have left another project active.
+  beforeEach(() => useProjectsStore.setState({ activeId: 'p1' }));
+
+  const farRecord = (): void =>
+    useAgentWindowsStore.getState().set('p1', new Set(['a-far']), {}, { 'a-far': { hostId: 'h2', directory: '/srv/app', harness: 'codex', title: 'Far work' } });
+
+  it('T-CH19 (agent): started for a host that is down, its tab waits under that host’s offline card and opens when the host connects', async () => {
+    h.windowsCreate.mockResolvedValue({ ok: false, reason: 'host-not-connected', message: 'build-box could not be reached.' } satisfies WindowCreateResult);
+    render(<TerminalWorkspace />);
+    // New agent from the shown tab (on build-box, which is down): the dialog is on that host and folder.
+    fireEvent.keyDown(screen.getByRole('tab', { name: /shell/ }), { key: 'T', code: 'KeyT', ctrlKey: true, shiftKey: true });
+    const dialog = await screen.findByTestId('agent-dialog');
+    expect(dialog.getAttribute('data-host')).toBe('h2');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'start-waiting' }));
+    // A tab that waits, on that host, shown at once.
+    const [tab] = useHarnessStore.getState().byProject.p1!.tabs;
+    expect(tab).toMatchObject({ harness: 'codex', hostId: 'h2', cwd: '/srv/app', pending: { phase: 'waiting' } });
+    expect(useWorkspaceTabsStore.getState().byProject.p1?.active).toBe(`agent:${tab!.agentId}`);
+    // The same card as every tab on that host, saying what it waits for; no approval is asked while the host is down.
+    const card = screen.getByRole('group', { name: 'build-box is offline' });
+    expect(card.querySelector('[data-offline-waiting]')).toHaveTextContent('A new Codex session in /srv/app starts here when build-box is connected.');
+    await waitFor(() => expect(h.windowsCreate).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'h2', kind: 'terminal', directory: '/srv/app', connectOnly: true }));
+    expect(h.consentCheck).not.toHaveBeenCalled();
+    // The project folder's presence changing is not its host.
+    act(() => usePresenceStore.setState((st) => ({ statuses: { ...st.statuses, p1: { state: 'connected', since: 'again' } } }) as never));
+    await act(async () => void (await new Promise((r) => setTimeout(r, 20))));
+    expect(h.consentCheck).not.toHaveBeenCalled();
+    // Its host connects: the card goes, the folder is checked there, and the approval is asked in the tab.
+    act(() => scopeState('connected'));
+    await waitFor(() => expect(h.consentCheck).toHaveBeenCalledWith('codex', '/srv/app', 'p1', 'h2'));
+    expect(h.folderCheck).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'h2', path: '/srv/app' });
+    await waitFor(() => expect(screen.getByTestId('pending-agent')).toBeInTheDocument());
+    expect(screen.queryByRole('group', { name: 'build-box is offline' })).toBeNull();
+  });
+
+  it('T-CH19 (agent): a waiting agent tab whose folder is not on that host ends with the reason in its tab, never silently', async () => {
+    h.windowsCreate.mockResolvedValue({ ok: false, reason: 'host-not-connected', message: 'down' } satisfies WindowCreateResult);
+    h.folderCheck.mockResolvedValue({ ok: false, reason: 'missing', message: 'There is no folder /srv/app on build-box.' });
+    render(<TerminalWorkspace />);
+    fireEvent.keyDown(screen.getByRole('tab', { name: /shell/ }), { key: 'T', code: 'KeyT', ctrlKey: true, shiftKey: true });
+    fireEvent.click(within(await screen.findByTestId('agent-dialog')).getByRole('button', { name: 'start-waiting' }));
+    act(() => scopeState('connected'));
+    await waitFor(() => expect(useHarnessStore.getState().byProject.p1?.tabs[0]?.pending).toMatchObject({ phase: 'error', error: 'There is no folder /srv/app on build-box.' }));
+    // The tab stays (its body says the reason); nothing was approved or started.
+    expect(screen.getByTestId('pending-agent')).toBeInTheDocument();
+    expect(h.consentCheck).not.toHaveBeenCalled();
+  });
+
+  it('a recorded agent tab on a host that is down is shown from main’s record under that host’s offline card, with no body of its own', () => {
+    farRecord();
+    useWorkspaceTabsStore.getState().setActive('p1', 'agent:a-far');
+    render(<TerminalWorkspace />);
+    const tab = screen.getByRole('tab', { name: /Far work/ });
+    expect(tab.querySelector('[data-tab-offline]')).not.toBeNull();
+    const card = screen.getByRole('group', { name: 'build-box is offline' });
+    expect(card).toHaveTextContent('The session keeps running on build-box');
+    // The other tabs on that host wait with it.
+    expect(card).toHaveTextContent(/Also waiting on build-box: .*shell/);
+    expect(card.querySelector('[data-offline-waiting]')).toBeNull();
+    expect(screen.queryByTestId('pending-agent')).toBeNull();
+    // The home terminal body is not the shown tab's.
+    expect(screen.getByTestId('terminal-body').closest('[data-terminal-body]')!.className).toContain('hidden');
+  });
+
+  it('"New Codex in…" on an agent tab: the agent dialog on that tab’s agent, host and folder; "New terminal in…" on a terminal tab: its host and folder', async () => {
+    farRecord();
+    render(<TerminalWorkspace />);
+    fireEvent.contextMenu(screen.getByRole('tab', { name: /Far work/ }), { clientX: 5, clientY: 5 });
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'New Codex in…' }));
+    const dialog = await screen.findByTestId('agent-dialog');
+    expect(dialog.getAttribute('data-harness')).toBe('codex');
+    expect(dialog.getAttribute('data-host')).toBe('h2');
+    expect(dialog.getAttribute('data-dir')).toBe('/srv/app');
+    // Nothing moved or started: the tab asked from is as it was.
+    expect(useHarnessStore.getState().byProject.p1?.tabs ?? []).toEqual([]);
+    expect(h.windowsCreate).not.toHaveBeenCalled();
+    cleanup();
+    render(<TerminalWorkspace />);
+    fireEvent.contextMenu(screen.getByRole('tab', { name: /logs/ }), { clientX: 5, clientY: 5 });
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'New terminal in…' }));
+    const terminalDialog = await screen.findByRole('dialog', { name: 'New terminal' });
+    expect(within(terminalDialog).getByRole('combobox', { name: 'Folder' })).toHaveValue('/srv/app');
   });
 });

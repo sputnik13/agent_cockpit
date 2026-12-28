@@ -1,7 +1,7 @@
 {
-  // Type-checks the main-process tests for `evt:callback-open` (and the registerIpc
-  // suite whose mock they extend). `tsconfig.main.json` excludes every test from the
-  // production project; this lists the ones that are checked.
+  // Type-checks the main-process tests for `evt:callback-open` and the registerIpc
+  // suite of terminal creation and failure logging. `tsconfig.main.json` excludes every
+  // test from the production project; this lists the ones that are checked.
   "extends": "./tsconfig.main.json",
   "compilerOptions": {
     "composite": false,
@@ -13,7 +13,15 @@
   "include": [
     "electron/main/callback/rendererForward.test.ts",
     "electron/main/ipc/callbackOpenWiring.test.ts",
-    "electron/main/ipc/controlManagerWiring.test.ts"
+    "electron/main/ipc/terminalCreationWiring.test.ts",
+    "electron/main/agent/brokerManager.test.ts",
+    "electron/main/agent/agentsOnAnyHost.test.ts",
+    "electron/main/agent/presenceWiring.test.ts",
+    "electron/main/agent/agentWindowFacts.presence.test.ts",
+    "electron/main/agent/host/agy/adapter.test.ts",
+    "electron/main/agent/host/agy/adapterControls.test.ts",
+    "electron/main/agent/host/claude/brokerProcess.test.ts",
+    "electron/main/providers/remote/connectionLoss.wire.test.ts"
   ],
   "exclude": ["node_modules", "out", "dist", "src/renderer"]
 }

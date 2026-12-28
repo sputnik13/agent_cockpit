@@ -17,8 +17,8 @@
  *   `host_id` changes only when the same typed address resolves to another host record
  *   ({@link setWindowHostOn}).
  *
- * Agent windows are read and written by agent/windowRegistry.ts (package P4.4); terminal windows are
- * not recorded yet (P4.5). Each function takes an explicit database (`*On`), as in ./projects.ts.
+ * Agent windows are read and written by agent/windowRegistry.ts; terminal windows are
+ * not recorded yet. Each function takes an explicit database (`*On`), as in ./projects.ts.
  */
 import type Database from 'better-sqlite3';
 import { HARNESS_IDS, type HarnessId } from '@shared/agent/types';
@@ -101,6 +101,8 @@ export interface NewWindowRecord {
 
 export interface WindowPatch {
   title?: string | null;
+  /** An agent window's directory after a `/cd` (absolute). */
+  directory?: string;
   sortHint?: number | null;
   locationRoot?: string | null;
   backendRef?: string | null;
@@ -321,6 +323,10 @@ export function updateWindowOn(db: DB, id: string, patch: WindowPatch): void {
   if ('title' in patch) {
     sets.push('title = ?');
     params.push(optionalText('title', patch.title));
+  }
+  if ('directory' in patch) {
+    sets.push('directory = ?');
+    params.push(checkDirectory(patch.directory));
   }
   if ('sortHint' in patch) {
     sets.push('sort_hint = ?');

@@ -12,7 +12,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { RemoteHelperLauncher, remoteHelperFilename } from './helper';
+import { logger } from '../../logger';
+import { RemoteHelperLauncher, logHelperStderr, remoteHelperFilename } from './helper';
 import { FrameDecoder, encodeFrame } from './rpcClient';
 import type { ProvisionSession, RemoteTransport } from './transportTypes';
 
@@ -362,5 +363,34 @@ describe('onClient (before the handshake)', () => {
     }).launch();
     expect(launched.handshake.protocolVersion).toBe(2);
     launched.channel.close();
+  });
+});
+
+describe('helper stderr levels', () => {
+  it('logs the helper\'s lifecycle lines at info and everything else at WARN', () => {
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined);
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      logHelperStderr(
+        [
+          '2026/12/25 01:00:00 remote-helper: starting version=0.1.0 protocol=2 source=abc pid=7 path=/usr/bin',
+          '2026/12/25 01:00:00 remote-helper: callback listening project=p path="/run/x.sock" fallback=false',
+          '2026/12/25 01:00:09 remote-helper: clean shutdown',
+          '2026/12/25 01:00:10 remote-helper: serve exited with error: boom',
+          'panic: runtime error',
+          '',
+        ].join('\n'),
+      );
+      const infoLines = info.mock.calls.map((c) => String(c[0]));
+      const warnLines = warn.mock.calls.map((c) => String(c[0]));
+      expect(infoLines).toHaveLength(3);
+      expect(infoLines.some((l) => l.includes('clean shutdown'))).toBe(true);
+      expect(warnLines).toHaveLength(2);
+      expect(warnLines.some((l) => l.includes('panic: runtime error'))).toBe(true);
+      expect(warnLines.some((l) => l.includes('serve exited with error: boom'))).toBe(true);
+    } finally {
+      info.mockRestore();
+      warn.mockRestore();
+    }
   });
 });

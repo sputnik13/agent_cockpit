@@ -153,7 +153,7 @@ export class DiffBundleCache {
 }
 
 /**
- * The cache namespace of a location-addressed read (step 4, P4.2), apart from every project id: bundles read by
+ * The cache namespace of a location-addressed read, apart from every project id: bundles read by
  * `{hostId, root}` are cached only while the location is live, invalidated by its watch and dropped on its release.
  */
 export function locationCacheId(location: Location): string {

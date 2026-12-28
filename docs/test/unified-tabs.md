@@ -7,7 +7,7 @@
 The unified tabs are verified in three layers: unit and main-process tests of the pure rules (strip
 composition, consent, attention folding, the hand-off text rules, the two-views ordering), jsdom component
 tests of the strip, the workspace and the hand-off choosers (most guards mutation-checked: the test fails with
-the fix reverted), and live runs of the built app on every local backend against stubs. Most scenarios run
+the fix reverted), and live runs of the built app against stubs. Most scenarios run
 against stubs only: a stub shell, a fake agent session host standing in for both harnesses, a stub harness
 binary for the two-views toggle, and no real Claude or Codex. A scenario that needs a real harness needs a
 quota go-ahead and was not run. This breakout lists each scenario with its honest state, the evidence, and the
@@ -17,10 +17,13 @@ known gaps. Master test plan: [docs/TEST_PLAN.md](../TEST_PLAN.md). Requirements
 
 ## Strategy
 
-- Live runs use the built app with a throwaway Electron profile, a private tmux socket and a private mux home
-  owned by the run (headless, never the user's persistent profile or sessions); the mux daemon is built with
-  its libghostty tag so its pane renders. The live drivers are ad-hoc scripts that are not committed; their
-  observations are recorded below.
+- Live runs use the built app with a throwaway Electron profile and a private mux home owned by the run
+  (headless, never the user's persistent profile or sessions); the mux daemon is built with its libghostty tag
+  so its pane renders. The live drivers are ad-hoc scripts that are not committed; their observations are
+  recorded below.
+- The live runs were recorded while the app still had two other terminal backends, since removed; they were
+  run on each backend of that time. Only the Cockpit mux observations are kept as evidence below; a clause seen
+  only on a removed backend is stated as not run on the mux. None was repeated after the removal.
 - A fake session host speaks the agent host protocol for both harnesses (start, approval requests, listing
   and resuming earlier sessions), so consent, attention, close rules, hand-offs and the picker run without a
   real harness.
@@ -31,42 +34,43 @@ known gaps. Master test plan: [docs/TEST_PLAN.md](../TEST_PLAN.md). Requirements
 
 | ID | Scenario | State |
 | --- | --- | --- |
-| UT1 | With no agent tabs, select, reorder, close and create terminal tabs on each backend behave as before apart from the named changes (icon, name and rename, `+` and close on the mux and session-per-tab strips, new-tab directory); rename works on every backend | Pass on control-mode, session-per-tab and the mux (macOS, `/bin/sh` stub shell). Not run: another user shell, Linux, Windows |
-| UT2 | Create a terminal, a Claude and a Codex tab; drag them into an interleaved order; restart the app and switch projects: the order is restored | Pass on all three backends (fake host for both harnesses). Not run: a second window, a crash restart |
-| UT3 | A backend list sync that drops a window removes only that terminal tab; an agent tab is never pruned; a tab created outside the app is picked up at the end of the strip on the next sync, not immediately | Partial: the drop clause passes on all three backends; the external-create clause is narrowed to "on the next sync (project activation or reconnect)" and observed on control-mode only; on session-per-tab an outside tmux session never appears; on the mux no outside-create path exists |
-| UT4 | The `+` menu creates each type in the active tab's directory; a consented directory shows no dialog; "New session with options" opens the dialog (the resume path) | Pass on stubs, all three backends. Not run: a consented start with a real harness; picking an earlier session from a real harness's list |
+| UT1 | With no agent tabs, select, reorder, close and create terminal tabs behave as before apart from the named changes (icon, name and rename, `+` and close on the strip, new-tab directory); rename works | Pass on the mux (macOS, `/bin/sh` stub shell). Not run: another user shell, Linux |
+| UT2 | Create a terminal, a Claude and a Codex tab; drag them into an interleaved order; restart the app and switch projects: the order is restored | Pass on the mux (fake host for both harnesses). Not run: a second window, a crash restart |
+| UT3 | A backend list sync that drops a window removes only that terminal tab; an agent tab is never pruned; a tab created outside the strip is picked up at the end of the strip on the next sync, not immediately | Partial: the drop clause passes on the mux; the external-create clause was observed only on a removed backend; on the mux a window made in a pane (`cockpit-mux window new`) was not run |
+| UT4 | The `+` button and primary+T create a terminal at once in the active tab's folder (main creates it and answers with the window); "New agent…" and primary+Shift+T open the New agent dialog (also the resume path), where ↵ starts with every field defaulted and an unapproved folder shows the approval text | Partial: the create path, the dialog and its keys pass in jsdom and against a real mux manager with a fake daemon ([docs/TEST_PLAN.md](../TEST_PLAN.md) "One Create Path Scenarios"). Not run: the launched app since the create path changed (the earlier `+` menu passed on stubs, on the mux); a consented start with a real harness; picking an earlier session from a real harness's list |
 | UT5 | An unconsented directory shows the disclosure in the tab and starts no host before Start; Cancel closes without starting; Start records consent; the next launch is immediate; Settings revokes it; no harness config changes | Partial, accepted gap (below): every step on stubs; pressing Start with a real harness and inspecting a harness's own configuration were not done |
-| UT6 | Closing a terminal tab is unchanged; an agent tab closes without a prompt when idle and asks when a turn or approval is pending; an ended session is reopenable from the picker | Pass for every stub-runnable part on all three backends (ask on a running turn, Keep ends nothing, idle closes with no host left, terminal close unchanged, reopen from the picker with Resume disabled and Show offered while open). Partial: the real Claude or Codex turn state was not exercised |
+| UT6 | Closing a terminal tab is unchanged; an agent tab closes without a prompt when idle and asks when a turn or approval is pending; an ended session is reopenable from the picker | Pass for every stub-runnable part on the mux (ask on a running turn, Keep ends nothing, idle closes with no host left, terminal close unchanged, reopen from the picker with Resume disabled and Show offered while open). Partial: the real Claude or Codex turn state was not exercised |
 | UT7 | A pending approval sets the tab mark and the status count; the jump command from another panel selects that tab and reveals no other panel; answering clears it; the OS notification fires only when enabled and unfocused and carries no conversation text | Partial, accepted gap (below): marks, count, jump from the Changes panel with every dock group's active tab unchanged, reload, and answering all observed on stubs; the OS notification only through a mock seam |
-| UT8 | "Type in terminal tab" writes the command with no newline to the chosen live terminal tab and leaves the approval pending; with no terminal tab it offers to create one | Pass on stubs, all three backends (command at the prompt unexecuted, bracketed markers only while a program enabled them, approval pending, multi-line refused with the screen unchanged, focus in the terminal). Partial: the mux copy mode and a closed-tab race were not observed live |
-| UT9 | "Ask an agent" attaches the selection to the chosen composer within the size limit and sends nothing | Partial, accepted gap (below): the chord path, the new-session consent path and truncation pass on control-mode, session-per-tab and the mux; the right-click path passes on control-mode and the mux; a mouse selection on session-per-tab on macOS cannot reach it |
-| UT10 | The two-views toggle ends one view and resumes the same session id in the other, confirms while a turn is running, and is hidden where no harness terminal window exists | Partial, accepted gap (below): on session-per-tab and the mux with a stub harness, native to terminal and back with the same session id, a project switch mid-toggle, a late harness exit, the mux close prompt, an old daemon (`{open:true, resume:false}`) and a daemon restart all observed |
-| UT11 | A saved layout containing the `agents` panel loads without it, keeps the group in place, and shows the running agent tabs; both presets show the unified group; no layout is discarded | Pass on control-mode (layouts injected into the saved layout key, both "within the terminal group" and "in place of terminal"). Not run: remote, a layout written by a real older profile |
-| UT12 | New shortcuts do not collide with the existing keymap or the terminal keyboard scope; focus lands in the new or selected tab's input | Partial: keymap and focus cases pass (primary+Shift+X for Codex included; composer focused after a consented start from primary+Shift+T or the `+` menu; primary+T from an agent composer focuses the new terminal on all three backends). Not run: Linux, Windows, a real harness |
-| UT13 | Switching between a terminal tab and an agent tab loses no terminal content, agent draft or scroll, causes at most one client-size push per switch and none when the size is unchanged, and a hidden terminal never pushes; a reattach and a resize while an agent tab shows are applied when the terminal tab is next shown | Partial, accepted gap (below): content, draft and scroll kept on all three backends; zero same-size pushes on every switch on all three backends; on control-mode zero pushes while hidden through a window resize and exactly one (the new size) on the next show |
-| UT14 | A strip with 20 tabs scrolls, lists every tab in the overflow menu and keeps `+` visible | Pass on all three backends (21 tabs). Not run: other window sizes, Linux or Windows scrollbars |
-| UT15 | The strip is a tab list with keyboard navigation and labels; tab state is never conveyed by colour alone | Pass on all three backends. Not run: a real screen reader, contrast measurement, forced-colors mode |
-| UT16 | Agent tabs show the session's directory and branch; terminal tabs show directory and branch in the hover tooltip (mux and session-per-tab: project directory with the active worktree's branch; control-mode: one on-demand read, project-addressed, no polling, project directory on failure); a new terminal tab opens in the launching tab's directory | Pass on control-mode and the mux live and in unit tests. Not run live: the session-per-tab tooltip (same code as the mux, unit-tested) |
-| UT17 | Rename works for agent tabs and terminal tabs on every backend and persists; closing the last tab respawns with tmux and leaves the empty start state with the mux or agent-only; a disconnect clears and restores agent tabs without losing order; an adapter that throws leaves the saved order untouched; a consent record for a missing directory is ignored; on a remote project the `+` menu offers no agent entries | Partial, accepted gap (below): every local clause passes (the throwing adapter in unit and jsdom tests only); the remote disconnect clauses were not run |
-| UT18 | A pending approval in a background agent tab (no mounted view) sets the mark and count, and a hand-off can attach to its composer | Partial, accepted gap (below): background attention passes on all three backends (another project on screen, zero agent panes mounted); the hand-off into an unmounted composer is unit-tested only |
-| UT19 | A project remembers its agent sessions: with agent tabs open, the sessions' hosts end (idle period, or with the host) while the project is disconnected; on reconnect each tab is listed at once, in its saved place, shows "Restoring…" with no Restart or Close while its start is in flight, then is running, resumed, with nothing sent to the harness and no tab selected (or not running with the reason when the start fails); a closed tab stays closed; an unapproved directory starts nothing and its tab asks; a failed start leaves a not-running tab with the reason and is not retried by itself; a session the helper still runs is not started twice; the idle period follows the Preferences choice for sessions started afterwards | Partial, accepted gap (below): every clause passes in main-process tests against the real helper build and a stand-in `codex app-server`, and in renderer tests; not run live in the app, on a remote host, or with a real harness |
+| UT8 | "Type in terminal tab" writes the command with no newline to the chosen live terminal tab and leaves the approval pending; with no terminal tab it offers to create one | Pass on stubs, on the mux (command at the prompt unexecuted, bracketed markers only while a program enabled them, approval pending, multi-line refused with the screen unchanged, focus in the terminal). Partial: a closed-tab race was not observed live, and no live run recorded the broadcast refusal (unit-tested) |
+| UT9 | "Ask an agent" attaches the selection to the chosen composer within the size limit and sends nothing | Pass on the mux: the chord path, the right-click path, the new-session consent path and truncation |
+| UT10 | The two-views toggle ends one view and resumes the same session id in the other, confirms while a turn is running, and is hidden where no harness terminal window exists | Partial, accepted gap (below): on the mux with a stub harness, native to terminal and back with the same session id, a project switch mid-toggle, a late harness exit, the mux close prompt, an old daemon (`{open:true, resume:false}`) and a daemon restart all observed |
+| UT11 | A saved layout containing the `agents` panel loads without it, keeps the group in place, and shows the running agent tabs; both presets show the unified group; no layout is discarded | Pass, recorded on a removed backend (layouts injected into the saved layout key, both "within the terminal group" and "in place of terminal"; the migration does not depend on the backend). Not run: on the mux, remote, a layout written by a real older profile |
+| UT12 | New shortcuts do not collide with the existing keymap or the terminal keyboard scope; focus lands in the new or selected tab's input | Partial: keymap and focus cases pass in jsdom (primary+Shift+T opens the New agent dialog, Alt+1..4 choose the agent by the physical digit key, primary+Shift+X and primary+Shift+O are not bound; the new terminal takes focus once shown; a dialog that created a tab hands the keyboard to it). Not run: the launched app since the create path changed (earlier: composer focused after a consented start, primary+T from an agent composer focusing the new terminal on the mux), Linux, a real harness |
+| UT13 | Switching between a terminal tab and an agent tab loses no terminal content, agent draft or scroll, causes at most one client-size push per switch and none when the size is unchanged, and a hidden terminal never pushes; a reattach and a resize while an agent tab shows are applied when the terminal tab is next shown | Partial, accepted gap (below): content, draft and scroll kept, and zero same-size pushes on every switch, on the mux; zero pushes while hidden through a window resize and one on the next show were observed only on a removed backend |
+| UT14 | A strip with 20 tabs scrolls, lists every tab in the overflow menu and keeps `+` visible | Pass on the mux (21 tabs). Not run: other window sizes, Linux scrollbars |
+| UT15 | The strip is a tab list with keyboard navigation and labels; tab state is never conveyed by colour alone | Pass on the mux. Not run: a real screen reader, contrast measurement, forced-colors mode |
+| UT16 | Agent tabs show the session's directory and branch; terminal tabs show the project directory with the active worktree's branch in the hover tooltip; a new tab opens in the launching agent tab's directory, else the active worktree | Pass on the mux live and in unit tests |
+| UT17 | Rename works for agent tabs and terminal tabs and persists; closing the last tab leaves the empty start state; a disconnect clears and restores agent tabs without losing order; an adapter that throws leaves the saved order untouched; a consent record for a missing directory is ignored; on a remote project the `+` menu offers no agent entries | Partial, accepted gap (below): every local clause passes (the throwing adapter in unit and jsdom tests only); the remote disconnect clauses were not run |
+| UT18 | A pending approval in a background agent tab (no mounted view) sets the mark and count, and a hand-off can attach to its composer | Partial, accepted gap (below): background attention passes on the mux (another project on screen, zero agent panes mounted); the hand-off into an unmounted composer is unit-tested only |
+| UT19 | A project remembers its agent sessions: with agent tabs open, the sessions' hosts end (idle period, or with the host) while the project is disconnected; on reconnect each tab is listed at once, in its saved place, shows "Restoring…" with no Restart or Close while its start is in flight, then is running, resumed, with nothing sent to the harness and no tab selected (or not running with the reason when the start fails); a closed tab stays closed; an unapproved directory starts nothing and its tab asks; a failed start leaves a not-running tab with the reason and is not retried by itself; a session the helper still runs is not started twice; the idle period follows the Preferences choice for sessions started afterwards | Partial, accepted gap (below): every clause passes in main-process tests against the real helper build and a stand-in `codex app-server`, and in renderer tests. Live, one clause only: the cross-host live run 7 ([TEST_PLAN.md](../TEST_PLAN.md) "Cross-Host Scenarios", T-CH4), in the app with a real Claude on a remote host, stopped a conversed session's broker while its host was down; on reconnect it came back in its tab's place, resumed in its own session with nothing sent (the effort chosen at start was lost). The other clauses were not run live |
 
 ### Evidence
 
 - Strip, order and verbs (UT1, UT2, UT3, UT14, UT15, UT17): `workspaceTabsStore.test.ts` (one source never prunes
   another's keys; pruning only against authoritative lists), `terminalTabsSource.test.ts`, `useUnifiedStrip.test.tsx`,
   `unifiedTabStrip.test.tsx`, `terminalWorkspace.test.tsx`, `muxPanelActions.test.tsx`, `muxRootClaim.test.tsx`
-  (a failed or backgrounded root shell releases its claim). Live: on control-mode a window killed from outside, on
-  session-per-tab a session killed from outside (seen after the list was re-read), on the mux a window destroyed through
-  the daemon, each removed only that terminal tab and left both agent tabs and the rest of the order in place. Live
+  (a failed or backgrounded root shell releases its claim). Live: on the mux a window destroyed through the daemon
+  removed only that terminal tab and left both agent tabs and the rest of the order in place. Live
   empty-start cycle on the mux (close the last tab, New terminal) re-ran clean three times.
-- One entry per harness (UT4, UT17): `terminalWorkspace.test.tsx` "a New <harness> session entry for every harness"
-  and the mux block's "beside this pane" case: the `+` menu, the empty strip and the beside entries list Claude,
-  Codex and Pi in `HARNESS_IDS` order (a longer list gives one more entry with no UI edit), each calls
-  `agent:start` with its own harness, the project directory and no tool level (Pi's consent asked and recorded
-  like the others), Pi has no shortcut, and every entry is disabled with the reason when the project has no
-  directory. Mutation-checked: dropping Pi, a hard-coded list, the wrong harness, the reason dropped, a chord on
-  Pi and a remapped Codex chord each fail a test. Not run live, and no Pi session was started.
+- One way to start an agent with a choice (UT4, UT17): `terminalWorkspace.test.tsx` "one way to start an agent
+  with a choice, for every harness" and the mux block's "beside this pane" case: the create menu and the empty
+  strip hold New terminal, New agent… and New terminal in another folder… with no entry per harness; the
+  "beside this pane" entries list the harnesses in `HARNESS_IDS` order (a longer list gives one more entry with
+  no UI edit); an agent tab opened with no dialog calls `agent:start` with its own harness, the project
+  directory and no tool level (Pi's consent asked and recorded like the others); New agent… is disabled with
+  the reason when the project has no directory, while a terminal still opens. The harness is chosen in the New
+  agent dialog (`AgentLauncher.test.tsx`). The earlier per-harness menu entries and their chords are gone with
+  their tests. Not run live, and no Pi session was started.
 - Consent (UT4, UT5, UT17): `electron/main/agent/consent.test.ts`, `electron/main/agent/ipc.test.ts`,
   `electron/main/ipc/settingsConsent.test.ts` (a settings patch cannot write the record), `electron/main/ipc/harnessTerminal.test.ts`,
   `pendingAgent.test.ts`, `AgentLauncher.test.tsx`, `settingsConsent.test.tsx`. Live on a throwaway profile: the disclosure
@@ -77,22 +81,22 @@ known gaps. Master test plan: [docs/TEST_PLAN.md](../TEST_PLAN.md). Requirements
   own stops announced), `electron/main/agent/attentionLedger.test.ts`, `electron/main/agent/notify.test.ts` (only when
   enabled and unfocused), `attentionStore.test.ts`, `attentionNotifier.test.ts` (no conversation text, neither session
   title nor request), `attentionUi.test.tsx`, `draftStore.test.tsx`.
-- Hand-offs (UT8, UT9): `handoff.test.ts`, `terminalInput.test.ts` (pane-mode, synchronize and broadcast refusals,
-  unreadable state refuses), `handoffChoosers.test.tsx`, `handoffWorkspace.test.tsx`, `askAgentAffordance.test.tsx`,
-  `paneXtermAsk.test.tsx`, `muxSelectFocus.test.tsx` (a deferred mux pane refocus no longer closes an open context menu),
-  `xtermAdapter.real.test.ts`, `wtermAdapter.test.ts`, `electron/main/providers/local/terminalPaneState.test.ts`.
+- Hand-offs (UT8, UT9): `handoff.test.ts`, `terminalInput.test.ts` (the window's active pane by the topology; the
+  broadcast refusal; an unreadable daemon inventory refuses; an agent pane refused and no other pane chosen; a window
+  on another host refused before anything is read), `handoffChoosers.test.tsx`, `handoffWorkspace.test.tsx`,
+  `askAgentAffordance.test.tsx`, `muxSelectFocus.test.tsx` (a deferred mux pane refocus no longer closes an open
+  context menu), `xtermAdapter.real.test.ts`, `wtermAdapter.test.ts`.
 - Two views (UT10): `twoViews.test.ts` (pre-checks, rollback in both directions, the same session id, the busy confirm,
-  hidden for control-mode, remote, a daemon with no harness window and a mux project with no terminal window, kept on
+  hidden for remote, a daemon with no harness window and a mux project with no terminal window, kept on
   `{open:true, resume:false}`, authoritative close, project switch mid-toggle), `muxTerminal.harness.test.ts`, and the
   mux daemon's Go tests for `pane.respawn` and the stored resume spec.
 - Layout (UT11): `layout.test.ts`, `workspace.test.tsx`, `callbackOpenWorkspace.test.tsx`.
-- Hidden bodies and disconnect (UT13, UT17): `hiddenHost.test.tsx`, `hostVisibility.test.ts`, `terminal.test.tsx` (no
-  same-size push; a real size change still goes out; retire and re-acquire across a disconnect),
-  `controlTerminal.test.tsx` (queue-on-focus), `electron/main/providers/sessionManager.test.ts` (the soft-disconnected
-  status), `src/renderer/workspace/panelDataSync.test.ts`.
-- Context and shortcuts (UT12, UT16): `tabShortcuts.test.ts`, `branchFor.test.ts`, `unifiedTabStripLive.test.tsx` (the
-  control-mode tooltip read is kept per project: control tab ids collide across tmux servers), `agentPanes.test.tsx`,
-  `electron/main/providers/local/openerArgv.test.ts` and `tmuxCommand.test.ts` (`#` escaped in `-c`).
+- Hidden bodies and disconnect (UT13, UT17): `terminal.test.tsx` (a hidden host never sizes; no same-size push; a
+  real size change still goes out; retire and re-acquire across a disconnect),
+  `electron/main/providers/sessionManager.test.ts` (the soft-disconnected status),
+  `src/renderer/workspace/panelDataSync.test.ts`.
+- Context and shortcuts (UT12, UT16): `tabShortcuts.test.ts`, `branchFor.test.ts`, `useUnifiedStrip.test.tsx` (the
+  terminal tab context), `agentPanes.test.tsx`.
 
 - Remembered sessions (UT19): `restore.test.ts` (the plan: held, resumed, superseded, nothing to resume, halted, the
   cap; the pass: one per connection and shared by concurrent callers, keyed on the project asked for, successive
@@ -131,30 +135,25 @@ Each accepted gap below is a clause left unexecuted with the risk stated. None i
   config on first run in ways the stub does not show (the app itself writes only its settings file). Verified instead:
   every other step on stubs, the settings file holding only app keys, the consent unit tests.
 - **OS notification and the jump chord off macOS (UT7).** A real OS notification being shown or clicked, and the jump
-  chord on Linux and Windows. Risk: the platform notification or a platform chord could differ from the mock and the
+  chord on Linux. Risk: the platform notification or a platform chord could differ from the mock and the
   macOS run. Verified instead: the main-process notification tests through the mock seam, the renderer notifier tests,
   the jsdom chord and jump tests, and the macOS live run on the fake host.
-- **Mouse selection on session-per-tab on macOS (UT9).** With the cockpit's tmux `mouse on` the terminal reports the
-  mouse, so xterm makes no selection and a mouse selection never reaches "Ask an agent" (`macOptionClickForcesSelection`
-  is deliberately left unset: it changes Option-click for every program that reports the mouse). Risk: a user who only
-  selects with the mouse there cannot reach the action by mouse; the chord works on a selection that exists. Verified
-  instead: the chord and the right-click with tmux mouse turned off on a private socket, and the right-click on
-  control-mode and the mux. The mux copy overlay's selection is not wired to "Ask an agent".
 - **Two views with a real harness and remote (UT10).** Resume of a recovered pane after a real daemon restart with a real
-  harness, a real Claude or Codex, a remote project, a close racing a session-per-tab first open, and the session-per-tab
-  way back after a reload (accepted: none exists). Risk: a real harness may resume or exit differently from the stub
+  harness, a real Claude or Codex, and a remote project. Risk: a real harness may resume or exit differently from the stub
   (session id handling, trust prompts); the remote path is exercised by tests only. Verified instead: the unit, component
   and Go tests named above and the stub-harness live runs. A SIGTERM of the mux daemon loses its windows (reported by a
   review run, not re-run).
-- **Hidden-body edge cases (UT13).** A control-channel reattach while an agent tab shows (the local control manager never
-  reattaches; the reattach path is remote-only), a Dockview group where the terminal is not the first tab, and a real
-  size-changing resize on session-per-tab and the mux. Risk: a reattach or a real resize could push a size or refresh
-  while the body is hidden in a way the unit and control-mode runs do not show. Verified instead: the dedupe and
-  queue-on-focus tests and the live zero-push switches on all three backends.
+- **Hidden-body edge cases (UT13).** A remote mux reattach while an agent tab shows, a Dockview group where the terminal
+  is not the first tab, and a real size-changing resize on the mux while hidden. Risk: a reattach or a real resize could
+  push a size while the body is hidden in a way the unit runs do not show. Verified instead: the hidden-host and dedupe
+  tests and the live zero-push switches on the mux.
 - **Remote disconnect (UT17).** Clearing and restoring agent tabs on a real remote disconnect, and a remote project's
   terminals re-acquired after reconnect. Risk: remote status edges and helper readiness could order differently from the
   local disconnect run. Verified instead: the local disconnect and reactivate runs, the soft-disconnect and panel sync
-  tests, and the terminal retire and re-acquire tests.
+  tests, and the terminal retire and re-acquire tests. Later, the cross-host live run 7 (TEST_PLAN.md
+  "Cross-Host Scenarios") re-acquired a remote project's terminals in the same shells after a
+  Disconnect and after a link loss, and kept and restored agent tabs on another host across a
+  link loss; agent tabs of a project whose own folder is on the remote host were not run.
 - **Hand-off into an unmounted composer (UT18).** Every agent pane stays mounted within a project, so this is reachable
   live only across projects and was not run live. Risk: a regression in the attach-on-demand path would show only in that
   case. Verified instead: the main-process tests with a real host server, the jsdom hand-off tests and the live
@@ -187,9 +186,9 @@ was not repeated against a rebuilt daemon.
 
 ## Verification environment
 
-macOS, the built app (`npm run build`), Electron with a throwaway profile, a private tmux `-L` socket and
-mux home per run, the mux daemon built with its libghostty tag, a `/bin/sh` stub shell, the fake session host, and a stub
-harness binary. No Linux or Windows run, no remote host, no real harness.
+macOS, the built app (`npm run build`) of the time of the runs, Electron with a throwaway profile and a private mux
+home per run (and a private socket for each backend since removed), the mux daemon built with its libghostty tag, a
+`/bin/sh` stub shell, the fake session host, and a stub harness binary. No Linux run, no remote host, no real harness.
 
 ## References
 

@@ -1,12 +1,15 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { selectSubagents, type Subagent } from '@shared/agent/subagents';
-import { HARNESS_LABELS, isConsentRequired, THINKING_SETTING, type AgentQueuedMessage } from '@shared/agent/types';
+import { HARNESS_LABELS, isConsentRequired, THINKING_SETTING, type AgentQueuedMessage, type HarnessId } from '@shared/agent/types';
 import { configuredLimits, configuredUsage, statusSectionFor, usageShownFor } from '@shared/agent/limitItems';
+import { claudeSdkStateOf, isClaudeSdkRequired, withoutSdkCode } from '@shared/agent/claudeSdk';
+import { ClaudeSdkAction } from './ClaudeSdkAction';
 import { agentCockpit, useProjectsStore } from '../providerClient';
 import { Button, cn } from '../ui';
 import { agentSlotKey, closeAgentSlot, openAgentSlot, useAgentStore, type AgentPaneSlice } from './agentStore';
 import { Composer, READING_WIDTH } from './Composer';
 import { useHarnessStatusStore } from './harnessStatusStore';
+import { agentAwayHost } from './harnessStore';
 import { UsageLimits } from './UsageLimits';
 import { selectDraft, useDraftStore } from './draftStore';
 import { ArrowDownIcon, CircleIcon, LockIcon, SpinGlyph } from '../ui/icons';
@@ -18,12 +21,14 @@ import { addImageFiles, addImages, imageFilesOf } from './imageInput';
 import type { AgentImage } from '@shared/agent/images';
 import { GoalRow } from './GoalRow';
 import { goalResumeRefusal } from '@shared/agent/goal';
+import { restartBlocker } from '@shared/agent/restartGate';
 import { ExtensionStatusRow } from './ExtensionStatusRow';
 import { useHarnessSessionName } from './useHarnessSessionName';
 import { parseThreadCommand, type ThreadCommand } from './threadCommands';
 import { parseModelCommand } from './modelCommand';
 import { parseThinkingCommand } from './thinkingCommand';
 import { parseShellCommand } from './shellCommand';
+import { parseCdCommand } from './cdCommand';
 import { ShellConfirm } from './ShellConfirm';
 import { SessionHeader, SetupPanel } from './SessionHeader';
 import { SubagentsArea, type SubagentsFocusAsk } from './SubagentsArea';
@@ -38,11 +43,25 @@ import { isModalDialogOpen } from '../terminal/keyboardScope';
 import { isTabRenameFocused } from '../terminal/renameFocusGuard';
 import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
 import { isMacPlatform, matchSubagentsShortcut, subagentsAriaShortcut, subagentsShortcutLabel } from '../workspace/tabShortcuts';
-import { useTerminalTabLabelsStore } from '../workspace/terminalTabLabelsStore';
+import { AgentRenameRefused, renameAgentTab } from './renameAgentTab';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 /** The rail's width in a wide pane: about a third of it, within bounds. Also the conversation's inset. */
 const RAIL_INSET = '@5xl:pr-[clamp(22rem,33.333%,32rem)]';
 const RAIL = '@5xl:inset-y-0 @5xl:left-auto @5xl:right-0 @5xl:w-[clamp(22rem,33.333%,32rem)] @5xl:border-l @5xl:border-edge @5xl:shadow-none';
+
+/**
+ * A callback whose identity never changes and that always runs the latest `fn`: what the pane passes to the memoized
+ * transcript, so a render of the pane for a keystroke does not hand it a new prop.
+ */
+function useStableCallback<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => R {
+  const ref = useRef(fn);
+  // After the commit, not during render: a render React throws away never leaves its closure here. Only events call it.
+  useLayoutEffect(() => {
+    ref.current = fn;
+  });
+  return useCallback((...args: A) => ref.current(...args), []);
+}
 
 /** One sentence for the subagents that just ended; several within a moment are counted, not named. */
 function endedSentence(ended: Subagent[]): string {
@@ -97,7 +116,7 @@ function useSubagentAnnouncement(list: Subagent[], on: boolean): string {
 /**
  * Chat view of one harness session: the body of one agent tab of the terminal workspace
  * (EXPERIMENTAL; local only). On the cockpit mux it may also fill an agent pane of a terminal window's split
- * (`AgentPaneLeaf`); on the tmux backends it is never part of a terminal window or split.
+ * (`AgentPaneLeaf`).
  * Closing the tab ends the session (`agent.close`); leaving it, a disconnect or
  * an app quit only detaches.
  *
@@ -138,7 +157,7 @@ export function AgentPane({
   const activeRef = useRef(active);
   activeRef.current = active;
   const slice = useAgentStore((s) => s.bySlot[agentSlotKey(projectId, agentId)]);
-  // The branch of the session's directory: among the home's worktrees, else the shown location's (step 4, P4.3).
+  // The branch of the session's directory: among the home's worktrees, else the shown location's.
   const homeWorktrees = useHomeWorktree(projectId);
   const shownWorktrees = useShownWorktree(projectId);
   const branch = branchForPath(homeWorktrees, slice?.cwd) ?? branchForPath(shownWorktrees, slice?.cwd);
@@ -160,6 +179,13 @@ export function AgentPane({
    * withdraws it, so what is confirmed is always what was typed.
    */
   const [shellAsk, setShellAsk] = useState<{ command: string; excludeFromContext: boolean; text: string } | null>(null);
+  /**
+   * A typed `/cd` main refused for consent (`dir`: the directory as main resolved it, `text`: what was typed, back in
+   * the message box). Any edit of the message box withdraws it, as for a shell confirm.
+   */
+  const [cdAsk, setCdAsk] = useState<{ path: string; dir: string; text: string } | null>(null);
+  /** A `/cd` in flight (the directory as typed): nothing else is sent until main answered. */
+  const [moving, setMoving] = useState<string | null>(null);
   /** A goal row action in flight (one at a time: Clear and Resume are both disabled while either runs). */
   const [goalAction, setGoalAction] = useState<'clear' | 'resume' | null>(null);
   const [restarting, setRestarting] = useState(false);
@@ -316,7 +342,10 @@ export function AgentPane({
   }, [live, projectId]);
   // A session that stops being live withdraws an open shell confirm: it is not shown again when the session comes back.
   useEffect(() => {
-    if (!live) setShellAsk(null);
+    if (!live) {
+      setShellAsk(null);
+      setCdAsk(null);
+    }
   }, [live]);
   const statusSection = slice?.harness ? statusSectionFor(statusConfig, slice.harness) : undefined;
   const limitParts = configuredLimits(statusSection, view?.limits);
@@ -392,6 +421,7 @@ export function AgentPane({
     setPicked(0);
     setDismissed(false);
     setShellAsk(null);
+    setCdAsk(null);
   };
 
   const complete = (name: string): void => {
@@ -414,17 +444,11 @@ export function AgentPane({
     return true;
   };
 
-  const failed = (err: unknown): void =>
-    setSendError(
-      isConsentRequired(err)
-        ? 'This directory is not approved for this agent.'
-        : err instanceof Error
-          ? err.message
-          : String(err),
-    );
+  // Main's words, without Electron's "Error invoking remote method" wrapper.
+  const failed = (err: unknown): void => setSendError(isConsentRequired(err) ? 'This directory is not approved for this agent.' : ipcErrorText(err));
 
   /** "Show earlier items": the rows arrive as an event; the reader is not moved to the end. */
-  const showEarlier = (): Promise<void> => agentCockpit.agent.earlierHistory(ref);
+  const showEarlier = useCallback((): Promise<void> => agentCockpit.agent.earlierHistory({ projectId, agentId }), [projectId, agentId]);
 
   /** Run a thread action the session reports it can do (`/compact`, `/goal`): never sent as a message. */
   const runThreadCommand = (command: ThreadCommand): void => {
@@ -472,7 +496,7 @@ export function AgentPane({
    * runs itself are run as with a plain send.
    */
   const submit = (now: boolean): void => {
-    if (!canSend) return;
+    if (!canSend || moving !== null) return;
     const text = draft;
     // `!command` where the session runs one (Codex, Pi): asked first, never sent as a message. Elsewhere it is text.
     const shell = parseShellCommand(text, view?.session?.capabilities, name, busy);
@@ -487,6 +511,13 @@ export function AgentPane({
       }
       setSendError(null);
       setShellAsk({ command: shell.command, excludeFromContext: shell.excludeFromContext, text });
+      return;
+    }
+    // `/cd <directory>`: the pane's own move (main restarts the harness there, resuming), never a message. A session
+    // that cannot move says why, the text kept in the box.
+    const cd = parseCdCommand(text, view?.session?.capabilities, view?.commands ?? [], name, busy);
+    if (cd?.kind === 'refused') {
+      setSendError(cd.text);
       return;
     }
     // A command the session lists as refused (agy's `/goal`): why, and the text stays in the box.
@@ -532,7 +563,7 @@ export function AgentPane({
     const review = view?.session?.capabilities.review === true && /^\/review(?:\s|$)/.test(text.trim());
     if (sending.length > 0) {
       // Images go with a message, never with a command the pane runs itself (nor a Codex review: it takes no input).
-      if (thread || model || thinking || review || /^\/rename(?:\s|$)/.test(text.trim())) {
+      if (cd || thread || model || thinking || review || /^\/rename(?:\s|$)/.test(text.trim())) {
         setSendError('Images go with a message, not a command: remove them to run the command');
         return;
       }
@@ -545,6 +576,10 @@ export function AgentPane({
     setSendError(null);
     setNote(null);
     setCommandNote(null);
+    if (cd) {
+      changeDirectory(cd.path, text);
+      return;
+    }
     if (thread) {
       runThreadCommand(thread);
       return;
@@ -561,19 +596,20 @@ export function AgentPane({
       } else setCommandNote(thinking.text);
       return;
     }
-    // `/rename <name>` is the same for both harnesses: it names the tab and the harness's own session, and is
-    // never sent as a message.
+    // `/rename <name>` is the same for every harness and the same call as a rename from the tab strip
+    // (`renameAgentTab`): it names the tab and the harness's own session, and is never sent as a message.
     const renamed = /^\/rename(?:\s+([\s\S]*))?$/.exec(text.trim());
     if (renamed) {
-      const label = (renamed[1] ?? '').trim();
-      if (!label) {
-        setSendError('Give the session a name: /rename <name>');
-        return;
-      }
-      useTerminalTabLabelsStore.getState().rename(projectId, `agent:${agentId}`, label);
-      void agentCockpit.agent.rename(ref, label).then(
-        () => setNote(`Renamed to "${label}"`),
-        (err: unknown) => setSendError(`The tab is renamed, but the session could not be: ${err instanceof Error ? err.message : String(err)}`),
+      void renameAgentTab(projectId, agentId, renamed[1] ?? '').then(
+        (title) => setNote(`Renamed to "${title}"`),
+        (err: unknown) =>
+          setSendError(
+            err instanceof AgentRenameRefused && err.reason === 'empty'
+              ? 'Give the session a name: /rename <name>'
+              : err instanceof Error
+                ? err.message
+                : String(err),
+          ),
       );
       return;
     }
@@ -624,6 +660,54 @@ export function AgentPane({
         failed(err);
       },
     );
+  };
+
+  /**
+   * Move the session (docs/design/agent-pane-controls.md "Change directory"): main resolves `path` on the session's host,
+   * checks consent and restarts the harness there resuming this conversation; the new view says so in the transcript.
+   * A directory not approved for this harness asks here (`approve` records it, then asks main again); a refusal
+   * puts the typed text back in the message box.
+   */
+  /**
+   * Record an approval for THIS session's host: a session on another host than the project folder's names that
+   * host (an approval is stored per host, and main refuses a host that is not the one its record holds).
+   */
+  const recordApproval = (harness: HarnessId, dir: string): Promise<unknown> => {
+    const away = agentAwayHost(projectId, agentId);
+    return away ? agentCockpit.agent.consentRecord(harness, dir, projectId, away) : agentCockpit.agent.consentRecord(harness, dir, projectId);
+  };
+  const changeDirectory = (path: string, text: string, approve?: string): void => {
+    const harness = slice?.harness;
+    setMoving(path);
+    setCommandNote(`Moving to ${path}…`);
+    void (approve && harness ? recordApproval(harness, approve) : Promise.resolve())
+      .then(() => agentCockpit.agent.changeDirectory(ref, path))
+      .then(
+        (r) => {
+          if ('consent' in r) {
+            setCommandNote(null);
+            useDraftStore.getState().append(projectId, agentId, text);
+            setCdAsk({ path, dir: r.consent, text });
+            return;
+          }
+          setCommandNote(r.changed ? `Moved to ${r.cwd}` : `Already in ${r.cwd}`);
+        },
+        (err: unknown) => {
+          setCommandNote(null);
+          useDraftStore.getState().append(projectId, agentId, text);
+          failed(err);
+        },
+      )
+      .finally(() => setMoving(null));
+  };
+
+  /** The `/cd` consent ask's Approve: the directory is recorded for this harness, then the move is asked again. */
+  const approveCd = (): void => {
+    const ask = cdAsk;
+    if (!ask || !live || busy || moving !== null) return;
+    edit('');
+    setSendError(null);
+    changeDirectory(ask.path, ask.text, ask.dir);
   };
 
   /** The confirm's Run: the one way a typed `!command` runs. Not sent: the text comes back to the message box. */
@@ -689,7 +773,7 @@ export function AgentPane({
     setSendError(null);
     const harness = slice?.harness;
     const dir = slice?.cwd;
-    void (approve && harness && dir ? agentCockpit.agent.consentRecord(harness, dir, projectId) : Promise.resolve())
+    void (approve && harness && dir ? recordApproval(harness, dir) : Promise.resolve())
       .then(() => agentCockpit.agent.restart(ref))
       .then(() => {
         setConsentAsk(false);
@@ -742,6 +826,13 @@ export function AgentPane({
     return null;
   };
   const rewindKind = live ? view?.session?.capabilities.rewind : undefined;
+  // Stable while nothing it says changes: the transcript re-renders its user turns only when the rewind does.
+  const onRewind = useStableCallback(rewindTo);
+  const rewindHeld = rewindKind ? rewindBlocked() : null;
+  const rewind = useMemo(
+    () => (rewindKind ? { kind: rewindKind, blocked: rewindHeld, busy: rewinding, onRewind } : undefined),
+    [rewindKind, rewindHeld, rewinding, onRewind],
+  );
   /** Stop one subagent; the harness reports its end. A refusal is shown in the area and thrown back. */
   const stopSubagent = (itemId: string): Promise<void> => agentCockpit.agent.stopSubagent(ref, itemId);
 
@@ -813,13 +904,13 @@ export function AgentPane({
     if (area.open) closeSubagents(true);
     else showSubagents(undefined, { to: 'rows' }, document.activeElement instanceof HTMLElement ? document.activeElement : null);
   };
-  const links = {
-    subagents,
-    shown: area.open && area.selected && subagents.byId.has(area.selected) ? area.selected : null,
-    // One subagent: its detail, with focus on its title. Several: the list, with focus on the first of them.
-    onOpen: (ids: string[], opener: HTMLElement): void =>
-      ids.length === 1 ? showSubagents(ids[0]!, { to: 'title' }, opener) : showSubagents(null, { to: 'rows', ids }, opener),
-  };
+  // One subagent: its detail, with focus on its title. Several: the list, with focus on the first of them.
+  const openSubagents = useStableCallback((ids: string[], opener: HTMLElement): void =>
+    ids.length === 1 ? showSubagents(ids[0]!, { to: 'title' }, opener) : showSubagents(null, { to: 'rows', ids }, opener),
+  );
+  const shownSubagent = area.open && area.selected && subagents.byId.has(area.selected) ? area.selected : null;
+  // Memoized with stable parts: a new object per render would render the whole transcript on every keystroke.
+  const links = useMemo(() => ({ subagents, shown: shownSubagent, onOpen: openSubagents }), [subagents, shownSubagent, openSubagents]);
   // A session that does not report its queue (an older one) has none here: no list, and the send note stays.
   /** Add this queued message to the running turn (no interrupt); a refusal is shown. */
   const sendNow = (item: AgentQueuedMessage): void => {
@@ -1040,7 +1131,7 @@ export function AgentPane({
                     projectId={projectId}
                     cwd={slice?.cwd ?? null}
                     {...(view.session?.capabilities.earlierHistory === true ? { onEarlier: showEarlier } : {})}
-                    {...(rewindKind ? { rewind: { kind: rewindKind, blocked: rewindBlocked(), busy: rewinding, onRewind: rewindTo } } : {})}
+                    {...(rewind ? { rewind } : {})}
                   />
                 ) : null}
                 {view ? <Plan steps={view.plans?.['']} /> : null}
@@ -1117,7 +1208,17 @@ export function AgentPane({
               {queue.length > 0 ? <div className="-mx-3 -mt-2.5 mb-2">{queued}</div> : null}
               {sendError ? (
                 <div role="alert" className="mb-2 break-words text-removed">
-                  {sendError}
+                  {withoutSdkCode(sendError)}
+                </div>
+              ) : null}
+              {/* A Claude view or start that needs Anthropic's SDK: Install asks in main's own dialog; a waiting view
+                  then attaches by itself, a refused restart can be pressed again. */}
+              {slice?.harness === 'claude' && (isClaudeSdkRequired(slice.linkDetail) || isClaudeSdkRequired(sendError)) ? (
+                <div className="mb-2" data-claude-sdk-pane>
+                  <ClaudeSdkAction
+                    state={claudeSdkStateOf(sendError) ?? claudeSdkStateOf(slice.linkDetail)}
+                    onInstalled={() => setSendError(null)}
+                  />
                 </div>
               ) : null}
               {consentAsk && restartable && slice?.harness && slice.cwd ? (
@@ -1200,10 +1301,11 @@ export function AgentPane({
               if (mentions.onKey(e)) return;
               if (listKey(e)) return;
               // Escape in the message box withdraws a confirm that is waiting, as in the confirm itself.
-              if (shellAsk && e.key === 'Escape' && !e.nativeEvent.isComposing) {
+              if ((shellAsk || cdAsk) && e.key === 'Escape' && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 e.stopPropagation();
-                cancelShell();
+                if (shellAsk) cancelShell();
+                setCdAsk(null);
                 return;
               }
               if (queueKey(e)) return;
@@ -1224,6 +1326,7 @@ export function AgentPane({
             currentModel={view?.currentModel ?? null}
             onModel={(id) => void agentCockpit.agent.setModel(ref, id).catch(failed)}
             settings={view?.settings ?? []}
+            restartBlocker={view ? restartBlocker(view, link, slice?.restoring === true) : 'not-attached'}
             onSetting={(id, value, confirmed) =>
               void (confirmed ? agentCockpit.agent.setSetting(ref, id, value, true) : agentCockpit.agent.setSetting(ref, id, value)).catch(failed)
             }
@@ -1253,7 +1356,39 @@ export function AgentPane({
             queued={queued}
             {...(steers && busy ? { sendNowHint: nowKeyLabel } : {})}
             shellHint={!!view?.session?.capabilities.shell && !view.session.capabilities.shell.refusal}
-            {...(shellAsk
+            {...(cdAsk && slice?.harness
+              ? {
+                  confirm: (
+                    <div
+                      role="alertdialog"
+                      aria-label={`Approve ${cdAsk.dir} for ${name}`}
+                      className="mb-1.5 flex flex-col gap-2 rounded-lg border border-edge bg-panel px-3 py-2.5 text-[length:calc(var(--mono-size)*0.92)]"
+                      data-agent-cd-consent
+                      onKeyDown={(e) => {
+                        if (e.key !== 'Escape') return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setCdAsk(null);
+                      }}
+                    >
+                      <div className="text-dim">
+                        Move this session to <span className="break-all font-mono text-fg">{cdAsk.dir}</span>? It stays in
+                        this tab with the same conversation ({name} restarts there and resumes it; no new session). This
+                        app has not approved {name} for that directory yet; approving it is what the text below describes.
+                      </div>
+                      <ConsentDisclosure harness={slice.harness} />
+                      <span className="flex gap-2">
+                        <Button size="sm" variant="primary" disabled={busy || moving !== null} onClick={approveCd} data-agent-cd-approve>
+                          Approve and move
+                        </Button>
+                        <Button size="sm" onClick={() => setCdAsk(null)}>
+                          Cancel
+                        </Button>
+                      </span>
+                    </div>
+                  ),
+                }
+              : shellAsk
               ? {
                   confirm: (
                     <ShellConfirm
@@ -1295,9 +1430,7 @@ export function AgentPane({
 
 /** Why taking a queued message back failed, without the IPC wrapper. */
 function cancelRefusal(err: unknown): string {
-  const text = (err instanceof Error ? err.message : String(err))
-    .replace(/^Error invoking remote method '[^']*':\s*/, '')
-    .replace(/^Error:\s*/, '');
+  const text = ipcErrorText(err);
   // A session engine without the command refuses it as unknown.
   if (/invalid command/.test(text)) {
     return 'This session cannot change its queued messages: it was started by another version. Restart it to use this.';
@@ -1317,9 +1450,12 @@ function linkText(slice: AgentPaneSlice | undefined): string {
   if (slice.restoring) return 'Restoring… the session is being started again, resuming its conversation.';
   switch (slice.link) {
     case 'connecting':
+      if (isClaudeSdkRequired(slice.linkDetail)) {
+        return "The session runs, but this app needs Anthropic's Claude Agent SDK to show it: install it to attach.";
+      }
       return `Connecting to the session host…${slice.linkDetail ? ` (${slice.linkDetail})` : ''}`;
     case 'not-running':
-      return `The session host is not running${slice.linkDetail ? ` (${slice.linkDetail})` : ''}.`;
+      return `The session host is not running${slice.linkDetail ? ` (${withoutSdkCode(slice.linkDetail)})` : ''}.`;
     case 'other-profile':
       return 'This session is owned by another profile of Agent Cockpit; it is left alone.';
     case 'upgrade':

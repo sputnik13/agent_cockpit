@@ -48,7 +48,7 @@ export function absoluteUnder(base: string, relPath: string): string {
 }
 
 /** The project's root path per transport: local `rootPath`, remote `remotePath`. */
-function projectRootPath(activeProject: ProjectInfo | null): string {
+export function projectRootPath(activeProject: ProjectInfo | null): string {
   if (!activeProject) return '';
   return activeProject.connection.kind === 'local'
     ? activeProject.connection.rootPath
@@ -121,9 +121,8 @@ export interface FileRowDescriptor {
   isDir: boolean;
   downloadable: boolean;
   relativeAvailable?: boolean;
-  /** The location the row's file is at, when the panels show a location other than the project's home (step 4,
-   *  P4.3): Download then streams it from that location (main serves it by SFTP of a connected project on its
-   *  host). Absent: the project, as before. */
+  /** The location the row's file is at, when the panels show a location other than the project's home:
+   *  Download then streams it from that location (main serves it by SFTP of a connected project on its host). Absent: the project, as before. */
   location?: Location | null;
 }
 

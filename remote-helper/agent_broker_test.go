@@ -27,11 +27,22 @@ const testProfile = "0123456789abcdef"
 // stubClaude stands in for the real binary: one "ready" frame at start, then every
 // stdin line comes back as "echo:<line>"; "quit" exits with 3; stdin EOF writes the
 // marker file (which must never appear while a broker owns the pipe) and exits.
+// testClaudeMinVersion is the floor the tests' specs name (the app sends CLAUDE_MIN_VERSION); the stand-in reports it.
+const testClaudeMinVersion = "2.1.335"
+
 func stubClaude(t *testing.T, dir string) (bin, eofMarker string) {
+	t.Helper()
+	return stubClaudeVersion(t, dir, testClaudeMinVersion+" (Claude Code)")
+}
+
+// stubClaudeVersion writes the `claude` stand-in: `--version` prints version (and records its environment in
+// claude.version-env); anything else echoes its input lines.
+func stubClaudeVersion(t *testing.T, dir, version string) (bin, eofMarker string) {
 	t.Helper()
 	bin = filepath.Join(dir, "claude")
 	eofMarker = filepath.Join(dir, "eof")
-	script := "#!/bin/sh\necho ready\nwhile IFS= read -r l; do\n  if [ \"$l\" = quit ]; then exit 3; fi\n  if [ \"$l\" = fin ]; then echo last; exit 3; fi\n  if [ \"$l\" = hang ]; then exec sleep 1000; fi\n  if [ \"$l\" = big ]; then head -c 17000000 /dev/zero | tr '\\0' x; echo; continue; fi\n  echo \"echo:$l\"\ndone\ntouch '" + eofMarker + "'\n"
+	versionEnv := filepath.Join(dir, "claude.version-env")
+	script := "#!/bin/sh\nif [ \"$1\" = --version ]; then env > '" + versionEnv + "'; printf '%s\\n' '" + version + "'; exit 0; fi\necho ready\nwhile IFS= read -r l; do\n  if [ \"$l\" = quit ]; then exit 3; fi\n  if [ \"$l\" = fin ]; then echo last; exit 3; fi\n  if [ \"$l\" = hang ]; then exec sleep 1000; fi\n  if [ \"$l\" = big ]; then head -c 17000000 /dev/zero | tr '\\0' x; echo; continue; fi\n  echo \"echo:$l\"\ndone\ntouch '" + eofMarker + "'\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +50,7 @@ func stubClaude(t *testing.T, dir string) (bin, eofMarker string) {
 }
 
 func testSpec(root string) agentSpec {
-	return agentSpec{Harness: "claude", ProjectRoot: root, Dir: root, SessionID: "11111111-2222-3333-4444-555555555555", ProjectID: "p1", ProfileHash: testProfile}
+	return agentSpec{Harness: "claude", ProjectRoot: root, Dir: root, SessionID: "11111111-2222-3333-4444-555555555555", ProjectID: "p1", ProfileHash: testProfile, MinVersion: testClaudeMinVersion}
 }
 
 type brokerEnv struct {
@@ -155,7 +166,7 @@ func seqOf(t *testing.T, line string) (uint64, string) {
 
 func TestAgentSpecIsTypedAndStrict(t *testing.T) {
 	root := "/work/proj"
-	good := agentSpec{Harness: "claude", ProjectRoot: root, Dir: root + "/sub", SessionID: "abcdefgh-1234", ProjectID: "p", ProfileHash: testProfile}
+	good := agentSpec{Harness: "claude", ProjectRoot: root, Dir: root + "/sub", SessionID: "abcdefgh-1234", ProjectID: "p", ProfileHash: testProfile, MinVersion: testClaudeMinVersion}
 	if err := good.validate(); err != nil {
 		t.Fatalf("a valid spec was refused: %v", err)
 	}
@@ -375,13 +386,9 @@ func TestBrokerReportsEvictedGapAndRebuildsFromHeld(t *testing.T) {
 	}
 	// A live client that falls behind eviction gets a gap line instead of the frames
 	// it missed, so wait on the broker's own count, not on a number of lines.
-	deadline := time.Now().Add(5 * time.Second)
-	for env.b.ring.nextSeq() < 42 {
-		if time.Now().After(deadline) {
-			t.Fatal("the stub's frames never all arrived")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	pollUntil(t, 5*time.Second, 10*time.Millisecond, "the stub's frames never all arrived", func() bool {
+		return env.b.ring.nextSeq() >= 42
+	})
 	a.conn.Close()
 	b := attach(t, env.dir, 0)
 	if !b.rep.Gap || b.rep.FirstSeq <= 1 {
@@ -998,17 +1005,10 @@ func TestALiveBrokerKeepsItsKeyAndMetadataFresh(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	pollUntil(t, 5*time.Second, 20*time.Millisecond, "the key file was left to age, where a /tmp cleaner would delete it", func() bool {
 		st, err := os.Stat(filepath.Join(env.dir, brokerKeyName))
-		if err == nil && time.Since(st.ModTime()) < time.Hour {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the key file was left to age, where a /tmp cleaner would delete it")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return err == nil && time.Since(st.ModTime()) < time.Hour
+	})
 }
 
 func TestTheBaseDirectoryMustBeOursAndClosedOrSticky(t *testing.T) {
@@ -1031,7 +1031,7 @@ func TestTheBaseDirectoryMustBeOursAndClosedOrSticky(t *testing.T) {
 }
 
 func TestAgentSpecAllowBypassIsClaudeOnly(t *testing.T) {
-	ok := `{"harness":"claude","projectRoot":"/p","dir":"/p","sessionId":"abcdefgh-1","projectId":"x","profileHash":"0123456789abcdef","allowBypass":true}`
+	ok := `{"harness":"claude","projectRoot":"/p","dir":"/p","sessionId":"abcdefgh-1","projectId":"x","profileHash":"0123456789abcdef","minVersion":"2.1.335","allowBypass":true}`
 	s, err := parseAgentSpec([]byte(ok))
 	if err != nil || !s.AllowBypass {
 		t.Fatalf("claude spec with allowBypass: %v %+v", err, s)
@@ -1049,7 +1049,7 @@ func TestAgentSpecAllowBypassIsClaudeOnly(t *testing.T) {
 }
 
 func TestAgentSpecIdleMinutesIsBoundedAndOptional(t *testing.T) {
-	base := `{"harness":"claude","projectRoot":"/p","dir":"/p","sessionId":"abcdefgh-1","projectId":"x","profileHash":"0123456789abcdef"`
+	base := `{"harness":"claude","projectRoot":"/p","dir":"/p","sessionId":"abcdefgh-1","projectId":"x","profileHash":"0123456789abcdef","minVersion":"2.1.335"`
 	for name, c := range map[string]struct {
 		field string
 		idle  time.Duration

@@ -21,6 +21,22 @@ describe('parseCommand', () => {
     expect(parseCommand({ id: 3, op: 'queue-cancel', queueId: 7 })).toBeNull();
   });
 
+  it('rebuilds a /cd move from an absolute, checked directory only', () => {
+    expect(parseCommand({ id: 9, op: 'cd', path: '/work/other', extra: 1 })).toEqual({ id: 9, op: 'cd', path: '/work/other' });
+    expect(parseCommand({ id: 9, op: 'cd', path: 'C:\\work' })).toEqual({ id: 9, op: 'cd', path: 'C:\\work' });
+    // Relative: it would resolve against wherever the harness is now, not where main resolved it.
+    expect(parseCommand({ id: 9, op: 'cd', path: 'other' })).toBeNull();
+    expect(parseCommand({ id: 9, op: 'cd', path: '~/other' })).toBeNull();
+    expect(parseCommand({ id: 9, op: 'cd', path: '' })).toBeNull();
+    expect(parseCommand({ id: 9, op: 'cd', path: '/a\nb' })).toBeNull();
+    expect(parseCommand({ id: 9, op: 'cd', path: '/a\u202eb' })).toBeNull();
+    expect(parseCommand({ id: 9, op: 'cd' })).toBeNull();
+    // Taken as sent or not at all: trimming would name another directory than the one main resolved and checked.
+    expect(parseCommand({ id: 9, op: 'cd', path: '/work/other ' })).toBeNull();
+    expect(parseCommand({ id: 9, op: 'cd', path: ' /work/other' })).toBeNull();
+    expect(parseCommand({ id: 9, op: 'cd', path: '/work/other\t' })).toBeNull();
+  });
+
   it('rebuilds a subagent stop from its item id only', () => {
     expect(parseCommand({ id: 7, op: 'subagent-stop', itemId: 'a', taskId: 't' })).toEqual({ id: 7, op: 'subagent-stop', itemId: 'a' });
     expect(parseCommand({ id: 7, op: 'subagent-stop' })).toBeNull();

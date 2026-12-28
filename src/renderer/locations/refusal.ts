@@ -1,5 +1,5 @@
 /**
- * Whether a location-addressed read failed because main REFUSED the location (step 4, P4.3), not because the read
+ * Whether a location-addressed read failed because main REFUSED the location, not because the read
  * itself failed there. Main's typed refusals (`electron/main/locations/errors.ts`): `LocationRefusedError` (no record
  * it owns names the location on that host, or the location is malformed) and `HostNotConnectedError` (the host is
  * down; a read never connects it). Electron passes only an invoke error's message to the renderer, so the message

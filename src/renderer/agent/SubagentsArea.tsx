@@ -26,6 +26,7 @@ import { Button, cn } from '../ui';
 import { ChevronIcon, CloseIcon } from '../ui/icons';
 import { SubagentStateGlyph, SubagentStateMark } from './SubagentParts';
 import { CODE, ErrorBlock, Plan, Section, Transcript } from './Transcript';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 const TEXT = 'text-[length:calc(var(--mono-size)*0.92)]';
 const SMALL = 'text-[length:calc(var(--mono-size)*0.85)]';
@@ -157,7 +158,7 @@ function Detail({
     setStopping(true);
     setStopError(null);
     void onStop(s.id)
-      .catch((err: unknown) => setStopError(err instanceof Error ? err.message : String(err)))
+      .catch((err: unknown) => setStopError(ipcErrorText(err)))
       .finally(() => setStopping(false));
   };
   const promptId = useId();

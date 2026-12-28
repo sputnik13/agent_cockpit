@@ -1,18 +1,16 @@
 /**
  * The terminal-environment contract (docs/design/terminal-callback-socket.md,
- * "Environment injection"; requirements 6 and 13 of docs/requirements/terminal-callback-socket.md): which variables exist, how they map onto
- * tmux `update-environment` elements, and the validated per-project value set.
+ * "Environment injection"; requirement 6 of docs/requirements/terminal-callback-socket.md): which variables exist
+ * and the validated per-project value set.
  */
 import { describe, expect, it } from 'vitest';
 import {
   buildCallbackEnvironment,
   CALLBACK_SOCK_ENV,
-  CALLBACK_TMUX_ENV_NAMES,
-  CALLBACK_UPDATE_ENVIRONMENT_FIRST_INDEX,
+  CALLBACK_ENV_NAMES,
   CALLBACK_VERSION_ENV,
   callbackEnvironmentEntries,
   callbackMuxOperands,
-  callbackUpdateEnvironmentOption,
   NO_CALLBACK_ENVIRONMENT,
 } from './env';
 import {
@@ -26,44 +24,24 @@ const SOCK = '/Users/me/Library/Application Support/Agent Cockpit/callback/01234
 const CLI = '/Users/me/Library/Application Support/Agent Cockpit/callback/bin/cockpit';
 
 describe('callback environment names', () => {
-  it('are exactly the three tmux variables, in update-environment index order', () => {
-    expect(CALLBACK_TMUX_ENV_NAMES).toEqual([
+  it('are exactly the three per-project variables, in their fixed order', () => {
+    expect(CALLBACK_ENV_NAMES).toEqual([
       'COCKPIT_CALLBACK_SOCK',
       'COCKPIT_CALLBACK_VERSION',
       'COCKPIT_CLI',
     ]);
   });
 
-  it('keep the mux key OUT of the tmux set (mux only; it never goes through tmux)', () => {
-    expect(CALLBACK_TMUX_ENV_NAMES as readonly string[]).not.toContain(CALLBACK_MUX_KEY_ENV);
+  it('keep the per-pane mux key OUT of the per-project set', () => {
+    expect(CALLBACK_ENV_NAMES as readonly string[]).not.toContain(CALLBACK_MUX_KEY_ENV);
     expect(CALLBACK_MUX_KEY_ENV).toBe('COCKPIT_CALLBACK_MUX_KEY');
   });
 
   it('all fall under the names the startup scrub removes', () => {
-    for (const name of CALLBACK_TMUX_ENV_NAMES) {
+    for (const name of CALLBACK_ENV_NAMES) {
       expect(name === CALLBACK_CLI_ENV || name.startsWith(CALLBACK_ENV_PREFIX)).toBe(true);
     }
     expect(CALLBACK_MUX_KEY_ENV.startsWith(CALLBACK_ENV_PREFIX)).toBe(true);
-  });
-});
-
-describe('tmux update-environment elements (requirement 13)', () => {
-  it('give each name its own indexed element, [100], [101], [102]', () => {
-    expect(CALLBACK_UPDATE_ENVIRONMENT_FIRST_INDEX).toBe(100);
-    expect(callbackUpdateEnvironmentOption('COCKPIT_CALLBACK_SOCK')).toBe(
-      'update-environment[100]',
-    );
-    expect(callbackUpdateEnvironmentOption('COCKPIT_CALLBACK_VERSION')).toBe(
-      'update-environment[101]',
-    );
-    expect(callbackUpdateEnvironmentOption('COCKPIT_CLI')).toBe('update-environment[102]');
-  });
-
-  it('never collide with the low indices tmux uses for its own defaults', () => {
-    for (const name of CALLBACK_TMUX_ENV_NAMES) {
-      const index = Number(/\[(\d+)\]/.exec(callbackUpdateEnvironmentOption(name))![1]);
-      expect(index).toBeGreaterThan(50);
-    }
   });
 });
 

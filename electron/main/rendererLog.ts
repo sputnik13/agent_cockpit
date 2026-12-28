@@ -24,13 +24,18 @@ export const RENDERER_LOG_PER_SECOND = 10;
 const EVENT_RE = /^[a-z][a-z0-9._-]{0,79}$/i;
 const FIELD_KEY_RE = /^[A-Za-z][\w.-]{0,39}$/;
 /**
+ * Well-known all-capitals names that run `pass` into a service word (`DBPASS`, `PGPASS`): a list, not a pattern, so
+ * `BYPASS` and `COMPASS` stay words.
+ */
+const RUN_TOGETHER_PASS = '(?:DB|PG|MYSQL|REDIS|SMTP|LDAP|FTP|SSH|MONGO)PASS';
+/**
  * A field whose name says it holds a credential keeps its name, never its value
  * (`author`, `authority`, `passes`, `bypass` or `compass` are not credentials).
  */
 const SECRET_KEY_RE =
   /pass(?:word|phrase|wd)|pwd|secret|token|api[-_]?key|auth(?!or(?!i[sz]ation))|cookie|credential|private[-_]?key|session[-_]?id/i;
 /** `pass` as the whole name or its last word: `pass`, `db_pass`, `DB-PASS`, `dbPass` (case matters for the camel boundary). */
-const PASS_KEY_RE = /(?:^|[_.-])[Pp][Aa][Ss][Ss]$|[a-z0-9]P(?:ass|ASS)$/;
+const PASS_KEY_RE = new RegExp(`(?:^|[_.-])[Pp][Aa][Ss][Ss]$|[a-z0-9]P(?:ass|ASS)$|${RUN_TOGETHER_PASS}$`);
 const isSecretKey = (k: string): boolean => SECRET_KEY_RE.test(k) || PASS_KEY_RE.test(k);
 const REDACTED = '[redacted]';
 /**
@@ -69,7 +74,7 @@ const SECRET_WORD = String.raw`(?:pass(?:word|phrase|wd)(?:[-_]?hash)?|pwd|secre
  * after a camel boundary (`dbPass`), or alone (`pass`). Matched case-sensitively,
  * so `bypass` and `compass` are words, not names ending in `pass`.
  */
-const PASS_NAME = String.raw`(?:[A-Za-z0-9_.-]{0,40}?[_.-][Pp][Aa][Ss][Ss]|[A-Za-z0-9_.-]{0,40}?[a-z0-9]P(?:ass|ASS)|[Pp][Aa][Ss][Ss])`;
+const PASS_NAME = String.raw`(?:${RUN_TOGETHER_PASS}|[A-Za-z0-9_.-]{0,40}?[_.-][Pp][Aa][Ss][Ss]|[A-Za-z0-9_.-]{0,40}?[a-z0-9]P(?:ass|ASS)|[Pp][Aa][Ss][Ss])`;
 /** `=` or `:`, with a little space either side. */
 const SEP = String.raw`(\s{0,8}[=:]\s{0,8})`;
 /**

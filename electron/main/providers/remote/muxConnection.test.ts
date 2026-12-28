@@ -8,11 +8,14 @@ import {
   MuxShutDownError,
   RemoteMuxConnectionManager,
   STABLE_CHANNEL_MS,
+  isLiveSessionsRefusal,
+  MUX_SHUTDOWN_REFUSED_TEXT,
   shutdownMuxDaemons,
   shutdownMuxLatched,
   wireMuxConnectionStatus,
 } from './muxConnection';
 import { fakeMuxDaemon } from './fakeMuxDaemon';
+import { MuxClientError } from './muxClient';
 import type { DuplexChannel } from './transportTypes';
 
 function channel(): DuplexChannel {
@@ -409,7 +412,8 @@ describe('RemoteMuxConnectionManager', () => {
       const e = participant('e', 'host-3', async () => 'not-running');
 
       await expect(shutdownMuxDaemons([a, b, c, d, e])).resolves.toEqual({
-        failedProjectIds: ['c'],
+        failedProjectIds: [],
+        refusedProjectIds: ['c'],
         stopped: true,
         unreached: false,
       });
@@ -431,7 +435,8 @@ describe('RemoteMuxConnectionManager', () => {
       });
       const b = participant('b', 'one', async () => 'stopped');
       await expect(shutdownMuxDaemons([a, b])).resolves.toEqual({
-        failedProjectIds: ['a'],
+        failedProjectIds: [],
+        refusedProjectIds: ['a'],
         stopped: true,
         unreached: false,
       });
@@ -442,10 +447,42 @@ describe('RemoteMuxConnectionManager', () => {
     it('reports a daemon nobody reached (remote, no channel) apart from one that was not running', async () => {
       await expect(
         shutdownMuxDaemons([participant('r', 'remote', async () => 'not-open')]),
-      ).resolves.toEqual({ failedProjectIds: [], stopped: false, unreached: true });
+      ).resolves.toEqual({ failedProjectIds: [], refusedProjectIds: [], stopped: false, unreached: true });
       await expect(
         shutdownMuxDaemons([participant('l', 'local', async () => 'not-running')]),
-      ).resolves.toEqual({ failedProjectIds: [], stopped: false, unreached: false });
+      ).resolves.toEqual({ failedProjectIds: [], refusedProjectIds: [], stopped: false, unreached: false });
+    });
+
+    it('reports a refusal apart from a failure, and logs both at WARN with the daemon error', async () => {
+      const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+      try {
+        const refused = participant('r', 'one', async () => {
+          throw new MuxClientError(MUX_SHUTDOWN_REFUSED_TEXT);
+        });
+        const broken = participant('f', 'two', async () => {
+          throw new Error('mux channel is closed');
+        });
+        await expect(shutdownMuxDaemons([refused, broken])).resolves.toEqual({
+          failedProjectIds: ['f'],
+          refusedProjectIds: ['r'],
+          stopped: false,
+          unreached: false,
+        });
+        const lines = warn.mock.calls.map((c) => String(c[0]));
+        expect(lines.some((l) => l.includes('refused') && l.includes(MUX_SHUTDOWN_REFUSED_TEXT))).toBe(true);
+        expect(lines.some((l) => l.includes('failed') && l.includes('mux channel is closed'))).toBe(true);
+        // A refusal still releases its daemon's latch.
+        expect(refused.releaseMuxShutdown).toHaveBeenCalledOnce();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('recognizes the daemon refusal text (pinned by the Go test on ErrLiveSessions)', () => {
+      expect(MUX_SHUTDOWN_REFUSED_TEXT).toBe('mux shutdown refused while live sessions exist');
+      expect(isLiveSessionsRefusal(new MuxClientError(MUX_SHUTDOWN_REFUSED_TEXT))).toBe(true);
+      expect(isLiveSessionsRefusal(new Error('mux channel ended'))).toBe(false);
+      expect(isLiveSessionsRefusal('mux shutdown refused while live sessions exist')).toBe(false);
     });
 
     it('starts every shutdown (and so sets every latch) before any of them settles', async () => {

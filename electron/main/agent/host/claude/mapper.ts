@@ -12,6 +12,7 @@
  */
 import type { SDKMessage, SlashCommand } from '@anthropic-ai/claude-agent-sdk';
 import { clipAgentText, type AgentCommand, type AgentEvent, type AgentItem } from '@shared/agent/types';
+import { CD_COMMAND } from '@shared/agent/changeDirectory';
 
 /**
  * The mode every Claude binary is started in (`--permission-mode=default`, also in the helper's
@@ -29,6 +30,8 @@ export interface MappedMessage {
   commands?: SlashCommand[];
   /** The model the session now runs, when the binary switched it itself (a refusal fallback for the session). */
   model?: string;
+  /** A `rate_limit_event` arrived: the adapter re-reads the plan windows (the usage area), no notice is raised for it. */
+  limitsChanged?: boolean;
   /** False when the message type has no mapping (dropped, counted by type). */
   mapped: boolean;
 }
@@ -50,11 +53,15 @@ const SETTINGS_COMMANDS = new Set([
   '__remote-workflow', 'workflow-launch-exec',
 ]);
 
+/**
+ * The `/` list of the binary's commands that are not hidden. Its own `/cd` is a terminal dialog: the adapter offers
+ * the pane's `/cd` in its place (docs/design/agent-pane-controls.md "Change directory").
+ */
 export function toAgentCommands(commands: readonly SlashCommand[], terminalOnly: readonly string[] = []): AgentCommand[] {
-  const hidden = new Set([...NEVER_OFFERED, ...terminalOnly]);
+  const hidden = new Set([...NEVER_OFFERED, ...terminalOnly, CD_COMMAND.name]);
   return commands
     .filter((c) => !hidden.has(c.name) && !SETTINGS_COMMANDS.has(c.name))
-    .map((c) => ({
+    .map((c): AgentCommand => ({
       name: c.name,
       description: c.description ?? '',
       argumentHint: c.argumentHint ?? '',
@@ -481,16 +488,13 @@ export class ClaudeMapper {
         return done;
       }
       case 'rate_limit_event': {
-        const info = msg.rate_limit_info;
-        if (info.status !== 'allowed') {
-          events.push({
-            type: 'notice',
-            level: 'warn',
-            code: 'rate-limit',
-            text: `Rate limit ${info.status === 'rejected' ? 'reached' : 'warning'}${info.rateLimitType ? ` (${info.rateLimitType})` : ''}`,
-          });
+        // A warning (or a plain "allowed") is the usage area's business: the adapter re-reads the plan windows. Only a
+        // refusal is said in the transcript, because it is why the turn cannot go on.
+        if (msg.rate_limit_info.status === 'rejected') {
+          const type = msg.rate_limit_info.rateLimitType;
+          events.push({ type: 'notice', level: 'warn', code: 'rate-limit', text: `Rate limit reached${type ? ` (${type})` : ''}` });
         }
-        return done;
+        return { ...done, limitsChanged: true };
       }
       case 'auth_status': {
         if (msg.error) events.push({ type: 'error', message: `Sign-in problem: ${msg.error}` });

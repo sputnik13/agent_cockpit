@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -160,6 +161,12 @@ type readFileResult struct {
 	// nulled) content string. Computed from data the handler already has — no
 	// second read, no extra RPC.
 	SizeBytes int64 `json:"sizeBytes"`
+	// NotRegular is true when the working-tree path exists but is not a regular
+	// file (after following links): a device, a named pipe, a socket or a
+	// directory. It is never opened for reading: a FIFO with no writer blocks the
+	// helper's one worker and /dev/zero never ends. Additive: an older helper
+	// never sends it and an older renderer ignores it.
+	NotRegular bool `json:"notRegular,omitempty"`
 }
 
 func handleReadFile(raw json.RawMessage) (interface{}, error) {
@@ -214,7 +221,16 @@ func handleReadFile(raw json.RawMessage) (interface{}, error) {
 	if p.WorktreePath != "" && !filepath.IsAbs(target) {
 		target = filepath.Join(p.WorktreePath, target)
 	}
-	f, err := os.Open(target)
+	// Decide from a stat (follows links, never opens) BEFORE any open: opening a
+	// FIFO for reading blocks until a writer appears.
+	if pre, serr := os.Stat(target); serr != nil {
+		return nil, fmt.Errorf("readFile: open %q: %w", target, serr)
+	} else if !pre.Mode().IsRegular() {
+		return readFileResult{NotRegular: true}, nil
+	}
+	// O_NONBLOCK so a path swapped to a FIFO after the stat still cannot block
+	// the open; the fstat below then refuses it. No effect on a regular file.
+	f, err := os.OpenFile(target, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("readFile: open %q: %w", target, err)
 	}
@@ -226,6 +242,9 @@ func handleReadFile(raw json.RawMessage) (interface{}, error) {
 	fi, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("readFile: stat %q: %w", target, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return readFileResult{NotRegular: true}, nil
 	}
 	sizeBytes := fi.Size()
 

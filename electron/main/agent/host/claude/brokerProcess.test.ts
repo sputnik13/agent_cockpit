@@ -4,15 +4,16 @@
  * broker (no real claude, no quota). The SDK talks to the broker through
  * `brokerProcess`; dropping the SDK and attaching a new one must find the same binary.
  */
-import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { query, type SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BrokerClient, LocalBrokerSpawn, type BrokerSpec } from '../broker';
 import type { AgentEvent } from '@shared/agent/types';
+import { buildHelper, FAKE_CLAUDE_VERSION_NODE, installFake, removeBrokerState, stopBrokers } from '../../testing/brokerRig';
+import { CLAUDE_MIN_VERSION } from '@shared/agent/claude';
 import { ClaudeAdapter } from './adapter';
 import { brokerProcess } from './brokerProcess';
 
@@ -28,6 +29,7 @@ const newId = (): string => `bp${String(++seq).padStart(6, '0')}x`;
 // A stand-in for the claude binary: answers the SDK's control requests, and answers each
 // user message with its own pid and how many `initialize` requests it has seen.
 const FAKE = `#!/usr/bin/env node
+${FAKE_CLAUDE_VERSION_NODE}
 const rl = require('readline').createInterface({ input: process.stdin });
 let inits = 0;
 let waiting = null; // an approval the binary has asked for and not had answered
@@ -59,24 +61,20 @@ beforeAll(() => {
   const bin = join(work, 'bin');
   mkdirSync(bin);
   helper = join(bin, 'helper');
-  execFileSync('go', ['build', '-o', helper, '.'], {
-    cwd: resolve(__dirname, '../../../../../remote-helper'),
-    env: { ...process.env, GOCACHE: '/tmp/gocache-broker' },
-  });
-  writeFileSync(join(bin, 'claude'), FAKE);
-  chmodSync(join(bin, 'claude'), 0o755);
+  buildHelper(helper);
+  installFake(bin, 'claude', FAKE);
   env = { PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, HOME: work };
   hash = randomBytes(32).toString('hex');
   client = new BrokerClient(new LocalBrokerSpawn(helper, env), hash);
 });
 
 afterAll(async () => {
-  for (const b of await client.list().catch(() => [])) await client.stop(b.id).catch(() => undefined);
-  rmSync(join(`/tmp/cockpit-agent-${process.getuid?.()}`, hash.slice(0, 16)), { recursive: true, force: true });
+  await stopBrokers(client);
+  removeBrokerState(hash);
   rmSync(work, { recursive: true, force: true });
 });
 
-const spec = (): BrokerSpec => ({ harness: 'claude', projectRoot: work, dir: work, sessionId: SESSION, resume: false, projectId: 'p1', profileHash: hash });
+const spec = (): BrokerSpec => ({ harness: 'claude', projectRoot: work, dir: work, sessionId: SESSION, resume: false, projectId: 'p1', profileHash: hash, minVersion: CLAUDE_MIN_VERSION });
 
 /** One SDK query over the broker; sends `prompts` in turn and returns the assistant texts. */
 async function conversation(id: string, from: number, prompts: string[]): Promise<{ texts: string[]; done: () => void }> {
@@ -290,7 +288,7 @@ describe('the SDK over a broker', () => {
 });
 
 describe('ClaudeAdapter over a broker', () => {
-  const adapter = (): ClaudeAdapter => new ClaudeAdapter({ auth: async () => null, sessions: { list: async () => [], history: async () => [] } });
+  const adapter = (): ClaudeAdapter => new ClaudeAdapter({ auth: async () => null, sessions: { list: async () => [], history: async () => [], rename: async () => true } });
   const wait = async (f: () => boolean, ms = 10_000): Promise<void> => {
     const end = Date.now() + ms;
     while (!f()) {

@@ -7,24 +7,27 @@
  * (docs/ARCHITECTURE.md "Settings persistence"):
  * - a save sets the keys its patch names on a FRESH read of the file, so a
  *   process holding an older copy cannot write back keys it never changed
- *   (another app process on the same profile once reverted the terminal backend
- *   this way). The merge is shallow and the result is normalized before it is
- *   written: a key this build does not know is dropped, an invalid value is
- *   replaced by its default, and an object-valued key the patch names is
- *   replaced whole, not merged;
+ *   (another app process on the same profile once reverted a setting this way).
+ *   The merge is shallow and the result is normalized before it is written: a
+ *   key this build does not know is dropped, an invalid value is replaced by its
+ *   default, and an object-valued key the patch names is replaced whole, not
+ *   merged;
  * - `loadSettings` re-reads the file when it changed on disk (a `stat` per call),
  *   so a running app sees another writer's change, and tells its listeners;
- * - the terminal backend in force is the one this process started with or
- *   switched to itself: a backend another writer put in the file is logged and
- *   used from the next launch, because a live switch goes through the switch
- *   flow (it ends the other backend's terminals) and a file edit does not;
  * - a file that cannot be parsed is never overwritten silently: the next save
  *   copies it aside (`config.json.unreadable-<time>.bak`) and says so in the log.
+ *
+ * Cockpit mux is the only terminal backend (docs/DESIGN.md "Terminal backend
+ * default"): whatever the file names, `terminalBackend` is `cockpit-mux` in force
+ * and every save writes that constant, kept only so an older build that opens the
+ * profile reads it. Nothing is written at startup for it.
  */
 import { app, shell } from 'electron';
-import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, statSync } from 'node:fs';
+import { writeFileAtomicSync } from './atomicWrite';
 import { dirname, join } from 'node:path';
 import { normalizeSettings, type AppSettings } from '@shared/settings';
+import { DEFAULT_AGENT_PERMISSIONS } from '@shared/agent/permissions';
 import { logger } from './logger';
 
 type ConfigSource = 'fresh' | 'existing';
@@ -36,51 +39,33 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 /**
- * Resolve configuration at the one boundary that knows both the host platform
- * and whether a config file predates the Cockpit-mux default. Shared settings
- * normalization deliberately stays platform-neutral.
+ * Resolve configuration at the one boundary that knows whether a config file
+ * predates the current defaults.
  *
- * Persisted-data rule for `terminalBackend` (docs/DESIGN.md "Terminal backend
- * default"): an explicit saved value of any kind is kept (except Cockpit mux on
- * Windows, which is not a target there); Cockpit mux is the default where the
- * choice is implicit on a fresh profile. An established profile whose file names
- * no backend keeps the legacy control-mode default: its terminals may be live
- * tmux sessions, and resolving it to Cockpit mux would move them under another
- * backend without the switch confirm. Every save since the key was added writes
- * it, so only a pre-May-2026 file or a profile that never saved lacks it.
+ * Persisted-data rules (docs/DESIGN.md "Terminal backend default"), all in the
+ * shared normalizer except the renderer default:
+ * - `terminalBackend`: any stored value, an absent key and an unreadable file all
+ *   resolve to Cockpit mux. No migration and no prompt.
+ * - the renderer: a fresh profile defaults an omitted renderer to wterm; an
+ *   established one keeps the shared default. An explicit value always wins.
+ * - `devEnv.mode`: `systemd-scope` or no value is the cap; any other string (an
+ *   older build's uncapped value included) is `none`, and is written so.
+ * - a key this build does not know (the settings of the removed backends
+ *   included) has no effect and is not written again, so the next save drops it;
+ *   an older build then reads its own default.
+ * - `agentPermissions` (docs/DESIGN.md "Agent permission defaults (persisted
+ *   data)"): a stored value is kept exactly; a value that is not stored (the key,
+ *   a harness, a field), one this build cannot read and a file that cannot be
+ *   read at all are Ask, by the shared normalizer. The shipped default (Auto) is
+ *   in force only where it is WRITTEN: here, into a fresh profile's first file,
+ *   and by the one-time conversion (agent/permissionDefaultsMigration.ts). So an
+ *   older build's save that drops the key leaves Ask, never Auto.
  */
-export function normalizeConfigSettings(
-  input: unknown,
-  source: ConfigSource,
-  platform: NodeJS.Platform = process.platform,
-): AppSettings {
+export function normalizeConfigSettings(input: unknown, source: ConfigSource): AppSettings {
   const raw = asRecord(input);
-  if (platform === 'win32') {
-    // wterm/libghostty and cockpit-mux are not Windows targets. Preserve every
-    // non-mux explicit selection, but never let a synced mux preference route
-    // a Windows client into the unsupported launcher.
-    return normalizeSettings(
-      {
-        ...raw,
-        ...(raw.terminalBackend === 'cockpit-mux' ? { terminalBackend: 'control-mode' } : {}),
-      },
-      { defaultTerminalBackend: 'control-mode' },
-    );
-  }
-
-  if (source === 'fresh') {
-    // Preserve WTerm as the fresh-install default without coupling the two
-    // independently selectable settings. An explicit fresh config value wins.
-    return normalizeSettings(
-      { terminalRenderer: 'wterm', ...raw },
-      { defaultTerminalBackend: 'cockpit-mux' },
-    );
-  }
-
-  // Existing installations stay on their resolved backend. Never ask them to
-  // migrate: an explicit choice remains intact, and the legacy implicit
-  // default remains control-mode.
-  return normalizeSettings(raw, { defaultTerminalBackend: 'control-mode' });
+  return normalizeSettings(
+    source === 'fresh' ? { terminalRenderer: 'wterm', agentPermissions: DEFAULT_AGENT_PERMISSIONS, ...raw } : raw,
+  );
 }
 
 /** Why the in-force settings changed: this process saved them, or another writer changed the file. */
@@ -96,10 +81,10 @@ export interface ConfigStoreOptions {
   path: () => string;
   /** The profile directory, to tell an established profile (it has `store.db`) from a fresh one. */
   profileDir: () => string | undefined;
-  platform?: NodeJS.Platform;
 }
 
-type FileRead =
+/** One read of the settings file as it is stored: its object, or why there is none. */
+export type FileRead =
   | { kind: 'ok'; raw: Record<string, unknown> }
   | { kind: 'missing' }
   | { kind: 'unreadable'; reason: string };
@@ -117,10 +102,6 @@ export class ConfigStore {
   private readonly listeners = new Set<SettingsListener>();
 
   constructor(private readonly opts: ConfigStoreOptions) {}
-
-  private get platform(): NodeJS.Platform {
-    return this.opts.platform ?? process.platform;
-  }
 
   /** Call `listener` with the settings each time those in force change (a save, or another writer's change). */
   onChange(listener: SettingsListener): () => void {
@@ -179,45 +160,47 @@ export class ConfigStore {
     }
   }
 
+  /**
+   * A fresh read of the file AS STORED, not normalized: which keys it holds, and their values as written. For the
+   * one-time conversions, which must tell a stored value from one that only reads as the same.
+   */
+  readStored(): FileRead {
+    return this.read();
+  }
+
   private write(settings: AppSettings): void {
     const path = this.opts.path();
-    // A temp name of its own: two writers never share one half-written temp file.
-    const tmp = `${path}.${process.pid}.${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}.tmp`;
-    try {
-      writeFileSync(tmp, JSON.stringify(settings, null, 2) + '\n', 'utf8');
-      renameSync(tmp, path);
-    } catch (error) {
-      rmSync(tmp, { force: true });
-      throw error;
-    }
+    writeFileAtomicSync(path, JSON.stringify(settings, null, 2) + '\n');
   }
 
   /** The first read: fresh or established profile, and the defaults a fresh one records. */
   private resolveInitial(): AppSettings {
     // No file location at all (no Electron app): the established-profile defaults, nothing written.
-    if (this.location() === null) return normalizeConfigSettings({}, 'existing', this.platform);
+    if (this.location() === null) return normalizeConfigSettings({}, 'existing');
     const read = this.read();
     if (read.kind === 'ok') {
       this.seen = this.fingerprint();
-      return normalizeConfigSettings(read.raw, 'existing', this.platform);
+      return normalizeConfigSettings(read.raw, 'existing');
     }
     if (read.kind === 'unreadable') {
-      // Conservatively an established profile, so a damaged file does not flip a user from the former tmux
-      // default to a new backend. The file is kept: the next save copies it aside before writing.
+      // Conservatively an established profile, so a damaged file does not change the renderer default.
+      // The file is kept: the next save copies it aside before writing.
       logger.warn(
         `settings file ${this.opts.path()} cannot be read (${read.reason}); using defaults, and the next save keeps a copy of it`,
         'settings',
       );
       this.seen = this.fingerprint();
-      return normalizeConfigSettings({}, 'existing', this.platform);
+      // Nothing of the file is known, so nothing reads as stored: the agent permission defaults are Ask (never the
+      // shipped Auto: a profile that stored Ask must not start sessions looser because its file was damaged).
+      return normalizeConfigSettings({}, 'existing');
     }
     // Older releases did not write config.json until the user changed a
     // preference. The app database is durable evidence that this is an
-    // established profile, so missing settings there must keep the legacy
-    // control-mode default instead of opting the user into Cockpit mux.
+    // established profile, which keeps the shared renderer default instead of
+    // the fresh-install one.
     const profile = this.opts.profileDir();
     const source: ConfigSource = profile && existsSync(join(profile, 'store.db')) ? 'existing' : 'fresh';
-    const settings = normalizeConfigSettings({}, source, this.platform);
+    const settings = normalizeConfigSettings({}, source);
     // Record the resolved first-run defaults. Besides making them inspectable,
     // this keeps a newly initialized store.db from making the next launch look
     // like a legacy profile with no config.
@@ -247,15 +230,7 @@ export class ConfigStore {
       return this.cache;
     }
     const previous = this.cache;
-    const fromDisk = normalizeConfigSettings(read.raw, 'existing', this.platform);
-    if (fromDisk.terminalBackend !== previous.terminalBackend) {
-      logger.warn(
-        `settings file names terminal backend ${fromDisk.terminalBackend}, written outside this app; ` +
-          `this run keeps ${previous.terminalBackend} (switch it in Preferences, or restart to use the file's)`,
-        'settings',
-      );
-    }
-    const next: AppSettings = { ...fromDisk, terminalBackend: previous.terminalBackend };
+    const next = normalizeConfigSettings(read.raw, 'existing');
     if (!sameSettings(next, previous)) {
       this.cache = next;
       this.notify(next, { previous, origin: 'external' });
@@ -282,12 +257,9 @@ export class ConfigStore {
       // Nothing usable on disk: what is in force is the best record of it.
       base = { ...current };
     }
-    const written = normalizeConfigSettings({ ...base, ...patch }, 'existing', this.platform);
-    this.write(written);
+    const next = normalizeConfigSettings({ ...base, ...patch }, 'existing');
+    this.write(next);
     this.seen = this.fingerprint();
-    // The backend in force changes only when the patch names it (see the module comment).
-    const next: AppSettings =
-      'terminalBackend' in patch ? written : { ...written, terminalBackend: current.terminalBackend };
     this.cache = next;
     this.notify(next, { previous: current, origin: 'save' });
     return next;
@@ -320,6 +292,11 @@ export function onSettingsSaved(listener: SettingsListener): () => void {
 
 export function loadSettings(): AppSettings {
   return store.load();
+}
+
+/** See {@link ConfigStore.readStored}. */
+export function readStoredSettings(): FileRead {
+  return store.readStored();
 }
 
 /** See {@link ConfigStore.save}. */

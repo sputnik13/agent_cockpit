@@ -1,59 +1,19 @@
 // @vitest-environment jsdom
 /**
- * agy's composer in the pane (docs/proposals/_active_agy-harness.md wave A2, AT-A2-4): Send now on a queued message,
+ * agy's composer in the pane (docs/design/agent-pane-controls.md wave A2, AT-A2-4): Send now on a queued message,
  * image attach and the `@` file list, each shown only where the agy session reports the capability, so a host older
  * than wave A2 (none of them reported) shows none. Generic pane plumbing fed by the adapter's events.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { act, fireEvent, render, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { emptyAgentView, foldAgentEvent, type AgentSnapshot } from '@shared/agent/fold';
+import { LOCAL, agentApi as api, mountAgentPane, setupAgentPaneTest } from '../testing/agentPaneHarness';
+
 import type { AgentEvent, HarnessCapabilities } from '@shared/agent/types';
 import { PNG_1PX, pngImage } from '@shared/agent/fixtures/images';
 
-// `agentCockpit` captures `window.api` at import time: install the fake first.
-const api = vi.hoisted(() => {
-  const fake = {
-    homeDir: vi.fn(),
-    provider: { listDir: vi.fn().mockResolvedValue([]), resolvePath: vi.fn() },
-    agent: {
-      attach: vi.fn(),
-      close: vi.fn(),
-      send: vi.fn(),
-      rename: vi.fn(),
-      compact: vi.fn(),
-      goal: vi.fn(),
-      interrupt: vi.fn(),
-      setModel: vi.fn(),
-      setSetting: vi.fn(),
-      sendQueuedNow: vi.fn(),
-      sendAllQueuedNow: vi.fn(),
-      cancelQueued: vi.fn(),
-      takeBackQueued: vi.fn(),
-      pickImages: vi.fn(),
-      searchFiles: vi.fn(),
-      harnessStatus: vi.fn(),
-      snapshot: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
-
-import { useProjectsStore } from '../providerClient';
-import { resetAgentStoreForTest } from './agentStore';
-import { AgentPane } from './AgentPane';
 import { useDraftStore } from './draftStore';
-import { useHarnessStatusStore } from './harnessStatusStore';
 
-const LOCAL = 'p-local';
 const ref = { projectId: LOCAL, agentId: 'ag' };
 
 const flush = async (): Promise<void> => {
@@ -79,15 +39,7 @@ const RUNNING: AgentEvent[] = [
 ];
 const A2 = { steer: true, images: true, fileMentions: true };
 
-async function mount(events: AgentEvent[]) {
-  let view = emptyAgentView('e');
-  events.forEach((event, i) => (view = foldAgentEvent(view, { epoch: 'e', seq: i + 1, event })));
-  const snap = { ...view, agentId: 'ag', cwd: '/repo', harness: 'agy', link: 'attached', linkDetail: null } as AgentSnapshot;
-  api.agent.snapshot.mockResolvedValue(snap);
-  const r = render(<AgentPane projectId={LOCAL} agentId="ag" active />);
-  await flush();
-  return r;
-}
+const mount = (events: AgentEvent[]) => mountAgentPane(events, { harness: 'agy', flush });
 
 const box = (r: ReturnType<typeof render>): HTMLTextAreaElement => r.getByRole('textbox') as HTMLTextAreaElement;
 const attachButton = (r: ReturnType<typeof render>) => r.container.querySelector('[data-agent-attach-image]');
@@ -98,17 +50,7 @@ const type = (el: HTMLTextAreaElement, value: string): void => {
   fireEvent.keyUp(el, { key: value.at(-1) ?? '' });
 };
 
-beforeEach(() => {
-  for (const fn of Object.values(api.agent)) {
-    fn.mockReset();
-    fn.mockResolvedValue(undefined);
-  }
-  resetAgentStoreForTest();
-  useHarnessStatusStore.setState({ byProject: {} });
-  useDraftStore.setState({ byKey: {} });
-  useProjectsStore.setState({ projects: [{ id: LOCAL, label: LOCAL, kind: 'local', connection: { kind: 'local', rootPath: '/repo' } }] as never, activeId: LOCAL });
-});
-afterEach(() => cleanup());
+setupAgentPaneTest({ reset: () => useDraftStore.setState({ byKey: {} }) });
 
 describe("agy's Send now", () => {
   it('a queued message during a running turn offers Send now, which asks main to add it to the turn', async () => {

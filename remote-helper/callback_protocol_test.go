@@ -66,10 +66,12 @@ func TestOnlyOpenIsAllowlisted(t *testing.T) {
 	}
 }
 
-func TestEnvelopeAcceptsATmuxPaneAMuxPaneAndNoPane(t *testing.T) {
-	tmux := parseCallbackEnvelope(validRequest(map[string]any{"pane": map[string]any{"kind": "tmux", "id": "%12"}}))
-	if !tmux.ok || tmux.id != 5 || tmux.op != "open" || tmux.pane == nil || *tmux.pane != (callbackPane{"tmux", "%12"}) {
-		t.Fatalf("tmux envelope: %+v", tmux)
+func TestEnvelopeAcceptsAMuxPaneNoPaneAndTreatsAnotherKindAsNoPane(t *testing.T) {
+	for _, kind := range []string{"screen", "other"} {
+		other := parseCallbackEnvelope(validRequest(map[string]any{"pane": map[string]any{"kind": kind, "id": "%12"}}))
+		if !other.ok || other.id != 5 || other.op != "open" || other.pane != nil {
+			t.Fatalf("a %q pane must be no pane, not a refusal: %+v", kind, other)
+		}
 	}
 	mux := parseCallbackEnvelope(validRequest(map[string]any{"pane": map[string]any{"kind": "mux", "id": "term-3"}}))
 	if !mux.ok || mux.pane == nil || *mux.pane != (callbackPane{"mux", "term-3"}) {
@@ -162,15 +164,15 @@ func TestEnvelopeLeavesTheAllowlistToTheCaller(t *testing.T) {
 
 func TestEnvelopeRejectsAMalformedPaneButAcceptsAMissingOne(t *testing.T) {
 	bad := []any{
-		"tmux",
+		"mux",
 		[]any{},
 		map[string]any{},
-		map[string]any{"kind": "tmux"},
-		map[string]any{"kind": "screen", "id": "%1"},
-		map[string]any{"kind": "tmux", "id": ""},
-		map[string]any{"kind": "tmux", "id": 7},
-		map[string]any{"kind": "tmux", "id": "a\nb"},
-		map[string]any{"kind": "tmux", "id": "a\u0000b"},
+		map[string]any{"kind": "mux"},
+		map[string]any{"kind": 7, "id": "%1"},
+		map[string]any{"kind": "mux", "id": ""},
+		map[string]any{"kind": "mux", "id": 7},
+		map[string]any{"kind": "mux", "id": "a\nb"},
+		map[string]any{"kind": "mux", "id": "a\u0000b"},
 		map[string]any{"kind": "mux", "id": strings.Repeat("k", 129)},
 	}
 	for _, pane := range bad {
@@ -222,8 +224,8 @@ func TestPaneFromEnvironmentFixtures(t *testing.T) {
 
 func TestPaneFromEnvironmentProducesAPaneTheEnvelopeAccepts(t *testing.T) {
 	pane := paneFromEnv(func(key string) string {
-		if key == "TMUX_PANE" {
-			return "%4"
+		if key == callbackMuxKeyEnv {
+			return "term-4"
 		}
 		return ""
 	})

@@ -1,8 +1,9 @@
 /**
- * Projects as names (step 4, P4.6; docs/design/ui-host-project-model.md "Project tabs and switching"): New project
- * (a name only), Delete project with an explicit choice for its windows, and Merge into another project.
+ * Projects as names (step 4; docs/design/ui-host-project-model.md "Project tabs and switching"): Rename, Delete
+ * project with an explicit choice for its windows, and Merge into another project. New project (a name and a
+ * folder) is `ProjectFolderDialog.tsx`.
  *
- * Main decides and does everything (`projects:create`, `projects:delete {disposition}`, `projects:merge`); these
+ * Main decides and does everything (`projects:rename`, `projects:delete {disposition}`, `projects:merge`); these
  * dialogs say what will happen before it does, ask main, and show its answer. A delete never has a default: the
  * primary button is off until the user picks what happens to the windows, and nothing is preselected (closing ends
  * sessions). A delete that main could not complete (`windows-remain`) keeps the project and lists each window that
@@ -10,21 +11,19 @@
  * open.
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import type { NameOnlyProjectInfo, ProjectDeleteDisposition, ProjectDeleteResult } from '@shared/windows';
+import type { ProjectDeleteDisposition, ProjectDeleteResult, ProjectRenameResult } from '@shared/windows';
 import { agentCockpit, useProjectsStore } from '../providerClient';
 import { Button, Dialog, Field, cn, showToast } from '../ui';
-import { useSettingsStore } from '../settings';
 import { muxSliceOf, useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { windowHasTerminal } from '../terminal/muxTopologyModel';
 import { useNameOnlyProjectsStore, useOrphansStore } from '../windows/projectsAsNames';
-import { homeHostOf, moveTargets, type MoveTargetOption } from '../windows/windowMove';
+import { moveTargets, type MoveTargetOption } from '../windows/windowMove';
 import { tabLabelsOf, useTerminalTabLabelsStore } from '../workspace/terminalTabLabelsStore';
 import { unifiedSelectHandle } from '../workspace/unifiedTabNav';
 import { useHarnessStore } from '../agent/harnessStore';
+import { ipcErrorText } from '../providerClient/ipcError';
+import { addressFieldClass } from '../hosts/AddressFields';
 
-const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-const field =
-  'h-[28px] w-full rounded border border-control-edge bg-bg px-[8px] text-[13px] text-fg outline-none focus-ring aria-[invalid=true]:border-removed';
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 
 /** A project the dialogs act on: a listed one, or one with a name only (no windows). */
@@ -35,16 +34,35 @@ export interface LifecycleProject {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// New project
+// A project's name: Rename
 
-export function NewProjectDialog({
+/**
+ * The one-line name dialog behind Rename: a labelled name field (one line, at most 200 characters)
+ * whose error line shows an empty name or main's refusal. `onSubmit` gets the trimmed, non-empty name and resolves to
+ * the refusal's sentence, or to null once it is done (the dialog then closes).
+ */
+function ProjectNameDialog({
   open,
   onOpenChange,
-  onCreated,
+  initialName,
+  title,
+  description,
+  submitLabel,
+  busyLabel,
+  selectOnOpen = false,
+  onSubmit,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onCreated?: (project: NameOnlyProjectInfo) => void;
+  /** What the field holds each time the dialog opens. */
+  initialName: string;
+  title: string;
+  description: string;
+  submitLabel: string;
+  busyLabel: string;
+  /** Select the prefilled name when the dialog opens. */
+  selectOnOpen?: boolean;
+  onSubmit: (label: string) => Promise<string | null>;
 }): JSX.Element {
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -52,10 +70,10 @@ export function NewProjectDialog({
   const inputRef = useRef<HTMLInputElement | null>(null);
   useEffect(() => {
     if (!open) return;
-    setName('');
+    setName(initialName);
     setError(null);
     setBusy(false);
-  }, [open]);
+  }, [open, initialName]);
   const submit = async (): Promise<void> => {
     if (busy) return;
     const label = name.trim();
@@ -67,20 +85,11 @@ export function NewProjectDialog({
     setBusy(true);
     setError(null);
     try {
-      const result = await useNameOnlyProjectsStore.getState().create(label);
-      if (!result.ok) {
-        setError(result.message);
-        return;
-      }
-      onOpenChange(false);
-      onCreated?.(result.project);
-      showToast({
-        tone: 'success',
-        message: `Created “${result.project.label}”.`,
-        detail: 'It has no windows yet. To give it one, open a tab’s menu and choose Move to project…',
-      });
+      const refusal = await onSubmit(label);
+      if (refusal === null) onOpenChange(false);
+      else setError(refusal);
     } catch (e) {
-      setError(msg(e));
+      setError(ipcErrorText(e));
     } finally {
       setBusy(false);
     }
@@ -91,11 +100,12 @@ export function NewProjectDialog({
       onOpenChange={(next) => {
         if (!busy || next) onOpenChange(next);
       }}
-      title="New project"
-      description="A project is a named group of windows. It starts empty; the first window you move into it places it on that window's host and directory."
+      title={title}
+      description={description}
       onOpenAutoFocus={(e) => {
         e.preventDefault();
         inputRef.current?.focus();
+        if (selectOnOpen) inputRef.current?.select();
       }}
       footer={
         <>
@@ -103,7 +113,7 @@ export function NewProjectDialog({
             Cancel
           </Button>
           <Button variant="primary" onClick={() => void submit()} disabled={busy}>
-            {busy ? 'Creating…' : 'Create project'}
+            {busy ? busyLabel : submitLabel}
           </Button>
         </>
       }
@@ -119,7 +129,7 @@ export function NewProjectDialog({
             <input
               {...control}
               ref={inputRef}
-              className={field}
+              className={addressFieldClass}
               value={name}
               autoComplete="off"
               maxLength={200}
@@ -128,10 +138,53 @@ export function NewProjectDialog({
           )}
         </Field>
         <button type="submit" className="sr-only" tabIndex={-1} aria-hidden>
-          Create project
+          {submitLabel}
         </button>
       </form>
     </Dialog>
+  );
+}
+
+/** `projects:rename`; a bridge without it (an older preload, a test double) cannot rename. */
+async function renameProject(projectId: string, label: string): Promise<ProjectRenameResult> {
+  const rename = (agentCockpit.windows as { renameProject?: (id: string, l: string) => Promise<ProjectRenameResult> }).renameProject;
+  if (typeof rename !== 'function') return { ok: false, reason: 'invalid', message: 'This version of the app cannot rename a project.' };
+  return rename(projectId, label);
+}
+
+/**
+ * Rename a project (a listed one or one with a name only): one line, prefilled and selected. Only the name changes;
+ * the project's connection and windows are left as they are. Opened from a project tab (double-click) and from
+ * Manage projects.
+ */
+export function RenameProjectDialog({
+  project,
+  onOpenChange,
+}: {
+  /** The project to rename; null while closed. */
+  project: Pick<LifecycleProject, 'id' | 'label'> | null;
+  onOpenChange: (open: boolean) => void;
+}): JSX.Element {
+  return (
+    <ProjectNameDialog
+      open={project !== null}
+      onOpenChange={onOpenChange}
+      initialName={project?.label ?? ''}
+      title={`Rename “${project?.label ?? ''}”`}
+      description="Only the name changes: the project's windows and connections stay as they are."
+      submitLabel="Rename"
+      busyLabel="Renaming…"
+      selectOnOpen
+      onSubmit={async (label) => {
+        if (!project || label === project.label) return null;
+        const result = await renameProject(project.id, label);
+        if (!result.ok) return result.message;
+        // Main also sends `evt:projects-changed`; reading now shows the name at once.
+        void useProjectsStore.getState().refresh();
+        void useNameOnlyProjectsStore.getState().refresh();
+        return null;
+      }}
+    />
   );
 }
 
@@ -141,49 +194,35 @@ export function NewProjectDialog({
 /** The windows of a project, as far as the renderer can count them before main does the delete. */
 export interface WindowsSummary {
   agents: number;
-  /** Cockpit mux terminal windows at the home (null: its topology is not loaded, so main counts them). */
+  /** Cockpit mux terminal windows on the project folder's host (null: its topology is not loaded, so main counts them). */
   homeTerminals: number | null;
   /** Recorded terminal windows on other hosts. */
   otherHostTerminals: number;
-  /** The terminal backend is tmux: its terminal windows never move, and a delete leaves them as a remove does. */
-  tmux: boolean;
 }
 
-/** Read a project's windows: main's records, and the home's mux topology when it is loaded. */
+/** Read a project's windows: main's records, and the project folder's host's mux topology when it is loaded. */
 export async function summarizeWindows(projectId: string): Promise<WindowsSummary> {
   const [agents, terminals] = await Promise.all([
     agentCockpit.windows.list(projectId),
     typeof agentCockpit.windows.listTerminals === 'function' ? agentCockpit.windows.listTerminals(projectId) : Promise.resolve([]),
   ]);
-  const backend = useSettingsStore.getState().settings.terminalBackend;
-  const tmux = backend !== 'cockpit-mux';
   const slice = muxSliceOf(useMuxTopologyStore.getState(), projectId);
-  const homeTerminals = tmux
-    ? 0
-    : slice.loaded
-      ? slice.snapshot.sessions.reduce((n, s) => n + s.windows.filter(windowHasTerminal).length, 0)
-      : null;
-  return { agents: agents.length, homeTerminals, otherHostTerminals: terminals.length, tmux };
+  const homeTerminals = slice.loaded
+    ? slice.snapshot.sessions.reduce((n, s) => n + s.windows.filter(windowHasTerminal).length, 0)
+    : null;
+  return { agents: agents.length, homeTerminals, otherHostTerminals: terminals.length };
 }
 
 function SummaryText({ summary }: { summary: WindowsSummary }): JSX.Element {
-  const parts = [plural(summary.agents, 'agent window')];
-  if (!summary.tmux) {
-    parts.push(
-      summary.homeTerminals === null
-        ? 'its terminal windows at its home (counted when it runs)'
-        : plural(summary.homeTerminals + summary.otherHostTerminals, 'terminal window'),
-    );
-  }
+  const parts = [
+    plural(summary.agents, 'agent window'),
+    summary.homeTerminals === null
+      ? 'its terminal windows on its project folder’s host (counted when it runs)'
+      : plural(summary.homeTerminals + summary.otherHostTerminals, 'terminal window'),
+  ];
   return (
     <div className="flex flex-col gap-[4px]" data-delete-summary>
       <p>This project has {parts.join(' and ')}.</p>
-      {summary.tmux ? (
-        <p className="text-dim">
-          Its tmux terminal windows cannot move between projects. Whatever you choose, they are left as removing a
-          project always left them.
-        </p>
-      ) : null}
     </div>
   );
 }
@@ -266,15 +305,11 @@ function ResultProblem({ projectId, result }: { projectId: string; result: Extra
   );
 }
 
-/** The other projects a project's windows can be moved into (its home host's; name-only projects take any). */
+/** The other projects a project's windows can be moved into (any project: each window stays on its own host). */
 function useTargets(project: LifecycleProject | null): MoveTargetOption[] {
   const projects = useProjectsStore((s) => s.projects);
   const nameOnly = useNameOnlyProjectsStore((s) => s.projects);
-  return useMemo(() => {
-    if (!project) return [];
-    const host = homeHostOf(project.id);
-    return host ? moveTargets(project.id, host, projects, nameOnly) : [];
-  }, [project, projects, nameOnly]);
+  return useMemo(() => (project ? moveTargets(project.id, projects, nameOnly) : []), [project, projects, nameOnly]);
 }
 
 function TargetList({
@@ -316,11 +351,8 @@ function TargetRadio({
   onChange: () => void;
 }): JSX.Element {
   const noteId = useId();
-  const note = target.refusal
-    ? "Its home is on another host, so this project's windows cannot move there."
-    : target.nameOnly
-      ? 'No windows yet: the first window placed in it decides its host.'
-      : null;
+  // A refusal is its own sentence (`MoveTargetOption.refusal`); no project is refused for where its folder is.
+  const note = target.refusal ?? (target.nameOnly ? 'No windows yet: the first window placed in it decides its project folder.' : null);
   return (
     <div className="flex flex-col px-[4px] py-[1px]">
       <label className={cn('flex items-center gap-[8px] text-[13px]', target.refusal && 'text-muted')}>
@@ -405,7 +437,7 @@ export function DeleteProjectDialog({
     let live = true;
     summarizeWindows(project.id)
       .then((s) => live && setSummary(s))
-      .catch((e: unknown) => live && setSummaryError(msg(e)));
+      .catch((e: unknown) => live && setSummaryError(ipcErrorText(e)));
     return () => {
       live = false;
     };
@@ -439,7 +471,7 @@ export function DeleteProjectDialog({
       deletedToast(project.label, result, disposition.kind === 'move' ? targets.find((t) => t.projectId === disposition.targetProjectId)?.label : undefined);
       refreshAfterLifecycle();
     } catch (e) {
-      setProblem({ ok: false, reason: 'failed', message: `The project was not deleted: ${msg(e)}` });
+      setProblem({ ok: false, reason: 'failed', message: `The project was not deleted: ${ipcErrorText(e)}` });
     } finally {
       setBusy(false);
     }
@@ -599,7 +631,7 @@ export function MergeProjectDialog({
       deletedToast(project.label, result, into?.label);
       refreshAfterLifecycle();
     } catch (e) {
-      setProblem({ ok: false, reason: 'failed', message: `The projects were not merged: ${msg(e)}` });
+      setProblem({ ok: false, reason: 'failed', message: `The projects were not merged: ${ipcErrorText(e)}` });
     } finally {
       setBusy(false);
     }

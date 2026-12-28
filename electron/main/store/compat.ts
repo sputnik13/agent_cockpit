@@ -7,7 +7,7 @@
  * The shadow is advisory. A missing or unreadable shadow degrades to "adopt everything, report
  * nothing" (`baseline: false`), never to data loss; nothing here writes `agent_cockpit_projects`.
  *
- * Nothing in the app reads or writes the shadow yet (package P4.1); the start-up diff and the orphan
+ * Nothing in the app reads or writes the shadow yet; the start-up diff and the orphan
  * notice it feeds are later packages.
  */
 import { createHash } from 'node:crypto';

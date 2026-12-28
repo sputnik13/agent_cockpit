@@ -1,5 +1,5 @@
 /**
- * The borrowed SFTP of a remote location (step 4, P4.3): which project's transport a byte-exact location read uses,
+ * The borrowed SFTP of a remote location: which project's transport a byte-exact location read uses,
  * the guards on lending it, and what a read does when the lender goes away (before or during the read).
  */
 import { existsSync, mkdtempSync, readdirSync } from 'node:fs';
@@ -11,7 +11,7 @@ import { RemoteProvider } from '../providers/remote';
 import { RemoteLocationReads, type LocationSftp } from '../providers/remote/locationReads';
 import type { HelperRpcClient } from '../providers/remote/rpcClient';
 import { LocationReadUnsupportedError } from './errors';
-import { sftpOnHostOf } from './sftpBorrow';
+import { lenderOrder, sftpOnHostOf } from './sftpBorrow';
 
 const SPEC = { kind: 'remote' as const, host: 'example.invalid', user: 'deploy', port: 22, remotePath: '/srv/repo' };
 
@@ -89,5 +89,32 @@ describe('a location read with a borrowed SFTP', () => {
     await expect(reads.exportFile('a.bin', join(dir, 'out'))).rejects.toThrow(/channel closed/);
     expect(existsSync(join(dir, 'out'))).toBe(false);
     expect(readdirSync(dir)).toEqual([]);
+  });
+});
+
+describe('lenderOrder: project folder sessions first, then presences on other hosts', () => {
+  it('keeps listOpen() order first and appends every other session once', () => {
+    expect(lenderOrder(['b', 'a'], ['a', 'a\0h2', 'b', 'c\0h2'])).toEqual(['b', 'a', 'a\0h2', 'c\0h2']);
+  });
+
+  it('a location reached only through a presence on another host borrows that presence\'s SFTP', () => {
+    // No project folder session is on the host: the first lender able to lend is the presence.
+    const sessions: Record<string, ReturnType<typeof lender>> = {
+      a: lender('a (its folder is on another host)', null),
+      'a\0h2': lender('a on h2', fakeSftp('presence')),
+    };
+    const order = lenderOrder(['a'], Object.keys(sessions));
+    expect((sftpOnHostOf(order.map((id) => sessions[id]), 'h2') as { tag?: string } | null)?.tag).toBe('presence');
+    // Without the presences nothing lends (the read would refuse `location-read-unsupported`).
+    expect(sftpOnHostOf(lenderOrder(['a'], ['a']).map((id) => sessions[id]), 'h2')).toBeNull();
+  });
+
+  it('a project folder session on the host is still preferred to a presence', () => {
+    const sessions: Record<string, ReturnType<typeof lender>> = {
+      'a\0h2': lender('a on h2', fakeSftp('presence')),
+      b: lender('b at h2', fakeSftp('home')),
+    };
+    const order = lenderOrder(['b'], Object.keys(sessions));
+    expect((sftpOnHostOf(order.map((id) => sessions[id]), 'h2') as { tag?: string } | null)?.tag).toBe('home');
   });
 });

@@ -1,20 +1,13 @@
 import { create } from 'zustand';
 import type { BeadsComment, BeadsCreateInput, BeadsTaskGraph } from '@shared/ipc/channels';
-import { logDiagnostic, projectLogScope } from '../providerClient';
+import { locationLogScope, logDiagnostic } from '../providerClient';
+import { parseLocationKey } from '@shared/hostProject/keys';
 import { locationReads, type ReadTarget } from '@renderer/locations/reads';
 import { memoryProjectOf, readTargetOf, useActiveKey } from '@renderer/workspace/navigationStore';
 import { readFocus, writeFocus } from '@renderer/workspace/focusMemory';
 import { selectionBase } from '@renderer/worktree/worktreeStore';
-
-/** Strip Electron's IPC wrapper noise from a thrown error so the inline message
- *  shows br's own text (FA-6 / D-2: error message string inline). */
-function writeError(e: unknown): string {
-  const msg = e instanceof Error ? e.message : String(e);
-  return msg
-    .replace(/^Error invoking remote method '[^']*':\s*/, '')
-    .replace(/^(Error:\s*)+/, '')
-    .trim();
-}
+import { ipcErrorText } from '@renderer/providerClient/ipcError';
+import { withoutKey } from '../lib/recordOps';
 
 /** Structural equality of two task graphs for refresh dedupe. Compares issue
  *  count + each issue's mutable fields and the dependency edge set; cheap enough
@@ -132,7 +125,7 @@ function emptySlice(memory: string | null): BeadsSlice {
 }
 
 /**
- * Renderer Beads workgraph store, keyed per LOCATION (`byLocation`, step 4 P4.3).
+ * Renderer Beads workgraph store, keyed per LOCATION (`byLocation`).
  * Each shown location owns an isolated slice resident while a connected project
  * shows or is at it, so a switch renders the selected project's shown location
  * instantly and never bleeds another location's tasks (FR1–FR3). The remembered
@@ -264,7 +257,7 @@ export const useBeadsStore = create<BeadsState>((set, get) => {
           if (priorError !== reason) {
             logDiagnostic('error', 'workgraph', `Could not load the workgraph: ${reason}`, {
               event: 'workgraph.read.failed',
-              scope: projectLogScope(mem(key)),
+              scope: locationLogScope(mem(key), parseLocationKey(key)?.hostId),
             });
           }
           patch(key, { loading: false, error: reason });
@@ -311,7 +304,7 @@ export const useBeadsStore = create<BeadsState>((set, get) => {
         await get().load(key);
         return null;
       } catch (e) {
-        return writeError(e);
+        return ipcErrorText(e);
       }
     },
     beadsReopen: async (key, issueId) => {
@@ -320,7 +313,7 @@ export const useBeadsStore = create<BeadsState>((set, get) => {
         await get().load(key);
         return null;
       } catch (e) {
-        return writeError(e);
+        return ipcErrorText(e);
       }
     },
     beadsComment: async (key, issueId, message) => {
@@ -330,7 +323,7 @@ export const useBeadsStore = create<BeadsState>((set, get) => {
         // refreshes its comment list.
         return null;
       } catch (e) {
-        return writeError(e);
+        return ipcErrorText(e);
       }
     },
     beadsCreate: async (key, input) => {
@@ -339,7 +332,7 @@ export const useBeadsStore = create<BeadsState>((set, get) => {
         await get().load(key);
         return null;
       } catch (e) {
-        return writeError(e);
+        return ipcErrorText(e);
       }
     },
     beadsListComments: async (key, issueId) => {
@@ -347,7 +340,7 @@ export const useBeadsStore = create<BeadsState>((set, get) => {
         const comments = await locationReads.beadsListComments(sourceOf(key), issueId, baseOf(key));
         return { comments, error: null };
       } catch (e) {
-        return { comments: [], error: writeError(e) };
+        return { comments: [], error: ipcErrorText(e) };
       }
     },
 
@@ -357,8 +350,7 @@ export const useBeadsStore = create<BeadsState>((set, get) => {
     evict: (key) =>
       set((s) => {
         if (!(key in s.byLocation)) return s;
-        const next = { ...s.byLocation };
-        delete next[key];
+        const next = withoutKey(s.byLocation, key);
         return { byLocation: next };
       }),
   };

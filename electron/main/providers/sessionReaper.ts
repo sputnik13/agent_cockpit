@@ -4,14 +4,14 @@
  * session that has gone unused past the configured threshold via the clean
  * `SessionManager.close()` teardown path (eviction listeners + ConnectionMachine
  * disconnect). Aging-out is non-destructive: the project stays in the list and
- * server-side tmux survives, so re-selecting it reconnects on demand.
+ * its mux daemon and panes survive, so re-selecting it reconnects on demand.
  *
- * Distinct from the renderer-side pane/terminal reapers (`startReaper`/
- * `sweepIdle` in terminalRegistry.ts / controlPaneRegistry.ts), which GC DOM
+ * Distinct from the renderer-side terminal reaper (`startReaper`/`sweepIdle`
+ * in terminalRegistry.ts), which GCs DOM
  * terminals with the opposite "background output doesn't count" rule. This one
  * is the FIRST periodic timer in the main process.
  *
- * See docs/proposals/_active_session-idle-aging.md.
+ * See docs/ARCHITECTURE.md "Connection State Machine".
  */
 import type { AppSettings } from '@shared/settings';
 import type { ConnectionStatus } from './types';
@@ -32,7 +32,7 @@ export const AGED_OUT_DETAIL = 'idle — aged out (re-select to reconnect)';
  */
 export interface ReaperSessionManager {
   listOpen(): string[];
-  /** Every live session, attachments to other hosts included (P4.5); absent: `listOpen()`. */
+  /** Every live session, attachments to other hosts included; absent: `listOpen()`. */
   listScopes?(): string[];
   activeProjectId(): string | null;
   get(id: string): { readonly kind: 'local' | 'remote' } | undefined;
@@ -61,7 +61,7 @@ export interface SessionReaperHandle {
  *
  * Candidate gating (per FR1–FR3 + remote-only v1):
  *   - skip the active/focused session (FR2), and every attachment of the active project to another host: an
- *     attachment holds windows of its project, so "never a host with a window in the active project" (P4.5)
+ *     attachment holds windows of its project, so "never a host with a window in the active project"
  *   - skip non-remote sessions (remote-only v1)
  *   - skip sessions whose status is not `connected` (covers connecting/
  *     reconnecting/failed/disconnected — FR3)

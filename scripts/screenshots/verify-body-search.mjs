@@ -5,57 +5,23 @@
 //
 // Run: node scripts/screenshots/verify-body-search.mjs
 
-import { _electron as electron } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
-import { mkdtempSync } from 'node:fs';
+import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { generateFixture } from './fixture.mjs';
+import { createRun, launchApp, addProject, closeApp, cleanup, sleep } from './driver.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = join(HERE, '..', '..');
-const MAIN = join(ROOT, 'out', 'main', 'index.js');
-const TMUX_SOCKET = 'agent-cockpit-verify';
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function killSessions() {
-  try {
-    execFileSync('tmux', ['-L', TMUX_SOCKET, 'kill-server']);
-  } catch {
-    /* none */
-  }
-}
+const RUN = createRun('vbs');
 
 async function main() {
   const fixture = generateFixture();
-  const userDataDir = mkdtempSync(join(tmpdir(), 'agent-cockpit-verify-'));
-  const app = await electron.launch({
-    args: [
-      MAIN,
-      '--headless',
-      `--user-data-dir=${userDataDir}`,
-      `--tmux-socket=${TMUX_SOCKET}`,
-    ],
-  });
-  const win = await app.firstWindow();
-  win.setDefaultTimeout(15000);
-  await win.waitForLoadState('domcontentloaded');
+  const { app, win } = await launchApp(RUN, { timeout: 15000 });
 
-  await win.evaluate(async ({ rootPath }) => {
-    const p = await window.api.projects.add({
-      label: 'Demo Notes',
-      connection: { kind: 'local', rootPath },
-    });
-    await window.api.projects.activate(p.id);
-  }, { rootPath: fixture });
-  await win.reload();
-  await win.waitForLoadState('domcontentloaded');
-  await sleep(6000);
+  await addProject(win, { label: 'Demo Notes', connection: { kind: 'local', rootPath: fixture }, settleMs: 6000 });
   console.log('app loaded; probing for Search box…');
 
   await win.screenshot({ path: join(tmpdir(), 'verify-before.png') });
-  const search = win.locator('input[placeholder="Search…"]').first();
+  // The Workgraph search field (BeadsPanel.tsx): `aria-label="Search tasks"`, placeholder "Search title, id or text".
+  const search = win.locator('input[aria-label="Search tasks"]').first();
   const n = await search.count();
   console.log('Search inputs found:', n);
   if (n === 0) {
@@ -99,17 +65,17 @@ async function main() {
   results.push({ name: 'no-match empty state', pass: emptyState > 0 });
   console.log(`${emptyState > 0 ? 'PASS' : 'FAIL'}  no-match empty state: "No tasks match"×${emptyState} (want>0)`);
 
-  // app.close() can hang on tmux control-mode teardown; don't block on it.
-  await Promise.race([app.close().catch(() => {}), sleep(3000)]);
-  killSessions();
+  // app.close() can hang on teardown; do not block on it.
+  await closeApp(app);
+  await cleanup(RUN);
 
   const allPass = results.every((r) => r.pass);
   console.log(`\n${allPass ? '✅ ALL PASS' : '❌ FAILURES'}`);
   process.exit(allPass ? 0 : 1);
 }
 
-main().catch((e) => {
+main().catch(async (e) => {
   console.error(e);
-  killSessions();
+  await cleanup(RUN);
   process.exit(1);
 });

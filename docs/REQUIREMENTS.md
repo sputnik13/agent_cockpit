@@ -22,20 +22,17 @@ In scope:
   (filesystem) and **Remote** (SSH).
 - An embedded `xterm.js` terminal as a first-class, dockable center surface
   running an interactive CLI agent harness. Local and remote terminal sessions
-  persist across restarts. Three terminal backends ship and are selectable in Preferences (`terminalBackend`):
-  the session-per-tab and tmux control-mode (`-CC`) models, which run inside
-  `tmux` on a dedicated `agent-cockpit` socket (local via `node-pty`, remote over an
-  SSH PTY shell) and are kept for hosts that use them, plus **Cockpit mux**:
-  a standalone Ghostty-native PTY multiplexer with persistent local and remote
-  sessions, a DOM wterm/libghostty renderer, and no tmux dependency. Cockpit mux
-  is the default for fresh macOS/Linux installs; existing users silently retain
-  their selected backend, with no migration prompt or automatic switch. Users may
-  change it explicitly in Preferences, and Windows remains on a tmux backend.
+  persist across restarts. The one terminal backend is **Cockpit mux**: a standalone
+  Ghostty-native PTY multiplexer daemon with persistent local and remote sessions,
+  rendered by the selected pane renderer (wterm/libghostty or xterm.js). Every profile
+  uses it, whatever an older build stored, with no migration and no setting to choose
+  another; terminal sessions an older build left in another multiplexer are not
+  touched.
 - A per-project **Run panel**: a saved run command (e.g. `npm run dev`) executed
-  in its own persistent `tmux` tty (the `agent-cockpit-run-<projectId>` session),
+  in its own persistent mux tty (terminal key `run`, kept out of the tab strip),
   with Run/Stop controls. It is a peer of the terminal in the left column.
-- A **Sessions panel** listing the `tmux` sessions on the cockpit socket, with
-  manual attach and kill/cleanup of detached or orphaned sessions.
+- A **Sessions dialog** listing the Cockpit mux sessions of every project, with pin
+  and destroy, and the agent panes no session of this app runs in (orphans).
 - A **static-binary remote helper** (Go), auto-provisioned over SSH/SFTP on
   first connect, serving a narrow read RPC (file read, stat, git
   status/diff/worktrees, beads read, fs-watch) over the SSH channel — no bulk
@@ -53,12 +50,12 @@ In scope:
   task detail, notes, since-seen. All are read-only except **task detail**, which
   mutates beads issue state via the `br` CLI (close/reopen/comment/create — NFR-2).
 - **Unified terminal and agent tabs**: the centre terminal group shows one tab strip of
-  terminal tabs (any backend) and agent tabs (native Claude, Codex, Pi or Antigravity sessions,
-  run on the project's own host, local or remote; experimental), with one `+` menu, a per-project tab order, consent
+  terminal tabs (Cockpit mux windows) and agent tabs (native Claude, Codex, Pi or Antigravity sessions,
+  run on any listed host the project uses, local or remote; experimental), with one `+` control, a per-project tab order, consent
   remembered once per directory, shared attention states and explicit hand-offs between the
   two kinds of tab (FR-16, FR-24, NFR-8). The former separate Agents dock panel is retired.
-- A **terminal callback**: from any cockpit terminal pane (local or remote; tmux or
-  Cockpit mux), `"$COCKPIT_CLI" open <path>` opens that file as a tab in the Content
+- A **terminal callback**: from any cockpit terminal pane (local or remote),
+  `"$COCKPIT_CLI" open <path>` opens that file as a tab in the Content
   panel of the pane's own project, over a per-project, default-deny socket whose access
   control is the filesystem (FR-15, NFR-7).
 - An **attention inbox**: one list, across projects, of the agent windows that need the user,
@@ -68,8 +65,9 @@ In scope:
 - An **All projects area**: a second dock beside the project workbench whose content does not
   change with the active project, holding the attention inbox and a Hosts list (FR-20).
 - **Projects as groups of windows**: panels that show one location (a directory on a host) and
-  follow the active window or stay pinned (FR-21); terminal windows on hosts other than the
-  project's home (FR-22); projects created from a name, windows moved between projects, and
+  follow the active window or stay pinned, on any host (FR-21); terminal and agent windows on any
+  listed host, created, shown, reconnected and closed the same way on every host (FR-16, FR-22);
+  projects created from a name and a folder, windows moved between projects, and
   delete and merge with an explicit choice for the windows (FR-23); every request addressed to
   its project or location (NFR-9).
 - A renderer visual system: Tailwind v4 token layer, app-owned primitives, and
@@ -86,18 +84,27 @@ Out of scope:
   the workgraph navigation views stay read-only — see NFR-2).
 - Remote helper auto-update / version negotiation beyond one pinned protocol
   version with a hard-fail mismatch (which triggers a single re-provision).
-- Windows remote-host support (the client may run on macOS/Linux; remote hosts
-  are assumed POSIX, with `tmux` available for the tmux backends).
+- Windows, as the client or as a remote host. Terminals exist on the platforms a Cockpit
+  mux artifact is built for: macOS on arm64 and Linux on amd64 or arm64, for the client
+  and for a remote host alike. Any other platform gets no terminal, with the reason shown.
 - Terminal callback operations other than `open`, and any callback operation that
   mutates repository, terminal or app state (see
   [the callback requirements](requirements/terminal-callback-socket.md)).
 - OS notifications or a dock badge for finished turns and agent problems (only the existing
   opt-in notification for a new need exists), and Logs docked in the All projects area.
+- Across hosts (FR-22): `cockpit open` from a terminal on a host other than the project folder's
+  (no callback socket is bound there); the Run panel anywhere but the project folder; moving a
+  live window to another host or another folder, or copying a conversation between hosts; a
+  terminal window whose folder changes when the user changes directory in it; merging two host
+  records that reach one machine; an agent on a host other than the project folder's shown as a
+  split beside a terminal pane (it is a tab of its own); editing the address of a host that only
+  other projects' windows use.
 
 ## Functional Requirements
 
 - **FR-1 Projects.** A project is a named connection to a repository: `local`
-  (a filesystem path) or `remote` (SSH host/user/port/identity + remote path).
+  (a filesystem path) or `remote` (SSH host/user/port/identity + remote path;
+  the remote path is absolute, and an add or edit with any other is refused).
   Projects are remembered in app-local SQLite and listed in a top tab strip with
   a type and connection-state badge, in a user-controlled (drag-reorderable,
   persisted) order, switchable by `Cmd/Ctrl+1..9`. Removing a project (via the
@@ -106,7 +113,7 @@ Out of scope:
   Switching projects swaps the whole workspace context (terminal, views,
   layout).
 - **FR-3 Background-live sessions.** Multiple projects may hold live sessions
-  (local PTY, or remote SSH+tmux). A backgrounded session stays **fully live** —
+  (local, or remote over SSH). A backgrounded session stays **fully live** —
   its terminal, watch, and helper RPC keep running and its Changes/Workgraph data
   stays current — so switching to an already-connected project shows its current
   data immediately with no fetch-on-switch spinner and never another project's
@@ -114,99 +121,74 @@ Out of scope:
   losing focus.
 - **FR-4 Terminal.** Each active project exposes one or more interactive
   terminals bound to the project's working directory, suitable for running a CLI
-  agent harness. Three backends are supported and selectable in Preferences via
-  the `terminalBackend` setting:
-  - **session-per-tab**: each terminal tab is its own persistent
-    `tmux` session (`agent-cockpit-terminal-<projectId>-<key>`) on the
-    dedicated socket, so it survives IDE restarts; local attaches via
-    `node-pty`, remote over an SSH PTY shell.
-  - **control mode (`-CC`)**: one per-project control connection (`tmux -L
-agent-cockpit -CC new-session -A -s agent-cockpit-<projectId>`) is the
-    authority for the project's windows and panes; tmux windows map to UI
-    tabs, panes map to splits within a tab, each pane renders through a
-    **pluggable renderer** selected by the `terminalRenderer` setting — `dom`
-    (default) / `webgl` use xterm.js (with native scrollback), `wterm` uses
-    wterm's DOM renderer driven by the libghostty VT core — and pane output is
-    seeded on (re)attach with `capture-pane`. Layout, structure, and input changes
-    round-trip
-    through tmux notifications and commands. A per-pane **zoom** toggle drives
-    tmux `resize-pane -Z`, and the view follows tmux's reported visible layout so
-    a zoom toggled outside the app (a keybinding or another client) is reflected.
-    A default-on **byobu/screen keybinding** mode (`byobuKeybindings`, set it
-    false to opt out)
-    binds a `Ctrl+a` prefix (z=zoom, n/p=next/previous tab, a=send a literal
-    `Ctrl+a`) plus `Shift+Arrow` pane navigation, intercepted before xterm so the
-    prefix byte never reaches the pane; the existing ⌘ shortcuts always coexist.
-    On Apple Silicon, local `tmux`/shell spawns run native arm64 even when the app's
-    process tree was launched under Rosetta translation (detected via
-    `sysctl.proc_translated`); server-query calls are unaffected.
-    Switching backends is a clean-slate operation that kills every cockpit-socket
-    tmux session and re-initializes the terminal panel.
-  - **Cockpit mux:** a separately runnable Go daemon owns PTYs, logical
-    sessions/windows/panes, Ghostty terminal state, and private persisted
-    keyframes/tails. The app connects locally through its protected Unix socket or
-    remotely through a raw SSH exec bridge; both paths attach-seed a wterm DOM
-    renderer, preserve input/output bytes, support copy-mode history and scoped
-    broadcast, and provide terminal-session rescue controls. Fresh macOS/Linux
-    installs select this backend with wterm as the default renderer; users can
-    independently select the xterm DOM/WebGL adapters. Existing installs retain
-    their saved backend without a prompt or automatic change. The WTerm 0.5 path renders
-    Kitty's direct PNG/RGB/RGBA transfer subset through bounded Ghostty-WASM image
-    storage and a DOM-owned canvas overlay. File-path, shared-memory, URL, Sixel,
-    iTerm2, animation, and virtual-placement transports remain unsupported. While
-    the mux daemon remains alive, a WTerm renderer reload or reconnect receives a
-    quiet direct-graphics seed after its text seed. The negotiated attachment also
-    carries the renderer's physical cell dimensions, which resolve PNG placements
-    that omit an explicit grid span; xterm and TTY clients receive none. Graphics
-    are intentionally absent after daemon exit, restart,
-    replacement, or handoff. libghostty WASM is
-    served only from Cockpit's private packaged `cockpit-wasm:` endpoint, so the
-    Electron `file:` renderer never needs a network fetch or a build-machine path.
-    Mux-owned PTYs use `TERM=xterm-ghostty` and receive a private, pinned Ghostty
-    terminfo cache, so local and remote hosts need no system-wide terminfo entry.
-    Within a logical session, the user-visible placement of windows is durable
-    state: creation order, close behavior, visible tab order, and previous/next
-    navigation must not be inferred from opaque window IDs. Each logical session
-    retains its own ordered window placement and selected window, while each
-    window retains its selected pane and split tree. Reload, reconnect, daemon
-    recovery, and handoff must restore that complete relationship before input is
-    accepted. A future capability to link one window into several logical
-    sessions would represent placement as a separate link/placement entity rather
-    than make window identity ambiguous. A project opened with no mux window
-    gets a first default-shell pane on the panel's first look at it in a
-    renderer lifetime; after the user closes the last window (or its shell
-    exits) the unified tab strip shows its empty start state instead of
-    respawning one (FR-16). Cockpit
-    mux topology is keyboard-first—there are no split/window manipulation
-    buttons. A renderer-agnostic frontend command layer handles Cmd/Ctrl+T,
-    Cmd/Ctrl+D, Cmd/Ctrl+Shift+D, Cmd/Ctrl+Alt+Arrow, Cmd/Ctrl+Shift+[ / ],
-    Cmd/Ctrl+W, and Cmd/Ctrl+Shift+Z, then dispatches mux commands identically
-    for xterm and WTerm (Cmd/Ctrl+T and Cmd/Ctrl+Shift+[ / ] delegate to the
-    unified tab strip, FR-16). The Byobu mode (on by default) also applies to both renderers:
-    `Ctrl+A` prefix `z/n/p/a` and bare `Shift+Arrow` are consumed before the
-    renderer receives terminal bytes. The daemon is resident like a tmux server:
-    quitting the app or disconnecting a project only closes the channel, and only
-    the explicit "Shut down Cockpit mux" action stops it (refused while live
-    sessions exist) and never starts one just to stop it; after a shutdown that
-    stopped it the app starts no daemon on its own until the project is connected
-    again, and a shutdown that stopped nothing blocks nothing (FR-17, MP13).
+  agent harness. The terminals are Cockpit mux panes; nothing selects another backend.
+  A separately runnable Go daemon (Cockpit mux) owns PTYs, logical
+  sessions/windows/panes, Ghostty terminal state, and private persisted
+  keyframes/tails. The app connects locally through its protected Unix socket or
+  remotely through a raw SSH exec bridge; both paths attach-seed a wterm DOM
+  renderer, preserve input/output bytes, keep the history the renderer scrolls back
+  through (there is no copy mode), support scoped broadcast, and provide terminal-session rescue controls. Each pane renders
+  through a **pluggable renderer** selected by the `terminalRenderer` setting:
+  `wterm` (a fresh profile's default) uses wterm's DOM renderer driven by the
+  libghostty VT core, `dom` / `webgl` use xterm.js. A per-pane **zoom** toggle
+  shows one pane of a window. The WTerm 0.5 path renders
+  Kitty's direct PNG/RGB/RGBA transfer subset through bounded Ghostty-WASM image
+  storage and a DOM-owned canvas overlay. File-path, shared-memory, URL, Sixel,
+  iTerm2, animation, and virtual-placement transports remain unsupported. While
+  the mux daemon remains alive, a WTerm renderer reload or reconnect receives a
+  quiet direct-graphics seed after its text seed. The negotiated attachment also
+  carries the renderer's physical cell dimensions, which resolve PNG placements
+  that omit an explicit grid span; xterm and TTY clients receive none. Graphics
+  are intentionally absent after daemon exit, restart,
+  replacement, or handoff. libghostty WASM is
+  served only from Cockpit's private packaged `cockpit-wasm:` endpoint, so the
+  Electron `file:` renderer never needs a network fetch or a build-machine path.
+  Mux-owned PTYs use `TERM=xterm-ghostty` and receive a private, pinned Ghostty
+  terminfo cache, so local and remote hosts need no system-wide terminfo entry.
+  Within a logical session, the user-visible placement of windows is durable
+  state: creation order, close behavior, visible tab order, and previous/next
+  navigation must not be inferred from opaque window IDs. Each logical session
+  retains its own ordered window placement and selected window, while each
+  window retains its selected pane and split tree. Reload, reconnect, daemon
+  recovery, and handoff must restore that complete relationship before input is
+  accepted. A future capability to link one window into several logical
+  sessions would represent placement as a separate link/placement entity rather
+  than make window identity ambiguous. A project opened with no mux window
+  gets a first default-shell pane on the panel's first look at it in a
+  renderer lifetime; after the user closes the last window (or its shell
+  exits) the unified tab strip shows its empty start state instead of
+  respawning one (FR-16). Cockpit
+  mux topology is keyboard-first—there are no split/window manipulation
+  buttons. A renderer-agnostic frontend command layer handles Cmd/Ctrl+T,
+  Cmd/Ctrl+D, Cmd/Ctrl+Shift+D, Cmd/Ctrl+Alt+Arrow, Cmd/Ctrl+Shift+[ / ],
+  Cmd/Ctrl+W, and Cmd/Ctrl+Shift+Z, then dispatches mux commands identically
+  for xterm and WTerm (Cmd/Ctrl+T and Cmd/Ctrl+Shift+[ / ] delegate to the
+  unified tab strip, FR-16). The Byobu mode (on by default) also applies to both renderers:
+  `Ctrl+A` prefix `z/n/p/a` and bare `Shift+Arrow` are consumed before the
+  renderer receives terminal bytes. The daemon is resident:
+  quitting the app or disconnecting a project only closes the channel, and only
+  the explicit "Shut down Cockpit mux" action stops it (refused while live
+  sessions exist) and never starts one just to stop it; after a shutdown that
+  stopped it the app starts no daemon on its own until the project is connected
+  again, and a shutdown that stopped nothing blocks nothing (FR-17, MP13).
 - **FR-5 Terminal resilience (remote).** On an _unexpected_ dropped link or app
-  restart, re-attaching reconnects to the same tmux session or mux pane with
-  scrollback intact; the agent process keeps running on the host throughout. In control
-  mode, reattach replays windows/panes through tmux notifications and reseeds
-  each visible pane via `capture-pane`. A _user-initiated_ disconnect is
+  restart, re-attaching reconnects to the same mux pane with scrollback intact (the
+  daemon seeds each pane's screen and history on attach); the agent process keeps
+  running on the host throughout. A _user-initiated_ disconnect is
   explicit teardown/rebuild (FR-5a): scrollback is not preserved across it.
 - **FR-5a Connection state machine.** Each project's connection state is owned
   by a single authoritative state machine in main with guarded transitions
   (`disconnected`/`connecting`/`connected`/`reconnecting`/`failed`); the status
   indicator, terminal, and panels are pure derivations of the emitted status.
-  The connection state is user-toggleable for remote projects: clicking the
-  status connects when disconnected and disconnects (with confirmation) when
-  connected; local projects are not toggleable from the status bar. A
+  The connection is user-controlled from the status bar: Reconnect is offered
+  for any connection of the project that is down (on its own folder's host or
+  another host), and Disconnect (with confirmation) for a remote project's own
+  folder's host while connected; a local project's own connection has no
+  Disconnect there. A
   programmatic disconnect of a local project (the `projects:disconnect` call)
   reports `disconnected`, frees its terminals and watch, and reconnects on the
   project's next activation. A
-  user-initiated disconnect tears down the terminal control session and clears
+  user-initiated disconnect tears down the project's terminal attachments and clears
   panels to an explicit "Disconnected" state; reconnect rebuilds a fresh
   provider (re-running helper provisioning), re-acquires + re-focuses the
   terminal, and reloads panels.
@@ -302,24 +284,18 @@ noreferrer"`; relative links route through the local-file resolver, while
   fills the dock area and restores the prior layout.
 - **FR-11 Run panel.** Each project has an optional saved run command, persisted
   app-local. The Run panel executes it with Run/Stop controls; the tty stays
-  interactive and the process survives IDE restarts.
-  - In **session-per-tab** mode, the run command lives in a dedicated
-    persistent `tmux` tty (`agent-cockpit-run-<projectId>`, one per project).
-    Each tty (terminal tabs and the run tty) offers a reset control that
-    reattaches its `tmux` session without killing it, to recover a wedged tty.
-  - In **control mode**, the run command targets a distinguished pane within
-    the project's control session (typically a `run` window) and gains native
-    pane scrollback like any other pane.
-    Live terminals belonging to non-active projects are reaped after an idle
-    period to bound resource use; the underlying `tmux` session survives so
-    returning to the project reattaches it.
+  interactive and the process survives IDE restarts. The run command lives in a
+  dedicated persistent mux tty (terminal key `run`, one per project), never shown as
+  a terminal tab and never moved to another project. Each tty (terminal tabs and the
+  run tty) offers a reset control that reattaches its mux pane without killing it, to
+  recover a wedged tty. Live terminal renderers belonging to non-active projects are
+  reaped after an idle period to bound resource use; the mux pane survives so
+  returning to the project reattaches it.
 - **FR-12 Sessions management.** A management modal (opened from the terminal
-  surface) lists the `tmux` sessions on the cockpit socket (name, window count,
-  attached state), copies a manual attach command, and kills a session or all
-  detached sessions. Covers local-socket sessions for both backends — including
-  orphaned per-key sessions left over from prior backend use — so they remain
-  manageable. A remote project's host-side sessions are visible only inside its
-  terminal.
+  surface) lists the Cockpit mux sessions of every project (local and remote), pins
+  or destroys one, and lists the agent panes no session of this app runs in
+  (orphans), which it can only remove; an agent pane that has a tab is managed from
+  the strip. Sessions of removed projects stay manageable.
 - **FR-13 Structural folding for JSON/YAML.** JSON (`.json`/`.jsonc`) and
   YAML (`.yaml`/`.yml`) files offer a structural-folding **Rendered** view:
   collapsible objects/arrays/mappings/sequences/block scalars with
@@ -365,12 +341,10 @@ noreferrer"`; relative links route through the local-file resolver, while
   user or an agent) runs `"$COCKPIT_CLI" open <path>` and the file opens — or is
   activated, if already open — as a tab in the Content panel of the pane's own
   project, with the usual tab identity (the fully-qualified path including the
-  worktree). It works for local and remote projects on the tmux control-mode, tmux
-  session-per-tab and Cockpit mux backends, including splits and new windows (not
-  remote session-per-tab, the first pane of a brand-new remote session, or panes
-  created by the in-pane `cockpit-mux` commands). A project's panes only ever reach
-  that project: two projects on one host never cross, even when the other started the
-  tmux server or mux daemon. A path inside a linked worktree opens with that worktree
+  worktree). It works for local and remote projects, including splits and new windows
+  (not panes created by the in-pane `cockpit-mux` commands). A project's panes only ever
+  reach that project: two projects on one host never cross, even when the other started
+  the mux daemon. A path inside a linked worktree opens with that worktree
   in its identity (also through a symlinked path); a path outside the project opens as
   an external file. The Content panel is shown without moving keyboard focus from the
   terminal; when showing it would hide the terminal, change the group in use, leave a
@@ -378,22 +352,36 @@ noreferrer"`; relative links route through the local-file resolver, while
   offers to show it. With the project disconnected, never activated in this run of the
   app, or a stale or missing socket in the environment, the CLI exits non-zero within
   5 s with a clear message and the UI does not change; panes survive an app restart and
-  work again once their project is re-activated. Installs that share tmux session names
-  (`deterministicSessionNames`) inject nothing into those sessions. The channel is a
+  work again once their project is re-activated. The channel is a
   general, versioned terminal → app socket whose only operation is `open`. The numbered
   requirements are in
   [docs/requirements/terminal-callback-socket.md](requirements/terminal-callback-socket.md).
 
 - **FR-16 Unified terminal and agent tabs.** The terminal panel shows one tab strip whose
-  tabs are terminal tabs of the active backend or agent tabs (one native harness session
-  each), told apart by an icon; on the tmux backends a tab never mixes the two, while on the
-  Cockpit mux an agent may sit in a terminal window's split (FR-17). One `+` menu (New terminal, a New
-  <harness> session entry for every supported harness, New session with options) and the shortcuts
-  Cmd/Ctrl+T, Cmd/Ctrl+Shift+T (Claude) and Cmd/Ctrl+Shift+X (Codex) create tabs in the directory of the tab they were
-  launched from. Tabs of both types interleave in a free order saved per project; select,
-  rename, reorder and close work for every tab on every backend; closing an agent tab ends
+  tabs are terminal tabs (Cockpit mux windows) or agent tabs (one native harness session
+  each), told apart by an icon; an agent may sit in a terminal window's split (FR-17). There is one
+  way to create a tab on every host: the `+` button and Cmd/Ctrl+T open a terminal at once on the
+  active tab's host, in the active tab's folder (no dialog); Cmd/Ctrl+Shift+T and "New agent…" in
+  the menu beside `+` open the New agent dialog (agent, host, folder, a new or an earlier session,
+  and the model, approval and effort the session starts with; every field has a default, so Enter
+  starts and Esc starts nothing; Alt+1 to Alt+4 choose the agent and the one used last is
+  preselected; the host and folder are the active tab's, or the project folder with no tab, and
+  any listed host can be chosen, FR-22); "New terminal in another folder…" opens
+  the same Host and Folder controls for a terminal. The folder field is an editable path with
+  completion, a Browse tree and quick picks (this tab's folder, the project's folders on that
+  host, recent folders) that only fill the field, and a folder that does not exist or cannot be
+  read keeps Start disabled with the reason under the field. Completion, Browse and the check
+  work on any listed host that is already connected, and never connect one: they show folder
+  names only (a link to a folder is marked), at most 500 per folder and within 5 s, say when a
+  list was cut short, and list a dot folder only once the typed name starts with a dot. On a
+  host that is not connected, or one whose helper is older, the path is typed and checked when
+  the window opens, and the dialog says so. A tab is named by its session title,
+  its agent or "shell", never by its directory; a short folder hint follows the name only where it
+  tells two tabs on the same host apart. Tabs of both types interleave in a free order saved per
+  project; select, rename, reorder and close work for every tab; closing an agent tab ends
   its session and asks only while a turn or approval is pending. The first agent launch in a
-  directory shows the consent disclosure inside the new tab and starts nothing until Start;
+  directory shows the consent disclosure (in the dialog, or inside the new tab for an entry with
+  no dialog) and starts nothing until Start;
   the approval is remembered per harness and directory by the app and revocable in
   Settings. Agent tabs show needs-you, running and ended marks (not by colour alone), the
   status bar counts the agent tabs that need the user (all projects, and this project's share),
@@ -402,9 +390,8 @@ noreferrer"`; relative links route through the local-file resolver, while
   announces a new need while the window is unfocused. An agent command can be typed
   (never run) into a terminal tab, terminal output can be attached to an agent composer
   (never sent), and a session can switch between its native view and the harness TUI in a
-  terminal tab on the mux and session-per-tab backends of a local project (Antigravity has no
-  terminal view). The agent pane itself is FR-24. With control-mode tmux the strip
-  keeps at least one terminal tab; otherwise an empty strip shows a start state. A project
+  terminal tab of a local project (Antigravity has no terminal view). The agent pane itself
+  is FR-24. An empty strip shows a start state. A project
   remembers its agent sessions: one whose host process ended while its tab was open (a helper
   ends an unattended, quiet session after an idle period, 30 minutes unless changed in
   Preferences) is started again, resuming its conversation in the same tab, when the project
@@ -412,8 +399,7 @@ noreferrer"`; relative links route through the local-file resolver, while
   numbered requirements (U1 to U13), constraints and accepted residuals are in
   [docs/requirements/unified-tabs.md](requirements/unified-tabs.md).
 
-- **FR-17 Agent panes in the Cockpit mux topology.** On the Cockpit mux backend of a local
-  project, an agent session can have a pane in the daemon's topology: its own window, or a
+- **FR-17 Agent panes in the Cockpit mux topology.** In a local project, an agent session can have a pane in the daemon's topology: its own window, or a
   split beside a terminal pane. The daemon owns placement (window, layout, order, active pane,
   zoom) and restores it after a crash with every pane's key and host reference
   (`<profileHash>/<agentId>`); the helper's session broker owns whether the session exists and
@@ -462,12 +448,14 @@ noreferrer"`; relative links route through the local-file resolver, while
   Remove host that the Enter or a held key that opened the confirm cannot reach); Remove is disabled, saying why, while a project, window, pinned
   panel or note uses the host or it is connected, and main checks that again. A removed host is no
   longer listed and the same address can be added again; no project and no consent change. A
-  project's own Edit in Manage projects is titled by the project's name and its connection, and says
-  that only that project changes. The status
+  project's own project folder is changed from the folder list in Manage projects ("Change…"); that dialog
+  is titled by the project's name and its project folder, and says that only that project changes and
+  that the change disconnects the project on every host it uses. The status
   bar shows the host as a chip: its short code in its identity hue, with the state drawn on the
   border and a mark, never by hue alone. Project tabs and Manage projects rows name no host and
-  no host code (a project's home host is only its default): a tab shows its position, the
-  project's own connection dot, its name and its attention marks, with the full connection in its
+  no host code (the host of a project's project folder is only its default): a tab shows its position, a dot for
+  the project's connections together, its name, its attention marks and a `! host` badge while
+  one of its hosts is down, with the full connection in its
   tooltip, and every Manage projects row looks the same. A host's name never affects agent consent, which stays
   per project address. Hosts add data only: an existing profile loads unchanged, and an older
   build keeps working on a profile a newer one used. Design:
@@ -499,15 +487,22 @@ noreferrer"`; relative links route through the local-file resolver, while
   [docs/design/ui-global-area.md](design/ui-global-area.md) and
   [docs/ARCHITECTURE.md](ARCHITECTURE.md) ("All Projects Area").
 - **FR-21 Panels by location.** Changes, Explorer and Workgraph show one location: a directory on
-  one host. Each project has one panel setting: follow the active window (an agent window shows its
-  own directory; a terminal tab, or a window on another host, shows the project's directory) or pin
-  (to the project's directory or to another directory one of its windows uses on the project's
-  host; a pin on another host is refused). A location chip at
+  one host. Each project has one panel setting: follow the active window (an agent window or a
+  terminal window shows its own directory, on whichever host it runs; a terminal whose folder was
+  not kept, and a tab that waits for its host, show the project's directory) or pin (to the
+  project's directory or to another directory one of its windows uses, on any host; a pin at a
+  location the project has no window, folder or earlier pin at is refused). A location on a host
+  that is not connected stays the shown one: the panels then show that host's not-connected state
+  with its reason and Reconnect, and no data; while that host is connecting they say so. A shown
+  location that is not a project's own folder and is too broad to watch (the filesystem root, a
+  home directory, a directory that contains a project folder) is read and shown but not watched:
+  the chip says "not live", and the panels there change when the location is shown again or a
+  panel is refreshed. A location chip at
   the left of each of those panels' first toolbar row names the directory and its host and says
   "following" (outlined) or "pinned" (filled); its menu sets the mode or pins to another of the
   project's locations, and a change of the shown location within a project is announced once to
   assistive technology. A panel never shows another location's data, not even for one frame of a
-  project or window switch. Two projects at the same directory share its panel data and its worktree
+  project or window switch, also between windows on different hosts. Two projects at the same directory share its panel data and its worktree
   selection. A project an existing profile already had keeps what it showed: pinned to its
   directory, or following when "Follow terminal cwd" was on; a project added afterwards follows.
   File reads, downloads and line notes of a Content tab opened at another location stay at that
@@ -515,28 +510,69 @@ noreferrer"`; relative links route through the local-file resolver, while
   ("Panels and the location chip") and [docs/ARCHITECTURE.md](ARCHITECTURE.md) ("Panels by
   location").
 - **FR-22 Windows on other hosts.** A project can run a
-  terminal window on a host other than its home when the terminal backend is Cockpit mux; under
-  tmux such a window is refused with the reason (a project's tmux terminals run in its one session
-  on its home), and an agent window off the home is refused, both before anything connects. The
-  window's host connects for the project without changing the active project; a host that is down
-  affects only the windows on it, and the home going down leaves the windows on other hosts
+  terminal window or an agent window on a host other than its project folder's. An agent there is started
+  from the New agent dialog, whose Host selector offers every listed host with its state (on a
+  host that is not connected the folder is typed, as FR-16 says, and the tab waits for the host,
+  then checks the folder and asks for the approval in the tab), or from a tab's "New <kind> in…";
+  it is approved for that host only (an approval of the same path on this computer or on another
+  host does not count, and nothing starts before it), runs on that host, and is restored,
+  restarted, resumed, forked, rewound and closed there. Its tab is an agent tab of its own (never
+  a split or a pane of a terminal window), and it follows the status of the project's connection
+  to that host alone. An agent call never follows a host the window names: the host is the one
+  the app recorded when the session started. One rule decides what is offered in a folder: a
+  feature is available there when that folder's host is connected for the project and the
+  feature's own precondition holds (an approval, an idle session, a listed window); which host the
+  project folder is on is never a precondition, except for the Run panel and `cockpit open`,
+  which stay at the project folder (see Out of scope). The
+  window's host connects for the project without changing the active project, on a switch to the
+  project and also for the project restored as the active one when the app starts, in the
+  background (a host that does not connect then is a warning in the log and leaves Reconnect
+  available, never a failed start); a host that is down
+  affects only the windows on it, and the project folder's host going down leaves the windows on other hosts
   running. Main remembers each such window from the first time its host lists it and forgets it
   only when the user closes it. The Hosts dialog lists a host that only another project's windows
   use, and its Connect and Disconnect cover those windows. Such a window is its own tab in the project's strip, with a
   host chip on every tab once the project spans two hosts, and an offline card (Reconnect, Open
-  Hosts, Show in Logs) while its host is down; ⌘T opens a terminal on the shown window's host, and
-  "New window…" (⇧⌘O) picks the kind, host and directory. Selecting a project tab makes it active at
+  Hosts, Show in Logs) while its host is down. The project's connection to each host has one
+  status, and every surface shows that one: the same offline card and Reconnect for a tab on the
+  project's own folder's host, the status bar ("project · tab · host folder" for the shown tab,
+  and a list of the project's hosts with each one's state and Reconnect), the project tab (a
+  `! host` badge while one of its hosts is down) and the Sessions dialog (sessions on every host
+  the project is connected to). A host going down changes only what is on that host. ⌘T opens a
+  terminal on the shown window's host, in
+  that window's folder, exactly as on the project folder's host (main creates it and answers with the window); on
+  a host that is down the tab is accepted and waits, opening when the host connects or saying
+  why it could not (the folder is missing there); and
+  "New terminal in another folder…" picks the host and folder. Selecting a project tab makes it active at
   once and never waits for, or reconnects, a connected host. Design:
-  [docs/ARCHITECTURE.md](ARCHITECTURE.md) ("Windows on Other Hosts").
+  [docs/ARCHITECTURE.md](ARCHITECTURE.md) ("Windows on Other Hosts", "One Status per Presence").
 
 - **FR-23 Projects as names; moving windows between projects.** A project is a name for a group of
-  windows. "New project…" creates one from a name alone (no host, no directory); it gets its home
-  from the first window moved into it. A terminal tab under Cockpit mux or an agent tab moves into
+  windows. Its stored connection is its **project folder**: a host and a folder on it, where a new tab
+  opens when nothing else decides. The UI calls it nothing else: no "home", and a host is named by its
+  name. "New project…" asks for a name (optional: an empty one is the folder's name) and, with the same
+  Host and Folder controls as every create dialog, a folder on any listed host; that folder becomes the
+  project folder and the project's first tab, a terminal, opens there. A first tab that is refused keeps
+  the dialog open with the reason, a retry uses the same project, and cancelling leaves no project
+  behind. "New project from folder…" is the one-step shortcut for a folder on this computer. A project
+  that has a name and no tab yet (created by a move's "New project…", or left by a move that was
+  refused) is listed in Manage projects under "No windows yet" with "Choose folder…", the same Host and
+  Folder dialog, or takes its project folder from a tab moved into it. Manage projects lists, under each
+  project, the folders it uses on every host: its project folder first, then the folder of every tab the
+  app remembers, grouped by host, each with what runs in it. Only the project folder can be changed
+  there ("Change…"): the existing edit of the project's connection, with the same consequences (the
+  project is disconnected on every host it uses; what runs in its tabs keeps running) and the same
+  limit (a project keeps the kind of connection it was created with: this computer, or a host over
+  SSH). Every project
+  can be renamed (a double-click or F2 on its tab, or "Rename…" in Manage projects); only the name
+  changes, nothing disconnects, and the name stays across restarts. A terminal tab or an agent tab moves into
   another project by its tab menu ("Move to project…", keyboard operable) or by dragging it onto
   that project's tab; the window keeps running on the same host and nothing is written on the host
-  for an agent window. A move never changes host: a project homed on another host is offered
-  disabled with "Open a new terminal there" (or "Start a new <harness> session there"). A tmux terminal tab,
-  the Run panel's terminal, the host's first terminal session's tabs and a project's first tab
+  for an agent window. A move never changes the host a window runs on. A terminal window
+  may move into a project whose project folder is on another host, where it becomes one of that project's windows on
+  another host (FR-22), and so may an agent window: its session keeps running on the host it is on
+  and it becomes one of the target's agents on that host. A terminal window that shows an agent as a split moves the same way;
+  into a project whose project folder is on another host the agent leaves the split first and arrives as a tab of its own. The Run panel's terminal, the host's first terminal session's tabs and a project's first tab
   while it has others are never moved, each with its reason; an older mux daemon is refused with
   "Reconnect to update". Deleting a project asks what happens to its windows (move them to another
   project, close them, or keep them as orphans; none is preselected) and reports what was done;
@@ -544,7 +580,9 @@ noreferrer"`; relative links route through the local-file resolver, while
   gone (deleted with "Keep them, without a project", or removed by an older build) are listed as orphans with a one-time notice; an orphan agent
   window can be moved or forgotten, an orphan terminal window only forgotten. "Go to" (a top-bar button and Cmd/Ctrl+Shift+P)
   lists every window and every project with a tab (name-only projects are not listed) to jump
-  to. Design:
+  to. A tab's menu offers "New <kind> in…": the agent dialog with that tab's harness chosen, or the
+  terminal's Host and Folder dialog, starting from the tab's host and folder; it starts a new window and
+  moves nothing. Design:
   [docs/design/ui-host-project-model.md](design/ui-host-project-model.md) and
   [docs/ARCHITECTURE.md](ARCHITECTURE.md) ("Moving Windows Between Projects").
 
@@ -593,9 +631,10 @@ noreferrer"`; relative links route through the local-file resolver, while
   user-chosen destination on the app host (native Save-as dialog in main; no
   file bytes cross IPC); it never writes into the repository, local or remote.
 - **NFR-3 Remote footprint.** The only hard remote-host prerequisites are an
-  SSH account and the ability to run the uploaded static binaries (the helper,
-  and the `cockpit-mux` daemon under Cockpit mux); `tmux` is required only for
-  the tmux backends. No package manager, language runtime, or root is required.
+  SSH account on a supported platform (Linux or macOS, see Out of scope) and the
+  ability to run the uploaded static binaries (the helper and the `cockpit-mux`
+  daemon). No package manager, language runtime, terminal multiplexer, or root is
+  required.
 - **NFR-4 Reconnect.** Remote channels recover from dropped SSH connections
   without blanking the app shell; views show connection state and reconnect
   affordances.
@@ -624,23 +663,40 @@ noreferrer"`; relative links route through the local-file resolver, while
   for that harness and directory; the main process resolves the directory's real path once,
   checks the record and starts the harness in the resolved path, and a renderer settings
   patch can never write the record. Nothing is written to a harness's own configuration or
-  trust list. Preferences can make any permission mode a harness offers the default for its
-  new sessions, its auto modes included (Claude `auto`, Codex Auto-review; Pi has no
-  approval step and no Preferences default); a default in which nobody asks the user (Claude
-  bypass, Codex Full Access or Auto-review) is saved only after an explicit confirm, enforced
-  in main, and a config that names no Codex reviewer starts Codex with the user answering. A hand-off types only one line of printable text (at most 4096 characters, no
+  trust list. A new session starts with the default its profile stores, per harness. The shipped default is
+  the harness's auto mode (Claude `auto`, Codex Auto-review, Antigravity Auto; Pi has no approval
+  step, never asks and has no Preferences default): a new profile records it, and a profile that
+  stored the earlier default (Ask) is converted to it once, with a copy of the settings file kept
+  beside it, and is told so once in the window (what changed for which agent, where the copy is,
+  where to change the default); that notice never holds up the start and never repeats. Any other
+  stored default, and every existing session's own record, is kept exactly; a
+  default that is not stored (an older build's settings save can drop it) is Ask, never an auto
+  mode; and a harness that cannot run the default starts at Ask and says so. An earlier Claude or
+  Codex conversation that is resumed (from the list of earlier sessions or from an ended pane) is
+  not a new session: it starts at the level it last ran with, from the app's own record of that
+  conversation, unless the user chose another in the dialog; a level in which nobody asks the user
+  or there is no sandbox is restored only when it is the default, and otherwise the conversation
+  resumes asking and says so; a conversation the app has no record of resumes at the default.
+  Preferences can make any permission mode a harness offers the default; a default in which
+  nobody asks the user (Claude bypass, Codex Full Access or Auto-review) that the profile does
+  not hold already is saved only after an explicit confirm, enforced in main, and a stored
+  config that names no Codex reviewer starts Codex with the user answering. A hand-off types only one line of printable text (at most 4096 characters, no
   control or Unicode format characters) through the terminal's own paste path, never a
-  newline, and refuses (fails closed) when the target pane is in a tmux mode, is
-  synchronized or broadcast, or its state cannot be read. The OS notification carries no
+  newline, and refuses (fails closed) when the target pane has input broadcast on or its
+  broadcast state is not positively known (cannot be read, or the pane is not listed yet). A command is typed
+  only into a terminal on the host of the agent it comes from (a path in it is a path on that host): the
+  chooser lists only that host's connected terminal tabs and says so when the project has others, a tab on
+  any other host is refused again at the moment of sending, and an agent that nothing places on a host
+  reaches no terminal. The rule compares hosts; which host the project folder is on never decides. The OS notification carries no
   conversation text.
 
-- **NFR-9 Explicit addressing.** Every read, beads write, Download, terminal, mux and tmux control
-  request from the renderer names the project, terminal scope or location it acts on, and main
-  refuses a request that names none; no request is served by whichever project happens to be
-  active. The one exception is a single-shot user action on the terminal on screen (a new tab from
-  the `+` button or Cmd/Ctrl+T, a split, zoom, Kill pane, pane or window navigation, a pane click,
-  a separator drag), which acts on the project shown at that moment. Design: [docs/ARCHITECTURE.md](ARCHITECTURE.md) ("Explicit addressing at
-  the IPC boundary").
+- **NFR-9 Explicit addressing.** Every read, beads write, Download, terminal and mux request from
+  the renderer names the project, terminal scope or location it acts on, and main refuses a
+  request that names none; no request is served by whichever project happens to be active, with
+  no exception. A folder listing or folder check names a host and an absolute path, is answered
+  only for a listed host that is already connected, and main refuses a path that is not absolute,
+  holds a control character or is too long before anything is read. Design:
+  [docs/ARCHITECTURE.md](ARCHITECTURE.md) ("Explicit addressing at the IPC boundary").
 
 ## Workflow
 
@@ -649,7 +705,7 @@ The high-level user loop:
 1. Add a project (local path, or remote SSH target + remote path) and activate
    it from the top tab strip.
 2. The cockpit connects the project's provider (immediate for local; SSH
-   handshake + helper provisioning + tmux attach for remote) and restores that
+   handshake + helper provisioning + mux daemon attach for remote) and restores that
    project's saved layout.
 3. Drive the CLI coding agent in the embedded terminal. The agent performs all
    repository writes.
@@ -669,8 +725,11 @@ The high-level user loop:
 - **React 18 + TypeScript**, built with Vite via `electron-vite`.
 - **Dockview** workspace layout system.
 - **Tailwind v4** token layer + **Radix** primitives for the visual system.
-- **xterm.js** terminal renderer; **node-pty** for the local PTY.
-- **ssh2** for the remote SSH transport, SFTP upload, exec, and tmux PTY shell.
+- **Cockpit mux** (`cockpit-mux/`, Go with the libghostty VT core) as the terminal daemon,
+  built for macOS arm64 and Linux amd64 and arm64 and shipped with the app; **xterm.js** and
+  **wterm** (`@wterm/dom`, `@wterm/ghostty`) as the pane renderers.
+- **ssh2** for the remote SSH transport, SFTP upload, exec and streaming exec (the helper RPC
+  and the mux bridge).
 - **simple-git**, **chokidar**, **better-sqlite3** for local git/watch/beads
   reads, and the app-local SQLite store.
 - **unified / remark / rehype / rehype-raw / rehype-sanitize / rehype-highlight**
@@ -680,14 +739,14 @@ The high-level user loop:
 - **jsonc-parser** + **yaml** for source-mapped structural folding of
   JSON/YAML in the content viewer's Rendered mode (both zero-runtime-dependency).
 - **Go** (`CGO_ENABLED=0` static cross-compile) for the remote helper binary.
-- Remote host: SSH account, `tmux`, ability to run the uploaded helper binary.
+- Remote host: SSH account, ability to run the uploaded helper and mux binaries.
 
 ## Acceptance Criteria
 
 - Adding a local project and a remote project, switching between them, and
   having each show its own terminal, beads graph, and changeset.
-- Killing the SSH link mid-agent-run and reconnecting returns to the same tmux
-  session with the agent still running and scrollback preserved.
+- Killing the SSH link mid-agent-run and reconnecting returns to the same mux
+  pane with the agent still running and scrollback preserved.
 - Editing a file via the agent in the terminal updates the changes list and the
   content viewer for the active project, and does not update an inactive
   project's views.
@@ -697,11 +756,11 @@ The high-level user loop:
 - The Changes list hides `.beads` entries by default; enabling "show all
   changes" reveals them (FR-8 surface policy).
 - The remote helper is uploaded and launched automatically on first remote
-  connect with no manual host-side install beyond tmux.
+  connect with no manual host-side install.
 - Renderer surfaces (shell, rail, Dockview host, panels, controls, rows,
   badges, dialogs, status) are styled through shared roles/components, not
   per-element inline styles.
-- From a pane on each local backend, `"$COCKPIT_CLI" open ./README.md` opens or
+- From a local mux pane, `"$COCKPIT_CLI" open ./README.md` opens or
   activates that file's tab in the pane's own project and the terminal keeps the
   keyboard; two projects on one host never cross (FR-15).
 - With the project disconnected, never activated in this run of the app, or a stale or
@@ -736,7 +795,7 @@ The high-level user loop:
 - On a profile with no saved area value the window looks as before with the area hidden; the
   toggle shows it on the right at 340px holding Attention and the project area narrows once;
   with the keyboard in the docked list, Cmd/Ctrl+2 or a click on a project tab switches project
-  and the keyboard stays in the list, on every terminal backend and whether a terminal or an agent
+  and the keyboard stays in the list, whether a terminal or an agent
   tab is on screen in either project, while the rows keep their order and the "here" tags move;
   activating a row switches to its project and moves the keyboard into that window (to the
   request when it needs the user); Cmd/Ctrl+Shift+G hides the area and gives the keyboard back; a
@@ -748,20 +807,37 @@ The high-level user loop:
   brings them back; pinning there keeps them on it across window and project switches and a
   reconnect; switching between two projects never shows one project's location in the other's
   panels (FR-21).
-- Under Cockpit mux, a project opens a terminal window on a second host as its own tab without
-  changing the active project; when that host goes down only that tab shows it offline (with
-  Reconnect) and the home's tabs keep accepting input; under tmux the same request is refused with
-  the reason before anything connects (FR-22).
+- A project opens a terminal window on a second host as its own tab without changing the active
+  project; when that host goes down only that tab shows it offline (with Reconnect) and the tabs on the
+  project folder's host keep accepting input. An agent started for the project on that second host asks for that
+  host's approval before anything starts, runs there, and comes back in its tab after that host
+  reconnects, while the project's own host's reconnect never starts it; an older build that opens
+  the profile lists and starts nothing for it and keeps its record (FR-22).
+- In a project with tabs on two hosts: Cmd/Ctrl+T on a tab on the second host opens a terminal
+  there, in that tab's folder, at once; the New agent dialog opens with every field defaulted to
+  the active tab's host and folder and Enter starts the session with no message sent; selecting
+  tabs on the two hosts in turn moves Changes, Explorer and Workgraph to each tab's location with
+  no frame of the other's data; when one host's link drops only its tabs are struck through, the
+  project tab shows `! host` and the other host keeps working; Reconnect from the status bar or
+  the host list returns to the same shells and the same agent session; after an app restart the
+  project shown at startup reconnects the hosts its windows are on without a switch (FR-16, FR-21,
+  FR-22).
 - An agent tab moved by its menu or a drag onto another project's tab appears in that project with
-  its session still running and nothing written on the host; a tmux tab offers no move; deleting a
+  its session still running and nothing written on the host; the Run panel's terminal offers no
+  move; deleting a
   project asks what to do with its windows and does it (FR-23).
 - In an agent tab, picking a model, effort or permission mode changes the running session and
   writes nothing to the harness's configuration; two messages typed while a turn runs wait in the
   queue, can be edited or cancelled, and go as one message when the turn ends, while a `/` or `!`
   message goes alone (FR-24).
 - A Content, Explorer, Changes, Workgraph, Download or terminal request that names no project is
-  refused by main while another project is active, and only a single-shot action on the terminal on
-  screen acts on the shown project (NFR-9).
+  refused by main while another project is active, with no exception (NFR-9).
+- Whatever a profile stored for the terminal backend, the app runs Cockpit mux with no prompt and
+  no setting to choose another; no app, test or script run starts, queries or stops a process of
+  the removed multiplexer; an isolated run stops only what it started and `npm run dev` keeps the
+  historical development profile; on a remote host whose dev-environment scope is free the daemon
+  and its panes run inside the capped scope, and a scope another process holds is left alone with
+  an uncapped WARN (FR-4).
 
 ## Linked Documents
 

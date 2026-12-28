@@ -29,6 +29,7 @@ import { FontSizeRow, SettingRow, Switch, type RowIds } from '../SettingRow';
 import { schemeCssVars } from '../scheme';
 import { useSchemeId, useSystemDark, useUserSchemesVersion } from '../useSchemeId';
 import { SelectRow, type RowComponents } from './rows';
+import { ipcErrorText } from '../../providerClient/ipcError';
 
 /** Schemes whose text does not reach the contrast targets; their card says so in words, not by colour. */
 const LOW_CONTRAST: ReadonlySet<SchemeId> = new Set(['solarized-dark-classic']);
@@ -129,7 +130,7 @@ function UserSchemeFiles(): JSX.Element {
     setOpenError(null);
     void Promise.resolve()
       .then(() => window.api.userSchemes.openFolder())
-      .catch((err: unknown) => setOpenError(err instanceof Error ? err.message : String(err)));
+      .catch((err: unknown) => setOpenError(ipcErrorText(err)));
   };
   const withNotes = info.filter((i) => i.contrast.length > 0);
   return (

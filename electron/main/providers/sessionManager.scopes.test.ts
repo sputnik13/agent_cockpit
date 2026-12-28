@@ -1,5 +1,5 @@
 /**
- * Terminal scopes in the SessionManager (step 4, P4.5): a project's attachment to a host other than its home is a
+ * Terminal scopes in the SessionManager: a project's attachment to a host other than its home is a
  * session of its own, keyed by its scope id, built with the REAL project id, never listed as a project, never made
  * active, and torn down on its own edges without touching the home session (and vice versa).
  */
@@ -79,7 +79,7 @@ function setup(opts: { scopeSpec?: boolean } = {}) {
 
 const scopeOn = (projectId: string, hostId: string) => terminalScopeId(projectId, hostId, HOME_HOST);
 
-describe('SessionManager terminal scopes (P4.5)', () => {
+describe('SessionManager terminal scopes', () => {
   it('attaching to another host builds a session with the REAL project id and the host\'s spec, under the scope id', async () => {
     const { sm, created, scopeSpec } = setup();
     const id = await sm.attach('p', OTHER_HOST, '/work/p');
@@ -188,8 +188,8 @@ describe('SessionManager terminal scopes (P4.5)', () => {
   it('a panel location on the attachment\'s host is held through the attachment and ends on its edge, not the home\'s', async () => {
     const { sm } = setup();
     await sm.activate('p');
-    const id = await sm.attach('p', OTHER_HOST, '/work/p');
-    const shown = { hostId: OTHER_HOST, root: '/work/p' };
+    const id = await sm.attach('p', OTHER_HOST, '/work/team/p');
+    const shown = { hostId: OTHER_HOST, root: '/work/team/p' };
     await sm.holdPanelLocation('p', shown);
     expect(sm.heldPanelLocation('p')).toEqual(shown);
     expect(sm.watchSubCount()).toBe(2);
@@ -278,8 +278,8 @@ describe('SessionManager terminal scopes (P4.5)', () => {
   it('a panel location held through an attachment is released when the attachment is closed (eviction)', async () => {
     const { sm } = setup();
     await sm.activate('p');
-    const id = await sm.attach('p', OTHER_HOST, '/work/p');
-    const shown = { hostId: OTHER_HOST, root: '/work/p' };
+    const id = await sm.attach('p', OTHER_HOST, '/work/team/p');
+    const shown = { hostId: OTHER_HOST, root: '/work/team/p' };
     await sm.holdPanelLocation('p', shown);
     expect(sm.watchSubCount()).toBe(2);
     await sm.close(id); // no status edge reaches the manager: close unwires first

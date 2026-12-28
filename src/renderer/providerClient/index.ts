@@ -4,6 +4,13 @@ export {
   initProjectsSync,
   selectActiveProject,
 } from './projectsStore';
-export { useSessionStore, initSessionSync, selectStatus, isConnected, isDisconnected } from './sessionStore';
+export {
+  usePresenceStore,
+  useSessionStore,
+  initSessionSync,
+  selectStatus,
+  isConnected,
+  isDisconnected,
+} from './sessionStore';
 export { useLogsStore, initLogsSync, logDiagnostic } from './logsStore';
-export { projectLogScope, projectProblemsFilter, hostProblemsFilter, windowLogScope } from './logScope';
+export { locationLogScope, projectLogScope, projectProblemsFilter, hostProblemsFilter, windowLogScope } from './logScope';

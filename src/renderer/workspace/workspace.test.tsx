@@ -3,19 +3,11 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { cleanup, render } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 
+import { installResizeObserverStub } from '../testing/resizeObserverStub';
 import { Workspace, agentCockpitDockviewTheme } from './Workspace';
 
-// dockview-core observes element sizing via ResizeObserver, which jsdom does
-// not implement. Provide a no-op stub so the host can mount in the test env.
-beforeAll(() => {
-  if (typeof globalThis.ResizeObserver === 'undefined') {
-    globalThis.ResizeObserver = class {
-      observe(): void {}
-      unobserve(): void {}
-      disconnect(): void {}
-    } as unknown as typeof ResizeObserver;
-  }
-});
+// dockview-core observes element sizing via ResizeObserver, which jsdom does not implement.
+beforeAll(installResizeObserverStub);
 
 afterEach(() => {
   cleanup();

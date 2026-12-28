@@ -1,5 +1,5 @@
 /**
- * Strip tabs for a project's terminal windows on hosts other than its home (step 4, P4.5).
+ * Strip tabs for a project's terminal windows on hosts other than its home.
  *
  * Such a tab's key is `term:host:<hostId>:<recordId>`: the window RECORD's id (minted by main, stable across daemon
  * restarts and reconnects), never a scope id and never a daemon window id (window ids repeat across daemons). That id
@@ -9,7 +9,7 @@
  */
 import type { TerminalWindowInfo } from '@shared/windows';
 import type { MuxTopologySnapshot } from '@shared/providers/types';
-import { tabKeyId, type TabKey } from '../workspace/workspaceTabsStore';
+import { DEFAULT_TERMINAL_LABEL, tabKeyId, type TabKey } from '../workspace/workspaceTabsStore';
 
 /** The tab-key backend of an off-home window. */
 export const OFF_HOME_BACKEND = 'host' as const;
@@ -39,9 +39,7 @@ export function windowIdOfRecord(snapshot: MuxTopologySnapshot, record: Pick<Ter
   return null;
 }
 
-/** The default label of an off-home window: its title, else its directory's basename. */
-export function offHomeLabel(w: Pick<TerminalWindowInfo, 'title' | 'directory'>): string {
-  if (w.title) return w.title;
-  const base = w.directory.replace(/[\\/]+$/, '').split(/[\\/]/).pop();
-  return base || 'Terminal';
+/** The default label of an off-home window: its title, else "shell" (never its directory). */
+export function offHomeLabel(w: Pick<TerminalWindowInfo, 'title'>): string {
+  return w.title || DEFAULT_TERMINAL_LABEL;
 }

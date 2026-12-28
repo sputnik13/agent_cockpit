@@ -121,6 +121,9 @@ export class FakeProvider implements WorkspaceProvider {
   async newMuxWindow(_sourceId: string, id: string, _cwd?: string): Promise<TerminalHandle> {
     return this.openTerminal({ key: id, cols: 80, rows: 24 });
   }
+  async createMuxWindow(id: string, _cwd: string): Promise<TerminalHandle> {
+    return this.openTerminal({ key: id, cols: 80, rows: 24 });
+  }
   async harnessTerminalSupport(): Promise<{ open: boolean; resume: boolean }> {
     return { open: false, resume: false };
   }
@@ -168,9 +171,6 @@ export class FakeProvider implements WorkspaceProvider {
     for (const h of this.terminalData.get(id) ?? []) h(data);
   }
   async resizeTerminal(): Promise<void> {}
-  async terminalPaneState(): Promise<null> {
-    return null;
-  }
   async setTerminalBroadcast(): Promise<void> {}
   async setTerminalBroadcastScope(): Promise<void> {}
   async scrollbackTerminal(): Promise<TerminalScrollbackLine[]> {

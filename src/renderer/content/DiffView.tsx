@@ -1,11 +1,10 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import { useProjectsStore } from '../providerClient';
 import { parsePatch } from './parsePatch';
 import { resolveLanguage } from './highlight/languages';
 import { tokenizeLines, type TokenLine } from './highlight/highlighter';
 import { CodeLineTokens } from './highlight/CodeTokens';
-import { LineNoteThread, lineNotesByLine, useNotesStore } from '../notes';
-import { useContentLocation } from './contentLocation';
+import { LineNoteThread } from '../notes';
+import { useLineNotes } from './useLineNotes';
 import { pickTokenLine } from './diffTokens';
 import { BinaryPlaceholder, type BinaryPlaceholderReason } from './BinaryPlaceholder';
 import { DIFF_LINE_WASH_PERCENT, roleWash } from '../ui/wash';
@@ -91,21 +90,8 @@ export function DiffView({
 
   // Line notes are anchored to the NEW-file line number. Commentable rows are
   // those with a newLine (added/context); deleted lines have none.
-  // Line notes are those taken at this tab's location (step 4, P4.3; null: the project's home).
-  const location = useContentLocation();
-  const notes = useNotesStore((s) => s.notes);
-  const loadNotes = useNotesStore((s) => s.load);
-  const addLineNote = useNotesStore((s) => s.addLineNote);
-  const removeNote = useNotesStore((s) => s.remove);
-  const activeId = useProjectsStore((s) => s.activeId);
-  const [composing, setComposing] = useState<number | null>(null);
-  useEffect(() => {
-    void loadNotes();
-  }, [activeId, loadNotes]);
-  const notesByLine = useMemo(
-    () => (filePath ? lineNotesByLine(notes, filePath, location) : new Map<number, typeof notes>()),
-    [notes, filePath, location],
-  );
+  // Line notes are those taken at this tab's location (step 4; null: the project's home).
+  const { notesByLine, composing, setComposing, addNote, removeNote } = useLineNotes(filePath);
 
   const [tokenSides, setTokenSides] = useState<{
     old: TokenLine[] | null;
@@ -325,11 +311,11 @@ export function DiffView({
                       liveText={ln.text}
                       composing={open}
                       onSubmit={(body) => {
-                        if (filePath) void addLineNote(filePath, newLine, ln.text, body, location);
+                        addNote(newLine, ln.text, body);
                         setComposing(null);
                       }}
                       onCancel={() => setComposing(null)}
-                      onDelete={(id) => void removeNote(id)}
+                      onDelete={removeNote}
                     />
                   )}
                 </Fragment>

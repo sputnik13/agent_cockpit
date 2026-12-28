@@ -49,7 +49,7 @@ export default [
     // `@types/ssh2` are imported by exactly ONE file — the Ssh2Transport
     // implementation. All other remote code depends on the RemoteTransport
     // interface. Ban the import everywhere, then re-allow it only in
-    // transport.ts below. Note: this rule does not catch inline `import('ssh2')`
+    // transport.ts (and the wire tests' server fixture) below. Note: this rule does not catch inline `import('ssh2')`
     // type expressions, which are allowed only inside the impl file.
     files: ['**/*.{ts,tsx}'],
     rules: {
@@ -73,28 +73,31 @@ export default [
     },
   },
   {
-    // The single permitted ssh2 import site.
-    files: ['electron/main/providers/remote/transport.ts'],
+    // The single permitted ssh2 import site in the app, and the one test fixture
+    // that runs ssh2's SERVER half in process for wire tests of that transport
+    // (test support only: no app code imports it).
+    files: [
+      'electron/main/providers/remote/transport.ts',
+      'electron/main/providers/remote/ssh2TestServer.ts',
+    ],
     rules: {
       'no-restricted-imports': 'off',
     },
   },
   {
     // Explicit addressing: every call names its project, scope or location, and
-    // main never resolves one through the ambient active project. The one
-    // ambient resolution, `activeProvider()`, lives in electron/main/ipc/index.ts
-    // (its only caller is the on-screen tmux command seam). Ban the name
-    // everywhere else, so no other file defines, imports or calls one.
+    // main never resolves one through the active project. There is no ambient
+    // resolver: the name the old one had is banned in every file, so none can
+    // be defined, imported or called again.
     // Checked by electron/main/ipc/addressing.static.test.ts.
     files: ['**/*.{ts,tsx}'],
-    ignores: ['electron/main/ipc/index.ts'],
     rules: {
       'no-restricted-syntax': [
         'error',
         {
           selector: "Identifier[name='activeProvider']",
           message:
-            'No call resolves through the ambient active project: name the project, scope or location. activeProvider() exists only in electron/main/ipc/index.ts (the on-screen tmux command seam).',
+            'No call resolves through the active project: name the project, scope or location. There is no ambient resolver.',
         },
       ],
     },

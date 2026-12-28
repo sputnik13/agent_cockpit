@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Opt-in, no-quota probes of package P0 of docs/proposals/_active_agy-harness.md (AP12 to AP17, AP27, and
+// Opt-in, no-quota probes of package P0 of docs/design/agent-pane-controls.md (AP12 to AP17, AP27, and
 // the history measurement), plus the base wire checks of scripts/agy-acp-probe.mjs repeated under the strict
 // sandbox profile. It reports what the installed `agy acp` does compared with what the proposal records.
 //

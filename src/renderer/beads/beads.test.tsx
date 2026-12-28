@@ -46,6 +46,7 @@ import {
 } from './graphSelectors';
 import { useProjectsStore } from '@renderer/providerClient';
 import { keyAt, localProject, seedProjects } from '@renderer/testing/locationFixtures';
+import { createFakeLocalStorage, installFakeLocalStorage, removeFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 const FIXTURE: BeadsTaskGraph = {
   source: { kind: 'jsonl', path: '/repo/.beads/issues.jsonl' },
@@ -94,7 +95,7 @@ const FIXTURE: BeadsTaskGraph = {
 };
 
 const PROJECT = 'test-project';
-/** The project's home location key (step 4, P4.3): the workgraph slice is keyed by it. */
+/** The project's home location key: the workgraph slice is keyed by it. */
 const K = keyAt('/repo');
 
 function installApi(graph: BeadsTaskGraph | null): void {
@@ -115,17 +116,7 @@ beforeEach(() => {
   // one so the per-project view/filter/focus persistence that `load()` re-reads
   // on every reload behaves like the real app (otherwise a reload reverts the
   // view to the flat default).
-  const mem = new Map<string, string>();
-  vi.stubGlobal('localStorage', {
-    getItem: (k: string) => mem.get(k) ?? null,
-    setItem: (k: string, v: string) => void mem.set(k, String(v)),
-    removeItem: (k: string) => void mem.delete(k),
-    clear: () => mem.clear(),
-    key: (i: number) => [...mem.keys()][i] ?? null,
-    get length() {
-      return mem.size;
-    },
-  });
+    vi.stubGlobal('localStorage', createFakeLocalStorage());
   useBeadsStore.setState({ byLocation: {} });
   // The active slice is the one of the location the active project's panels show (its home here).
   seedProjects([localProject(PROJECT, '/repo')], PROJECT);
@@ -904,18 +895,11 @@ describe('short suffix badge (dds9)', () => {
 });
 
 describe('WorkgraphView persistence (T3, FR2)', () => {
-  let storage: Map<string, string>;
   beforeEach(() => {
-    storage = new Map<string, string>();
-    (globalThis as unknown as { localStorage: unknown }).localStorage = {
-      getItem: (k: string) => (storage.has(k) ? storage.get(k)! : null),
-      setItem: (k: string, v: string) => void storage.set(k, String(v)),
-      removeItem: (k: string) => void storage.delete(k),
-      clear: () => storage.clear(),
-    };
+    installFakeLocalStorage();
   });
   afterEach(() => {
-    delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+    removeFakeLocalStorage();
   });
 
   it('persists the tree view per project and restores it on reload', async () => {
@@ -935,18 +919,11 @@ describe('WorkgraphView persistence (T3, FR2)', () => {
 });
 
 describe('Columns view (side-by-side epics, qkav.4)', () => {
-  let storage: Map<string, string>;
   beforeEach(() => {
-    storage = new Map<string, string>();
-    (globalThis as unknown as { localStorage: unknown }).localStorage = {
-      getItem: (k: string) => (storage.has(k) ? storage.get(k)! : null),
-      setItem: (k: string, v: string) => void storage.set(k, String(v)),
-      removeItem: (k: string) => void storage.delete(k),
-      clear: () => storage.clear(),
-    };
+    installFakeLocalStorage();
   });
   afterEach(() => {
-    delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+    removeFakeLocalStorage();
   });
 
   const COLS = mkGraph(
@@ -996,18 +973,11 @@ describe('Columns view (side-by-side epics, qkav.4)', () => {
 });
 
 describe('Columns pin affordance + density (qkav.5)', () => {
-  let storage: Map<string, string>;
   beforeEach(() => {
-    storage = new Map<string, string>();
-    (globalThis as unknown as { localStorage: unknown }).localStorage = {
-      getItem: (k: string) => (storage.has(k) ? storage.get(k)! : null),
-      setItem: (k: string, v: string) => void storage.set(k, String(v)),
-      removeItem: (k: string) => void storage.delete(k),
-      clear: () => storage.clear(),
-    };
+    installFakeLocalStorage();
   });
   afterEach(() => {
-    delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+    removeFakeLocalStorage();
   });
 
   const epic = (id: string) => ({ ...mkIssue(id, 'ready', 1), issueType: 'epic' });
@@ -1053,7 +1023,7 @@ describe('manual refresh (vqyh)', () => {
     const before = api.provider.getTaskGraph.mock.calls.length;
 
     const refresh = screen.getByRole('button', { name: 'Refresh tasks' });
-    // Consistent with the TerminalPanel/RunPanel/ControlTerminalPanel
+    // Consistent with the TerminalPanel/RunPanel
     // precedent: an IconButton whose only child is the shared refresh icon.
     expect(refresh.querySelector('svg[aria-hidden]')).not.toBeNull();
     expect(refresh.textContent).toBe('');

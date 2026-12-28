@@ -29,6 +29,11 @@ export interface InboxItem {
   harness: HarnessId | null;
   /** The window's (agent tab's) name as main remembers it; the renderer prefers the live tab's name. */
   name: string | null;
+  /**
+   * The host the session runs on, by name (`local` for this computer), from main's record of where the agent runs;
+   * absent or null when main does not name one (the renderer then reads the project folder's host).
+   */
+  host?: string | null;
   /** A need: the first waiting request's title. A problem: why. A finished item: null. */
   title: string | null;
   /** Requests waiting (a need); 0 otherwise. */
@@ -39,12 +44,17 @@ export interface InboxItem {
   seen: boolean;
 }
 
-/** A project with remembered agent tabs that is not connected: its agents are not in the list. */
+/** A presence (a project on one host) with remembered agent tabs that is not connected: its agents are not in the list. */
 export interface InboxUncovered {
   projectId: string;
   label: string;
   /** Where it runs: the remote host name, or `local`. */
   host: string;
+  /**
+   * The host's id when this is the project's presence on a host other than its folder's (its own connect is
+   * `windows:create` with `connectOnly` there); absent for the project folder's host.
+   */
+  hostId?: string;
   /** Remembered agent tabs. */
   agents: number;
   state: ConnectionState;

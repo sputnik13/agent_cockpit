@@ -1,5 +1,5 @@
 /**
- * Antigravity (`agy acp`) as a native harness (docs/proposals/_active_agy-harness.md). `agy acp` runs as the child of
+ * Antigravity (`agy acp`) as a native harness (docs/design/agent-pane-controls.md). `agy acp` runs as the child of
  * the helper's broker on the session's host; the broker's ACP proxy keeps the session state agy never reports (which
  * prompts are open, the last session-ready payload, whether a load runs) and sends it to every view on attach and
  * after every ring gap. This adapter is a view of it: it attaches, takes the state, opens or loads the session, sets
@@ -21,9 +21,11 @@
  *   never overwrites a newer choice. A refused pick leaves what agy last took, unless agy reported the picked mode
  *   while it was in flight (that report is judged then); a pick agy does not answer ends the session. A set in flight,
  *   and a gap until its state line, hold the turn. A mode agy refuses at start falls back to Ask with a notice.
- * - **The picker** offers Plan, Ask and Accept edits only when the session reports them, plus Skip permissions; Auto
- *   is withheld (A11). Skip permissions is a launch flag: shown from `broker.allowBypass` (the helper's listing for a
- *   live process), never from the record, and changed only by a restart in main.
+ * - **The picker** offers Plan, Accept edits and Auto only when the session reports them (Ask always), plus Skip
+ *   permissions. Auto is agy's own mode, set with `session/set_mode` like the others; it is what a new session starts
+ *   at by default (the shipped Preferences default), and a session that does not report it, or a helper or agy that
+ *   refuses it, starts at Ask with a notice. Skip permissions is a launch flag: shown from `broker.allowBypass` (the
+ *   helper's listing for a live process), never from the record, and changed only by a restart in main.
  * - **Un-asked actions** (AT31): at Ask and Plan a tool call of kind `execute`, `edit`, `delete` or `move`, at Accept
  *   edits one of kind `execute`, `delete` or `move` (`watchedKinds`), that this view saw start and that ends
  *   `completed`, or `failed` after it was `in_progress`, with no `session/request_permission` for it, proves agy did
@@ -83,7 +85,7 @@
  * Nothing agy sends is logged: not an answer, not an update, not a question's text or answer. Unknown update kinds and
  * request names are counted by a bounded name (`boundedName`).
  */
-import { execFile } from 'node:child_process';
+import { firstLineVersion } from '../versionProbe';
 import { randomUUID } from 'node:crypto';
 import {
   clipAgentText,
@@ -111,15 +113,18 @@ import {
   isAgyConfigId,
   isAgyGoalCommand,
   type AgyConfigId,
+  AGY_AUTO_DESCRIPTION,
+  AGY_FALLBACK_LEVEL,
   AGY_OFFERED_MODES,
+  agyLevelDangerous,
   AGY_PROTOCOL_VERSION,
   agyVersionAtLeast,
-  DEFAULT_AGY_LEVEL,
   isAgyLevel,
   isAgySessionId,
   type AgyLevel,
   type AgyMode,
 } from '@shared/agent/agy';
+import { labelChoices } from '@shared/agent/choiceLabels';
 import type { Emit, HarnessAdapter, StartOptions } from '../adapter';
 import { HELPER_TOO_OLD_FOR_AGY_USAGE, isNoSuchBroker, type AgyUsageGroup, type BrokerClient } from '../broker';
 import { DropCounter } from '../bounded';
@@ -151,6 +156,8 @@ export const HISTORY_GAP_MESSAGE =
 export const HISTORY_GAP_NO_RELOAD_MESSAGE =
   'Part of this conversation was dropped by the helper before this view could read it. It is shown from that point on; reopen the tab to read it all.';
 export const INVALID_SESSION_MESSAGE = 'the helper reported a session id the cockpit does not accept';
+/** What the helper's proxy answers to a `session/set_mode` naming a mode its allowlist does not hold (`acpModes`). */
+const HELPER_MODE_REFUSAL = 'the cockpit does not offer this mode';
 export const OLD_HELPER_CONFIG_MESSAGE =
   "This host's helper is older than this app and cannot change agy's model or thinking level. Reconnect the project to update it.";
 
@@ -173,10 +180,28 @@ const LEVEL_DESCRIPTIONS: Record<AgyLevel, string> = {
   plan: 'agy plans first and writes its plan in its own data directory; your next message reviews it',
   default: "Asks before edits and commands, unless agy's own settings on this host already allow the action; reading is not asked",
   'accept-edits': 'Edits in the workspace go without asking; whether commands ask is not yet verified for agy',
-  auto: 'Not offered',
+  auto: AGY_AUTO_DESCRIPTION,
   'skip-permissions': "agy's --dangerously-skip-permissions: nothing asks, every tool runs. Restarts agy on this session",
 };
 export const levelLabel = (level: string): string => (isAgyLevel(level) ? LEVEL_LABELS[level] : level);
+
+/**
+ * What the cockpit itself says about a permission request, ahead of agy's own title, so agy's text cannot push it out
+ * of view: that the call asks to run outside agy's sandbox (`rawInput.BypassSandbox`, probed on agy 1.6.4 at Auto),
+ * and what agy's own Auto review decided (`_meta.antigravity.autoReview`, on the request or its tool call), when agy
+ * says either. The facts are a bracketed prefix of the same title string as agy's text: a title cannot hide a real
+ * prefix, but it can imitate one, so the prefix is a hint for the user and never a proof.
+ */
+export function requestFacts(params: AgyRecord, t: Pick<AgyTool, 'rawInput'>): string[] {
+  const facts: string[] = [];
+  if (obj(t.rawInput)?.['BypassSandbox'] === true) facts.push("asks to run outside agy's sandbox");
+  const review =
+    obj(obj(obj(params['_meta'])?.['antigravity'])?.['autoReview']) ??
+    obj(obj(obj(obj(params['toolCall'])?.['_meta'])?.['antigravity'])?.['autoReview']);
+  const decision = plainLine(str(review?.['decision']) ?? '', 40);
+  if (decision) facts.push(`agy's Auto review: ${decision}`);
+  return facts;
+}
 
 /** What the pane cannot do with an agy session in this package (shown in the setup panel). */
 const UNSUPPORTED = [
@@ -301,16 +326,18 @@ interface QuestionCard {
 type Card = PermissionCard | QuestionCard;
 
 /** One form property's options: `oneOf`/`anyOf` of `{const, title}`, or `enum` (also under `items` for an array). */
-function propOptions(p: AgyRecord): { label: string; value: string }[] {
+function propOptions(p: AgyRecord): { label: string; value: string }[] | null {
   const src = p['type'] === 'array' ? (obj(p['items']) ?? {}) : p;
-  const out: { label: string; value: string }[] = [];
+  const out: { label: unknown; value: string }[] = [];
   for (const raw of [...(Array.isArray(src['oneOf']) ? src['oneOf'] : []), ...(Array.isArray(src['anyOf']) ? src['anyOf'] : [])]) {
     const o = obj(raw);
     const value = o?.['const'];
-    if (typeof value === 'string' || typeof value === 'number') out.push({ label: plainLine(str(o!['title']) ?? String(value)), value: String(value) });
+    if (typeof value === 'string' || typeof value === 'number') out.push({ label: str(o!['title']) ?? String(value), value: String(value) });
   }
-  if (out.length === 0 && Array.isArray(src['enum'])) for (const v of src['enum']) if (typeof v === 'string') out.push({ label: plainLine(v), value: v });
-  return out;
+  if (out.length === 0 && Array.isArray(src['enum'])) for (const v of src['enum']) if (typeof v === 'string') out.push({ label: v, value: v });
+  // An answer is found by its label, so labels must differ (the shared rule, `labelChoices`: invisible characters
+  // deleted, clipped at 120, a clash told apart by the value); labels that still clash refuse the question (null).
+  return labelChoices(out);
 }
 
 export interface AgyAdapterOptions {
@@ -327,11 +354,7 @@ export interface AgyAdapterOptions {
   now?: () => number;
 }
 
-function agyVersion(): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile('agy', ['--version'], { timeout: 10_000 }, (err, stdout) => (err ? reject(err) : resolve(String(stdout).trim().split('\n')[0] ?? '')));
-  });
-}
+const agyVersion = (): Promise<string> => firstLineVersion('agy');
 
 /** The option kinds an approval card offers (`allow_always`, `reject_always` are never offered or answered). */
 const OFFERED_KINDS: ReadonlySet<string> = new Set(['allow_once', 'reject_once']);
@@ -399,7 +422,7 @@ export class AgyAdapter implements HarnessAdapter {
 
   // Modes.
   /** The level the session runs (Skip permissions comes from the launch flag alone). */
-  private level: AgyLevel = DEFAULT_AGY_LEVEL;
+  private level: AgyLevel = AGY_FALLBACK_LEVEL;
   private allowBypass = false;
   /** The modes the session reports. */
   private available = new Set<string>();
@@ -570,9 +593,9 @@ export class AgyAdapter implements HarnessAdapter {
     // The Skip state of a live process is the helper's (`allowBypass`), never the record (AT24).
     if (this.allowBypass) this.level = 'skip-permissions';
     else if (recorded === 'skip-permissions') {
-      this.level = DEFAULT_AGY_LEVEL;
+      this.level = AGY_FALLBACK_LEVEL;
       startNotices.push('This session was recorded as Skip permissions, but agy runs without that flag: it asks (Ask).');
-    } else this.level = recorded ?? DEFAULT_AGY_LEVEL;
+    } else this.level = recorded ?? AGY_FALLBACK_LEVEL;
     if (broker.strictFallback) startNotices.push(STRICT_FALLBACK_MESSAGE);
 
     const transport = this.makeTransport(broker.client, broker.id, broker.from);
@@ -862,7 +885,7 @@ export class AgyAdapter implements HarnessAdapter {
   }
 
   /**
-   * The level picker. Plan, Ask and Accept edits are agy's modes, applied at once with `session/set_mode`; Skip
+   * The level picker. Plan, Ask, Accept edits and Auto are agy's modes, applied at once with `session/set_mode`; Skip
    * permissions, and any change while agy runs with that flag, is a restart that main does (refused here).
    */
   async setSetting(id: string, value: string): Promise<void> {
@@ -1343,6 +1366,7 @@ export class AgyAdapter implements HarnessAdapter {
     this.cards.set(requestId, { type: 'permission', rpcId: id, toolCallId: t.id, options });
     this.cardOf.set(key, requestId);
     const fileChange = FILE_KINDS.has(t.kind);
+    const facts = requestFacts(p, t);
     const kind: AgentRequestKind = t.kind === 'execute' ? 'command' : fileChange ? 'file-change' : 'tool';
     const command = t.kind === 'execute' ? visibleText(commandLine(t)) : undefined;
     const detail =
@@ -1352,7 +1376,7 @@ export class AgyAdapter implements HarnessAdapter {
       requestId,
       itemId: `${this.nonce}.tool.${plainLine(t.id, 120)}`,
       kind,
-      title: plainLine(t.title || t.name || 'agy asks to use a tool'),
+      title: `${facts.length > 0 ? `[${facts.join('; ')}] ` : ''}${plainLine(t.title || t.name || 'agy asks to use a tool')}`,
       detail,
       ...(command ? { command } : {}),
       choices,
@@ -1373,6 +1397,10 @@ export class AgyAdapter implements HarnessAdapter {
       const prop = obj(properties[k]);
       if (!prop || (k.endsWith('_other') && keys.includes(k.slice(0, -'_other'.length)))) continue;
       const options = propOptions(prop);
+      if (!options) {
+        this.dropped.add('elicitation:option-labels');
+        return this.respondSafely(id, { result: { action: 'decline' } });
+      }
       const otherKey = keys.includes(`${k}_other`) ? `${k}_other` : undefined;
       const multi = prop['type'] === 'array';
       props.push({ key: k, ...(otherKey ? { otherKey } : {}), options, multi });
@@ -1577,20 +1605,32 @@ export class AgyAdapter implements HarnessAdapter {
     return this.applied ?? modeOfLevel(this.level);
   }
 
-  /** The initial set (after a new, a load or an attach): the level's mode, or Ask when it is not on offer or refused. */
+  /**
+   * The initial set (after a new, a load or an attach): the level's mode, or Ask when it is not on offer or refused.
+   * This is how a session whose level agy does not have (Auto above all, the shipped default) still starts: at Ask,
+   * with a notice that says so, never at a level other than the one shown.
+   */
   private async assertMode(atStart: boolean): Promise<void> {
     let mode = modeOfLevel(this.level);
     if (!this.offered(mode)) {
-      this.notice('warn', 'permission-mode', `${levelLabel(mode)} is not on offer for this session: it runs at Ask`);
-      this.level = this.allowBypass ? 'skip-permissions' : DEFAULT_AGY_LEVEL;
+      this.notice('warn', 'permission-mode', `${levelLabel(mode)} is not on offer for this session (agy does not list it): it runs at Ask`);
+      this.level = this.allowBypass ? 'skip-permissions' : AGY_FALLBACK_LEVEL;
       mode = 'default';
     }
     try {
       await this.setMode(mode, true);
     } catch (err) {
       if (mode === 'default' || !atStart) throw err;
-      this.notice('warn', 'permission-mode', `agy refused the ${levelLabel(mode)} level (${shortReason(errorText(err))}): the session runs at Ask`);
-      this.level = DEFAULT_AGY_LEVEL;
+      const why = shortReason(errorText(err));
+      // A helper older than this app does not forward the mode (its own allowlist): the user can update it.
+      this.notice(
+        'warn',
+        'permission-mode',
+        why.includes(HELPER_MODE_REFUSAL)
+          ? `This host's helper is older than this app and cannot set the ${levelLabel(mode)} level: the session runs at Ask. Reconnect the project to update it.`
+          : `agy refused the ${levelLabel(mode)} level (${why}): the session runs at Ask`,
+      );
+      this.level = AGY_FALLBACK_LEVEL;
       await this.setMode('default', true);
     }
   }
@@ -1639,7 +1679,9 @@ export class AgyAdapter implements HarnessAdapter {
           this.initialSet = false;
           const before = this.reportedBeforeSet;
           this.reportedBeforeSet = null;
-          if (before && before !== this.applied) {
+          // Told only when agy was at a looser (or unknown) mode than the one set: raising agy's own start mode (Ask,
+          // probed) to the session's level is the level being applied, on every start at Auto, and says nothing.
+          if (before && before !== this.applied && modeRank(before) > modeRank(this.applied)) {
             this.notice('info', 'permission-mode', `agy reported ${plainLine(levelLabel(before), 40)}; the cockpit set it to ${levelLabel(this.applied)}`);
           }
         }
@@ -1736,7 +1778,7 @@ export class AgyAdapter implements HarnessAdapter {
     if (this.allowBypass) return 'skip-permissions';
     if (!reflected) return this.shownLevel();
     // A replay that named no mode, or one the adapter does not know, is watched as Ask is (the most kinds).
-    return this.replayMode !== null && isAgyLevel(this.replayMode) && this.replayMode !== 'skip-permissions' ? this.replayMode : DEFAULT_AGY_LEVEL;
+    return this.replayMode !== null && isAgyLevel(this.replayMode) && this.replayMode !== 'skip-permissions' ? this.replayMode : AGY_FALLBACK_LEVEL;
   }
 
   private watch(t: AgyTool, kind: string, reflected: boolean): void {
@@ -1791,7 +1833,8 @@ export class AgyAdapter implements HarnessAdapter {
     ids.sort((a, b) => (a === 'skip-permissions' ? 1 : b === 'skip-permissions' ? -1 : modeRank(a) - modeRank(b)));
     const choices: AgentSetting['choices'] = ids.map((id) => {
       const flagged = this.unasked && id === current && id !== 'skip-permissions';
-      const tone = id === 'skip-permissions' || flagged ? ('danger' as const) : id === 'default' ? undefined : ('changed' as const);
+      // Ask is the baseline (no badge), also now that a new session starts at Auto; Auto's tone is `AGY_AUTO_TONE`.
+      const tone = agyLevelDangerous(id) || flagged ? ('danger' as const) : id === AGY_FALLBACK_LEVEL ? undefined : ('changed' as const);
       return { id, label: flagged ? this.shownLabel() : LEVEL_LABELS[id], description: LEVEL_DESCRIPTIONS[id], ...(tone ? { tone } : {}) };
     });
     const settings: AgentSetting[] = [
@@ -1802,7 +1845,7 @@ export class AgyAdapter implements HarnessAdapter {
         current,
         note: this.allowBypass
           ? 'agy was started skipping permissions: a change restarts it on this session, only while it is idle'
-          : 'Plan, Ask and Accept edits apply at once; Skip permissions restarts agy on this session, only while it is idle',
+          : 'Plan, Ask, Accept edits and Auto apply at once; Skip permissions restarts agy on this session, only while it is idle',
       },
     ];
     const thinking = this.thinkingSetting();

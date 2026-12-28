@@ -77,7 +77,7 @@ describe('parseCallbackOpenEvent (the renderer boundary)', () => {
   it('rebuilds the selection from the three validated fields: a baseline (or anything else) never survives', () => {
     const parsed = parseCallbackOpenEvent({
       projectId: 'p1',
-      pane: { kind: 'tmux', id: '%1' },
+      pane: { kind: 'mux', id: 'term-1' },
       selection: {
         kind: 'file',
         path: 'a.md',

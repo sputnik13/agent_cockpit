@@ -132,10 +132,10 @@ describe('channel budget (T2) and refusal (T3)', () => {
 
     await Promise.all([
       a.t.execStream('a1'),
-      a.t.openPty('a2', { cols: 80, rows: 24 }),
+      a.t.execStream('a2'),
       b.t.execStream('b1'),
-      b.t.openShell({ cols: 80, rows: 24 }),
-      a.t.openShell({ cols: 80, rows: 24 }),
+      b.t.execStream('b2'),
+      a.t.execStream('a3'),
     ]);
 
     // ceil(5 / 2) connections, never more than the budget on any of them.
@@ -154,7 +154,7 @@ describe('channel budget (T2) and refusal (T3)', () => {
 
     for (let i = 0; i < 3; i += 1) await a.t.execStream(`s${i}`);
     expect(wires).toHaveLength(1);
-    const fourth = await a.t.openPty('control', { cols: 80, rows: 24 });
+    const fourth = await a.t.execStream('s3');
 
     expect(fourth).toBeDefined();
     expect(wires).toHaveLength(2);
@@ -220,27 +220,23 @@ describe('channel budget (T2) and refusal (T3)', () => {
 });
 
 describe('release and linger (T4)', () => {
-  it("one project's disconnect closes only its channels; the other's helper, terminal and execs keep working", async () => {
+  it("one project's disconnect closes only its channels; the other's helper, bridge and execs keep working", async () => {
     const { pool, wires } = setup();
     const a = consumer(pool);
     const b = consumer(pool);
     await Promise.all([a.t.connect(SPEC), b.t.connect(SPEC_B)]);
     const helperA = await a.t.execStream('helper a');
-    const ptyA = await a.t.openPty('control a', { cols: 80, rows: 24 });
+    const bridgeA = await a.t.execStream('bridge a');
     const helperB = await b.t.execStream('helper b');
-    const ptyB = await b.t.openPty('control b', { cols: 80, rows: 24 });
-    let ptyBClosed = false;
-    ptyB.onClose(() => (ptyBClosed = true));
-    let ptyAClosed = false;
-    ptyA.onClose(() => (ptyAClosed = true));
+    const bridgeB = await b.t.execStream('bridge b');
 
     await a.t.disconnect();
     await flush();
 
     expect(helperA.stdout.destroyed || helperA.stdout.readableEnded).toBe(true);
-    expect(ptyAClosed).toBe(true);
+    expect(bridgeA.stdout.destroyed || bridgeA.stdout.readableEnded).toBe(true);
     expect(helperB.stdout.destroyed).toBe(false);
-    expect(ptyBClosed).toBe(false);
+    expect(bridgeB.stdout.destroyed).toBe(false);
     expect(wires[0]!.disconnectCalls).toBe(0);
     expect(b.t.state()).toBe('connected');
     expect(b.states).toEqual(['connecting', 'connected']);
@@ -308,16 +304,45 @@ describe('a pooled connection drops', () => {
     expect(b.states).toEqual(['connecting', 'connected', 'disconnected']);
   });
 
+  it('a consumer that throws while it handles the loss keeps no other consumer from being told', async () => {
+    const { pool, wires } = setup();
+    // The first consumer of the connection fails in its own loss handling (it closed
+    // a channel of the dead connection, which threw).
+    let told = 0;
+    const failing = {
+      connectionLost: (): void => {
+        told += 1;
+        throw new Error('Invalid Zlib instance');
+      },
+    };
+    await pool.linkFor(SPEC).acquire(failing);
+    const b = consumer(pool);
+    const c = consumer(pool);
+    await Promise.all([b.t.connect(SPEC_B), c.t.connect(SPEC)]);
+    const helperC = await c.t.execStream('helper c');
+    expect(wires).toHaveLength(1);
+
+    // Nothing reaches the connection's own event either.
+    expect(() => wires[0]!.drop()).not.toThrow();
+    await flush();
+
+    expect(told).toBe(1);
+    expect(b.states).toEqual(['connecting', 'connected', 'disconnected']);
+    expect(c.states).toEqual(['connecting', 'connected', 'disconnected']);
+    expect(helperC.stdin.writableEnded).toBe(true);
+    expect(pool.linkFor(SPEC).liveConnections()).toBe(0);
+  });
+
   it('only projects that depend on the dropped connection are affected, and their other channels are closed', async () => {
     const { pool, wires } = setup({ budget: 1 });
     const a = consumer(pool);
     const b = consumer(pool);
     await Promise.all([a.t.connect(SPEC), b.t.connect(SPEC_B)]);
-    // Budget 1, one long-lived channel per connection: A's helper on 1 (the shared home), A's control on 2,
-    // B's shell on 3, B's helper on 4.
+    // Budget 1, one long-lived channel per connection: A's helper on 1 (the shared home), A's bridge on 2,
+    // B's bridge on 3, B's helper on 4.
     const helperA = await a.t.execStream('helper a');
-    await a.t.openPty('control a', { cols: 80, rows: 24 });
-    await b.t.openShell({ cols: 80, rows: 24 });
+    await a.t.execStream('bridge a');
+    await b.t.execStream('bridge b');
     const helperB = await b.t.execStream('helper b');
     expect(wires).toHaveLength(4);
     const before = a.states.length;
@@ -346,10 +371,10 @@ describe('a pooled connection drops', () => {
     await b.t.connect(SPEC_B);
     expect(wires).toHaveLength(2);
 
-    // A's pending reattach (its control manager retrying) must not get a channel.
-    await expect(a.t.openPty('control a', { cols: 80, rows: 24 })).rejects.toBeInstanceOf(RemoteTransportError);
+    // A's pending reattach (its bridge retrying) must not get a channel.
+    await expect(a.t.execStream('bridge a')).rejects.toBeInstanceOf(RemoteTransportError);
     await expect(a.t.exec('true')).rejects.toBeInstanceOf(RemoteTransportError);
-    expect(wires[1]!.ptys).toHaveLength(0);
+    expect(wires[1]!.duplexes).toHaveLength(0);
     expect(wires[1]!.execs).toHaveLength(0);
   });
 
@@ -357,11 +382,11 @@ describe('a pooled connection drops', () => {
     const { pool, wires } = setup();
     const a = consumer(pool);
     await a.t.connect(SPEC);
-    const pending = a.t.openPty('control a', { cols: 80, rows: 24 });
+    const pending = a.t.execStream('bridge a');
     const disconnecting = a.t.disconnect();
     await expect(pending).rejects.toBeInstanceOf(RemoteTransportError);
     await disconnecting;
-    expect(wires[0]!.ptys.every((p) => p.closed)).toBe(true);
+    expect(wires[0]!.longLivedOpen()).toBe(0);
   });
 });
 
@@ -489,14 +514,14 @@ describe('abandoned operations', () => {
     const a = consumer(pool);
     await a.t.connect(SPEC);
     const helper = await a.t.execStream('helper a');
-    // Connection 1 is full: the control channel needs connection 2, which is handshaking.
-    const opening = a.t.openPty('control a', { cols: 80, rows: 24 });
+    // Connection 1 is full: the bridge channel needs connection 2, which is handshaking.
+    const opening = a.t.execStream('bridge a');
     await flush();
     expect(wires).toHaveLength(2);
     await a.t.disconnect();
     release();
     await expect(opening).rejects.toBeInstanceOf(RemoteTransportError);
-    expect(wires[1]!.ptys).toHaveLength(0);
+    expect(wires[1]!.longLivedOpen()).toBe(0);
     expect(helper.stdout.destroyed || helper.stdout.readableEnded).toBe(true);
 
     // Reconnected with its home on connection 1, A does not depend on connection 2.
@@ -532,7 +557,7 @@ describe('pool key', () => {
     // ~/.ssh/config changes while the link is in use; an overflow connection still goes to the keyed host.
     sshConfig('Host work\n  HostName elsewhere.invalid\n  User deploy\n');
     await a.t.execStream('helper');
-    await a.t.openPty('control', { cols: 80, rows: 24 });
+    await a.t.execStream('bridge');
     expect(wires).toHaveLength(2);
     expect(wires[1]!.connectCalls[0]!.opts?.target).toMatchObject({ host: 'host.invalid', user: 'deploy' });
   });

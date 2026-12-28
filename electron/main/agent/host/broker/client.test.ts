@@ -4,17 +4,19 @@
  * path runs the same helper through a fake RemoteTransport that executes the command
  * the transport would have received.
  */
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { RemoteTransport } from '../../../providers/remote/transportTypes';
 import { BrokerClient, BrokerError, HELPER_TOO_OLD_FOR_FILES, HELPER_TOO_OLD_TO_RENAME, type BrokerSpec } from './client';
 import type { BrokerEvent } from './frames';
 import { LocalBrokerSpawn, RemoteBrokerSpawn, remoteCommand, type BrokerSpawn } from './spawn';
+import { buildHelper, FAKE_CLAUDE_VERSION_SH, removeBrokerState } from '../../testing/brokerRig';
+import { CLAUDE_MIN_VERSION } from '@shared/agent/claude';
 
 const SESSION = '11111111-2222-3333-4444-555555555555';
 let work: string;
@@ -35,6 +37,7 @@ const specFor = (profileHash: string, over: Partial<BrokerSpec> = {}): BrokerSpe
   resume: false,
   projectId: 'project-1',
   profileHash,
+  minVersion: CLAUDE_MIN_VERSION,
   ...over,
 });
 let seq = 0;
@@ -77,13 +80,10 @@ beforeAll(() => {
   const bin = join(work, 'bin');
   mkdirSync(bin);
   helper = join(bin, 'helper');
-  execFileSync('go', ['build', '-o', helper, '.'], {
-    cwd: resolve(__dirname, '../../../../../remote-helper'),
-    env: { ...process.env, GOCACHE: '/tmp/gocache-broker' },
-  });
+  buildHelper(helper);
   // The harness: echoes each input line as a frame; `quit` ends it with code 3.
   const claude = join(bin, 'claude');
-  writeFileSync(claude, '#!/bin/sh\nwhile IFS= read -r l; do\n  echo "echo:$l"\n  [ "$l" = quit ] && exit 3\ndone\n');
+  writeFileSync(claude, `#!/bin/sh\n${FAKE_CLAUDE_VERSION_SH}\n` + 'while IFS= read -r l; do\n  echo "echo:$l"\n  [ "$l" = quit ] && exit 3\ndone\n');
   chmodSync(claude, 0o755);
   // A "login shell" that records it was asked to be one, then runs the command.
   const shell = join(work, 'fakeshell');
@@ -98,12 +98,11 @@ beforeAll(() => {
 });
 
 afterAll(async () => {
-  const base = `/tmp/cockpit-agent-${process.getuid?.()}`;
   for (const h of hashes) {
     // A failed test must not leave its broker running.
     const c = new BrokerClient(new LocalBrokerSpawn(helper, env), h);
     for (const b of await c.list().catch(() => [])) await c.stop(b.id).catch(() => undefined);
-    rmSync(join(base, h.slice(0, 16)), { recursive: true, force: true });
+    removeBrokerState(h);
   }
   rmSync(work, { recursive: true, force: true });
 });

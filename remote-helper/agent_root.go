@@ -8,7 +8,7 @@ import (
 )
 
 // brokerBase is the directory that holds the per-user broker directory. It is /tmp, as
-// tmux's sockets are, and not /run/user/<uid>: logind removes that directory when the
+// the usual per-user socket directories are, and not /run/user/<uid>: logind removes that directory when the
 // user's last session ends (without lingering), which would take every broker's socket
 // and key with it while the broker kept running. A variable so a test can point it at
 // a temporary directory; nothing from the host reaches it.

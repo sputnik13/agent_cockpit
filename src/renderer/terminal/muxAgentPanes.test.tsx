@@ -5,8 +5,8 @@
  * window is not a terminal window; closing a window around an agent pane is refused (the agent is closed first,
  * app-first); a new terminal never uses an agent pane as its source.
  */
-import { act, cleanup, render } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, render } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 import type { MuxTopologySnapshot } from '@shared/providers/types';
 
 const h = vi.hoisted(() => ({
@@ -19,27 +19,20 @@ const h = vi.hoisted(() => ({
   xterm: [] as string[],
 }));
 
-vi.mock('../providerClient', async () => {
-  const { create } = await import('zustand');
-  const useProjectsStore = create(() => ({ activeId: 'p1' as string | null, projects: [{ id: 'p1', connection: { kind: 'local', rootPath: '/repo' } }] }));
-  const useSessionStore = create(() => ({ statuses: { p1: { state: 'connected' } } as Record<string, { state: string }> }));
-  const watched = (base: Record<string, unknown>) =>
-    new Proxy(base, {
-      get: (t, k) => {
-        if (typeof k === 'string' && /resize|size/i.test(k)) return (...a: unknown[]) => (h.sizeCalls.push(k), Promise.resolve(a[0]));
-        return t[k as string] ?? vi.fn().mockResolvedValue(undefined);
-      },
-    });
-  return {
-    agentCockpit: {
-      terminal: watched({ newWindow: h.newWindow, list: vi.fn().mockResolvedValue([]) }),
-      muxSessions: watched({ topology: h.topology, destroyWindow: h.destroyWindow, destroy: h.destroy }),
-      events: { onTerminalExit: () => () => {}, onTerminalData: () => () => {} },
-    },
-    useProjectsStore,
-    useSessionStore,
-  };
-});
+vi.mock('../providerClient', async () =>
+  (await import('../testing/muxPanelMocks')).providerClientMock({
+    terminal: { newWindow: h.newWindow },
+    muxSessions: { topology: h.topology, destroyWindow: h.destroyWindow, destroy: h.destroy },
+    // A size call on either bridge is recorded and answered with its first argument.
+    wrap: (base) =>
+      new Proxy(base, {
+        get: (t, k) => {
+          if (typeof k === 'string' && /resize|size/i.test(k)) return (...a: unknown[]) => (h.sizeCalls.push(k), Promise.resolve(a[0]));
+          return t[k as string] ?? vi.fn().mockResolvedValue(undefined);
+        },
+      }),
+  }),
+);
 vi.mock('./XtermView', () => ({
   XtermView: ({ terminalKey }: { terminalKey: string }) => {
     h.xterm.push(terminalKey);
@@ -56,29 +49,20 @@ vi.mock('../agent/AgentPaneLeaf', async () => {
   };
 });
 vi.mock('../sessions', () => ({ SessionsDialog: () => null }));
-vi.mock('../tmux/ControlTerminalPanel', () => ({ ControlTerminalPanel: () => null }));
 
-import { useProjectsStore } from '../providerClient';
-import { useSettingsStore } from '../settings';
+
+
 import { muxTabActionsFor, subscribeMuxCreateFailure } from './muxTabActions';
 import { InSplitAgentHost } from '../agent/agentPaneHosts';
 import { TerminalPanel } from './TerminalPanel';
 import { useMuxTopologyStore } from './muxTopologyStore';
 import { useAgentPanesStore } from '../agent/agentPanesStore';
 import { useTerminalsStore } from './terminalsStore';
+import { muxPane } from '../testing/muxFixtures';
+import { setupMuxPanelTest } from '../testing/muxPanelHarness';
 
-const pane = (paneId: string, key: string, kind: 'terminal' | 'agent') => ({
-  sessionId: `ps-${paneId}`,
-  paneId,
-  key,
-  exited: false,
-  cols: 80,
-  rows: 24,
-  actualCols: 80,
-  actualRows: 24,
-  kind,
-  hostRef: kind === 'agent' ? 'h/x' : null,
-});
+const pane = (paneId: string, key: string, kind: 'terminal' | 'agent') =>
+  muxPane({ sessionId: `ps-${paneId}`, paneId, key, kind, hostRef: kind === 'agent' ? 'h/x' : null });
 
 /** w1: terminal `kt` beside agent a1 (the agent is the active pane). w2: agent a2 alone. */
 const snap = (revision = 1): MuxTopologySnapshot =>
@@ -141,19 +125,17 @@ const zoomed = (revision: number): MuxTopologySnapshot => {
   return s;
 };
 
-beforeEach(() => {
-  h.topology.mockReset();
-  h.destroyWindow.mockReset();
-  h.destroy.mockReset().mockResolvedValue(undefined);
-  h.leafMounts.length = 0;
-  h.newWindow.mockReset().mockResolvedValue('kn');
-  h.sizeCalls.length = 0;
-  h.xterm.length = 0;
-  useMuxTopologyStore.getState().resetAll();
-  useProjectsStore.setState({ activeId: 'p1' });
-  useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: 'cockpit-mux', terminalRenderer: 'dom' } }));
+setupMuxPanelTest({
+  reset: () => {
+    h.topology.mockReset();
+    h.destroyWindow.mockReset();
+    h.destroy.mockReset().mockResolvedValue(undefined);
+    h.leafMounts.length = 0;
+    h.newWindow.mockReset().mockResolvedValue('kn');
+    h.sizeCalls.length = 0;
+    h.xterm.length = 0;
+  },
 });
-afterEach(() => cleanup());
 
 describe('placement', () => {
   it('an agent pane shows its body inside the window split, beside the terminal pane', async () => {

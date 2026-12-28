@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * Moving an agent tab between projects (step 4, P4.6) in the tab memory, over the real window registry and real
+ * Moving an agent tab between projects in the tab memory, over the real window registry and real
  * migrations (in-memory SQLite): the entry moves under the host, the window record moves with `WindowRegistry.move`,
  * and the older builds' file keeps listing the tab under its ORIGIN (the project its broker stores) with its current
  * facts. The "older build" is the version-1 store (`fileResumeFacts`) plus its restore pass. Never a real profile.
@@ -69,12 +69,16 @@ function registry(): WindowRegistry {
   return r;
 }
 
-function store(windows: WindowRegistry = registry()) {
+/** With `presences`, every project can be placed on `local` and on `h-box` (its presence there). */
+function store(windows: WindowRegistry = registry(), presences = false) {
   return agentWindowFacts({
     path: v2,
     legacyPath: v1,
     profileHash: () => PROFILE,
     homeOf: (projectId) => HOMES[projectId] ?? null,
+    ...(presences
+      ? { presenceOf: (_p: string, hostId: string) => (hostId === 'local' ? { hostId: 'local', conn: null } : hostId === 'h-box' ? { hostId: 'h-box', conn: BOX } : null) }
+      : {}),
     windows,
     mirrorMark: { get: () => mark, set: (h) => (mark = h) },
     warn: (m) => warnings.push(m),
@@ -182,7 +186,8 @@ describeDb('moving an agent tab between projects', () => {
     const s = store();
     s.open();
     const before = readFileSync(v2(), 'utf8');
-    expect(() => s.moveTab('p-a', 'p-box', 'agent-1', 'local')).toThrow(/home is its host/);
+    // A target that cannot be placed on the window's host (no presence of it is known there).
+    expect(() => s.moveTab('p-a', 'p-box', 'agent-1', 'local')).toThrow(/cannot be placed on the window's host/);
     expect(s.moveTab('p-a', 'p-b', 'agent-nope', 'local')).toBe(false);
     for (let i = 0; i < MAX_AGENTS_PER_PROJECT; i++) {
       s.openTab('p-c', `agent-f${i}`, { harness: 'codex', cwd: '/w/c', sessionId: `thr-${String(i).padStart(8, '0')}` });
@@ -195,6 +200,31 @@ describeDb('moving an agent tab between projects', () => {
     writeFileSync(v2(), JSON.stringify(newer));
     const n = store();
     expect(() => n.moveTab('p-a', 'p-b', 'agent-1', 'local')).toThrow(/newer build/);
+  });
+
+  it('a tab moves into a project homed on another host: it stays on its own host, and the old file never lists it under the target', async () => {
+    const windows = registry();
+    const s = store(windows, true);
+    s.open();
+    windows.move('agent-1', 'p-box');
+    expect(s.moveTab('p-a', 'p-box', 'agent-1', 'local')).toBe(true);
+    // The entry keeps its host (`local`) and names the new project; its origin stays the project its broker stores.
+    expect(json(v2()).profiles[PROFILE].local['agent-1']).toMatchObject({ projectId: 'p-box', originProjectId: 'p-a', cwd: '/w/a' });
+    expect(json(v2()).profiles[PROFILE]['h-box']?.['agent-1']).toBeUndefined();
+    // The window record moved with it and kept its host.
+    expect(listWindowsOn(db, { projectId: 'p-box' }).records.map((w) => [w.id, w.hostId])).toEqual([['agent-1', 'local']]);
+    // The target reads it on that host, never on its own folder's host.
+    expect(s.on('local').tabs('p-box').map((t) => t.agentId)).toEqual(['agent-1']);
+    expect(s.tabs('p-box')).toEqual([]);
+    // Older builds: the tab stays under its origin (where its broker is), and the target gains no section, so an
+    // older build that opens the target starts nothing for it.
+    expect(oldSection('p-a')?.['agent-1']).toBeDefined();
+    expect(oldSection('p-box')).toBeUndefined();
+    expect(await olderBuildRestores('p-box')).toEqual([]);
+    // And back: a move to a project whose home is the window's host is the move it always was.
+    windows.move('agent-1', 'p-b');
+    expect(s.moveTab('p-box', 'p-b', 'agent-1', 'local')).toBe(true);
+    expect(s.tabs('p-b').map((t) => t.agentId)).toEqual(['agent-1']);
   });
 
   it('an orphan held in `unhomed` (its project removed in an older build) moves into a project', () => {

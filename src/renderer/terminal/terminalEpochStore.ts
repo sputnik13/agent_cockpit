@@ -1,5 +1,5 @@
 /**
- * Re-acquire signal for a project's session-per-tab / mux terminals after a disconnect.
+ * Re-acquire signal for a project's mux terminals after a disconnect.
  *
  * Main closes a project's terminals on disconnect (and swaps its mux manager), so the registry's entries for
  * the project are retired when the status edge arrives (`retire`), and the first `connected` edge after that
@@ -10,6 +10,7 @@
  */
 import { create } from 'zustand';
 import { disposeProject } from './terminalRegistry';
+import { withoutKey } from '../lib/recordOps';
 
 interface TerminalEpochState {
   epochs: Record<string, number>;
@@ -18,7 +19,7 @@ interface TerminalEpochState {
   retire: (projectId: string) => void;
   /** The project is connected again: re-acquire its mounted terminals if they were retired. */
   reconnected: (projectId: string) => void;
-  /** The project (or an attachment of one, P4.5) is gone: drop its renderer terminals and its entries here. */
+  /** The project (or an attachment of one) is gone: drop its renderer terminals and its entries here. */
   evict: (projectId: string) => void;
 }
 
@@ -35,8 +36,7 @@ export const useTerminalEpochStore = create<TerminalEpochState>((set, get) => ({
     // whose open failed: drop it too, or the re-acquire at the new epoch would find that dead entry again.
     disposeProject(projectId);
     set((s) => {
-      const retired = { ...s.retired };
-      delete retired[projectId];
+      const retired = withoutKey(s.retired, projectId);
       return { retired, epochs: { ...s.epochs, [projectId]: (s.epochs[projectId] ?? 0) + 1 } };
     });
   },
@@ -44,10 +44,8 @@ export const useTerminalEpochStore = create<TerminalEpochState>((set, get) => ({
     disposeProject(projectId);
     set((s) => {
       if (!(projectId in s.retired) && !(projectId in s.epochs)) return s;
-      const retired = { ...s.retired };
-      delete retired[projectId];
-      const epochs = { ...s.epochs };
-      delete epochs[projectId];
+      const retired = withoutKey(s.retired, projectId);
+      const epochs = withoutKey(s.epochs, projectId);
       return { retired, epochs };
     });
   },

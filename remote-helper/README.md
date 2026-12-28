@@ -45,6 +45,8 @@ the handshake.
 | `handshake` | `{protocolVersion, projectId?}` | `{protocolVersion, pid, callbackSock?, cliPath?}` |
 | `readFile` | `{path}` | `{content, truncated}` (content capped at 2 MiB) |
 | `stat` | `{path}` | `{exists, size, isDir, mtime}` |
+| `folderList` | `{path, prefix?}` (absolute path; `prefix` is the name being typed) | `{status: ok\|missing\|unreadable, folders: [{name, link}], truncated: ""\|entries\|time}`: folder names only, at most 500, within 4 s; a dot name only when `prefix` starts with a dot; a link only when it leads to a folder, never entered |
+| `folderCheck` | `{path}` | `{status: ok\|missing\|unreadable, git: repo\|none\|unknown, branch}` |
 | `gitStatus` | `{cwd, baseline?}` | `[{path, status}]` |
 | `gitDiff` | `{cwd, path, baseline?}` | `{patch}` |
 | `listWorktrees` | `{cwd}` | `[{path, branch, head}]` |
@@ -93,7 +95,7 @@ and never serves RPC or reads stdin.
 `open` makes the path absolute from the logical working directory (`$PWD`) plus a
 lexical clean, sends it with its canonical form (symlink-resolved parent
 directory joined with the base name) on `$COCKPIT_CALLBACK_SOCK` together with the
-pane identity (`$COCKPIT_CALLBACK_MUX_KEY`, else `$TMUX_PANE`), and prints
+pane identity (`$COCKPIT_CALLBACK_MUX_KEY`; none when unset), and prints
 nothing on success. Exit codes: `0` dispatched, `2` usage, `3` not connected,
 `4` rejected by the app, `1` anything else (including no confirmation within 5 s).
 

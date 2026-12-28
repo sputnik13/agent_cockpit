@@ -55,10 +55,6 @@ export const STOP_TIMES: Record<HarnessId, StopTimes> = {
   agy: { eofMs: 2000, termMs: 2000 },
 };
 
-/** The longest a stop of any harness may take. */
-export const stopBudgetMs = (): number =>
-  Math.max(...Object.values(STOP_TIMES).map((t) => t.eofMs + t.termMs + KILLED_WAIT_MS));
-
 /** SIGTERM the group, then SIGKILL what is left; resolves when it is gone. */
 export async function killGroup(pgid: number, termMs: number): Promise<void> {
   if (!groupAlive(pgid)) return;

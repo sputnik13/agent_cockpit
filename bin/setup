@@ -12,14 +12,41 @@ set -euo pipefail
 #      extract-zip can fail to settle under newer Node, leaving a partial dist/
 #      and no path.txt (the "Electron uninstall" error). We re-extract the
 #      cached zip with the system `unzip`.
-#   2. Required native modules (better-sqlite3 / node-pty). node-gyp builds
+#   2. Required native module (better-sqlite3). node-gyp builds
 #      them against the system Node ABI, but the main process loads them under
 #      Electron's bundled Node (a different NODE_MODULE_VERSION → "compiled
 #      against a different Node.js version"). We rebuild them against Electron.
 #
-# Order matters: install → ensure the Electron binary → electron-rebuild.
+# It is also the one command to re-run after pulling, switching branches or any
+# dependency change ("rebuild everything"): `npm ci` wipes node_modules, which
+# loses the Electron binary, the native-module rebuild and the dev re-sign, and
+# the Go mux artifacts and remote helper may be stale too.
+#
+# Order matters: install → ensure the Electron binary → re-sign → electron-rebuild
+# → mux artifacts → remote helper.
+#
+# Usage: bin/setup [--install] [--no-mux]
+#   --install  use `npm install` instead of the default `npm ci` (lockfile-exact)
+#   --no-mux   skip `npm run mux:build` (needs Go and Zig 0.16)
+# Touches only the checkout: never a user profile, a running app or a running mux daemon.
 
 cd "$(dirname "$0")/.."
+
+INSTALL_CMD=(npm ci)
+BUILD_MUX=1
+for arg in "$@"; do
+  case "$arg" in
+    --install) INSTALL_CMD=(npm install) ;;
+    --no-mux) BUILD_MUX=0 ;;
+    *) echo "unknown option: $arg (usage: bin/setup [--install] [--no-mux])" >&2; exit 2 ;;
+  esac
+done
+
+# Homebrew first: the mux build script needs a bash newer than macOS's 3.2 and zig@0.16.
+for d in /opt/homebrew/bin /opt/homebrew/opt/zig@0.16/bin; do
+  [ -d "$d" ] && PATH="$d:$PATH"
+done
+export PATH
 
 for cmd in node npm unzip; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -33,12 +60,13 @@ if [ "$NODE_MAJOR" -lt 20 ]; then
   echo "Node $(node -v) is below the supported minimum (>= 20). See .nvmrc." >&2
   exit 1
 fi
-if [ "$NODE_MAJOR" -gt 22 ]; then
-  echo "Note: Node $(node -v) is newer than the tested range (.nvmrc pins 20)." >&2
+TESTED_NODE_MAJOR="$(tr -d '[:space:]' < .nvmrc)"
+if [ "$NODE_MAJOR" -gt "$TESTED_NODE_MAJOR" ]; then
+  echo "Note: Node $(node -v) is newer than the tested version (.nvmrc pins $TESTED_NODE_MAJOR)." >&2
   echo "      Electron's installer is repaired below; 'nvm use' selects the tested Node." >&2
 fi
 
-npm install
+"${INSTALL_CMD[@]}"
 
 # --- 1. Ensure the Electron binary is fully extracted ------------------------
 ensure_electron() {
@@ -75,8 +103,22 @@ ensure_electron() {
 }
 ensure_electron
 
+# postinstall's dev re-sign ran before the binary existed on a repaired install; run it again (best effort).
+node scripts/sign-dev-electron.mjs || true
+
 # --- 2. Rebuild native modules against Electron's ABI ------------------------
 echo "Rebuilding native modules against Electron's ABI…"
-./node_modules/.bin/electron-rebuild -f --only better-sqlite3,node-pty
+./node_modules/.bin/electron-rebuild -f --only better-sqlite3
 
-echo "Setup complete: Electron binary + native modules ready. Run 'npm run dev'."
+# --- 3. Cockpit mux artifacts (cockpit-mux/dist; `npm run dev` checks for them) -----
+if [ "$BUILD_MUX" = 1 ]; then
+  echo "Building the Cockpit mux artifacts…"
+  npm run mux:build
+else
+  echo "Skipping mux build (--no-mux)."
+fi
+
+# --- 4. Remote helper (also run by predev; the hash check makes this cheap) ----------
+npm run helper:build
+
+echo "Setup complete: dependencies, Electron binary, native modules, mux artifacts and remote helper are ready. Quit the app fully (Cmd+Q) and run 'npm run dev'."

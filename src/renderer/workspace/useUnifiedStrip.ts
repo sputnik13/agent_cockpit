@@ -1,36 +1,40 @@
 /**
  * The unified tab strip's model hook (docs/design/unified-tabs.md
  * "Tab model and strip composition"). Store-only and derived: it gathers the
- * terminal adapter for the selected backend plus the harness store's agent tabs,
+ * home terminal adapter (the cockpit mux) plus the harness store's agent tabs,
  * composes them with the saved per-project order, persists the composed order back,
  * and tracks the active tab id in `workspaceTabsStore`. It issues no IPC beyond
  * what the adapters and `agent.close` already do.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AgentAttentionState } from '@shared/agent/attention';
-import type { HarnessId } from '@shared/agent/types';
+import { HARNESS_LABELS, type HarnessId } from '@shared/agent/types';
 import type { HarnessTerminalSpec } from '@shared/agent/terminalCommand';
 import type { ConnectionState } from '@shared/providers/types';
 import type { TerminalWindowInfo } from '@shared/windows';
-import { agentCockpit, useSessionStore } from '../providerClient';
+import { agentCockpit, usePresenceStore } from '../providerClient';
 import { selectTerminalWindows, selectTerminalWindowsLoaded, useTerminalWindowsStore, refreshTerminalWindows } from '../windows/terminalWindowsStore';
-import { useScopeStatusStore } from '../windows/scopeStatusStore';
+import { selectTerminalFolders, startedInByWindow, useTerminalFoldersStore } from '../windows/terminalFoldersStore';
+import { tabHints } from './tabHints';
+import { presenceScopeId, tabOffline } from '../presence/presence';
+import { isWaitingTabKey, selectWaitingTabs, useWaitingTabsStore } from '../windows/waitingTabsStore';
 import { isOffHomeTabId, offHomeLabel, offHomeTabKey, recordOfTab, windowIdOfRecord } from '../windows/offHomeTabs';
 import { muxSliceOf, useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { MuxPanelCatchingUpError, muxTabActionsFor } from '../terminal/muxTabActions';
 import { useNavigationStore } from './navigationStore';
-import { useSettingsStore } from '../settings';
 import { emptyHarnessSlice, useHarnessStore } from '../agent/harnessStore';
-import { selectAgentWindows, useAgentWindowsStore } from '../agent/agentWindowsStore';
+import { selectAgentWindowFacts, selectAgentWindows, useAgentWindowsStore } from '../agent/agentWindowsStore';
 import { agentSlotKey, useAgentStore } from '../agent/agentStore';
 import { selectProjectAttention, useAttentionStore } from '../agent/attentionStore';
+import { renameAgentTab } from '../agent/renameAgentTab';
 import { terminalTabsSource, type TerminalHealth, type TerminalTabsList, type TerminalTabsSource } from './terminalTabsSource';
-import { homeWorktreeOf, useHomeWorktree } from '../worktree/worktreeStore';
+import { useHomeWorktree } from '../worktree/worktreeStore';
 import { branchForPath } from '../worktree/branchFor';
 import { tabLabelsOf, useTerminalTabLabelsStore } from './terminalTabLabelsStore';
 import { useHarnessTabsStore } from './harnessTabsStore';
 import { selectAgentPane, useAgentPlacement, type AgentPlacementView } from './useAgentPlacement';
 import {
+  DEFAULT_TERMINAL_LABEL,
   composeStrip,
   emptyTabsSlice,
   loadTabsSlice,
@@ -39,6 +43,7 @@ import {
   type TabKey,
   type TerminalBackendId,
 } from './workspaceTabsStore';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 export type StripTabType = 'terminal' | 'agent';
 
@@ -60,30 +65,34 @@ export interface StripTab {
   attentionTitle?: string | null;
   /** Agent tabs: main is starting the session again on the project's connect (from the per-host feed). */
   restoring?: true;
-  /** Where the tab runs (shown in its tooltip): an agent's session directory; a mux or session-per-tab terminal's project directory. */
+  /**
+   * Where the tab runs (shown in its tooltip): an agent's session directory; a terminal's own folder (the one it
+   * was started in, else the project's own folder when that is not known).
+   */
   directory?: string | null;
+  /** A terminal on the project folder's host: the folder it was started in, when main kept it. */
+  startedIn?: string;
+  /** The folder's short name, set only where it tells this tab from another that reads alike on the same host. */
+  folderHint?: string;
   /** The branch of that directory (a worktree's); null/absent where unknown. */
   branch?: string | null;
   /** Agent tabs on the cockpit mux: the agent's pane sits in a terminal window's split, so its body is that window's. */
   inSplit?: true;
-  /** Control-mode terminals: the directory is live, read once from tmux when the tooltip is wanted (`describe`). */
-  contextOnDemand?: boolean;
   /**
-   * A project whose windows are on two or more hosts (step 4, P4.5): the host the tab's window runs on and that
+   * A project whose windows are on two or more hosts: the host the tab's window runs on and that
    * window's connection state (an agent or home terminal: the project's own; an off-home window: its attachment's).
    * Absent for a project on one host, which looks as it did.
    */
   host?: { hostId: string; state: ConnectionState | null };
-  /** The tab's host is not connected (P4.5, multi-host projects only): struck through; its body is the offline card. */
+  /** The tab's host is not connected: struck through; its body is the offline card. */
   offline?: true;
-  /** An off-home terminal window (P4.5): the terminal scope its terminal and mux calls are addressed by. */
+  /**
+   * A terminal that waits for its host (`windows/waitingTabsStore.ts`): accepted, not created yet. `ended`: main
+   * refused it once the host was connected, and `message` says why.
+   */
+  waiting?: { phase: 'waiting' | 'opening' | 'ended'; message?: string };
+  /** An off-home terminal window: the terminal scope its terminal and mux calls are addressed by. */
   scopeId?: string;
-}
-
-/** What `describe` reads for a tab's tooltip. */
-export interface TabContext {
-  directory: string | null;
-  branch: string | null;
 }
 
 export type NewTabKind = 'terminal' | HarnessId;
@@ -105,16 +114,11 @@ export interface UnifiedStrip {
   /** How the harness terminal tab `id` is doing (a hand-off confirms the TUI really started); null where unknown. */
   health: (id: string) => TerminalHealth | null;
   /**
-   * The directory a new tab should open in: the active tab's (an agent tab's session
-   * directory; a terminal tab's current directory where its backend exposes it), else
-   * `options.defaultDirectory` (the project or active worktree directory), else null.
+   * The directory a new tab on the project folder's host should open in: the active tab's (an agent tab's session
+   * directory; a terminal tab's own folder when main kept it), else `options.defaultDirectory`
+   * (the project or active worktree directory), else null.
    */
   launchDirectory: () => Promise<string | null>;
-  /**
-   * Directory and branch of a control-mode terminal tab (`contextOnDemand`): ONE project-addressed tmux query for the
-   * pane's current path, on demand (the tooltip opening), never polled; a failure falls back to the project directory.
-   */
-  describe: (id: string) => Promise<TabContext | null>;
   /** True once the terminal backend's tab list is loaded and the project is connected. */
   termReady: boolean;
   /** Why the terminal backend's tab list could not be read (the strip then lists no terminal tabs); null when it can. */
@@ -133,13 +137,12 @@ export interface UnifiedStripOptions {
   onCreateAgent?: (harness: HarnessId, directory: string | null) => void;
   /** The project or active worktree directory: where a new tab opens when the active tab has none. */
   defaultDirectory?: string | null;
-  /** The project's own directory: what a mux or session-per-tab terminal tab reports as where it runs. */
+  /** The project's own directory: what a home terminal tab reports as where it runs. */
   projectDirectory?: string | null;
 }
 
 const PENDING_ACTIVE_MS = 1000;
 const NO_TERMINAL_TABS: TerminalTabsList = { tabs: [], keys: [], authoritative: false };
-const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /**
  * `source.list()` for the strip: an adapter that throws gives an empty, NON-authoritative list (so nothing
@@ -149,7 +152,7 @@ function readTerminalList(source: TerminalTabsSource): { list: TerminalTabsList;
   try {
     return { list: source.list(), error: null };
   } catch (e) {
-    return { list: NO_TERMINAL_TABS, error: errText(e) };
+    return { list: NO_TERMINAL_TABS, error: ipcErrorText(e) };
   }
 }
 const EMPTY_AGENT = emptyHarnessSlice();
@@ -166,15 +169,16 @@ function agentContext(
   return directory ? { directory, branch: branchForPath(worktrees, directory) } : {};
 }
 /**
- * A terminal tab's context without asking its backend: mux and session-per-tab report no live directory, so
- * they show the project directory and the project's active worktree branch. Control-mode reads its own on demand.
+ * A home terminal tab's context: the folder it was started in and that folder's branch. The mux reports no live
+ * pane directory, so a terminal whose folder was not kept shows the project directory and the project's active
+ * worktree branch.
  */
 function terminalContext(
-  backend: TerminalBackendId,
+  startedIn: string | undefined,
   projectDirectory: string | null,
   worktrees: (Worktrees & { activeWorktree?: string | null }) | undefined,
-): { directory?: string | null; branch?: string | null; contextOnDemand?: true } {
-  if (backend === 'control') return { contextOnDemand: true };
+): { directory?: string | null; branch?: string | null; startedIn?: string } {
+  if (startedIn) return { directory: startedIn, branch: branchForPath(worktrees, startedIn), startedIn };
   return {
     directory: projectDirectory,
     branch: branchForPath(worktrees, worktrees?.activeWorktree ?? projectDirectory),
@@ -182,7 +186,6 @@ function terminalContext(
 }
 const savedIsAgent = (id: string | null): boolean => id !== null && id.startsWith('agent:');
 const NO_RECORDS: readonly TerminalWindowInfo[] = Object.freeze([]);
-const isDown = (state: ConnectionState | null | undefined): boolean => state === 'disconnected' || state === 'failed';
 
 /** Why main kept a record it was asked to forget (`windows:forget-terminal`'s typed refusal), as a sentence. */
 function forgetRefusalText(reason: unknown): string {
@@ -192,7 +195,7 @@ function forgetRefusalText(reason: unknown): string {
   return 'The window could not be closed.';
 }
 
-/** How long a close waits for the attachment's body to render a window its daemon lists (P4.5). */
+/** How long a close waits for the attachment's body to render a window its daemon lists. */
 const PANEL_CATCH_UP_TRIES = 20;
 const PANEL_CATCH_UP_MS = 50;
 
@@ -212,7 +215,7 @@ async function closeThroughBody(scopeId: string, windowId: string): Promise<void
 }
 
 /**
- * Close an off-home window (P4.5). Connected and in the attachment's topology: the daemon destroys it through the
+ * Close an off-home window. Connected and in the attachment's topology: the daemon destroys it through the
  * attachment's mounted body and main then removes its record. Connecting or reconnecting: refused (it is connected
  * or down shortly, and a forget now would lose a window that still runs). Connected but not in the topology even
  * after a fresh read (the window is gone from the host), or down (the workspace asked the user first): main is asked
@@ -222,7 +225,7 @@ async function closeThroughBody(scopeId: string, windowId: string): Promise<void
 async function closeOffHome(projectId: string, tabId: string): Promise<void> {
   const record = recordOfTab(useTerminalWindowsStore.getState().byProject[projectId] ?? NO_RECORDS, tabId);
   if (!record) return;
-  const state = useScopeStatusStore.getState().byScope[record.scopeId]?.status.state;
+  const state = usePresenceStore.getState().statuses[record.scopeId]?.state;
   if (state === 'connecting' || state === 'reconnecting') {
     throw new Error(
       `Its host is ${state === 'connecting' ? 'connecting' : 'reconnecting'}. Try again once it is connected.`,
@@ -255,22 +258,27 @@ export function useUnifiedStrip(
   projectId: string,
   options: UnifiedStripOptions = {},
 ): UnifiedStrip {
-  const backend = useSettingsStore((s) => s.settings.terminalBackend);
-  const connected = useSessionStore((s) => s.statuses[projectId]?.state === 'connected');
-  const homeState = useSessionStore((s) => s.statuses[projectId]?.state ?? null);
-  // The project's terminal windows on hosts other than its home (P4.5): main's records, shown on the mux only.
-  const offHomeAll = useTerminalWindowsStore(selectTerminalWindows(projectId));
+  // Every presence's status, read by scope id (the project id on the project folder's host): never the active project's.
+  const statuses = usePresenceStore((s) => s.statuses);
+  const connected = statuses[projectId]?.state === 'connected';
+  const homeState = statuses[projectId]?.state ?? null;
+  // The project's terminal windows on hosts other than its home: main's records.
+  const offHome = useTerminalWindowsStore(selectTerminalWindows(projectId));
   const offHomeLoaded = useTerminalWindowsStore(selectTerminalWindowsLoaded(projectId));
-  const offHome = backend === 'cockpit-mux' ? offHomeAll : NO_RECORDS;
-  const scopeStatuses = useScopeStatusStore((s) => s.byScope);
+  // Terminals accepted for a host that is not connected yet (memory only).
+  const waiting = useWaitingTabsStore(selectWaitingTabs(projectId));
   const homeHostId = useNavigationStore((s) => s.scopes[projectId]?.home?.hostId ?? null);
+  // The folder each terminal on the project folder's host was started in (main's memory, by pane key).
+  const folders = useTerminalFoldersStore(selectTerminalFolders(projectId));
   const agentSlice = useHarnessStore((s) => s.byProject[projectId]) ?? EMPTY_AGENT;
-  // Main's records of the project's agent tabs: a recorded tab is never proven gone by a listing (step 4, P4.4).
+  // Main's records of the project's agent tabs: a recorded tab is never proven gone by a listing.
   const recorded = useAgentWindowsStore(selectAgentWindows(projectId));
+  // What each record says (the host its session runs on, its folder, harness and name).
+  const agentFacts = useAgentWindowsStore(selectAgentWindowFacts(projectId));
   const attention = useAttentionStore(selectProjectAttention(projectId));
-  // The user's names for agent tabs (app-side; the harness has no rename path wired): `agent:<id>` keys.
+  // The user's names for agent tabs (app-side; a rename also renames the harness session, `renameAgentTab`): `agent:<id>` keys.
   const names = useTerminalTabLabelsStore((s) => tabLabelsOf(s, projectId));
-  // The home's worktrees: terminal tabs are at the home (step 4, P4.3), and an agent's branch is read from them.
+  // The home's worktrees: terminal tabs are at the home, and an agent's branch is read from them.
   const worktrees = useHomeWorktree(projectId);
   const placement = useAgentPlacement(projectId);
   const held = useWorkspaceTabsStore((s) => s.byProject[projectId]);
@@ -283,17 +291,30 @@ export function useUnifiedStrip(
   const projectRef = useRef(projectId);
   projectRef.current = projectId;
 
-  const source: TerminalTabsSource = useMemo(
-    () => terminalTabsSource(backend, projectId),
-    [backend, projectId],
-  );
+  const source: TerminalTabsSource = useMemo(() => terminalTabsSource(projectId), [projectId]);
   // The adapter reads other stores; re-derive whenever any of them changes.
   const [tick, setTick] = useState(0);
   useEffect(() => source.subscribe(() => setTick((n) => n + 1)), [source]);
 
   const derived = useMemo(() => {
     const { list: term, error: listError } = readTerminalList(source);
-    const agentKeys: TabKey[] = agentSlice.tabs.map((t) => ({ kind: 'agent', id: t.agentId }));
+    // The host an agent tab runs on when it is not the project folder's: the tab's own, else main's record.
+    const sliceHost = new Map(agentSlice.tabs.map((t) => [t.agentId, t.hostId]));
+    const awayHostOf = (agentId: string): string | null => {
+      const own = sliceHost.get(agentId);
+      if (own) return own;
+      const at = agentFacts[agentId]?.hostId;
+      return homeHostId !== null && at !== undefined && at !== homeHostId ? at : null;
+    };
+    const awayStatus = (hostId: string) => (homeHostId === null ? null : (statuses[presenceScopeId(projectId, hostId, homeHostId)] ?? null));
+    // A recorded agent tab on another host whose presence is not connected is not listed (nothing can be asked of
+    // that host): it stays in place from main's record, struck through, with that host's offline card as its body.
+    const awayDown = [...recorded].filter((id) => {
+      if (sliceHost.has(id)) return false;
+      const away = awayHostOf(id);
+      return away !== null && awayStatus(away)?.state !== 'connected';
+    });
+    const agentKeys: TabKey[] = [...agentSlice.tabs.map((t) => t.agentId), ...awayDown].map((id) => ({ kind: 'agent', id }));
     // The agent list is authoritative only once the registry's hosts were read, and (cockpit mux) not while an ended
     // pane's tab may still arrive: the registry does not list a session that is gone, only main's pane report gives
     // it back its tab. Pruning first would drop that tab's strip slot and its name on every reconnect or restart.
@@ -311,11 +332,12 @@ export function useUnifiedStrip(
         ...(term.rebase ? { rebase: term.rebase } : {}),
       },
       { keys: agentKeys, authoritative: agentAuthoritative, owns: (id) => id.startsWith('agent:') },
-      // Off-home terminal windows (P4.5): main's records are their truth (never a listing), so the source is
-      // authoritative once read, and only on the mux (another backend keeps their slots).
+      // Off-home terminal windows: main's records are their truth (never a listing), so the source is
+      // authoritative once read.
       {
-        keys: offHome.map(offHomeTabKey),
-        authoritative: offHomeLoaded && backend === 'cockpit-mux',
+        // A tab that waits for its host is in the same namespace (it has no record yet, and is memory only).
+        keys: [...offHome.map(offHomeTabKey), ...waiting.map((w) => w.key)],
+        authoritative: offHomeLoaded,
         owns: isOffHomeTabId,
       },
       // Main's records: never authoritative for a tab they hold, so a recorded agent tab the listing lacks keeps its
@@ -324,33 +346,83 @@ export function useUnifiedStrip(
     ]);
     const termById = new Map(term.tabs.map((t) => [t.id, t]));
     const agentById = new Map(agentSlice.tabs.map((t) => [`agent:${t.agentId}`, t]));
-    // A host chip on every tab only once the project's windows are on two or more hosts (P4.5).
-    const offHomeHosts = new Set(offHome.map((w) => w.hostId).filter((h) => h !== homeHostId));
+    // A host chip on every tab only once the project's windows are on two or more hosts.
+    const offHomeHosts = new Set([...offHome, ...waiting].map((w) => w.hostId).filter((h) => h !== homeHostId));
+    for (const key of agentKeys) {
+      const away = awayHostOf(key.id);
+      if (away) offHomeHosts.add(away);
+    }
     const multiHost = offHomeHosts.size > 0 && homeHostId !== null;
-    const atHome = multiHost
-      ? { host: { hostId: homeHostId!, state: homeState }, ...(isDown(homeState) ? { offline: true as const } : {}) }
-      : {};
-    const tabs: StripTab[] = strip.map((key): StripTab => {
+    // One rule for every tab: struck through while its presence is down (`tabOffline`), whichever host it is on.
+    const homeOffline = tabOffline({ projectFolder: true, status: statuses[projectId] ?? null });
+    const atHome = {
+      ...(multiHost ? { host: { hostId: homeHostId!, state: homeState } } : {}),
+      ...(homeOffline ? { offline: true as const } : {}),
+    };
+    const waitingById = new Map(waiting.map((w) => [w.id, w]));
+    // A home terminal window's folder is the one its first terminal pane with a kept folder was started in.
+    const startedInOf = startedInByWindow(muxSliceOf(useMuxTopologyStore.getState(), projectId).snapshot, folders);
+    const plain: StripTab[] = strip.map((key): StripTab => {
       const id = tabKeyId(key);
-      if (key.kind === 'terminal' && key.backend === 'host') {
-        const record = recordOfTab(offHome, id);
-        const state = record ? (scopeStatuses[record.scopeId]?.status.state ?? null) : null;
+      const wait = waitingById.get(id);
+      if (wait) {
+        // Its presence is named by the project and the tab's own host, like every other tab's.
+        const projectFolder = wait.hostId === homeHostId;
+        const status = homeHostId === null ? null : (statuses[presenceScopeId(projectId, wait.hostId, homeHostId)] ?? null);
         return {
           key,
           id,
-          label: names[id] ?? (record ? offHomeLabel(record) : 'Terminal'),
+          label: names[id] ?? DEFAULT_TERMINAL_LABEL,
+          type: 'terminal',
+          backend: 'host',
+          directory: wait.directory,
+          branch: null,
+          ...(multiHost ? { host: { hostId: wait.hostId, state: status?.state ?? null } } : {}),
+          ...(tabOffline({ projectFolder, status }) ? { offline: true as const } : {}),
+          waiting: { phase: wait.phase, ...(wait.message !== undefined ? { message: wait.message } : {}) },
+        };
+      }
+      if (key.kind === 'terminal' && key.backend === 'host') {
+        const record = recordOfTab(offHome, id);
+        const status = record ? (statuses[record.scopeId] ?? null) : null;
+        const state = status?.state ?? null;
+        return {
+          key,
+          id,
+          label: names[id] ?? (record ? offHomeLabel(record) : DEFAULT_TERMINAL_LABEL),
           type: 'terminal',
           backend: key.backend,
           directory: record?.directory ?? null,
           branch: null,
           ...(record ? { scopeId: record.scopeId, host: { hostId: record.hostId, state } } : {}),
-          // A window whose attachment is not up (down, or never connected in this run) stays in place, struck through.
-          ...(state !== 'connected' && state !== 'connecting' && state !== 'reconnecting' ? { offline: true as const } : {}),
+          // A window whose presence is down (or was never connected in this run) stays in place, struck through.
+          ...(tabOffline({ projectFolder: false, status }) ? { offline: true as const } : {}),
         };
       }
       if (key.kind === 'agent') {
         const a = agentById.get(id);
         const at = attention[key.id];
+        const away = awayHostOf(key.id);
+        if (away) {
+          // On another host: its own presence says whether it is struck through; its folder is on that host (no
+          // branch is read for it from the project folder's worktrees).
+          const status = awayStatus(away);
+          const fact = agentFacts[key.id];
+          const harness = a?.harness ?? fact?.harness ?? null;
+          return {
+            key,
+            id,
+            label: names[id] ?? a?.title ?? fact?.title ?? (harness ? HARNESS_LABELS[harness] : 'Agent'),
+            type: 'agent',
+            harness,
+            directory: useAgentStore.getState().bySlot[agentSlotKey(projectId, key.id)]?.cwd ?? a?.cwd ?? fact?.directory ?? null,
+            branch: null,
+            ...(a?.pending ? { pending: true } : {}),
+            ...(at ? { attention: at.state, attentionTitle: at.title, ...(at.restoring ? { restoring: true as const } : {}) } : {}),
+            host: { hostId: away, state: status?.state ?? null },
+            ...(tabOffline({ projectFolder: false, status }) ? { offline: true as const } : {}),
+          };
+        }
         return {
           key,
           id,
@@ -374,10 +446,21 @@ export function useUnifiedStrip(
         label: termById.get(id)?.label ?? key.id,
         type: 'terminal',
         backend: key.backend,
-        ...terminalContext(key.backend, options.projectDirectory ?? null, worktrees),
+        ...terminalContext(startedInOf.get(key.id), options.projectDirectory ?? null, worktrees),
         ...atHome,
       };
     });
+    // The folder hint, only where two tabs on one host read alike (workspace/tabHints.ts).
+    const hints = tabHints(
+      plain.map((t) => ({
+        id: t.id,
+        type: t.type,
+        label: t.label,
+        hostId: t.host?.hostId ?? homeHostId ?? '',
+        directory: t.directory ?? null,
+      })),
+    );
+    const tabs = plain.map((t) => (hints.has(t.id) ? { ...t, folderHint: hints.get(t.id)! } : t));
     const termActive = term.tabs.find((t) => t.active)?.id ?? null;
     return {
       tabs,
@@ -391,7 +474,7 @@ export function useUnifiedStrip(
       termIds: term.tabs.map((t) => t.id),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `tick` re-reads the adapter's stores
-  }, [source, tick, agentSlice, recorded, saved.order, connected, attention, names, worktrees, options.projectDirectory, placement, offHome, offHomeLoaded, backend, scopeStatuses, homeHostId, homeState]);
+  }, [source, tick, agentSlice, recorded, agentFacts, saved.order, connected, attention, names, worktrees, options.projectDirectory, placement, offHome, offHomeLoaded, statuses, homeHostId, homeState, folders, waiting]);
 
   const { tabs, order, rebased, listError, termActive, anyAuthoritative, agentAuthoritative, termAuthoritative, termIds } =
     derived;
@@ -411,15 +494,14 @@ export function useUnifiedStrip(
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `rebasedKey` is the content of `rebased`
   }, [projectId, rebasedKey]);
 
-  // Names of tabs that are gone are dropped, but only against an authoritative list. Terminal names live in the
-  // store on session-per-tab and mux only (control-mode's are tmux window names); agent names (`agent:` keys) on
-  // every backend, so the agent prune does not depend on the terminal backend.
+  // Names of tabs that are gone are dropped, but only against an authoritative list: terminal names against the
+  // terminal list, agent names (`agent:` keys) against the agent list, each on its own.
   const termIdsKey = termIds.join('\n');
   useEffect(() => {
-    const pruneTerminals = termAuthoritative && source.backend !== 'control';
+    const pruneTerminals = termAuthoritative;
     if (!pruneTerminals && !agentAuthoritative) return;
     const existing = Object.keys(tabLabelsOf(useTerminalTabLabelsStore.getState(), projectId));
-    // Off-home windows' names live and leave with main's records (P4.5), never with the home backend's list.
+    // Off-home windows' names live and leave with main's records, never with the home backend's list.
     const offHomeNames = existing.filter(isOffHomeTabId);
     const keepTerminal = pruneTerminals ? [...termIds, ...offHomeNames] : existing.filter((k) => !k.startsWith('agent:'));
     const keepAgent = agentAuthoritative
@@ -429,9 +511,9 @@ export function useUnifiedStrip(
     // A harness terminal tab that is gone takes its link with it (a switch in flight re-adds its own).
     if (pruneTerminals) useHarnessTabsStore.getState().retain(projectId, termIds);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `termIdsKey` is the content of `termIds`
-  }, [projectId, source, termAuthoritative, termIdsKey, agentAuthoritative, agentSlice, recorded]);
+  }, [projectId, termAuthoritative, termIdsKey, agentAuthoritative, agentSlice, recorded]);
 
-  // A just-created terminal may not be in the list yet (tmux/mux report it a beat later):
+  // A just-created terminal may not be in the list yet (the mux reports it a beat later):
   // activate it when it appears. Only `create` below sets this, so only the strip's own
   // create is ever activated. `before` is the terminal ids at create time; an unknown id
   // (mux returns none) falls back to "the first terminal tab not in `before`". It expires
@@ -447,7 +529,7 @@ export function useUnifiedStrip(
   useEffect(() => {
     const p = pendingRef.current;
     if (!p) return;
-    // Only the home backend's tabs: a window on another host is never the one this create made (P4.5).
+    // Only the home backend's tabs: a window on another host is never the one this create made.
     const hit = tabs.find(
       (t) =>
         t.key.kind === 'terminal' &&
@@ -503,7 +585,7 @@ export function useUnifiedStrip(
   const savedOwnAgent =
     savedIsAgent(saved.active) && has(saved.active) && !placement.inSplit.has(saved.active.slice('agent:'.length))
       ? saved.active
-      : // An off-home window is a body of its own too (P4.5): the home backend's current tab never overrides it.
+      : // An off-home window is a body of its own too: the home backend's current tab never overrides it.
         isOffHomeTabId(saved.active) && has(saved.active)
         ? saved.active
         : null;
@@ -572,7 +654,7 @@ export function useUnifiedStrip(
     let found: string | null = null;
     if (tab?.key.kind === 'terminal' && tab.key.backend === 'host') {
       // Every caller creates at the HOME (a terminal, an agent, a hand-off's new tab): a window on another host's
-      // directory is a path on that host, so the home's default stands (P4.5). "Here" on that host reads the
+      // directory is a path on that host, so the home's default stands. "Here" on that host reads the
       // record's directory itself (TerminalWorkspace).
       found = null;
     } else if (tab?.key.kind === 'agent') {
@@ -581,26 +663,12 @@ export function useUnifiedStrip(
         useAgentStore.getState().bySlot[agentSlotKey(projectId, agentId)]?.cwd ??
         agentSlice.tabs.find((t) => t.agentId === agentId)?.cwd ??
         null;
-    } else if (tab?.key.kind === 'terminal' && source.currentDirectory) {
-      found = await source.currentDirectory(tab.key.id).catch(() => null);
+    } else if (tab?.key.kind === 'terminal') {
+      // The folder the terminal was started in; one whose folder was not kept leaves the default standing.
+      found = tab.startedIn ?? null;
     }
     return found ?? defaultDirectory;
-  }, [tabs, activeId, projectId, agentSlice, source, defaultDirectory]);
-
-  const describe = useCallback(
-    async (id: string): Promise<TabContext | null> => {
-      const tab = tabs.find((t) => t.id === id);
-      if (!tab || tab.key.kind !== 'terminal' || tab.key.backend === 'host' || !source.currentDirectory) return null;
-      const fallback = options.projectDirectory ?? defaultDirectory;
-      // One query, addressed to this project; any failure (or a project switch meanwhile) falls back to the project.
-      const live = await source.currentDirectory(tab.key.id).catch(() => null);
-      if (projectRef.current !== projectId) return null;
-      const directory = live ?? fallback;
-      const slice = homeWorktreeOf(projectId);
-      return { directory, branch: branchForPath(slice, directory) };
-    },
-    [tabs, source, projectId, options.projectDirectory, defaultDirectory],
-  );
+  }, [tabs, activeId, projectId, agentSlice, defaultDirectory]);
 
   const create = useCallback(
     async (kind: NewTabKind, opts?: { directory?: string; harness?: HarnessTerminalSpec }): Promise<string | null> => {
@@ -659,11 +727,15 @@ export function useUnifiedStrip(
         await source.close(id.slice(prefix.length));
         return true;
       }
-      if (tab.key.kind === 'terminal' && tab.key.backend === 'host') {
+      if (isWaitingTabKey(tab.key)) {
+        // Main is creating its terminal right now: closing the tab would leave that terminal with no tab to close.
+        if (tab.waiting?.phase === 'opening') throw new Error('Its terminal is opening. Close it once it is shown.');
+        // Nothing exists on any host for a tab that still waits (or ended): it only leaves the strip.
+        useWaitingTabsStore.getState().remove(projectId, tab.id);
+      } else if (tab.key.kind === 'terminal' && tab.key.backend === 'host') {
         await closeOffHome(projectId, tab.id);
       } else if (tab.key.kind === 'terminal') {
-        // Never refused (U12): control-mode keeps one terminal because its panel respawns
-        // a window when the last closes; session-per-tab, mux and agent-only strips may be empty.
+        // Never refused (U12): a strip may be empty.
         await source.close(tab.key.id);
       } else if (tab.pending) {
         // No host exists yet (consent not given or still being asked): nothing to end.
@@ -677,8 +749,7 @@ export function useUnifiedStrip(
       if (projectRef.current !== projectId) return true;
       if (activeId === id) {
         const next = tabs[idx + 1] ?? tabs[idx - 1];
-        // The backend picks its own interim tab on a close (tmux: the last-used window;
-        // session-per-tab: the last key), never the neighbour. Select the neighbour
+        // The backend picks its own interim tab on a close, never the neighbour. Select the neighbour
         // explicitly so the highlight is what the backend then reports, not a guess.
         useWorkspaceTabsStore.getState().setActive(projectId, next?.id ?? null);
         if (next?.key.kind === 'terminal' && next.key.backend === 'host') {
@@ -700,15 +771,18 @@ export function useUnifiedStrip(
     async (id: string, name: string) => {
       const tab = tabs.find((t) => t.id === id);
       if (!tab || !name.trim()) return;
+      // A tab that waits has no window to name yet; the terminal it becomes is named like any other.
+      if (isWaitingTabKey(tab.key)) return;
       if (tab.key.kind === 'terminal' && tab.key.backend === 'host') {
         // An off-home window's name is app-side, by its tab id (the record id), like a mux tab's.
         useTerminalTabLabelsStore.getState().rename(projectId, id, name);
         return;
       }
       if (tab.key.kind === 'agent') {
-        // U6: an agent tab's label is the session's name, or the user's rename kept by the app. No
-        // harness session-rename call exists in this app, so the name is stored app-side by tab id.
-        if (!tab.pending) useTerminalTabLabelsStore.getState().rename(projectId, id, name);
+        // U6: an agent tab's label is the session's name, or the user's rename kept by the app. A rename
+        // here is the pane's `/rename`: one call names the tab and the harness's own session, and rejects
+        // when the session kept its own name (the tab is renamed then) or the name is refused.
+        if (!tab.pending) await renameAgentTab(projectId, tab.key.id, name);
         return;
       }
       await source.rename(tab.key.id, name);
@@ -727,5 +801,5 @@ export function useUnifiedStrip(
     [tabs, projectId, order],
   );
 
-  return { tabs, activeId, select, create, health, launchDirectory, describe, termReady: termAuthoritative, listError, close, rename, move, placement };
+  return { tabs, activeId, select, create, health, launchDirectory, termReady: termAuthoritative, listError, close, rename, move, placement };
 }

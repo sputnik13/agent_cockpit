@@ -1,5 +1,5 @@
 /**
- * Reads of a location's panel data (step 4, P4.3): one call per read, addressed by the {@link ReadTarget} of the
+ * Reads of a location's panel data: one call per read, addressed by the {@link ReadTarget} of the
  * location key (`readTargetOf`): a project's home through that project, anything else by `{hostId, root}`. Every
  * call is explicitly addressed; none resolves through the ambient active project.
  */

@@ -1,5 +1,5 @@
 /**
- * Pi's records onto the cockpit's events (docs/proposals/pi-harness.md "Adapter: commands and events"). Pure except
+ * Pi's records onto the cockpit's events (docs/design/agent-pane-controls.md "Adapter: commands and events"). Pure except
  * for the per-run item bookkeeping it holds: Pi's messages carry no id, so a message's items are named from a per-run
  * counter and the content index, and a tool call's item is Pi's own tool call id.
  *

@@ -81,9 +81,9 @@
 //   npm run verify:content-modes
 //
 // Isolation (docs/BUILD.md "Running an isolated instance"): a fresh
-// `--user-data-dir` (mkdtemp) and a dedicated `--tmux-socket`, unique to this
-// script, so the run never touches a normally-running app; the tmux server is
-// killed on both the success and the error path.
+// `--user-data-dir` (mkdtemp) and a private `COCKPIT_MUX_HOME` (ephemeral daemon), unique to this
+// script, so the run never touches a normally-running app; the mux daemon is
+// stopped on both the success and the error path.
 //
 // REMOTE PASS (opt-in, explicitly reported, never silently skipped). The local
 // pass above is mandatory and alone gates this script's exit status. Set ALL of:
@@ -99,12 +99,6 @@
 // prints a loud, explicit SKIP line (never a silent omission) and the remote
 // pass's PASS/FAIL lines (if it runs) are reported but do NOT affect exit status.
 
-import { _electron as electron } from '@playwright/test';
-import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import {
   generateFixture,
   FIXTURE_DIR,
@@ -112,12 +106,9 @@ import {
   FOLD_FIXTURE_TEXT,
   OVERSIZED_JSON_THRESHOLD_MB,
 } from './fixture.mjs';
+import { createRun, launchApp, addProject, closeApp, cleanup, sleep } from './driver.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = join(HERE, '..', '..');
-const MAIN = join(ROOT, 'out', 'main', 'index.js');
-const TMUX_SOCKET = 'agent-cockpit-verify-content-modes';
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const RUN = createRun('vmodes');
 
 // Settle times: generous but not excessive — this drives a real Electron
 // renderer (real IPC round trips, real async Shiki tokenization via a Web
@@ -126,14 +117,6 @@ const SETTLE_OPEN = 1200;
 const SETTLE_MODE = 900;
 const SETTLE_CONFIRM = 1500; // after a click that can trigger RawFile's binary confirmation
 const SETTLE_WRAP = 500;
-
-function killSessions() {
-  try {
-    execFileSync('tmux', ['-L', TMUX_SOCKET, 'kill-server']);
-  } catch {
-    /* none */
-  }
-}
 
 // --- selector helpers --------------------------------------------------------
 //
@@ -1391,29 +1374,12 @@ async function runMatrix(win, record) {
 
 // --- project bootstrap helpers ----------------------------------------------
 
-async function addAndActivateProject(win, connection, label) {
-  await win.evaluate(
-    async ({ connection, label }) => {
-      const p = await window.api.projects.add({ label, connection });
-      await window.api.projects.activate(p.id);
-    },
-    { connection, label },
-  );
-  await win.reload();
-  await win.waitForLoadState('domcontentloaded');
-  await sleep(5000);
-}
+const addAndActivateProject = (win, connection, label) => addProject(win, { label, connection });
 
 async function main() {
   generateFixture();
-  const userDataDir = mkdtempSync(join(tmpdir(), 'agent-cockpit-verify-content-modes-'));
 
-  const app = await electron.launch({
-    args: [MAIN, '--headless', `--user-data-dir=${userDataDir}`, `--tmux-socket=${TMUX_SOCKET}`],
-  });
-  const win = await app.firstWindow();
-  win.setDefaultTimeout(15000);
-  await win.waitForLoadState('domcontentloaded');
+  const { app, win } = await launchApp(RUN, { timeout: 15000 });
 
   // Deterministic window size — stable panel widths, so line wrapping/overflow
   // in the gutter-alignment check is reproducible run to run (capture.mjs's
@@ -1483,8 +1449,8 @@ async function main() {
     );
   }
 
-  await Promise.race([app.close().catch(() => {}), sleep(3000)]);
-  killSessions();
+  await closeApp(app);
+  await cleanup(RUN);
 
   const localAllPass = localResults.every((r) => r.pass);
   const remoteAllPass = remoteResults.every((r) => r.pass);
@@ -1504,8 +1470,8 @@ async function main() {
   process.exit(localAllPass ? 0 : 1);
 }
 
-main().catch((e) => {
+main().catch(async (e) => {
   console.error(e);
-  killSessions();
+  await cleanup(RUN);
   process.exit(1);
 });

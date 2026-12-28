@@ -6,19 +6,17 @@ import type { ResolvedPath } from '@shared/providers/types';
 // bridge before the modules under test import it.
 const api = vi.hoisted(() => {
   const provider = { resolvePath: vi.fn() };
-  const homeDir = vi.fn();
-  (globalThis as unknown as { window: { api: unknown } }).window.api = { provider, homeDir };
-  return { provider, homeDir };
+  (globalThis as unknown as { window: { api: unknown } }).window.api = { provider };
+  return { provider };
 });
 
-import { openLinkTarget } from './openLinkTarget';
+import { linkPathFor, openLinkTarget } from './openLinkTarget';
 import { useContentSelection } from '../content';
 import { useExplorerStore } from '../explorer/explorerStore';
-import { useProjectsStore } from '../providerClient/projectsStore';
 import { keyAt, localProject, seedProjects } from '../testing/locationFixtures';
 
 const PID = 'p1';
-/** The project's home location key (step 4, P4.3): a revealed path expands the home's Explorer tree. */
+/** The project's home location key: a revealed path expands the home's Explorer tree. */
 const KP = keyAt('/repo');
 
 function resolveTo(r: Partial<ResolvedPath>): void {
@@ -37,7 +35,6 @@ beforeEach(() => {
   useExplorerStore.setState({ expanded: {}, revealTarget: {} });
   seedProjects([localProject(PID, '/repo')], PID);
   api.provider.resolvePath.mockReset();
-  api.homeDir.mockReset();
   vi.spyOn(window, 'open').mockReturnValue(null);
 });
 
@@ -102,126 +99,127 @@ describe('openLinkTarget', () => {
       expect(api.provider.resolvePath).toHaveBeenLastCalledWith('file:///repo/my%20file.ts', { base: '/repo' }, PID);
     });
 
-    it('refuses an outside path whether or not it exists, and reports the outcome', async () => {
+    it('reports a missing path (inside or outside the project) as missing, opening nothing', async () => {
       const onOutcome = vi.fn();
-      resolveTo({ exists: false, insideProject: false, relPath: null, absPath: '/etc/nothing' });
-      await openLinkTarget('/etc/nothing', { ...C, onOutcome });
-      expect(onOutcome).toHaveBeenCalledWith({ kind: 'refused', target: '/etc/nothing', reason: 'outside-project' });
+      resolveTo({ exists: false, insideProject: false, relPath: null, absPath: '/srv/example/nothing' });
+      await openLinkTarget('/srv/example/nothing', { ...C, onOutcome });
+      expect(onOutcome).toHaveBeenCalledWith({ kind: 'missing', target: '/srv/example/nothing' });
+      resolveTo({ exists: false, insideProject: true, relPath: 'gone.ts', absPath: '/repo/gone.ts' });
+      expect(await openLinkTarget('gone.ts', C)).toEqual({ kind: 'missing', target: 'gone.ts' });
       expect(useContentSelection.getState().selectionFor(PID)).toBeNull();
     });
 
-    it('does not open an out-of-project file as external, unlike a trusted link', async () => {
-      resolveTo({ insideProject: false, relPath: null, absPath: '/etc/hosts' });
-      expect((await openLinkTarget('/etc/hosts', C)).kind).toBe('refused');
-      expect(useContentSelection.getState().selectionFor(PID)).toBeNull();
-    });
-  });
-
-  describe("confine with the agent session's own directory", () => {
-    const ROOT = '/home/u/work/repo';
-    const setProject = (connection: unknown): void =>
-      useProjectsStore.setState({ projects: [{ id: PID, label: 'p', kind: 'local', connection }] as never, activeId: PID });
-    const local = (): void => setProject({ kind: 'local', rootPath: ROOT });
-    const remote = (): void => setProject({ kind: 'remote', host: 'h', user: 'u', remotePath: ROOT });
-    const S = (sessionDir: string) => ({ projectId: PID, base: sessionDir, sessionDir, confine: true }) as const;
-    const outside = (absPath: string, over: Partial<ResolvedPath> = {}): void =>
-      resolveTo({ insideProject: false, relPath: null, absPath, ...over });
-    const selection = () => useContentSelection.getState().selectionFor(PID);
-
-    beforeEach(() => {
-      local();
-      api.homeDir.mockResolvedValue('/home/u');
-    });
-
-    it('opens a file inside the session directory as an external file, by its normalized absolute path', async () => {
-      outside('/home/u/notes/./plan.md');
-      const outcome = await openLinkTarget('plan.md', S('/home/u/notes'));
-      expect(api.provider.resolvePath).toHaveBeenCalledWith('plan.md', { base: '/home/u/notes' }, PID);
-      expect(outcome).toMatchObject({ kind: 'opened' });
-      expect(selection()).toEqual({ path: '/home/u/notes/plan.md', worktreePath: '', kind: 'external-file' });
+    it('opens an existing file outside the project, worktrees and session as an external file by its absolute path, with no Explorer reveal', async () => {
+      resolveTo({ insideProject: false, relPath: null, absPath: '/srv/example/other/./notes.md' });
+      const outcome = await openLinkTarget('/srv/example/other/notes.md:12', C);
+      expect(outcome.kind).toBe('opened');
+      expect(api.provider.resolvePath).toHaveBeenLastCalledWith('/srv/example/other/notes.md', { base: '/repo' }, PID);
+      expect(useContentSelection.getState().selectionFor(PID)).toEqual({
+        path: '/srv/example/other/notes.md',
+        worktreePath: '',
+        kind: 'external-file',
+      });
       expect(useExplorerStore.getState().revealTarget[KP] ?? null).toBeNull();
     });
 
-    it('reports a missing file and a directory inside it without opening anything', async () => {
-      outside('/home/u/notes/gone.md', { exists: false });
-      expect(await openLinkTarget('gone.md', S('/home/u/notes'))).toEqual({ kind: 'missing', target: 'gone.md' });
-      outside('/home/u/notes/sub', { isDir: true });
-      expect((await openLinkTarget('sub', S('/home/u/notes'))).kind).toBe('revealed-dir');
-      expect(selection()).toBeNull();
+    it('a directory outside the project is revealed-dir with no selection and no Explorer reveal', async () => {
+      resolveTo({ isDir: true, insideProject: false, relPath: null, absPath: '/srv/example/other' });
+      expect(await openLinkTarget('/srv/example/other', C)).toEqual({ kind: 'revealed-dir' });
+      expect(useContentSelection.getState().selectionFor(PID)).toBeNull();
+      expect(useExplorerStore.getState().revealTarget[KP] ?? null).toBeNull();
     });
 
-    it('still refuses a path outside the session directory and the project, directly or by climbing out', async () => {
-      outside('/home/u/.ssh/id_rsa');
-      expect(await openLinkTarget('/home/u/.ssh/id_rsa', S('/home/u/notes'))).toEqual({
-        kind: 'refused',
-        target: '/home/u/.ssh/id_rsa',
-        reason: 'outside-project',
+    it('opens an in-project file as a file selection and reveals it; a directory is revealed', async () => {
+      resolveTo({ insideProject: true, relPath: 'src/a.ts', absPath: '/repo/src/a.ts' });
+      expect((await openLinkTarget('src/a.ts', C)).kind).toBe('opened');
+      expect(useContentSelection.getState().selectionFor(PID)).toEqual({ path: 'src/a.ts', worktreePath: '', kind: 'file' });
+      expect(useExplorerStore.getState().revealTarget[KP]).toBe('src/a.ts');
+      resolveTo({ isDir: true, insideProject: true, relPath: 'src', absPath: '/repo/src' });
+      expect(await openLinkTarget('src', C)).toEqual({ kind: 'revealed-dir' });
+      expect(useExplorerStore.getState().revealTarget[KP]).toBe('src');
+    });
+
+    it('opens a file in a listed worktree outside the root relative to that worktree, with no Explorer reveal', async () => {
+      const { useWorktreeStore } = await import('../worktree/worktreeStore');
+      const rec = (path: string) => ({ path, branch: 'b', head: 'h', locked: false, prunable: false, detached: false });
+      useWorktreeStore.setState({
+        byLocation: { [KP]: { worktrees: [rec('/repo'), rec('/srv/example/wt')], activeWorktree: '/repo', loading: false } },
       });
-      outside('/home/u/notes/../.ssh/id_rsa');
-      expect((await openLinkTarget('../.ssh/id_rsa', S('/home/u/notes'))).kind).toBe('refused');
-      // A sibling whose name starts with the session directory's is not inside it.
-      outside('/home/u/notes-old/a.md');
-      expect((await openLinkTarget('/home/u/notes-old/a.md', S('/home/u/notes'))).kind).toBe('refused');
-      expect(selection()).toBeNull();
+      resolveTo({ insideProject: false, relPath: null, absPath: '/srv/example/wt/src/b.ts' });
+      await openLinkTarget('/srv/example/wt/src/b.ts', C);
+      expect(useContentSelection.getState().selectionFor(PID)).toEqual({
+        path: 'src/b.ts',
+        worktreePath: '/srv/example/wt',
+        kind: 'file',
+      });
+      expect(useExplorerStore.getState().revealTarget[KP] ?? null).toBeNull();
     });
 
-    it("never adopts `/`, the user's home or an ancestor of the project root as the session directory", async () => {
-      for (const [dir, abs] of [
-        ['/', '/etc/hosts'],
-        ['/home/u', '/home/u/.ssh/id_rsa'],
-        ['/home/u/', '/home/u/.ssh/id_rsa'],
-        ['/home/u/work', '/home/u/work/other/secret.txt'],
-        ['/home/u/work/repo/..', '/home/u/work/other/secret.txt'],
-      ] as const) {
-        outside(abs);
-        expect((await openLinkTarget(abs, S(dir))).kind, dir).toBe('refused');
-      }
-      expect(selection()).toBeNull();
+    it('is unavailable when the provider throws or there is no project', async () => {
+      api.provider.resolvePath.mockRejectedValue(new Error('gone'));
+      expect(await openLinkTarget('/srv/example/a.md', C)).toEqual({ kind: 'unavailable' });
+      expect(await openLinkTarget('/srv/example/a.md', { ...C, projectId: null })).toEqual({ kind: 'unavailable' });
+      expect(useContentSelection.getState().selectionFor(PID)).toBeNull();
     });
+  });
+});
 
-    it("refuses the user's home as the session directory even when the project lives outside it", async () => {
-      setProject({ kind: 'local', rootPath: '/srv/repo' });
-      outside('/home/u/.ssh/id_rsa');
-      expect((await openLinkTarget('.ssh/id_rsa', S('/home/u'))).kind).toBe('refused');
-      outside('/home/u/notes/plan.md');
-      expect((await openLinkTarget('plan.md', S('/home/u/notes'))).kind).toBe('opened');
-    });
+describe('linkPathFor (Copy path of a link)', () => {
+  beforeEach(() => vi.mocked(window.open).mockClear());
 
-    it('keeps the project root and worktrees first: a file in the project opens as a project file', async () => {
-      resolveTo({ insideProject: true, relPath: 'src/a.ts', absPath: `${ROOT}/src/a.ts` });
-      await openLinkTarget(`${ROOT}/src/a.ts`, S('/home/u/notes'));
-      expect(selection()).toEqual({ path: 'src/a.ts', worktreePath: '', kind: 'file' });
-      expect(api.homeDir).not.toHaveBeenCalled();
-    });
+  it('copies the absolute path a click resolves, with the same resolvePath call, and opens nothing', async () => {
+    resolveTo({ insideProject: true, relPath: 'docs/a.md', absPath: '/repo/docs/a.md' });
+    const onOutcome = vi.fn();
+    const ctx = { projectId: PID, base: 'docs', onOutcome };
+    expect(await linkPathFor('a.md', ctx)).toEqual({ kind: 'path', path: '/repo/docs/a.md', exists: true, isDir: false });
+    await openLinkTarget('a.md', { projectId: PID, base: 'docs' });
+    // The copy and the click ask the provider the same question.
+    expect(api.provider.resolvePath.mock.calls[0]).toEqual(api.provider.resolvePath.mock.calls[1]);
+    expect(api.provider.resolvePath.mock.calls[0]).toEqual(['a.md', { base: 'docs' }, PID]);
+    expect(onOutcome).not.toHaveBeenCalled();
+    expect(window.open).not.toHaveBeenCalled();
+  });
 
-    it('fails closed when the home directory cannot be read, or the project is unknown', async () => {
-      api.homeDir.mockRejectedValue(new Error('no ipc'));
-      outside('/home/u/notes/plan.md');
-      expect((await openLinkTarget('plan.md', S('/home/u/notes'))).kind).toBe('refused');
-      api.homeDir.mockResolvedValue('');
-      expect((await openLinkTarget('plan.md', S('/home/u/notes'))).kind).toBe('refused');
-      api.homeDir.mockResolvedValue('/home/u');
-      useProjectsStore.setState({ projects: [], activeId: null });
-      expect((await openLinkTarget('plan.md', S('/home/u/notes'))).kind).toBe('refused');
-      expect(selection()).toBeNull();
-    });
+  it('never selects or reveals anything', async () => {
+    resolveTo({ insideProject: true, relPath: 'src/a.ts', absPath: '/repo/src/a.ts' });
+    await linkPathFor('src/a.ts', { projectId: PID });
+    expect(useContentSelection.getState().selectionFor(PID)).toBeNull();
+    expect(useExplorerStore.getState().revealTarget[KP] ?? null).toBeNull();
+  });
 
-    it('works the same on a remote project, with the floor it can check there (no home of the remote host)', async () => {
-      remote();
-      outside('/srv/notes/plan.md');
-      expect((await openLinkTarget('plan.md', S('/srv/notes'))).kind).toBe('opened');
-      expect(selection()).toEqual({ path: '/srv/notes/plan.md', worktreePath: '', kind: 'external-file' });
-      expect(api.homeDir).not.toHaveBeenCalled();
-      for (const dir of ['/', '/home/u/work']) {
-        outside('/home/u/work/other/secret.txt');
-        expect((await openLinkTarget('/home/u/work/other/secret.txt', S(dir))).kind, dir).toBe('refused');
-      }
+  it("is the remote host's path for a remote project (the provider resolves on that host)", async () => {
+    resolveTo({ insideProject: true, relPath: 'src/a.ts', absPath: '/srv/remote-repo/src/a.ts' });
+    expect(await linkPathFor('src/a.ts', { projectId: PID })).toMatchObject({
+      kind: 'path',
+      path: '/srv/remote-repo/src/a.ts',
     });
+  });
 
-    it('without a session directory, a path outside the project is refused as before', async () => {
-      outside('/home/u/notes/plan.md');
-      expect((await openLinkTarget('/home/u/notes/plan.md', { projectId: PID, confine: true })).kind).toBe('refused');
-      expect(api.homeDir).not.toHaveBeenCalled();
+  it('cleans an untrusted link as the click does: suffix dropped, percent-decoded, path normalized', async () => {
+    resolveTo({ absPath: '/wt/feature//src/./my file.ts' });
+    const got = await linkPathFor('src/my%20file.ts#L12', { projectId: PID, base: '/wt/feature', confine: true });
+    expect(api.provider.resolvePath).toHaveBeenCalledWith('src/my file.ts', { base: '/wt/feature' }, PID);
+    expect(got).toMatchObject({ kind: 'path', path: '/wt/feature/src/my file.ts' });
+  });
+
+  it('a path that does not exist still has a path (the click would do nothing; the copy copies it)', async () => {
+    resolveTo({ exists: false, absPath: '/repo/ghost.txt' });
+    expect(await linkPathFor('ghost.txt', { projectId: PID })).toMatchObject({ kind: 'path', path: '/repo/ghost.txt', exists: false });
+  });
+
+  it('a web link is its address, with nothing resolved or opened', async () => {
+    expect(await linkPathFor(' https://example.com/x ', { projectId: PID })).toEqual({ kind: 'web', url: 'https://example.com/x' });
+    expect(api.provider.resolvePath).not.toHaveBeenCalled();
+    expect(window.open).not.toHaveBeenCalled();
+  });
+
+  it('a refused scheme, no project or a provider that cannot answer has no path', async () => {
+    expect(await linkPathFor('vscode://x', { projectId: PID, confine: true })).toMatchObject({
+      kind: 'none',
+      outcome: { kind: 'refused' },
     });
+    expect(await linkPathFor('a.ts', { projectId: null })).toMatchObject({ kind: 'none', outcome: { kind: 'unavailable' } });
+    api.provider.resolvePath.mockRejectedValue(new Error('session gone'));
+    expect(await linkPathFor('a.ts', { projectId: PID })).toMatchObject({ kind: 'none', outcome: { kind: 'unavailable' } });
   });
 });

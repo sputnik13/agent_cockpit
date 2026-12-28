@@ -5,10 +5,12 @@
  * the terminal scope owns primary+D / primary+Shift+D / primary+W / primary+Shift+Z,
  * primary+Alt+arrows, primary+Shift+[ ]). "primary" is Cmd on macOS and Ctrl elsewhere.
  *
- * - New terminal tab: primary+T (already the terminal scope's new-tab key; now it opens
- *   the tab in the launching tab's directory, and also works from an agent body).
- * - New agent tab: primary+Shift+T opens a Claude session, primary+Shift+X a Codex session
- *   (no other registered key uses X).
+ * - New terminal tab: primary+T (the terminal scope's new-tab key; it opens the tab at once on the active
+ *   tab's host, in the active tab's folder, and also works from an agent body).
+ * - New agent: primary+Shift+T opens the New agent dialog (harness, host, folder, session, model, approval,
+ *   effort), with every field defaulted, so Enter starts. There is no chord per harness: in the dialog
+ *   Alt+1..4 choose the harness (matched by the physical digit key, since Option+digit types a symbol on macOS;
+ *   in a text field, a layout's Option+digit that types a plain character such as `@` stays the field's).
  * - Ask an agent about the selected terminal text: primary+Shift+K, claimed only by a terminal that has a
  *   selection (without one the chord passes through to the program). No other registered key uses K.
  * - Jump to the next agent tab that needs you: primary+Shift+J (a window-level handler in
@@ -21,34 +23,16 @@
  *   uses B.
  * - Open or close the attention inbox: primary+Shift+A (a window-level handler in AppShell, like the jump).
  *   No other registered key uses A with Shift (byobu's Ctrl+A prefix is matched without Shift).
- * - New window (kind, host, directory; step 4 P4.5): primary+Shift+O, handled by the unified workspace while focus is
- *   in it (a terminal or agent body, the strip). Checked against the same keymap and the main-process menu: no other
- *   registered key uses O.
  * - Show or hide the All projects area: primary+Shift+G (a window-level handler in AppShell, like the inbox;
  *   docs/design/ui-global-area.md). No other registered key or main-process menu accelerator uses G.
- * - Go to a project or window by typing (step 4 P4.6): primary+Shift+P (a window-level handler in AppShell, like the
+ * - Go to a project or window by typing: primary+Shift+P (a window-level handler in AppShell, like the
  *   inbox). Checked against the same keymap and the main-process menu: no other registered key or accelerator uses P
- *   with primary+Shift (the byobu prefix's P and tmux control mode's prefixed P are matched after Ctrl+A, without
- *   primary or Shift).
+ *   with primary+Shift (the byobu prefix's P is matched after Ctrl+A, without primary or Shift).
  */
-import type { HarnessId } from '@shared/agent/types';
+import { HARNESS_IDS, type HarnessId } from '@shared/agent/types';
 
-export type TabShortcutAction = 'new-terminal' | 'new-agent' | 'new-codex';
-
-/**
- * The new-session shortcut of each harness that has one. A harness absent here (Pi, and any id added to
- * `HARNESS_IDS` later) still gets its "New <harness> session" entries, only with no chord.
- */
-export const HARNESS_TAB_SHORTCUTS: Partial<Record<HarnessId, Exclude<TabShortcutAction, 'new-terminal'>>> = {
-  claude: 'new-agent',
-  codex: 'new-codex',
-};
-
-/** The harness a new-session shortcut starts (the inverse of `HARNESS_TAB_SHORTCUTS`). */
-export function harnessOfShortcut(action: Exclude<TabShortcutAction, 'new-terminal'>): HarnessId | null {
-  const entry = Object.entries(HARNESS_TAB_SHORTCUTS).find(([, a]) => a === action);
-  return entry ? (entry[0] as HarnessId) : null;
-}
+/** `new-terminal`: a terminal here, at once. `new-agent`: the New agent dialog. */
+export type TabShortcutAction = 'new-terminal' | 'new-agent';
 
 interface KeyLike {
   key: string;
@@ -72,7 +56,6 @@ export function matchTabShortcut(e: KeyLike, isMac: boolean): TabShortcutAction 
   // the key that types a different letter on Dvorak and similar layouts.
   if (e.repeat) return null;
   const key = e.key.toLowerCase();
-  if (key === 'x') return e.shiftKey ? 'new-codex' : null;
   if (key !== 't') return null;
   return e.shiftKey ? 'new-agent' : 'new-terminal';
 }
@@ -80,16 +63,38 @@ export function matchTabShortcut(e: KeyLike, isMac: boolean): TabShortcutAction 
 /** Menu hint text. */
 export function shortcutLabel(action: TabShortcutAction, isMac: boolean): string {
   if (action === 'new-terminal') return isMac ? '⌘T' : 'Ctrl+T';
-  const letter = action === 'new-codex' ? 'X' : 'T';
-  return isMac ? `⇧⌘${letter}` : `Ctrl+Shift+${letter}`;
+  return isMac ? '⇧⌘T' : 'Ctrl+Shift+T';
 }
 
 /** `aria-keyshortcuts` value. */
 export function ariaShortcut(action: TabShortcutAction, isMac: boolean): string {
   const mod = isMac ? 'Meta' : 'Control';
   if (action === 'new-terminal') return `${mod}+T`;
-  return `${mod}+Shift+${action === 'new-codex' ? 'X' : 'T'}`;
+  return `${mod}+Shift+T`;
 }
+
+/**
+ * Alt+1..4 in the New agent dialog: the harness at that position of `HARNESS_IDS`. Matched by the physical digit
+ * key (`code`): with Option held, macOS types a symbol, so the produced character is not the digit. No other
+ * modifier, no repeat.
+ */
+export function harnessOfAltDigit(e: KeyLike): HarnessId | null {
+  if (!e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.repeat) return null;
+  const digit = /^Digit([1-9])$/.exec(e.code ?? '')?.[1];
+  return digit ? (HARNESS_IDS[Number(digit) - 1] ?? null) : null;
+}
+
+/**
+ * Whether the key of an Alt+digit would type a plain character into a text field. Some macOS layouts put a
+ * character a path can need on Option and a digit (`@`, `#`, `|`): in a text field that key is the field's, and
+ * the dialog takes only one that types another symbol or nothing (the digit itself, off macOS).
+ */
+export function altDigitTypesPlainText(e: KeyLike): boolean {
+  return e.key.length === 1 && e.key >= '!' && e.key <= '~' && !(e.key >= '0' && e.key <= '9');
+}
+
+/** The hint of a harness's Alt+digit in the dialog ("⌥1", "Alt+1"). */
+export const altDigitLabel = (index: number, isMac: boolean): string => (isMac ? `⌥${index + 1}` : `Alt+${index + 1}`);
 
 /** primary+Shift+J: jump to the next agent tab that needs the user. Ignores key repeat. */
 export function matchJumpShortcut(e: KeyLike, isMac: boolean): boolean {
@@ -146,18 +151,7 @@ export function matchSubagentsShortcut(e: KeyLike, isMac: boolean): boolean {
 export const subagentsShortcutLabel = (isMac: boolean): string => (isMac ? '⇧⌘B' : 'Ctrl+Shift+B');
 export const subagentsAriaShortcut = (isMac: boolean): string => (isMac ? 'Meta+Shift+B' : 'Control+Shift+B');
 
-/** primary+Shift+O: the New window dialog (step 4, P4.5). Ignores key repeat. */
-export function matchNewWindowShortcut(e: KeyLike, isMac: boolean): boolean {
-  const primary = isMac ? e.metaKey : e.ctrlKey;
-  const other = isMac ? e.ctrlKey : e.metaKey;
-  if (!primary || other || e.altKey || !e.shiftKey || e.repeat) return false;
-  return e.key.toLowerCase() === 'o';
-}
-
-export const newWindowShortcutLabel = (isMac: boolean): string => (isMac ? '⇧⌘O' : 'Ctrl+Shift+O');
-export const newWindowAriaShortcut = (isMac: boolean): string => (isMac ? 'Meta+Shift+O' : 'Control+Shift+O');
-
-/** primary+Shift+P: Go to (a project or window by typing; step 4, P4.6). Ignores key repeat. */
+/** primary+Shift+P: Go to (a project or window by typing). Ignores key repeat. */
 export function matchGoToShortcut(e: KeyLike, isMac: boolean): boolean {
   const primary = isMac ? e.metaKey : e.ctrlKey;
   const other = isMac ? e.ctrlKey : e.metaKey;

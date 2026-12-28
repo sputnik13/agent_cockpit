@@ -10,9 +10,26 @@
 //      worktree) under tmp/compat/work/, and ITS OWN store, config and resume code runs on a copy of each
 //      migrated profile (scripts/compat/oldBuild.compat.ts): list, rename, reorder, add, remove, edit a
 //      connection, set a run command, note create/edit/delete, a settings save, a resume-file open (its
-//      prune) and a tab close.
+//      prune) and a tab close. A build that has panel locations also reports how it shows the fixture's
+//      panel pin on a host other than its project folder's (its own stored setting and `shownLocationOf`):
+//      the reopen phase asserts it showed the project folder and left the pin stored.
 //   4. The current build starts again on that copy and asserts plan section 2.2 row by row
-//      (COMPAT_PHASE=reopen).
+//      (COMPAT_PHASE=reopen). It also reads the agent permission defaults the fixture stored (Ask, chosen
+//      values, a file without agy) after that older build's settings save: each harness reads as what the
+//      file still stores or as Ask, never as an auto mode (no fixture stores one). It then runs the one-time
+//      conversion on that file with its marker in the profile's database: only a harness whose earlier
+//      default (Ask) is still stored becomes Auto, one the older build dropped stays Ask, any other stored
+//      value stays, and a second run does nothing (docs/DESIGN.md "Agent permission defaults (persisted
+//      data)"). The one-time notice over the same database is then due exactly when something was converted.
+//      The new build's record of each harness session's level (agent-session-permissions.json) is written
+//      before the older build runs: the older build leaves it byte for byte and the new build reads it back.
+//      So does its record of each agent id's effort (agent-efforts.json).
+//      An agent the new build started for a local project on ANOTHER host (window record on that host,
+//      entry under that host in agent-windows.json, never in agent-pane-resume.json) is part of every
+//      profile: each older build lists it under no project and its files gain no entry of it; a build that
+//      reads the version-2 file runs its own store over a copy of the profile (lists it under no project,
+//      keeps the entry and the record while rewriting the file), and the new build then finds the tab on
+//      that host again (docs/ARCHITECTURE.md "Agents on Any Host").
 //   5. A summary; an older build's settings-save key loss is printed as a KNOWN PRE-EXISTING RISK, not a pass.
 //
 // Touches only tmp/compat/work. Never reads a real profile, never launches Electron, never rebuilds a native
@@ -41,6 +58,8 @@ const FIXTURES = [
 
 /** Older builds whose own code runs on the migrated profiles. */
 const OLD_BUILDS = [
+  { commit: '39b29b01cfb516f93cf17480110c32ebbe4da233', why: 'the latest release (schema 0019)' },
+  { commit: '65d172e981db4e087ba75157bf046d7092fa48fd', why: 'the release before the latest' },
   { commit: '0db25b6a414c5106510356d060ecfb70446b7321', why: 'the build before step 4 (schema 0014)' },
   { commit: '1844cc474e612788b6f497e40e51cb4a66572bea', why: 'the build before hosts (schema 0013)' },
   { commit: '84f8bfd7805fc07c0c3dbba5381546c19da51546', why: 'resume facts before tab memory and Pi (schema 0012)' },
@@ -185,6 +204,9 @@ async function main() {
       );
       if (typeof o.resume === 'string') console.log(`    resume file: ${o.resume}`);
       else for (const line of resumeChanges(o.resume.before, o.resume.afterTabClose)) console.log(`    resume file after its open and a tab close: ${line}`);
+      // An agent the new build started for a local project on another host (`AWAY` in the two test files).
+      const away = o.resume && typeof o.resume === 'object' && o.resume.tabs ? Object.values(o.resume.tabs).flat().includes('agent-x1') : null;
+      console.log(`    agent on another host: ${away === null ? 'this build lists no tabs' : `listed by its resume file store=${away}`}` + (o.v2Reader ? `; its version-2 store (on a copy) lists it=${Object.values(o.v2Reader.tabs).flat().includes('agent-x1')}, reads it through the project=${o.v2Reader.awayGet !== null}, keeps the entry=${o.v2Reader.entry !== null}, keeps the record=${o.v2Reader.record !== null}, in the older builds' file=${o.v2Reader.inOldFile.length > 0}` : ''));
       if (risk) {
         console.log(
           `    KNOWN PRE-EXISTING RISK (not a pass): its settings save (${o.configApi}) dropped ${JSON.stringify(o.config.droppedKeys)}` +

@@ -1,0 +1,66 @@
+{
+  "description": "Shared contract for the local mux socket path: electron/main/providers/local/mux.ts localMuxSocketPath and cockpit-mux/daemon/home.go SocketPath must both produce socket_path for home. Lengths are UTF-8 bytes. {uid} is the current user id. Homes are absolute (the daemon resolves a relative --home before SocketPath).",
+  "max_socket_path_bytes": 90,
+  "cases": [
+    {
+      "name": "short ASCII home stays beside its state",
+      "home": "/tmp/cockpit-mux",
+      "socket_path": "/tmp/cockpit-mux/mux.sock",
+      "relocated": false
+    },
+    {
+      "name": "ASCII socket path of exactly 90 bytes stays",
+      "home": "/Users/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "socket_path": "/Users/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/mux.sock",
+      "relocated": false
+    },
+    {
+      "name": "ASCII socket path of 91 bytes moves",
+      "home": "/Users/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "socket_path": "/tmp/acm-{uid}/42497a2cff63b8c9f1bb67db.sock",
+      "relocated": true
+    },
+    {
+      "name": "90 UTF-16 units or fewer but over 90 bytes moves (two-byte letters)",
+      "home": "/Users/\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9/mux",
+      "socket_path": "/tmp/acm-{uid}/900271b196734a522185d618.sock",
+      "relocated": true
+    },
+    {
+      "name": "two-byte letters totalling exactly 90 bytes stay",
+      "home": "/Users/\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+      "socket_path": "/Users/\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9/mux.sock",
+      "relocated": false
+    },
+    {
+      "name": "astral characters are four bytes, not two UTF-16 units",
+      "home": "/Users/\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00/x",
+      "socket_path": "/tmp/acm-{uid}/084b91ca5a31c72ec1449111.sock",
+      "relocated": true
+    },
+    {
+      "name": "astral characters within 90 bytes stay",
+      "home": "/Users/\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00/x",
+      "socket_path": "/Users/\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00/x/mux.sock",
+      "relocated": false
+    },
+    {
+      "name": "a decomposed letter is hashed as given, never normalized",
+      "home": "/Users/e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301e\u0301/mux",
+      "socket_path": "/tmp/acm-{uid}/1cb644bf47e5a5e21c636d61.sock",
+      "relocated": true
+    },
+    {
+      "name": "a trailing separator is cleaned before measuring and hashing",
+      "home": "/Users/\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9/mux/",
+      "socket_path": "/tmp/acm-{uid}/900271b196734a522185d618.sock",
+      "relocated": true
+    },
+    {
+      "name": "dot segments are cleaned before measuring and hashing",
+      "home": "/Users/\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9/x/../mux",
+      "socket_path": "/tmp/acm-{uid}/900271b196734a522185d618.sock",
+      "relocated": true
+    }
+  ]
+}

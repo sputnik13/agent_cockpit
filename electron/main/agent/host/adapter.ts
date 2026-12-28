@@ -26,6 +26,12 @@ import type { AgyUsageSource } from './agy/limits';
 
 export type Emit = (event: AgentEvent) => void;
 
+/**
+ * A `changeDirectory` that left the harness elsewhere than asked (or without its session record) and could not move it
+ * back: the host stops the session rather than let it go on there.
+ */
+export class ChangeDirectoryStranded extends Error {}
+
 export interface StartOptions {
   cwd: string;
   resume?: string;
@@ -169,6 +175,15 @@ export interface HarnessAdapter {
    * what it did. Throws when the point is not one of this session's or the harness refuses.
    */
   rewind?(point: string, mode: 'preview' | 'apply', expect?: AgentRewindPreview): Promise<AgentRewindPreview>;
+  /**
+   * Move the running harness and its session record to `path` (docs/design/agent-pane-controls.md "Change
+   * directory"): only when `capabilities().changeDirectory` is `relocate`, and only while nothing runs, waits or is
+   * queued (the host refuses otherwise). `path` is absolute, resolved on the session's host, its consent checked by
+   * main. Resolves once the harness is there with its session record moved; throws, having changed nothing (or having
+   * moved back), when the harness refuses or reports another directory than `path`; throws `ChangeDirectoryStranded`
+   * when it could not be moved back. `path` asked again where the harness already is resolves.
+   */
+  changeDirectory?(path: string): Promise<void>;
   /** User action: declines the running turn's pending requests. */
   interrupt(): Promise<void>;
   /**

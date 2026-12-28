@@ -27,6 +27,7 @@ import type Database from 'better-sqlite3';
 import type { HostAddress, HostUses } from '@shared/hosts';
 import { LOCATION_KEY_SEPARATOR } from '@shared/hostProject/keys';
 import type { RemoteConnectionSpec } from '@shared/providers/types';
+import { sameConnectionSpec } from './connectionSpec';
 import { getDb } from './sqlite';
 
 type DB = Database.Database;
@@ -161,20 +162,6 @@ export class HostEditConflictError extends Error {
   }
 }
 
-function sameSpec(a: unknown, b: unknown): boolean {
-  const canon = (v: unknown): string =>
-    JSON.stringify(v, (_k, x: unknown) =>
-      x && typeof x === 'object' && !Array.isArray(x)
-        ? Object.fromEntries(
-            Object.entries(x as Record<string, unknown>)
-              .filter(([, y]) => y !== undefined)
-              .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-          )
-        : x,
-    );
-  return canon(a) === canon(b);
-}
-
 /**
  * Apply a confirmed address edit in one transaction: every project's connection (only if it is still the one the
  * user saw, else `HostEditConflictError` and nothing is written), the host's identity key, and its stored address.
@@ -190,7 +177,7 @@ export function applyHostEditOn(db: DB, write: HostEditWrite): void {
     for (const p of write.projects) {
       const row = read.get(p.id);
       if (!row) throw new HostEditConflictError(`project not found: ${p.id}`);
-      if (row.kind !== 'remote' || p.connection.kind !== 'remote' || !sameSpec(JSON.parse(row.connection_json), p.expect)) {
+      if (row.kind !== 'remote' || p.connection.kind !== 'remote' || !sameConnectionSpec(JSON.parse(row.connection_json), p.expect)) {
         throw new HostEditConflictError(`project ${p.id} changed since the edit was reviewed`);
       }
       update.run(JSON.stringify(p.connection), p.id);
@@ -288,7 +275,7 @@ export function removeHostOn(db: DB, write: HostRemoveWrite): void {
     if (!record) throw new HostRemoveRefusedError(`unknown host: ${write.hostId}`);
     const stored = listHostAddressesOn(db).get(write.hostId);
     if (!stored) throw new HostRemoveRefusedError('only a host added in the Hosts dialog can be removed');
-    if (!sameSpec(stored, write.expect)) {
+    if (!sameConnectionSpec(stored, write.expect)) {
       throw new HostRemoveRefusedError('the host changed since you chose to remove it: review it again');
     }
     const projects = db

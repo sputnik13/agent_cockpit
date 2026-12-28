@@ -3,21 +3,20 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import { DEFAULT_SETTINGS, type AppSettings } from '@shared/settings';
-import { DEFAULT_AGENT_PERMISSIONS } from '@shared/agent/permissions';
+import { ASK_PERMISSIONS, DEFAULT_AGENT_PERMISSIONS } from '@shared/agent/permissions';
+import { permissionsResetLine } from './pages/MaintenancePage';
 import { SCHEMES, setUserSchemes } from '@shared/schemes';
 import { parseUserSchemeText } from '@shared/userSchemes';
 
 /**
  * Preferences (docs/design/ui-ux-revamp.md, "Preferences redesign"): categories, search, tags, Reset, number
- * validation, the font stepper, the save footer, the backend-switch confirm, the danger zone and focus.
+ * validation, the font stepper, the save footer, the scrollback confirm, the danger zone and focus.
  */
 
 const api = vi.hoisted(() => {
   const fake = {
     agent: { consentList: vi.fn(), consentRemove: vi.fn(), setPermissionDefaults: vi.fn() },
     settings: { listFonts: vi.fn(), get: vi.fn(), set: vi.fn(), filePath: vi.fn(), reveal: vi.fn() },
-    sessions: { list: vi.fn() },
-    terminal: { list: vi.fn() },
     muxSessions: { shutdown: vi.fn() },
     userSchemes: { list: vi.fn(), reload: vi.fn(), openFolder: vi.fn() },
     homeDir: vi.fn(),
@@ -25,12 +24,6 @@ const api = vi.hoisted(() => {
   (globalThis as unknown as { window: Record<string, unknown> }).window.api = fake;
   return fake;
 });
-const backendSwitch = vi.hoisted(() => ({
-  switchTerminalBackend: vi.fn(async () => {}),
-  switchTerminalRenderer: vi.fn(async () => {}),
-}));
-vi.mock('../terminal/backendSwitch', () => backendSwitch);
-
 import { TooltipProvider } from '../ui';
 import { SettingsDialog, SETTING_ROWS, shortPath } from './SettingsDialog';
 import { resetSaveFailures, useSettingsStore } from './settingsStore';
@@ -75,12 +68,6 @@ beforeEach(() => {
     saved = { ...saved, agentPermissions };
     return saved;
   });
-  api.sessions.list.mockResolvedValue([
-    { name: 'a', windows: 2 },
-    { name: 'b', windows: 1 },
-  ]);
-  api.terminal.list.mockResolvedValue(['t1']);
-  // The confirm counts the active project's terminals, named in the request.
   useProjectsStore.setState({ activeId: 'p1' });
   api.userSchemes.reload.mockResolvedValue({ dir: '/profile/themes', schemes: [], info: [], problems: [] });
   api.userSchemes.openFolder.mockResolvedValue(undefined);
@@ -111,7 +98,7 @@ describe('Preferences: categories', () => {
     fireEvent.keyDown(tab('Appearance'), { key: 'ArrowDown' });
     expect(tab('Terminal')).toHaveAttribute('aria-selected', 'true');
     expect(tab('Terminal')).toHaveFocus();
-    expect(row('terminalBackend')).toBeInTheDocument();
+    expect(row('terminalRenderer')).toBeInTheDocument();
     fireEvent.keyDown(tab('Terminal'), { key: 'End' });
     expect(tab('Maintenance')).toHaveFocus();
     expect(row('resetAll')).toBeInTheDocument();
@@ -208,19 +195,25 @@ describe('Preferences: tags, changed marks and Reset', () => {
     const tags = (id: string) => [...row(id).querySelectorAll('[data-setting-tag]')].map((t) => t.textContent);
     expect(tags('muxScrollbackLines')).toEqual([]);
     expect(tags('muxPersistScrollback')).toEqual([]);
-    expect(tags('terminalRenderer')).toEqual(['Rebuilds terminals now']);
-    expect(tags('tmuxPauseMode')).toEqual(['Applies on next connect', 'Experimental']);
+    expect(tags('terminalRenderer')).toEqual([]);
+    expect(row('terminalRenderer')).toHaveTextContent('Terminals opened afterwards use it.');
     expect(tags('byobuKeybindings')).toEqual([]);
   });
 
-  it('tags the renderer as rebuilding terminals only under tmux control mode', async () => {
-    const rendererTags = () => [...row('terminalRenderer').querySelectorAll('[data-setting-tag]')].map((t) => t.textContent);
-    start({ terminalBackend: 'cockpit-mux' }, 'terminal');
-    expect(rendererTags()).toEqual([]);
-    expect(row('terminalRenderer')).toHaveTextContent('With Cockpit mux, terminals opened afterwards use it.');
-    cleanup();
-    start({ terminalBackend: 'session-per-tab' }, 'terminal');
-    expect(rendererTags()).toEqual([]);
+  it('shows no terminal backend, whatever the profile stored', async () => {
+    start({ terminalBackend: "an older build's backend" } as unknown as Partial<AppSettings>, 'terminal');
+    expect(document.querySelector('[data-setting="terminalBackend"]')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Change backend/ })).toBeNull();
+    expect(screen.getByRole('dialog', { name: 'Preferences' })).not.toHaveTextContent(/backend/i);
+  });
+
+  it('shows no row for a retired backend key, whatever the profile stored', async () => {
+    // Assembled from parts: the names of the removed backend appear in no source file (the leftover gate).
+    const mux = ['t', 'mux'].join('');
+    const retired = [`${mux}PauseMode`, `${mux}FormatSubscriptions`, 'deterministicSessionNames'];
+    start(Object.fromEntries(retired.map((k) => [k, true])) as unknown as Partial<AppSettings>, 'terminal');
+    for (const key of retired) expect(document.querySelector(`[data-setting="${key}"]`), key).toBeNull();
+    expect(screen.getByRole('dialog', { name: 'Preferences' })).not.toHaveTextContent(new RegExp(mux, 'i'));
   });
 
   it('has a row component for every catalog row', () => {
@@ -238,11 +231,11 @@ describe('Preferences: tags, changed marks and Reset', () => {
   });
 
   it('resets one limit and keeps the others', async () => {
-    start({ devEnv: { mode: 'tmux', memoryMaxMb: 8192, tasksMax: 100 } }, 'hosts');
+    start({ devEnv: { mode: 'none', memoryMaxMb: 8192, tasksMax: 100 } }, 'hosts');
     fireEvent.click(screen.getByRole('button', { name: 'Reset Memory limit for terminals to its default' }));
     await waitFor(() =>
       expect(api.settings.set).toHaveBeenCalledWith({
-        devEnv: { mode: 'tmux', memoryMaxMb: DEFAULT_SETTINGS.devEnv.memoryMaxMb, tasksMax: 100 },
+        devEnv: { mode: 'none', memoryMaxMb: DEFAULT_SETTINGS.devEnv.memoryMaxMb, tasksMax: 100 },
       }),
     );
   });
@@ -254,9 +247,33 @@ describe('Preferences: tags, changed marks and Reset', () => {
     expect(api.settings.set).not.toHaveBeenCalled();
   });
 
-  it('offers no Reset for the terminal backend and renderer', async () => {
-    start({ terminalBackend: 'session-per-tab', terminalRenderer: 'wterm' }, 'terminal');
-    expect(row('terminalBackend')).not.toHaveAttribute('data-changed');
+  it('a Reset from a stored Ask goes back to Auto only after its confirm in the row (Auto-review is not held now)', async () => {
+    start({ agentPermissions: ASK_PERMISSIONS }, 'agents');
+    fireEvent.click(screen.getByRole('button', { name: 'Reset Default permissions to its default' }));
+    const confirm = await screen.findByRole('alertdialog', { name: 'Confirm the reset to the defaults' });
+    expect(confirm).toHaveTextContent('The defaults start new sessions with Auto-review');
+    expect(api.agent.setPermissionDefaults).not.toHaveBeenCalled();
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Confirm the defaults' }));
+    await waitFor(() => expect(api.agent.setPermissionDefaults).toHaveBeenCalledWith(DEFAULT_AGENT_PERMISSIONS, true));
+    expect(api.settings.set).not.toHaveBeenCalled();
+  });
+
+  it('a fresh profile shows the permission defaults unchanged: no Reset, no changed mark', async () => {
+    start({}, 'agents');
+    expect(screen.queryByRole('button', { name: 'Reset Default permissions to its default' })).toBeNull();
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('saves a renderer pick as a plain setting', async () => {
+    start({ terminalRenderer: 'dom' }, 'terminal');
+    fireEvent.keyDown(within(row('terminalRenderer')).getByRole('combobox'), { key: 'Enter' });
+    fireEvent.click(await screen.findByRole('option', { name: /^wterm/ }));
+    await waitFor(() => expect(api.settings.set).toHaveBeenCalledWith({ terminalRenderer: 'wterm' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('offers no Reset for the renderer', async () => {
+    start({ terminalRenderer: 'wterm' }, 'terminal');
     expect(row('terminalRenderer')).not.toHaveAttribute('data-changed');
   });
 });
@@ -362,45 +379,6 @@ describe('Preferences: save footer', () => {
   });
 });
 
-describe('Preferences: terminal backend', () => {
-  const openMenu = () =>
-    fireEvent.pointerDown(screen.getByRole('button', { name: /Change backend/ }), { button: 0, ctrlKey: false });
-
-  it('confirms before switching, lists what ends, and Keep changes nothing', async () => {
-    start({}, 'terminal');
-    expect(row('terminalBackend')).toHaveTextContent('Now: tmux control mode (-CC)');
-    openMenu();
-    expect(await screen.findByRole('menuitemcheckbox', { name: /tmux control mode/ })).toHaveAttribute('aria-disabled', 'true');
-    fireEvent.click(screen.getByRole('menuitemcheckbox', { name: /Session per tab/ }));
-    const confirm = await screen.findByRole('alertdialog', { name: 'Switch terminals to Session per tab?' });
-    await waitFor(() =>
-      expect(confirm.querySelector('[data-ending="sessions"]')).toHaveTextContent('2 sessions with 3 windows'),
-    );
-    expect(confirm.querySelector('[data-ending="terminals"]')).toHaveTextContent('The 1 terminal open in this project');
-    expect(api.terminal.list).toHaveBeenCalledWith('p1');
-    expect(confirm.querySelector('[data-ending="remote-control"]')).toBeNull(); // only when switching to Cockpit mux
-    expect(within(confirm).getByRole('button', { name: 'Keep tmux control mode (-CC)' })).toHaveFocus();
-    fireEvent.click(within(confirm).getByRole('button', { name: 'Keep tmux control mode (-CC)' }));
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
-    expect(backendSwitch.switchTerminalBackend).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: /Change backend/ })).toHaveFocus();
-  });
-
-  it('switches through the existing backend switch once confirmed', async () => {
-    start({}, 'terminal');
-    openMenu();
-    fireEvent.click(await screen.findByRole('menuitemcheckbox', { name: /Cockpit mux/ }));
-    const confirm = await screen.findByRole('alertdialog', { name: /Cockpit mux/ });
-    // Switching to Cockpit mux also ends each connected remote project's tmux control session at once.
-    expect(confirm.querySelector('[data-ending="remote-control"]')).toHaveTextContent(
-      'The tmux control session of each connected remote project, now',
-    );
-    fireEvent.click(within(confirm).getByRole('button', { name: 'End terminals and switch' }));
-    await waitFor(() => expect(backendSwitch.switchTerminalBackend).toHaveBeenCalledWith('cockpit-mux'));
-    expect(api.settings.set).not.toHaveBeenCalled();
-  });
-});
-
 describe('Preferences: Cockpit mux scrollback', () => {
   const persist = () => within(row('muxPersistScrollback')).getByRole('switch', { name: 'Keep scrollback across restarts' });
 
@@ -434,8 +412,8 @@ describe('Preferences: Cockpit mux scrollback', () => {
 });
 
 describe('Preferences: danger zone', () => {
-  it('Reset all asks first, then resets everything it says, keeping the backend and approvals', async () => {
-    start({ fontSize: 20, terminalBackend: 'session-per-tab' }, 'maintenance');
+  it('Reset all asks first, then resets everything it says, keeping the approvals', async () => {
+    start({ fontSize: 20 }, 'maintenance');
     fireEvent.click(screen.getByRole('button', { name: 'Reset…' }));
     const confirm = await screen.findByRole('alertdialog', { name: 'Reset all preferences?' });
     expect(api.settings.set).not.toHaveBeenCalled();
@@ -443,11 +421,23 @@ describe('Preferences: danger zone', () => {
     await waitFor(() => expect(api.settings.set).toHaveBeenCalledWith(resetAllPatch()));
     expect(api.agent.setPermissionDefaults).toHaveBeenCalledWith(DEFAULT_AGENT_PERMISSIONS, false);
     expect(await screen.findByText('Preferences are back to their defaults.')).toBeInTheDocument();
-    expect(useSettingsStore.getState().settings.terminalBackend).toBe('session-per-tab');
+    expect(resetAllPatch()).not.toHaveProperty('terminalBackend');
   });
 
-  it('Shut down Cockpit mux reports a daemon that refused', async () => {
-    api.muxSessions.shutdown.mockResolvedValue({ failedProjectIds: ['p1'], stopped: false, unreached: false });
+  it('Shut down Cockpit mux says a daemon with live terminals refused, apart from a failure', async () => {
+    api.muxSessions.shutdown.mockResolvedValue({ failedProjectIds: [], refusedProjectIds: ['p1'], stopped: false, unreached: false });
+    start({}, 'maintenance');
+    fireEvent.click(screen.getByRole('button', { name: 'Shut down…' }));
+    const confirm = await screen.findByRole('alertdialog', { name: 'Shut down Cockpit mux?' });
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Shut down' }));
+    expect(
+      await screen.findByText('The Cockpit mux daemon still has live terminals; close them and try again.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Could not stop the mux daemon/)).toBeNull();
+  });
+
+  it('Shut down Cockpit mux reports a daemon that failed', async () => {
+    api.muxSessions.shutdown.mockResolvedValue({ failedProjectIds: ['p1'], refusedProjectIds: [], stopped: false, unreached: false });
     start({}, 'maintenance');
     fireEvent.click(screen.getByRole('button', { name: 'Shut down…' }));
     const confirm = await screen.findByRole('alertdialog', { name: 'Shut down Cockpit mux?' });
@@ -460,6 +450,26 @@ describe('Preferences: danger zone', () => {
     start({}, 'maintenance');
     await waitFor(() => expect(useConsentStore.getState().loaded).toBe(true));
     expect(screen.getByRole('button', { name: 'Forget all…' })).toBeDisabled();
+  });
+
+  it('Reset all from a stored Ask names the Auto-review it goes back to and sends the reset confirmed', async () => {
+    start({ agentPermissions: ASK_PERMISSIONS }, 'maintenance');
+    fireEvent.click(screen.getByRole('button', { name: 'Reset…' }));
+    const confirm = await screen.findByRole('alertdialog', { name: 'Reset all preferences?' });
+    expect(confirm).toHaveTextContent('new sessions start at Auto');
+    expect(confirm.querySelector('[data-reset-permissions]')).toHaveTextContent(/^New Codex sessions start with Auto-review again: /);
+    fireEvent.click(within(confirm).getByRole('button', { name: 'Reset to defaults' }));
+    await waitFor(() => expect(api.agent.setPermissionDefaults).toHaveBeenCalledWith(DEFAULT_AGENT_PERMISSIONS, true));
+  });
+
+  it('Reset all names no permission change while the profile holds the shipped Auto-review, and one that holds a stricter non-default too', async () => {
+    expect(permissionsResetLine(DEFAULT_AGENT_PERMISSIONS)).toBeNull();
+    expect(permissionsResetLine({ ...DEFAULT_AGENT_PERMISSIONS, claude: { permissionMode: 'plan' } })).toBeNull();
+    expect(permissionsResetLine(ASK_PERMISSIONS)).toMatch(/Auto-review/);
+    start({}, 'maintenance');
+    fireEvent.click(screen.getByRole('button', { name: 'Reset…' }));
+    const confirm = await screen.findByRole('alertdialog', { name: 'Reset all preferences?' });
+    expect(confirm.querySelector('[data-reset-permissions]')).toBeNull();
   });
 
   it('Reset all says when it lowers the Cockpit mux scrollback of open panes', async () => {

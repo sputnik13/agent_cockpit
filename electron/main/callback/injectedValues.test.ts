@@ -1,20 +1,14 @@
 /**
  * Scenario 15 (value handling): a value injected into a terminal environment is
  * never restricted by charset, only rejected when it contains NUL or a line
- * break; and, quoted with the app's tmux quoting, it reaches tmux exactly.
- * The tmux half runs a real tmux on a private `-L` socket (skipped when tmux is
- * not installed) and never touches the persistent cockpit server.
+ * break; and it reaches the pane's shell exactly, because it travels as one argv
+ * operand of the pane's `env` trampoline and is never quoted or typed.
  */
-import { execFileSync, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { describe, expect, it } from 'vitest';
+import { buildCallbackEnvironment, callbackMuxOperands } from '@shared/callback/env';
 import { isInjectableEnvValue } from '@shared/callback/protocol';
-import { shellQuote } from '@shared/tmux/commands';
 import { deriveSocketLocation } from './socketPath';
-
-const tmuxInstalled = spawnSync('tmux', ['-V'], { stdio: 'ignore' }).status === 0;
 
 /** Values with every character class a path or key can legally carry. */
 const AWKWARD_VALUES = [
@@ -43,7 +37,6 @@ describe('injected environment values (scenario 15)', () => {
     const userDataDir = "/Users/me/My Apps/$HOME;~#'x'";
     const { socketPath } = deriveSocketLocation({ userDataDir, projectId: 'p1' });
     expect(isInjectableEnvValue(socketPath)).toBe(true);
-    expect(shellQuote(socketPath)).toBe(`'${socketPath.replace(/'/g, `'\\''`)}'`);
   });
 });
 
@@ -59,41 +52,15 @@ describe('a hostile userData directory', () => {
   });
 });
 
-describe.skipIf(!tmuxInstalled)('tmux quoting round trip (scenario 15)', () => {
-  const socket = `ac-test-quote-${process.pid}-${randomBytes(3).toString('hex')}`;
-  let dir: string;
-  const env = { ...process.env };
-  delete env['TMUX'];
-  delete env['TMUX_PANE'];
-
-  const tmux = (...args: string[]): string =>
-    execFileSync('tmux', ['-L', socket, ...args], {
-      env,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-  beforeAll(() => {
-    dir = mkdtempSync('/tmp/accb-q-');
-    tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'q', 'sleep 60');
-  });
-
-  afterAll(() => {
-    try {
-      tmux('kill-server');
-    } catch {
-      /* already gone */
-    }
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  /** Set `value` through a tmux command LINE (the same parser a control-mode line uses) and read it back. */
-  function roundTrip(value: string): string {
-    const conf = join(dir, `${randomBytes(4).toString('hex')}.conf`);
-    writeFileSync(conf, `set-environment -g COCKPIT_QUOTE_PROBE ${shellQuote(value)}\n`);
-    tmux('source-file', conf);
-    const shown = tmux('show-environment', '-g', 'COCKPIT_QUOTE_PROBE');
-    return shown.replace(/^COCKPIT_QUOTE_PROBE=/, '').replace(/\n$/, '');
+describe('operand round trip (scenario 15)', () => {
+  /** Start a process the way a pane is started (operands before the program) and read one variable back. */
+  function roundTrip(sock: string): string {
+    const environment = buildCallbackEnvironment({ sock, cli: '/tmp/a/bin/cockpit' })!;
+    return execFileSync(
+      '/usr/bin/env',
+      [...callbackMuxOperands(environment, 't1'), '/bin/sh', '-c', 'printf %s "$COCKPIT_CALLBACK_SOCK"'],
+      { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
   }
 
   it.each(AWKWARD_VALUES.map((value) => [value]))('delivers %j exactly', (value) => {

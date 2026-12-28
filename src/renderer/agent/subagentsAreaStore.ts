@@ -8,6 +8,7 @@
  * "State Ownership".
  */
 import { create } from 'zustand';
+import { withoutKey, withoutPrefix } from '../lib/recordOps';
 
 /** The same key the composer draft uses. */
 const agentSlotKey = (projectId: string, agentId: string): string => `${projectId} ${agentId}`;
@@ -50,18 +51,14 @@ export const useSubagentsAreaStore = create<AreaStore>((set) => ({
     set((s) => {
       const key = agentSlotKey(projectId, agentId);
       if (!(key in s.byKey)) return s;
-      const next = { ...s.byKey };
-      delete next[key];
+      const next = withoutKey(s.byKey, key);
       return { byKey: next };
     }),
   clearProject: (projectId) =>
     set((s) => {
       const prefix = `${projectId} `;
-      const keys = Object.keys(s.byKey).filter((k) => k.startsWith(prefix));
-      if (keys.length === 0) return s;
-      const next = { ...s.byKey };
-      for (const k of keys) delete next[k];
-      return { byKey: next };
+      const next = withoutPrefix(s.byKey, prefix);
+      return next === s.byKey ? s : { byKey: next };
     }),
 }));
 

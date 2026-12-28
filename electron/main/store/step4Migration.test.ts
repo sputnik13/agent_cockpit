@@ -58,6 +58,7 @@ import { getNoteLocationOn, listNotesAtLocationOn, setNoteLocationOn, sweepOrpha
 import { computeProjectsShadowOn, diffProjectsShadow, readProjectsShadowOn, writeProjectsShadowOn } from './compat';
 import { MODEL_META_KEYS, getModelMetaOn, setModelMetaOn } from './modelMeta';
 import { adoptPanelLocations } from '../locations/panelLocations';
+import { shownLocationOf } from '@shared/hostProject/panelLocation';
 import { BACKUP_MANIFEST } from './backup';
 import { consentedRoot, LOCAL_SCOPE, type ConsentScope } from '../agent/consent';
 import { agentWindowFacts } from '../agent/agentWindowFacts';
@@ -65,6 +66,12 @@ import { typedAddress } from '../agent/agentHome';
 import { WindowRegistry } from '../agent/windowRegistry';
 import { fileResumeFacts } from '../agent/resumeFacts';
 import { planRestore } from '../agent/restore';
+import { ASK_PERMISSIONS, convertOldPermissionDefaults } from '@shared/agent/permissions';
+import { ConfigStore } from '../config';
+import { autoDefaultMarkerOn, migrateAgentPermissionDefaults } from '../agent/permissionDefaultsMigration';
+import { createPermissionDefaultsNotice } from '../agent/permissionDefaultsNotice';
+import { SESSION_RECORD_LIMIT, filePermissionRecord, sessionRecordKey } from '../agent/permissionRecord';
+import { fileEffortRecord } from '../agent/effortRecord';
 import {
   CONFIG_VARIANTS,
   FIXTURE_FILES,
@@ -89,6 +96,8 @@ const NEW_TABLES = [
   'agent_cockpit_note_locations',
   'agent_cockpit_model_meta',
   'agent_cockpit_host_addresses', // 0019 (package H5): create-only, checked with the step-4 rules
+  'agent_cockpit_recent_folders', // 0020: the folders last used per host, create-only
+  'agent_cockpit_terminal_folders', // 0021: the folder of each terminal on its project folder's host, create-only
 ];
 
 function dbUsable(): boolean {
@@ -217,7 +226,7 @@ function useNewTables(db: DB, manifest: FixtureManifest): void {
   writeProjectsShadowOn(db);
 }
 
-// ---- the agent tab memory (P4.4: T14 and T15 for agent tabs) ------------------------------------------------
+// ---- the agent tab memory (T14 and T15 for agent tabs) ------------------------------------------------
 
 /** The new build's agent tab memory on `dir`, as `agent/index.ts` wires it (stand-in host ids, see `hostIdOf`). */
 function agentMemory(dir: string, db: DB, profile: string) {
@@ -231,6 +240,8 @@ function agentMemory(dir: string, db: DB, profile: string) {
       if (!p) return null;
       return { hostId: hostIdOf(p), conn: p.connection.kind === 'local' ? null : typedAddress(p.connection) };
     },
+    // The one host a project of the fixture is present on besides its folder's (see `AWAY`).
+    presenceOf: (projectId, hostId) => (projects.has(projectId) && hostId === AWAY.hostId ? { hostId, conn: BUILD } : null),
     windows: new WindowRegistry({ db: () => db, warn: () => undefined }),
     mirrorMark: {
       get: () => getModelMetaOn(db, MODEL_META_KEYS.agentResumeMirror),
@@ -282,7 +293,7 @@ function openFreshTabs(dir: string, db: DB, manifest: FixtureManifest): void {
   // Mirrored for the older build.
   const section = JSON.parse(readFileSync(join(dir, 'agent-pane-resume.json'), 'utf8')).profiles[manifest.profileA][FRESH.projectId];
   expect(Object.keys(section)).toEqual(expect.arrayContaining([FRESH.claude, FRESH.codex]));
-  // P4.6: a tab the new build MOVED to another project on the same host (its record, then its tab memory, as
+  // A tab the new build MOVED to another project on the same host (its record, then its tab memory, as
   // `windows:move` does). The older builds' file keeps it under its origin; the target's section never lists it.
   memory.openTab(MOVED.from, MOVED.agentId, { harness: 'codex', cwd: root, sessionId: 'thr-0000mv01', title: 'Moved' });
   new WindowRegistry({ db: () => db, warn: () => undefined }).move(MOVED.agentId, MOVED.to);
@@ -292,8 +303,46 @@ function openFreshTabs(dir: string, db: DB, manifest: FixtureManifest): void {
   expect(old[MOVED.to]?.[MOVED.agentId]).toBeUndefined();
 }
 
-/** A tab moved between two local projects before the older build runs (P4.6). */
+/** A tab moved between two local projects before the older build runs. */
 const MOVED = { agentId: 'agent-mv', from: 'p-local-1', to: 'p-local-2' } as const;
+
+/**
+ * An agent the new build started for a LOCAL project on another host (docs/ARCHITECTURE.md "Agents on Any Host"),
+ * before an older build runs. Its window record is on that host and its entry is under that host in the version-2
+ * file; the older builds' file never holds it, so no older build lists, restores or starts it. Must match the
+ * constants of the same name in scripts/compat/oldBuild.compat.ts.
+ */
+const AWAY = { projectId: 'p-local-1', agentId: 'agent-x1', hostId: 'h-build', cwd: '/home/dev/away', sessionId: 'thr-0000x1aa', title: 'Away Codex' } as const;
+
+/** Every project section, of every profile, of the older builds' file that holds an entry of `agentId`. */
+function oldFileSectionsWith(dir: string, agentId: string): string[] {
+  const raw = JSON.parse(readFileSync(join(dir, 'agent-pane-resume.json'), 'utf8')) as { profiles?: Record<string, Record<string, Record<string, unknown>>> };
+  const out: string[] = [];
+  for (const [profile, section] of Object.entries(raw.profiles ?? {})) {
+    for (const [projectId, agents] of Object.entries(section ?? {})) if (agents && agentId in agents) out.push(`${profile}/${projectId}`);
+  }
+  return out;
+}
+
+/** The entry of `AWAY` in the version-2 file, as written (null when it is not under its host). */
+function awayEntryInFile(dir: string, profile: string): Record<string, unknown> | null {
+  const raw = JSON.parse(readFileSync(join(dir, 'agent-windows.json'), 'utf8')) as { profiles: Record<string, Record<string, Record<string, Record<string, unknown>>>> };
+  return raw.profiles[profile]?.[AWAY.hostId]?.[AWAY.agentId] ?? null;
+}
+
+function openAwayTab(dir: string, db: DB, manifest: FixtureManifest): void {
+  const memory = agentMemory(dir, db, manifest.profileA);
+  const resumeSha = sha(join(dir, 'agent-pane-resume.json'));
+  memory.on(AWAY.hostId).openTab(AWAY.projectId, AWAY.agentId, { harness: 'codex', cwd: AWAY.cwd, sessionId: AWAY.sessionId, title: AWAY.title });
+  // Its record is on that host, with that host's address; its entry is under that host in the version-2 file.
+  expect(getWindowOn(db, AWAY.agentId)).toMatchObject({ projectId: AWAY.projectId, kind: 'agent', hostId: AWAY.hostId, conn: BUILD, directory: AWAY.cwd, harness: 'codex' });
+  expect(awayEntryInFile(dir, manifest.profileA)).toMatchObject({ projectId: AWAY.projectId, harness: 'codex', cwd: AWAY.cwd, sessionId: AWAY.sessionId, tab: true });
+  expect(memory.on(AWAY.hostId).tabs(AWAY.projectId).map((t) => t.agentId)).toEqual([AWAY.agentId]);
+  // Never mirrored: the older builds' file is byte for byte what it was, and the project's own-host listing lacks it.
+  expect(sha(join(dir, 'agent-pane-resume.json'))).toBe(resumeSha);
+  expect(oldFileSectionsWith(dir, AWAY.agentId)).toEqual([]);
+  expect(memory.tabs(AWAY.projectId).map((t) => t.agentId)).not.toContain(AWAY.agentId);
+}
 
 // ---- the older build's operations (2.2), as scripts/compat/oldBuild.compat.ts performs them -------------
 
@@ -318,7 +367,37 @@ interface OldBuildReport {
   added: string | null;
   done: string[];
   noteCreated: number | null;
+  /**
+   * How the older build showed the fixture's panel pin on another host (p-local-2): what its own store code read and
+   * what its own `shownLocationOf` answered. A string when that build has no panel locations; absent when simulated.
+   */
+  panelPin?:
+    | { stored: unknown; home: { hostId: string; root: string }; shown: unknown; shownWithWindowThere: unknown }
+    | string;
+  /**
+   * What an older build that READS the version-2 tab memory did with the agent on another host (`AWAY`), through its
+   * own store over a copy of the profile (`<run>/v<vintage>/v2-reader`); absent for a build without that store.
+   */
+  v2Reader?: V2ReaderReport;
 }
+
+interface V2ReaderReport {
+  /** Its tab listing per listed project (what its restore pass would start). */
+  tabs: Record<string, string[]>;
+  /** Its own read of the away agent through the project (what its Restart would start from). */
+  awayGet: unknown;
+  /** The away entry in the version-2 file after that build rewrote the file. */
+  entry: Record<string, unknown> | null;
+  /** The sections of the older builds' file holding the away agent after that build mirrored the project. */
+  inOldFile: string[];
+  /** The away agent's window record (the raw row) after that build's open and write. */
+  record: Record<string, unknown> | null;
+  /** That build really rewrote the version-2 file (a tab it opened for the same project is in it). */
+  wrote: boolean;
+}
+
+/** The fixture's panel pin on a host other than its project folder's (`useNewTables`). */
+const FAR_PIN = { projectId: 'p-local-2', setting: { mode: 'pinned', hostId: 'h-build', root: '/home/dev/svc' } } as const;
 
 /** The older build's operations through the store code older builds share (the hermetic stand-in). */
 function simulateOlderBuild(file: string, profile: string): OldBuildReport {
@@ -357,7 +436,42 @@ interface Before {
   projects: CockpitProject[];
   homeless: string[];
   files: Record<string, string | null>;
+  /** The new build's record of what each harness session ran with, as it left the file. */
+  sessionLevels: string | null;
+  /** The new build's record of each agent id's effort, as it left the file. */
+  efforts: string | null;
 }
+
+/**
+ * The level a conversation ran with, kept by harness session (docs/DESIGN.md "Agent permission defaults (persisted
+ * data)"): a file only this build writes. An older build must leave it byte for byte, and this build reads it back.
+ */
+const SESSION_LEVELS_FILE = 'agent-session-permissions.json';
+const SESSION_LEVELS = [
+  { key: sessionRecordKey('local', 'claude', '5f0c1e2a-0000-4000-8000-0000000000c1'), level: { permissionMode: 'plan' } },
+  { key: sessionRecordKey('local', 'codex', 'thread-compat-1'), level: { approvalPolicy: 'on-request', sandbox: 'read-only', approvalsReviewer: 'user' } },
+] as const;
+const sessionLevels = (dir: string) => filePermissionRecord(() => join(dir, SESSION_LEVELS_FILE), { limit: SESSION_RECORD_LIMIT });
+
+function keepSessionLevels(dir: string): void {
+  const record = sessionLevels(dir);
+  for (const { key, level } of SESSION_LEVELS) record.set(key, level);
+  expect(existsSync(join(dir, SESSION_LEVELS_FILE))).toBe(true);
+  const efforts = effortRecord(dir);
+  for (const { agentId, effort } of EFFORTS) efforts.set(agentId, effort);
+  expect(existsSync(join(dir, EFFORTS_FILE))).toBe(true);
+}
+
+/**
+ * The effort each Claude or Codex agent id took (docs/DESIGN.md "Agent effort record (persisted data)"): a file only
+ * this build writes. An older build must leave it byte for byte, and this build reads it back.
+ */
+const EFFORTS_FILE = 'agent-efforts.json';
+const EFFORTS = [
+  { agentId: '5f0c1e2a-0000-4000-8000-0000000000e1', effort: 'medium' },
+  { agentId: '5f0c1e2a-0000-4000-8000-0000000000e2', effort: 'high' },
+] as const;
+const effortRecord = (dir: string) => fileEffortRecord(() => join(dir, EFFORTS_FILE));
 
 function snapshotBefore(dir: string): Before {
   return withDb(join(dir, 'store.db'), (db) => {
@@ -367,6 +481,8 @@ function snapshotBefore(dir: string): Before {
       projects: listProjectsOn(db),
       homeless: listHomelessProjectsOn(db).map((m) => m.projectId),
       files: fileShas(dir),
+      sessionLevels: sha(join(dir, SESSION_LEVELS_FILE)),
+      efforts: sha(join(dir, EFFORTS_FILE)),
     };
   });
 }
@@ -376,6 +492,15 @@ function assertAfterOlderBuild(dir: string, before: Before, old: OldBuildReport,
   // "Lists projects": every homed project, never the homeless one.
   expect(old.listed).toEqual(before.projects.map((p) => p.id));
   for (const h of before.homeless) expect(old.listed).not.toContain(h);
+
+  // The record by harness session: an older build neither reads nor writes it, and this build reads it back.
+  expect(before.sessionLevels).not.toBeNull();
+  expect(sha(join(dir, SESSION_LEVELS_FILE))).toBe(before.sessionLevels);
+  for (const { key, level } of SESSION_LEVELS) expect(sessionLevels(dir).inspect(key)).toEqual({ state: 'valid', permissions: level });
+  // The effort record by agent id: the same.
+  expect(before.efforts).not.toBeNull();
+  expect(sha(join(dir, EFFORTS_FILE))).toBe(before.efforts);
+  for (const { agentId, effort } of EFFORTS) expect(effortRecord(dir).get(agentId)).toBe(effort);
 
   const backupsBefore = existsSync(join(dir, 'backups')) ? readdirSync(join(dir, 'backups')).sort() : [];
   startNewBuild(dir, (db) => {
@@ -403,6 +528,23 @@ function assertAfterOlderBuild(dir: string, before: Before, old: OldBuildReport,
       expect(effectivePanelLocation(getProjectMetaOn(db, OLD_OPS.connectionEdited.id), variant.followTerminalCwd)).toEqual({ mode: 'pinned-home' });
       expect(getWindowOn(db, 'agent-a3')).toMatchObject({ conn: BOX, directory: '/srv/app', projectId: 'p-remote-1' });
       expect(getProjectMetaOn(db, 'p-local-2')!.panelLocation).toEqual({ mode: 'pinned', hostId: 'h-build', root: '/home/dev/svc' });
+    }
+
+    // A panel pin on another host: an older build with panel locations read the same stored setting and showed the
+    // PROJECT FOLDER for it, with or without a window at the pinned location (it acts on nothing there); the pin is
+    // still stored, and this build shows the pinned location itself.
+    {
+      const stored = getProjectMetaOn(db, FAR_PIN.projectId)!.panelLocation;
+      expect(stored).toEqual(FAR_PIN.setting);
+      const spec = byId.get(FAR_PIN.projectId)!.connection;
+      const home = { hostId: 'local', root: spec.kind === 'local' ? spec.rootPath : spec.remotePath };
+      expect(shownLocationOf(stored, home, null)).toEqual({ hostId: FAR_PIN.setting.hostId, root: FAR_PIN.setting.root });
+      if (typeof old.panelPin === 'object') {
+        expect(old.panelPin.stored).toEqual(FAR_PIN.setting);
+        expect(old.panelPin.home).toEqual(home);
+        expect(old.panelPin.shown).toEqual(home);
+        expect(old.panelPin.shownWithWindowThere).toEqual(home);
+      }
     }
 
     // "Adds a project": a new row the new build lists; no meta row, so the default panel location.
@@ -472,7 +614,7 @@ function assertAfterOlderBuild(dir: string, before: Before, old: OldBuildReport,
     const listed = projects.map((p) => p.id);
     const reported = typeof old.resume === 'object' ? old.resume.tabs : null;
     const olderTabs = reported ?? oldFileTabs(dir, profile, listed);
-    // P4.6: the moved tab is still the target's here (record and memory), the older build listed it under its
+    // The moved tab is still the target's here (record and memory), the older build listed it under its
     // origin, and nothing was deleted on either side.
     expect(getWindowOn(db, MOVED.agentId)).toMatchObject({ projectId: MOVED.to, kind: 'agent' });
     expect(memory.tabs(MOVED.to).map((t) => t.agentId)).toContain(MOVED.agentId);
@@ -492,6 +634,17 @@ function assertAfterOlderBuild(dir: string, before: Before, old: OldBuildReport,
         expect(mine, `${id} ${agentId}`).toContain(agentId);
       }
     }
+
+    // The agent on another host than its project's folder: the older build listed it under no project (it restores
+    // and starts nothing for it), its file gained no entry of it, and the record and the entry are where and what
+    // the new build wrote, so the new build still resumes it on THAT host.
+    for (const [id, tabs] of Object.entries(olderTabs)) expect(tabs, `the older build lists the away agent under ${id}`).not.toContain(AWAY.agentId);
+    expect(oldFileSectionsWith(dir, AWAY.agentId)).toEqual([]);
+    expect(getWindowOn(db, AWAY.agentId)).toMatchObject({ projectId: AWAY.projectId, kind: 'agent', hostId: AWAY.hostId, conn: BUILD, directory: AWAY.cwd, harness: 'codex' });
+    expect(awayEntryInFile(dir, profile)).toMatchObject({ projectId: AWAY.projectId, harness: 'codex', cwd: AWAY.cwd, sessionId: AWAY.sessionId, tab: true, title: AWAY.title });
+    expect(memory.on(AWAY.hostId).entry(AWAY.projectId, AWAY.agentId)).toMatchObject({ harness: 'codex', cwd: AWAY.cwd, sessionId: AWAY.sessionId, tab: true });
+    expect(memory.tabs(AWAY.projectId).map((t) => t.agentId)).not.toContain(AWAY.agentId);
+    expect(planRestore(memory.on(AWAY.hostId).tabs(AWAY.projectId), []).map((step) => [step.agentId, step.kind])).toEqual([[AWAY.agentId, 'resume']]);
   });
   // The sweep of orphan side rows is lazy and removes only orphans (in its own start).
   if (old.done.includes('notes')) {
@@ -500,6 +653,36 @@ function assertAfterOlderBuild(dir: string, before: Before, old: OldBuildReport,
       expect(getNoteLocationOn(db, NOTE.line)).not.toBeNull();
     });
   }
+
+  // A build that reads the version-2 file (the latest release): its own store ran over a copy of this profile.
+  if (old.v2Reader) assertV2Reader(join(dirname(dir), 'v2-reader'), before, old.v2Reader, profile);
+}
+
+/**
+ * The away agent after a build that READS the version-2 tab memory opened it and wrote to it (its own
+ * `agentWindowFacts` over a copy of the profile, `scripts/compat/oldBuild.compat.ts`): that build listed it under no
+ * project and read nothing for it through the project (so it restores, restarts and starts nothing), it kept the
+ * entry under its host and the record as they were while rewriting the file, it mirrored nothing of it into the older
+ * builds' file, and the new build then finds the tab again on that host.
+ */
+function assertV2Reader(copy: string, before: Before, report: V2ReaderReport, profile: string): void {
+  expect(report.wrote, 'the version-2 reader rewrote the file').toBe(true);
+  for (const [id, tabs] of Object.entries(report.tabs)) expect(tabs, `the version-2 reader lists the away agent under ${id}`).not.toContain(AWAY.agentId);
+  expect(report.awayGet ?? null).toBeNull();
+  expect(report.inOldFile).toEqual([]);
+  expect(report.entry).toMatchObject({ projectId: AWAY.projectId, harness: 'codex', cwd: AWAY.cwd, sessionId: AWAY.sessionId, tab: true, title: AWAY.title });
+  const recordBefore = (before.newTables.agent_cockpit_windows as Array<{ id: string }>).find((r) => r.id === AWAY.agentId);
+  expect(recordBefore).toBeDefined();
+  expect(report.record).toEqual(recordBefore);
+  withDb(join(copy, 'store.db'), (db) => {
+    const memory = agentMemory(copy, db, profile);
+    memory.open();
+    expect(getWindowOn(db, AWAY.agentId)).toMatchObject({ projectId: AWAY.projectId, kind: 'agent', hostId: AWAY.hostId, conn: BUILD, directory: AWAY.cwd });
+    expect(awayEntryInFile(copy, profile)).toMatchObject({ projectId: AWAY.projectId, harness: 'codex', cwd: AWAY.cwd, sessionId: AWAY.sessionId, tab: true });
+    expect(memory.on(AWAY.hostId).tabs(AWAY.projectId).map((t) => t.agentId)).toEqual([AWAY.agentId]);
+    expect(memory.tabs(AWAY.projectId).map((t) => t.agentId)).not.toContain(AWAY.agentId);
+    expect(oldFileSectionsWith(copy, AWAY.agentId)).toEqual([]);
+  });
 }
 
 // ---- T14 on one profile --------------------------------------------------------------------------------
@@ -584,7 +767,7 @@ async function assertT14(dir: string, manifest: FixtureManifest): Promise<void> 
   expect(fileShas(dir)).toEqual(filesBefore);
   expect(readdirSync(join(dir, 'backups'))).toEqual(backups);
 
-  // P4.3 adoption (run when the new build lists projects): it writes only agent_cockpit_project_meta, the default of
+  // Panel-location adoption (run when the new build lists projects): it writes only agent_cockpit_project_meta, the default of
   // the settings variant, once; every older table stays row for row.
   withDb(join(dir, 'store.db'), (db) => {
     const ids = manifest.projects.map((p) => p.id);
@@ -673,6 +856,8 @@ describeHermetic('step 4 persisted data (hermetic fixtures)', () => {
         useNewTables(db, manifest);
         importAgentMemory(dir, db, manifest);
         openFreshTabs(dir, db, manifest);
+        openAwayTab(dir, db, manifest);
+        keepSessionLevels(dir);
       });
       const before = snapshotBefore(dir);
       const old = simulateOlderBuild(join(dir, 'store.db'), manifest.profileA);
@@ -809,6 +994,8 @@ describe.runIf(PHASE === 'migrate')('compat: the new build migrates each older-c
         useNewTables(db, manifest);
         importAgentMemory(dir, db, manifest);
         openFreshTabs(dir, db, manifest);
+        openAwayTab(dir, db, manifest);
+        keepSessionLevels(dir);
       });
       writeFileSync(join(dirname(dir), 'before.json'), JSON.stringify(snapshotBefore(dir), null, 2) + '\n');
       writeFileSync(join(dirname(dir), 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
@@ -827,9 +1014,26 @@ const AGENT_FACTS_BY_BUILD: Record<string, string[]> = {
   '97efa23': [], // no resume file at all
 };
 
+/**
+ * Which default older builds have panel locations, and so report how they showed the fixture's pin on another host
+ * (`OldBuildReport.panelPin`): a harness that stopped reading it would otherwise pass by saying nothing.
+ */
+const PANEL_PIN_BY_BUILD: Record<string, boolean> = {
+  '39b29b0': true,
+  '65d172e': false,
+  '0db25b6': false,
+  '1844cc4': false,
+  '84f8bfd': false,
+  '97efa23': false,
+};
+
+/** The default older builds that read the version-2 agent tab memory (by commit prefix). */
+const V2_READER_BUILDS = ['39b29b0'];
+
 describe.runIf(PHASE === 'reopen')('compat: the new build starts on a copy an older build used', () => {
   const run = process.env.COMPAT_RUN ?? '';
   const expectedFacts = AGENT_FACTS_BY_BUILD[basename(run).slice(0, 7)];
+  const showsPanelPin = PANEL_PIN_BY_BUILD[basename(run).slice(0, 7)];
   for (const vintage of VINTAGE_LIST) {
     it(`v${vintage}: plan 2.2 row by row against the real older build's operations`, () => {
       const base = join(run, `v${vintage}`);
@@ -845,7 +1049,90 @@ describe.runIf(PHASE === 'reopen')('compat: the new build starts on a copy an ol
       for (const key of obs.config.droppedKeys) expect(Object.keys(config)).toContain(key);
       // A default build made exactly its updates (a build named on the command line: what it reports).
       if (expectedFacts) expect(obs.agentFacts ?? []).toEqual(expectedFacts);
+      // A default build with panel locations reported how it showed the pin on another host; one without said so.
+      if (showsPanelPin !== undefined) expect(typeof obs.panelPin).toBe(showsPanelPin ? 'object' : 'string');
+      // A default build that reads the version-2 tab memory ran its own store (never skipped silently).
+      if (V2_READER_BUILDS.includes(basename(run).slice(0, 7))) expect(obs.v2Reader, 'the version-2 reader report').toBeDefined();
       assertAfterOlderBuild(dir, before, obs, manifest.variant, manifest.profileA);
+    });
+
+    // docs/DESIGN.md "Agent permission defaults (persisted data)": the REAL older build saved a setting on this
+    // profile (scripts/compat/oldBuild.compat.ts). Depending on its age it kept the stored defaults, dropped `agy`,
+    // or dropped the whole key. Whatever it did, this build reads each harness as what the file still stores or as
+    // Ask, never as an auto mode (no fixture stores one), also after the one-time conversion ran on that file.
+    it(`v${vintage}: agent permission defaults after the older build's settings save are the stored value or Ask, never Auto`, () => {
+      const manifest = JSON.parse(readFileSync(join(COMPAT_WORK, 'migrated', `v${vintage}`, 'manifest.json'), 'utf8')) as FixtureManifest;
+      const stored = manifest.variant.agentPermissions;
+      const work = join(run, `v${vintage}`, 'permission-defaults');
+      copyProfile(join(run, `v${vintage}`, PROFILE), work);
+      const file = join(work, 'config.json');
+      const left = JSON.parse(readFileSync(file, 'utf8')) as { agentPermissions?: Record<string, Record<string, unknown> | undefined> };
+      const store = (): ConfigStore => new ConfigStore({ path: () => file, profileDir: () => work });
+
+      const read = store().load().agentPermissions;
+      const kept = left.agentPermissions;
+      // What a harness had before the older build ran: the fixture's stored value, or nothing (one variant stores
+      // no `agy`), which is Ask. A newer older build writes its own default (Ask) in for a harness the file lacked.
+      const was = (h: 'claude' | 'codex' | 'agy'): Record<string, unknown> => stored[h] ?? ASK_PERMISSIONS[h];
+      // Each harness: what the older build left in the file when it left it, else Ask.
+      for (const h of ['claude', 'codex', 'agy'] as const) {
+        expect(read[h]).toEqual(kept?.[h] ? was(h) : ASK_PERMISSIONS[h]);
+        // The older build's save changed nothing it kept.
+        if (kept?.[h]) expect(kept[h]).toEqual(was(h));
+      }
+      expect(JSON.stringify(read)).not.toMatch(/auto/);
+
+      // The one-time conversion on this file, with its marker in the profile's real database: only a harness whose
+      // EARLIER DEFAULT is still stored becomes Auto; one the older build dropped stays Ask.
+      const expected = convertOldPermissionDefaults(kept);
+      const text = readFileSync(file, 'utf8');
+      startNewBuild(work, (db) => {
+        const deps = () => ({
+          marker: autoDefaultMarkerOn(db),
+          config: { path: () => file, readStored: () => store().readStored(), save: (patch: Parameters<ConfigStore['save']>[0]) => store().save(patch) },
+          log: () => undefined,
+        });
+        expect(migrateAgentPermissionDefaults(deps())).toBe(expected ? 'converted' : 'nothing-to-convert');
+        expect(getModelMetaOn(db, MODEL_META_KEYS.agentPermissionsAutoDefault)).not.toBeNull();
+        expect(migrateAgentPermissionDefaults(deps())).toBe('done-before');
+
+        // The one-time notice over the same two rows: due only when the conversion changed something, naming
+        // exactly what it converted and the backup that exists beside the file; never due a second time.
+        const afterConversion = readFileSync(file, 'utf8');
+        const notice = () =>
+          createPermissionDefaultsNotice({
+            conversion: () => getModelMetaOn(db, MODEL_META_KEYS.agentPermissionsAutoDefault),
+            shown: {
+              get: () => getModelMetaOn(db, MODEL_META_KEYS.agentPermissionsAutoDefaultNotice),
+              set: (value) => setModelMetaOn(db, MODEL_META_KEYS.agentPermissionsAutoDefaultNotice, value),
+            },
+            folder: () => work,
+            log: () => undefined,
+          });
+        const told = notice().take();
+        if (expected) {
+          expect(told).toEqual({ converted: expected.converted, backup: 'config.json.pre-auto-default.bak', folder: work });
+          expect(existsSync(join(told!.folder, told!.backup!))).toBe(true);
+          expect(getModelMetaOn(db, MODEL_META_KEYS.agentPermissionsAutoDefaultNotice)).not.toBeNull();
+        } else {
+          expect(told).toBeNull();
+          expect(getModelMetaOn(db, MODEL_META_KEYS.agentPermissionsAutoDefaultNotice)).toBeNull();
+        }
+        expect(notice().take()).toBeNull();
+        expect(readFileSync(file, 'utf8')).toBe(afterConversion);
+      });
+      const after = store().load().agentPermissions;
+      if (expected) {
+        expect(after).toEqual(expected.permissions);
+        expect(readFileSync(`${file}.pre-auto-default.bak`, 'utf8')).toBe(text);
+      } else {
+        expect(readFileSync(file, 'utf8')).toBe(text);
+        expect(after).toEqual(read);
+      }
+      for (const h of ['claude', 'codex', 'agy'] as const) {
+        if (!kept?.[h]) expect(after[h]).toEqual(ASK_PERMISSIONS[h]);
+        else if (!expected?.converted.includes(h)) expect(after[h]).toEqual(was(h));
+      }
     });
   }
 });

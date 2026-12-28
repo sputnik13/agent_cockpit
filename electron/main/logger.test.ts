@@ -90,7 +90,7 @@ describe('logger ring buffer cap', () => {
 describe('structured entries', () => {
   it('derives a stable source from a legacy context', () => {
     logger.warn('dev-env uncapped', 'dev-env');
-    logger.info('channel opening', 'remote-tmux-control');
+    logger.info('channel opening', 'mux');
     logger.info('uploading', 'remote-helper');
     logger.error('crashed', 'main');
     const buf = getBuffer();
@@ -103,7 +103,7 @@ describe('structured entries', () => {
   it('keeps the source, event, scope and named fields a call gives', () => {
     logger.error('Reattach failed: the connection was reset', {
       source: 'terminal',
-      context: 'remote-tmux-control',
+      context: 'mux',
       event: 'terminal.reattach.failed',
       scope: { project: 'p1', projectName: 'billing', host: 'host-b' },
       fields: { attempt: 1, code: 'ECONNRESET', retrying: true },
@@ -112,11 +112,11 @@ describe('structured entries', () => {
     expect(e).toMatchObject({
       level: 'error',
       source: 'terminal',
-      context: 'remote-tmux-control',
+      context: 'mux',
       scope: { project: 'p1', projectName: 'billing', host: 'host-b' },
       fields: { attempt: 1, code: 'ECONNRESET', retrying: true },
     });
-    expect(console.error).toHaveBeenCalledWith('[remote-tmux-control] Reattach failed: the connection was reset');
+    expect(console.error).toHaveBeenCalledWith('[mux] Reattach failed: the connection was reset');
   });
 
   it('has a debug level that mirrors to console.debug', () => {

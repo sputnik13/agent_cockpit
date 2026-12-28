@@ -16,6 +16,14 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import '@testing-library/jest-dom/vitest';
 import type { ProjectInfo } from '@shared/ipc/channels';
 
+// The terminal strip asks main whether this project's Cockpit mux backend can open a harness window, through the
+// api object the client module captures when it loads (before each test's own `window.api`).
+vi.hoisted(() => {
+  (globalThis as unknown as { window: Record<string, unknown> }).window.api = {
+    terminal: { harnessSupport: async () => ({ open: false, resume: false }) },
+  };
+});
+
 // Heavy panel contents -> stubs. PanelHost (panels.tsx), ContentTabs and every
 // store stay real.
 vi.mock('../beads', async () => {
@@ -35,6 +43,11 @@ vi.mock('../notes', async () => ({
   NotesPanel: (await import('../testing/dockviewHarness')).stubPanel('notes'),
 }));
 vi.mock('../agent/AgentPane', () => ({ AgentPane: () => null }));
+// The New agent dialog (primary+Shift+T) asks main for harness availability; its body is not under test here.
+vi.mock('../agent/AgentLauncher', () => ({
+  AgentLauncher: ({ controlled }: { controlled?: { open: boolean } }) =>
+    controlled?.open ? <div data-testid="new-agent-dialog" /> : null,
+}));
 vi.mock('../terminal/TerminalPanel', async () => ({
   TerminalPanel: (await import('../testing/dockviewHarness')).TerminalStub,
 }));
@@ -679,5 +692,64 @@ describe('the workbench publishes which panels the layout holds, for the Layout 
     expect(useWorkspaceControlsStore.getState().openPanels).not.toContain('content');
     cleanup();
     expect(useWorkspaceControlsStore.getState()).toMatchObject({ available: false, openPanels: [] });
+  });
+});
+
+// ---- the create chords from another panel (T-CH12): what they open is seen ----
+
+describe('primary+T from outside a Terminal panel that is not on screen brings it on screen', () => {
+  /** The Terminal a background tab behind Content in its own group; Changes holds the active group. */
+  const terminalBehindContent = (api: DockviewApi): void => {
+    columns(api);
+    addStubPanel(api, PanelIds.content, { referencePanel: PanelIds.terminal, direction: 'within' });
+    api.getPanel(PanelIds.content)!.api.setActive();
+    api.getPanel(PanelIds.changes)!.api.setActive();
+  };
+  const mountLayout = async (layout: (api: DockviewApi) => void): Promise<void> => {
+    await seedLayout('p1', layout);
+    useProjectsStore.setState({ projects: PROJECTS, activeId: 'p1' });
+    render(<CockpitWorkspace />);
+    await flush();
+    await nextFrame();
+    await flush();
+  };
+  const pressOnPage = async (init: KeyboardEventInit): Promise<void> => {
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => {
+      fireEvent.keyDown(document.body, { key: 't', code: 'KeyT', ...init });
+      await Promise.resolve();
+    });
+    await flush();
+  };
+
+  it('a background Terminal tab is shown by primary+T', async () => {
+    await mountLayout(terminalBehindContent);
+    expect(inDom('terminal')).toBe(false);
+    await pressOnPage({ ctrlKey: true });
+    expect(inDom('terminal')).toBe(true);
+  });
+
+  it('a background Terminal tab is shown by primary+Shift+T', async () => {
+    await mountLayout(terminalBehindContent);
+    expect(inDom('terminal')).toBe(false);
+    await pressOnPage({ ctrlKey: true, shiftKey: true });
+    expect(inDom('terminal')).toBe(true);
+    expect(screen.getByTestId('new-agent-dialog')).toBeInTheDocument();
+  });
+
+  it('a Terminal already on screen is left as it is: the active group and the focus seam do not move', async () => {
+    await mountLayout(LAYOUTS.visible);
+    inputOf(PanelIds.changes)!.focus();
+    await flush();
+    expect(activeGroupPanels()).toContain(PanelIds.changes);
+    const before = activeGroupPanels();
+    vi.mocked(focusPanel).mockClear();
+    vi.mocked(focusPanelForce).mockClear();
+    await pressOnPage({ ctrlKey: true });
+    expect(inDom('terminal')).toBe(true);
+    expect(activeGroupPanels()).toEqual(before);
+    expect(vi.mocked(focusPanel)).not.toHaveBeenCalled();
+    expect(vi.mocked(focusPanelForce)).not.toHaveBeenCalled();
   });
 });

@@ -1,7 +1,7 @@
 // @vitest-environment node
 /**
  * PiAdapter over an in-memory transport replaying recorded Pi records (fixtures/*.jsonl, placeholder content): no Pi
- * process, no helper, no model (docs/proposals/pi-harness.md PT1 to PT9, PT22).
+ * process, no helper, no model (docs/design/agent-pane-controls.md PT1 to PT9, PT22).
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';

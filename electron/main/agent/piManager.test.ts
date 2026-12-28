@@ -1,20 +1,20 @@
 // @vitest-environment node
 /**
  * Pi sessions through the app's session manager over a REAL helper broker and a stand-in `pi` (a node script on a
- * test-only PATH: no real Pi, no model, no quota). Covers docs/proposals/pi-harness.md PT16 to PT18, PT20, PT21 and
+ * test-only PATH: no real Pi, no model, no quota). Covers docs/design/agent-pane-controls.md PT16 to PT18, PT20, PT21 and
  * PT23: the level every start takes from the record, the level change, one writer per session, restore, and the
  * remote path through the exact login-shell command line.
  */
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { PI_READ_ONLY_ARGS } from '@shared/agent/pi';
 import { AGENT_CONSENT_REQUIRED } from '@shared/agent/types';
-import type { RemoteTransport } from '../providers/remote/transportTypes';
-import { BrokerClient, LocalBrokerSpawn, RemoteBrokerSpawn } from './host/broker';
+import { BrokerClient, LocalBrokerSpawn } from './host/broker';
+import { buildHelper, installFake, removeBrokerState, remoteStandIn, stopBrokers, until } from './testing/brokerRig';
 import { PiAdapter, LOST_HISTORY_MESSAGE, STRICT_FALLBACK_MESSAGE, toolWatchMessage } from './host/pi/adapter';
 import { BrokerAgentManager, type SessionEndObserver } from './brokerManager';
 import { memoryPermissionRecord, type PermissionRecord } from './permissionRecord';
@@ -183,45 +183,24 @@ beforeAll(() => {
   const bin = join(work, 'bin');
   mkdirSync(bin);
   helper = join(bin, 'helper');
-  execFileSync('go', ['build', '-o', helper, '.'], {
-    cwd: resolve(__dirname, '../../../remote-helper'),
-    env: { ...process.env, GOCACHE: '/tmp/gocache-broker' },
-  });
+  buildHelper(helper);
   // Pi lives in its own directory: on the remote stand-in only the login profile puts it on PATH.
   piBin = join(work, 'pibin');
   mkdirSync(piBin);
-  writeFileSync(join(piBin, 'pi'), FAKE_PI);
-  chmodSync(join(piBin, 'pi'), 0o755);
+  installFake(piBin, 'pi', FAKE_PI);
   pathBefore = process.env.PATH;
   env = { PATH: `${piBin}:${bin}:/usr/bin:/bin`, HOME: work };
   hash = randomBytes(32).toString('hex');
   client = new BrokerClient(new LocalBrokerSpawn(helper, env), hash);
 
-  // The remote stand-in: the exact command line a remote exec channel runs, on this machine, with the minimal PATH of
-  // an exec channel. A fake login shell (named like a POSIX one, as the helper requires) does what a profile does.
-  const shbin = join(work, 'shbin');
-  mkdirSync(shbin);
-  const loginShell = join(shbin, 'bash');
-  writeFileSync(
-    loginShell,
-    `#!/bin/sh\n[ "$1" = -lc ] || exit 9\nshift\necho login >> ${join(work, 'shell.log')}\nexport PATH="${piBin}:$PATH"\nexec /bin/sh -c "$@"\n`,
-  );
-  chmodSync(loginShell, 0o755);
-  remoteEnv = { PATH: '/usr/bin:/bin', HOME: work, SHELL: loginShell };
-  const transport = {
-    execStream: async (command: string) => {
-      const child = spawn('/bin/sh', ['-c', command], { env: remoteEnv, stdio: ['pipe', 'pipe', 'pipe'] });
-      child.stdin.on('error', () => undefined);
-      return { stdin: child.stdin, stdout: child.stdout, stderr: child.stderr };
-    },
-  } as unknown as RemoteTransport;
-  remoteClient = new BrokerClient(new RemoteBrokerSpawn(transport, helper), hash);
+  // The remote stand-in: a remote exec channel's command line on this machine; its login profile puts pi on PATH.
+  ({ remoteEnv, remoteClient } = remoteStandIn(work, helper, hash, piBin));
 });
 
 afterAll(async () => {
   for (const m of managers) m.detachAll();
-  for (const b of await client.list().catch(() => [])) await client.stop(b.id).catch(() => undefined);
-  rmSync(join(`/tmp/cockpit-agent-${process.getuid?.()}`, hash.slice(0, 16)), { recursive: true, force: true });
+  await stopBrokers(client);
+  removeBrokerState(hash);
   rmSync(work, { recursive: true, force: true });
   process.env.PATH = pathBefore;
 });
@@ -288,13 +267,6 @@ const commands = (root: string, type: string): number => piLog(root).filter((l) 
 const sessionIdOf = (argv: string[]): string => argv[argv.indexOf('--session-id') + 1]!;
 const full = (id: string): string[] => ['--mode', 'rpc', '--session-id', id];
 const readOnly = (id: string): string[] => [...full(id), ...PI_READ_ONLY_ARGS];
-const until = async (pred: () => boolean | Promise<boolean>, what: string, ms = 12_000): Promise<void> => {
-  const end = Date.now() + ms;
-  while (!(await pred())) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 25));
-  }
-};
 const ref = (agentId: string, projectId = 'p1') => ({ projectId, agentId });
 const up = (m: BrokerAgentManager, r: { projectId: string; agentId: string }): boolean =>
   m.snapshot(r)?.link === 'attached' && m.snapshot(r)?.state === 'idle';
@@ -373,6 +345,17 @@ describe('a new Pi session (PT16, PT17)', () => {
     // The helper lists the Pi session id, which is what a later resume and restore look for.
     expect((await client.list()).find((b) => b.id === id)).toMatchObject({ harness: 'pi', sessionId: sessionIdOf(argv!), root });
     await turn(m, ref(id), 'hello', root);
+    await m.close(ref(id));
+  });
+  it('a start that names permissions (a caller past the IPC check) still starts at full access and writes no record', async () => {
+    const { m, record } = app();
+    const root = newRoot();
+    const { agentId: id } = await m.startWith({ projectId: 'p1', harness: 'pi', root, title: 'T', permissions: { toolAccess: 'tools-read-only' } });
+    await until(() => up(m, ref(id)), 'an idle attached session');
+    const [argv] = starts(root);
+    expect(argv).toEqual(full(sessionIdOf(argv!)));
+    expect(m.snapshot(ref(id))?.session).toMatchObject({ harness: 'pi', setup: { permissionMode: 'tools-configured' } });
+    expect(record.inspect(id)).toEqual({ state: 'none' });
     await m.close(ref(id));
   });
 });
@@ -608,7 +591,11 @@ describe('changing the tool level (PT18)', () => {
     // A turn runs: refused, and nothing is written.
     expect(await g.m.send(g.r(id), 'slow')).toMatchObject({ ok: true });
     await until(() => g.m.snapshot(g.r(id))?.state === 'running', 'running');
-    await expect(g.m.setToolAccess(g.r(id), 'tools-read-only')).rejects.toThrow(/only while the session is idle/);
+    const asked: string[] = [];
+    await expect(g.m.setToolAccess(g.r(id), 'tools-read-only', async (_h, r) => (asked.push(r), r))).rejects.toThrow(
+      "Changing Pi's tools restarts Pi on this session: wait for the turn to end, or interrupt it.",
+    );
+    expect(asked).toEqual([]); // refused before the directory is checked again
     expect(base.inspect(id)).toEqual({ state: 'none' });
     expect(told).toEqual([]);
     expect(await g.m.interrupt(g.r(id))).toMatchObject({ ok: true });
@@ -647,9 +634,60 @@ describe('changing the tool level (PT18)', () => {
     await g.panes.close(g.r(id));
   });
 
+  it('a turn that starts while the directory is checked again: refused right before the stop, nothing stopped or written', async () => {
+    const base = memoryPermissionRecord();
+    const writes: string[] = [];
+    const record: PermissionRecord = { ...base, set: (id, p) => (writes.push(String(p.toolAccess)), base.set(id, p)) };
+    const told: string[] = [];
+    const g = rig(client, record, {
+      expectEnd: (r) => told.push(`expect ${r.agentId}`),
+      cancelExpectEnd: (r) => told.push(`cancel ${r.agentId}`),
+      ended: () => undefined,
+    });
+    const root = newRoot();
+    const id = await g.m.start({ projectId: g.pid, harness: 'pi', root, title: 'T' });
+    await until(() => up(g.m, g.r(id)), 'idle');
+    const meanwhile = async (_h: string, r: string): Promise<string> => {
+      expect(await g.m.send(g.r(id), 'slow')).toMatchObject({ ok: true });
+      await until(() => g.m.snapshot(g.r(id))?.state === 'running', 'running');
+      return r;
+    };
+    await expect(g.m.setToolAccess(g.r(id), 'tools-read-only', meanwhile)).rejects.toThrow(
+      "Changing Pi's tools restarts Pi on this session: wait for the turn to end, or interrupt it.",
+    );
+    expect(starts(root)).toHaveLength(1);
+    expect(writes).toEqual([]);
+    expect(base.inspect(id)).toEqual({ state: 'none' });
+    expect(told).toEqual([]);
+    expect(piRunning(root)).toBe(true);
+    expect(g.m.snapshot(g.r(id))?.state).toBe('running');
+    expect(await g.m.interrupt(g.r(id))).toMatchObject({ ok: true });
+    await until(() => up(g.m, g.r(id)), 'idle after the abort');
+    await g.panes.close(g.r(id));
+  });
+
   it('refuses a value that is not a Pi level, and a session of another harness', async () => {
     const a = app();
     await expect(a.m.setToolAccess(ref('x'), 'bypassPermissions')).rejects.toThrow(/not a Pi tool level/);
+  });
+});
+
+describe('no /cd for Pi in main (docs/design/agent-pane-controls.md "Change directory")', () => {
+  it('an idle Pi session with a conversation is refused before consent is asked: nothing is stopped or started', async () => {
+    const { m } = app();
+    const root = newRoot();
+    const id = await m.start({ projectId: 'p1', harness: 'pi', root, title: 'T' });
+    await until(() => up(m, ref(id)), 'an idle attached session');
+    await turn(m, ref(id), 'hello', root);
+    const before = (await client.list()).find((b) => b.id === id)!;
+    const to = newRoot();
+    let asked = 0;
+    await expect(m.changeDirectory(ref(id), to, async (_h, r) => (asked++, r))).rejects.toThrow('This session cannot move to another directory');
+    expect(asked).toBe(0);
+    expect(starts(root)).toHaveLength(1);
+    expect(starts(to)).toEqual([]);
+    expect((await client.list()).find((b) => b.id === id)).toMatchObject({ root, pid: before.pid, startedAt: before.startedAt });
+    await m.close(ref(id));
   });
 });
 

@@ -95,7 +95,7 @@ describe('readPickedImage', () => {
   });
 });
 
-it.skipIf(process.platform === 'win32')('refuses a FIFO without waiting for a writer', async () => {
+it('refuses a FIFO without waiting for a writer', async () => {
   const fifo = join(base, 'pipe.png');
   execFileSync('mkfifo', [fifo]);
   expect(await readPickedImage(fifo)).toBe('"pipe.png" is not a file');

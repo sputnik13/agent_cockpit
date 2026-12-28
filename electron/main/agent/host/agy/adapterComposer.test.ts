@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * Wave A2 (docs/proposals/_active_agy-harness.md AT-A2-*): Send now (a second `session/prompt` during a turn), images in
+ * Wave A2 (docs/design/agent-pane-controls.md AT-A2-*): Send now (a second `session/prompt` during a turn), images in
  * a message and `@` file mentions as `resource_link` blocks, over the in-memory stand-in for the helper's ACP proxy
  * (`fakeAcpProxy.ts`), alone and under the host session. No agy, no helper, no model.
  */
@@ -9,16 +9,12 @@ import type { AgentEvent, AgentLogEntry, MentionSearch } from '@shared/agent/typ
 import { AGY_GOAL_REFUSAL } from '@shared/agent/agy';
 import { pngImage } from '@shared/agent/fixtures/images';
 import type { BrokerClient } from '../broker';
-import type { StartOptions } from '../adapter';
 import { EventLog } from '../log';
 import { HostSession, IMAGES_REFUSED, STEER_BUSY } from '../session';
 import { AgyAdapter, fileUri, IMAGES_NOT_ANNOUNCED, MENTION_LINKS_MAX, mentionWords, NO_TURN_TO_STEER, STEER_HELD } from './adapter';
 import { memoryAgyChoices, type AgyChoiceStore } from './choices';
+import { flush, of, startAgy } from './agyRig';
 import { FAKE_SESSION, FakeAcpProxy, MODELS, type FakeOptions } from './fakeAcpProxy';
-
-const flush = async (): Promise<void> => {
-  for (let i = 0; i < 10; i++) await new Promise<void>((r) => setImmediate(r));
-};
 
 const FOUND: MentionSearch = {
   files: [
@@ -39,13 +35,8 @@ function brokerClient(found: MentionSearch = FOUND) {
 }
 
 function setup(opts: FakeOptions = {}, more: { choices?: AgyChoiceStore; found?: MentionSearch } = {}) {
-  const t = new FakeAcpProxy(opts);
-  const events: AgentEvent[] = [];
   const { client, files } = brokerClient(more.found);
-  const adapter = new AgyAdapter({ transport: () => t, version: async () => '1.6.1', settleWaitMs: 50, stateTimeoutMs: 200, choices: more.choices ?? memoryAgyChoices() });
-  const so = { cwd: '/w', broker: { client, id: 'broker-1', from: 0, sessionId: '' } } as StartOptions;
-  const started = adapter.start(so, (e) => events.push(e));
-  started.catch(() => undefined);
+  const { adapter, t, events, started } = startAgy(opts, { choices: more.choices ?? memoryAgyChoices(), client });
   return { adapter, t, events, started, files };
 }
 
@@ -63,8 +54,6 @@ async function hosted(opts: FakeOptions = {}) {
   return { t, adapter, session, out, users, statuses, turns, files };
 }
 
-const of = <T extends AgentEvent['type']>(events: AgentEvent[], type: T): Extract<AgentEvent, { type: T }>[] =>
-  events.filter((e): e is Extract<AgentEvent, { type: T }> => e.type === type);
 const blocks = (t: FakeAcpProxy): Array<Array<Record<string, unknown>>> => t.sent('session/prompt').map((m) => m.params?.['prompt'] as Array<Record<string, unknown>>);
 const texts = (t: FakeAcpProxy): string[] => blocks(t).map((b) => b.filter((x) => x['type'] === 'text').map((x) => x['text']).join(''));
 

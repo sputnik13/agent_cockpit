@@ -66,10 +66,3 @@ func (q *requestQueue) close() {
 	q.mu.Unlock()
 	q.cond.Broadcast()
 }
-
-// len is the number of queued, not yet popped requests (test and diagnostics seam).
-func (q *requestQueue) len() int {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return len(q.items)
-}

@@ -7,7 +7,7 @@
  * beside it. There is no approve or deny here: a request is answered on its card. Keys: Up and Down move between
  * rows across sections, Enter jumps, Delete (or Backspace) dismisses a dismissable row.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import {
   INBOX_REASON_WORDS,
   inboxAge,
@@ -23,7 +23,10 @@ import { clearFinished, dismissInboxItem, loadInbox, useInboxStore } from '../ag
 import { useAttentionStore } from '../agent/attentionStore';
 import { agentCockpit, useProjectsStore } from '../providerClient';
 import { goToInboxItem } from '../workspace/attentionJump';
-import { projectHostOf, projectLabelOf, windowNameOf } from './inboxNames';
+import { useKeepKeyboardInList } from '../workspace/useKeepKeyboardInList';
+import { folderForPresence, reconnectPresence } from '../presence/reconnect';
+import { itemHostOf, projectLabelOf, windowNameOf } from './inboxNames';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 const REASON_TONE: Record<InboxReason, string> = {
   approval: 'text-warn',
@@ -84,7 +87,7 @@ function HereTag(): JSX.Element {
 
 function rowName(item: InboxItem, now: number, here: boolean): string {
   const what = item.title ? `${INBOX_REASON_WORDS[item.reason]}: ${item.title}` : INBOX_REASON_WORDS[item.reason];
-  return `${what}, ${projectLabelOf(item.projectId)}${here ? ' (here)' : ''}, ${windowNameOf(item)}, host ${projectHostOf(item.projectId)}, ${inboxAge(item.since, now)}${
+  return `${what}, ${projectLabelOf(item.projectId)}${here ? ' (here)' : ''}, ${windowNameOf(item)}, host ${itemHostOf(item)}, ${inboxAge(item.since, now)}${
     item.kind !== 'need' && !item.seen ? ', unseen' : ''
   }`;
 }
@@ -127,7 +130,7 @@ function InboxRow({
             <span className={cn('truncate', here ? 'font-semibold text-fg-strong' : 'text-fg')}>{projectLabelOf(item.projectId)}</span>
             <span aria-hidden="true">›</span>
             <span className="truncate">{window}</span>
-            <HostTag host={projectHostOf(item.projectId)} />
+            <HostTag host={itemHostOf(item)} />
             {here ? <HereTag /> : null}
           </span>
         </span>
@@ -223,9 +226,16 @@ export function coverageByHost(uncovered: readonly InboxUncovered[]): Array<{ ho
 export async function connectUncovered(projects: readonly InboxUncovered[]): Promise<string[]> {
   const api = agentCockpit?.projects;
   if (!api || typeof api.connect !== 'function') return ['connecting is not available'];
-  const results = await Promise.allSettled(projects.map((p) => api.connect(p.projectId)));
+  // A presence on a host other than the project folder's connects through its own Reconnect, not the project's.
+  const results = await Promise.allSettled(
+    projects.map(async (p) => {
+      if (p.hostId === undefined) return api.connect(p.projectId);
+      const refusal = await reconnectPresence(p.projectId, p.hostId, folderForPresence(p.projectId, p.hostId));
+      if (refusal) throw new Error(refusal.message);
+    }),
+  );
   return results.flatMap((r, i) =>
-    r.status === 'rejected' ? [`${projects[i]!.label}: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`] : [],
+    r.status === 'rejected' ? [`${projects[i]!.label}: ${ipcErrorText(r.reason)}`] : [],
   );
 }
 
@@ -318,16 +328,7 @@ export function InboxList({ surface, onJumped, onDock, markHere = false }: Inbox
   // A docked list keeps the keyboard across a project switch. When the switch (with "This project only" on) or an
   // update removes the focused row, the keyboard goes to the list itself rather than falling to the page.
   const rootRef = useRef<HTMLDivElement>(null);
-  /** The element in the list that has the keyboard (null once it moved elsewhere). */
-  const focusedRef = useRef<HTMLElement | null>(null);
-  useLayoutEffect(() => {
-    const root = rootRef.current;
-    const was = focusedRef.current;
-    if (surface !== 'panel' || !root || !was || was.isConnected) return;
-    focusedRef.current = null;
-    // Only when it fell to the page (the element went with the update), never from somewhere else.
-    if (!document.activeElement || document.activeElement === document.body) root.focus({ preventScroll: true });
-  }, [surface, sections, loaded, error]);
+  const keyboardKeep = useKeepKeyboardInList(rootRef, surface === 'panel');
   const jump = (item: InboxItem): void => {
     goToInboxItem(item);
     onJumped?.();
@@ -372,22 +373,7 @@ export function InboxList({ surface, onJumped, onDock, markHere = false }: Inbox
       className="flex min-h-0 flex-1 flex-col outline-none"
       data-inbox-surface={surface}
       {...(surface === 'panel' ? { tabIndex: -1 } : {})}
-      onFocus={(e) => {
-        focusedRef.current = e.target as HTMLElement;
-      }}
-      onBlur={(e) => {
-        const to = e.relatedTarget as Node | null;
-        if (to) {
-          if (!e.currentTarget.contains(to)) focusedRef.current = null;
-          return;
-        }
-        // To the page: a click on nothing focusable, or the element being removed. After this task, a removal has
-        // been handled (the effect above); an element still there means the user left the list.
-        const was = focusedRef.current;
-        queueMicrotask(() => {
-          if (was?.isConnected && focusedRef.current === was) focusedRef.current = null;
-        });
-      }}
+      {...keyboardKeep}
     >
       <div className="flex shrink-0 flex-wrap items-center gap-[6px] border-b border-edge px-[10px] py-[6px]">
         {surface === 'popover' ? (

@@ -61,7 +61,7 @@ reconcile path end to end. This breakout lists each scenario with its honest sta
 - Go: `go test -count=1 ./...` and `go test -tags libghostty -count=1 ./...` in `cockpit-mux/`. The tagged run
   covers every scenario above that names a tagged test. The untagged run carries one pre-existing failure
   unrelated to agent panes (`TestOperationsAttachSendsLiveGraphicsOnlyToNegotiatedWTerm`, graphics need the tag).
-- TypeScript: `env -u TMUX -u TMUX_PANE npx vitest run` over the files named above.
+- TypeScript: `npx vitest run` over the files named above.
 - Live: three runs of the built app on an isolated profile drove a mixed window through a daemon SIGKILL and
   relaunch (MAP10), the reconcile after it (MAP4, MAP8), tab order and names across it (MAP15), and a pane
   removed outside the app (MAP16, partially).

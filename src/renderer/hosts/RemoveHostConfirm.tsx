@@ -3,6 +3,7 @@ import type { HostInfo } from '@shared/hosts';
 import { Button } from '../ui';
 import { CONFIRM_ARM_MS } from './HostAddressForms';
 import { useHostsStore } from './hostsStore';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 /**
  * Remove host (docs/design/ui-host-project-model.md "Hosts dialog"): the confirm of removing a host added by mistake,
@@ -37,7 +38,7 @@ export function RemoveHostConfirm({
       await remove(host.hostId, host.address);
       onDone({ kind: 'removed' });
     } catch (err) {
-      onDone({ kind: 'refused', message: err instanceof Error ? err.message : String(err) });
+      onDone({ kind: 'refused', message: ipcErrorText(err) });
     } finally {
       setBusy(false);
     }

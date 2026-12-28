@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { basename, join } from 'node:path';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { processTable, waitFor } from './lib/process-table.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const testRoot = mkdtempSync(join(tmpdir(), 'agent-cockpit-e2e-guardian-test-'));
@@ -15,19 +16,6 @@ const app =
   process.env['COCKPIT_E2E_APP'] ??
   join(root, 'release/mac-arm64/Agent Cockpit.app/Contents/MacOS/Agent Cockpit');
 if (!existsSync(app)) throw new Error(`packaged test app is missing: ${app}`);
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitFor(predicate, timeoutMs) {
-  const until = Date.now() + timeoutMs;
-  while (Date.now() < until) {
-    if (predicate()) return true;
-    await delay(50);
-  }
-  return predicate();
-}
 
 async function verifyRunnerOwnerPublishGap() {
   const supervisor = spawn(
@@ -104,29 +92,6 @@ async function verifyRunnerOwnerPublishGap() {
   } catch {}
 }
 
-function processTable() {
-  return execFileSync('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,lstart=,command='], {
-    encoding: 'utf8',
-  })
-    .split('\n')
-    .map((line) => {
-      const match = line
-        .trim()
-        .match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w+\s+\w+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/);
-      return match
-        ? {
-            pid: Number(match[1]),
-            ppid: Number(match[2]),
-            pgid: Number(match[3]),
-            state: match[4],
-            started: match[5],
-            command: match[6],
-          }
-        : null;
-    })
-    .filter(Boolean);
-}
-
 function isScopedAppOrMux(entry, runRoot) {
   // macOS can spell the same temporary directory as /var/... or
   // /private/var/... in different child command lines. The mkdtemp suffix is
@@ -139,7 +104,6 @@ function isScopedAppOrMux(entry, runRoot) {
 }
 
 let runRoot;
-let socket;
 let entrypoint;
 let cleaned = false;
 try {
@@ -164,16 +128,6 @@ try {
       `E2E did not create a live mux pane; guardian report: ${existsSync(guardianReport) ? readFileSync(guardianReport, 'utf8') : '(none)'}`,
     );
 
-  socket = readFileSync(join(runRoot, 'tmux-socket'), 'utf8');
-  execFileSync('tmux', [
-    '-L',
-    socket,
-    'new-session',
-    '-d',
-    '-s',
-    'guardian-regression',
-    'sleep 600',
-  ]);
   const liveResources = processTable().filter((entry) => isScopedAppOrMux(entry, runRoot));
   if (
     !liveResources.some((entry) =>
@@ -264,17 +218,9 @@ try {
       `guardian failed to clean app/mux after entrypoint SIGKILL (root ${runRoot}); report: ${existsSync(guardianReport) ? readFileSync(guardianReport, 'utf8') : '(none)'}`,
     );
 
-  try {
-    execFileSync('tmux', ['-L', socket, 'display-message', '-p', '#{socket_path}'], {
-      stdio: 'ignore',
-    });
-    throw new Error(`isolated tmux server ${socket} survived E2E entrypoint SIGKILL`);
-  } catch (error) {
-    if (error.message.includes('survived E2E')) throw error;
-  }
   cleaned = true;
   console.log(
-    'E2E guardian regression passed: SIGKILL reaped a live packaged app, mux daemon, Playwright run, and isolated tmux server.',
+    'E2E guardian regression passed: SIGKILL reaped a live packaged app, mux daemon, Playwright run.',
   );
 } finally {
   if (!cleaned && entrypoint.exitCode === null) {

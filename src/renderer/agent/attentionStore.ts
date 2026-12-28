@@ -22,7 +22,10 @@
  */
 import { create } from 'zustand';
 import type { AgentAttention, AgentStatusEntry, AgentStatusPush } from '@shared/agent/attention';
-import { agentCockpit, useSessionStore } from '../providerClient';
+import { agentCockpit } from '../providerClient';
+import { agentPresenceConnected } from './agentPresence';
+import { agentAwayHost } from './harnessStore';
+import { withoutKey } from '../lib/recordOps';
 
 interface ProjectAttention {
   byAgent: Record<string, AgentAttention>;
@@ -36,7 +39,11 @@ interface AttentionState {
   byProject: Record<string, ProjectAttention>;
   /** Fold one status (a push or a snapshot entry); `attention` null removes the session. */
   apply: (projectId: string, agentId: string, attention: AgentAttention | null) => boolean;
-  clearForDisconnect: (projectId: string) => void;
+  /**
+   * Disconnect edge of one presence: forget its sessions' statuses. `only` names the sessions on that presence (a
+   * project's sessions on its other hosts are those presences' own); absent: every session of the project.
+   */
+  clearForDisconnect: (projectId: string, only?: (agentId: string) => boolean) => void;
   evict: (projectId: string) => void;
 }
 
@@ -62,13 +69,6 @@ function releaseProject(projectId: string): void {
 }
 
 const EMPTY: ProjectAttention = { byAgent: {}, revs: {}, pends: {} };
-
-function without(byProject: Record<string, ProjectAttention>, projectId: string): Record<string, ProjectAttention> {
-  if (!(projectId in byProject)) return byProject;
-  const next = { ...byProject };
-  delete next[projectId];
-  return next;
-}
 
 export const useAttentionStore = create<AttentionState>((set, get) => ({
   byProject: {},
@@ -128,13 +128,25 @@ export const useAttentionStore = create<AttentionState>((set, get) => ({
     set((s) => ({ byProject: { ...s.byProject, [projectId]: { byAgent, pends, revs: { ...cur.revs, [agentId]: rev } } } }));
     return true;
   },
-  clearForDisconnect: (projectId) => {
-    releaseProject(projectId);
-    set((s) => ({ byProject: without(s.byProject, projectId) }));
+  clearForDisconnect: (projectId, only) => {
+    const cur = get().byProject[projectId];
+    const kept = only && cur ? Object.keys(cur.byAgent).filter((id) => !only(id)) : [];
+    if (kept.length === 0) {
+      releaseProject(projectId);
+      set((s) => ({ byProject: withoutKey(s.byProject, projectId) }));
+      return;
+    }
+    const keep = new Set(kept);
+    for (const id of Object.keys(cur!.byAgent)) if (!keep.has(id)) releaseHold(projectId, id);
+    const pick = <T,>(from: Record<string, T>): Record<string, T> =>
+      Object.fromEntries(Object.entries(from).filter(([id]) => keep.has(id)));
+    set((s) => ({
+      byProject: { ...s.byProject, [projectId]: { byAgent: pick(cur!.byAgent), revs: pick(cur!.revs), pends: pick(cur!.pends) } },
+    }));
   },
   evict: (projectId) => {
     releaseProject(projectId);
-    set((s) => ({ byProject: without(s.byProject, projectId) }));
+    set((s) => ({ byProject: withoutKey(s.byProject, projectId) }));
   },
 }));
 
@@ -146,13 +158,11 @@ export function onNewNeed(listener: (projectId: string, agentId: string, attenti
   return () => newNeedListeners.delete(listener);
 }
 
-const isConnected = (projectId: string): boolean =>
-  useSessionStore.getState().statuses[projectId]?.state === 'connected';
-
 /** Fold one push from main. Exported for tests; `initAttentionSync` wires it to the event. */
 export function handleStatusPush(push: AgentStatusPush): void {
-  // A push in flight across a disconnect must not repopulate a cleared project.
-  if (!isConnected(push.projectId)) return;
+  // A push in flight across a disconnect must not repopulate a cleared presence: the session's OWN presence decides
+  // (the project folder's host, or the other host its tab is on).
+  if (!agentPresenceConnected(push.projectId, agentAwayHost(push.projectId, push.agentId))) return;
   // `unknown` never lowers this: it is "not known yet", so a need that was waiting before a
   // reattach is not new when the host answers again.
   const prevPending = useAttentionStore.getState().byProject[push.projectId]?.pends[push.agentId] ?? 0;
@@ -171,19 +181,20 @@ export function initAttentionSync(): () => void {
 }
 
 /**
- * (Re)start a project's feed after it connected: main attaches every listed host and answers
+ * (Re)start the feed of ONE presence of a project after it connected (no `hostId`: the presence on the project
+ * folder's host): main attaches every session it lists there and answers
  * with what each is doing now. A failed read changes nothing (a disconnect raced it). A snapshot never notifies: it is what already was, not a new need.
  */
-export async function watchAttention(projectId: string): Promise<void> {
+export async function watchAttention(projectId: string, hostId?: string): Promise<void> {
   const agent = agentCockpit?.agent;
   if (!agent || typeof agent.statusWatch !== 'function') return;
   let entries: AgentStatusEntry[];
   try {
-    entries = await agent.statusWatch(projectId);
+    entries = await (hostId ? agent.statusWatch(projectId, hostId) : agent.statusWatch(projectId));
   } catch {
     return;
   }
-  if (!isConnected(projectId)) return;
+  if (!Array.isArray(entries) || !agentPresenceConnected(projectId, hostId)) return;
   for (const e of entries) useAttentionStore.getState().apply(projectId, e.agentId, e.attention);
 }
 

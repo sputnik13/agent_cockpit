@@ -24,7 +24,7 @@ export function ConsentDisclosure({ harness }: { harness: HarnessId }): JSX.Elem
     );
   }
   // agy runs with the account's full access and loads (and starts) what the directory carries for it with no question
-  // (docs/proposals/_active_agy-harness.md "Consent", revised after P0's probes AP12 to AP14).
+  // (docs/design/agent-pane-controls.md "Consent", revised after P0's probes AP12 to AP14).
   if (harness === 'agy') {
     return (
       <p className="text-xs text-dim" data-consent-disclosure>

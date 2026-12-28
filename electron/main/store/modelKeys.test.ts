@@ -29,7 +29,6 @@ import {
 } from '@shared/hostProject/keys';
 import { hostLinkKey } from '../providers/remote/hostLink';
 import { deriveSocketLocation, projectHash } from '../callback/socketPath';
-import { controlSessionName } from '../providers/remote';
 import { MODEL_META_KEYS } from './modelMeta';
 import { STEP4_FIRST_MIGRATION, STEP4_MIGRATIONS } from './migrations';
 import { BACKUP_DIR_PREFIX, BACKUP_FILES, BACKUP_MANIFEST } from './backup';
@@ -110,13 +109,6 @@ describe('callback key', () => {
   });
 });
 
-describe('tmux session name', () => {
-  it('is agent-cockpit-<project id> (dots, colons and spaces become dashes)', () => {
-    expect(controlSessionName('0b9e5c1a-proj')).toBe('agent-cockpit-0b9e5c1a-proj');
-    expect(controlSessionName('a.b:c d')).toBe('agent-cockpit-a-b-c-d');
-  });
-});
-
 describe('model bookkeeping names', () => {
   it('model_meta keys, step-4 migration versions and the backup layout are fixed', () => {
     expect(MODEL_META_KEYS).toEqual({
@@ -124,6 +116,8 @@ describe('model bookkeeping names', () => {
       projectsShadow: 'compat.projects-shadow',
       agentResumeMirror: 'compat.agent-resume-mirror',
       orphansAcknowledged: 'windows.orphans-acknowledged',
+      agentPermissionsAutoDefault: 'agent_permissions_auto_default_v1',
+      agentPermissionsAutoDefaultNotice: 'agent_permissions_auto_default_notice_v1',
     });
     expect(STEP4_FIRST_MIGRATION).toBe('0015_agent_cockpit_windows');
     expect([...STEP4_MIGRATIONS]).toEqual([
@@ -132,6 +126,8 @@ describe('model bookkeeping names', () => {
       '0017_agent_cockpit_note_locations',
       '0018_agent_cockpit_model_meta',
       '0019_agent_cockpit_host_addresses',
+      '0020_agent_cockpit_recent_folders',
+      '0021_agent_cockpit_terminal_folders',
     ]);
     expect(BACKUP_DIR_PREFIX).toBe('pre-host-project-model-');
     expect([...BACKUP_FILES]).toEqual(['config.json', 'agent-pane-resume.json', 'agent-permissions.json']);

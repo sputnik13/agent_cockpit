@@ -5,7 +5,7 @@
 // with the pre-V8-13.6 two-argument signature, both in its own `binding.cc` and
 // via `nan` (2.28 still ships the old signature). On Electron 42 (V8 13.6) it
 // fails to compile, which aborts `electron-builder`'s native rebuild even though
-// every REQUIRED native (better-sqlite3, node-pty) builds fine.
+// every REQUIRED native (better-sqlite3) builds fine.
 //
 // ssh2 guards `require('cpu-features')` in a try/catch and falls back to pure-JS /
 // OpenSSL crypto when it is absent, so removing it is functionally safe — only a

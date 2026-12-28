@@ -1,5 +1,5 @@
 /**
- * Go to (⇧⌘P; step 4, P4.6; docs/design/ui-host-project-model.md "Project tabs and switching"): a modal quick switcher
+ * Go to (⇧⌘P; docs/design/ui-host-project-model.md "Project tabs and switching"): a modal quick switcher
  * that finds a window (a tab of any project) or a project by typing. Keyboard only: the field keeps focus, ↑/↓ move
  * the highlighted row (`aria-activedescendant`), Enter goes there, Escape closes. A click on a row goes there too.
  *

@@ -34,13 +34,36 @@ async function eventually(assertion: () => void, timeoutMs = 8_000): Promise<voi
   throw lastError ?? new Error('timed out waiting for live mux condition');
 }
 
-async function attachFromSshPty(
+/** A terminal on the live host for a TTY client of the daemon. */
+interface RemoteTty {
+  write(data: string): void;
+  onData(cb: (data: Uint8Array) => void): void;
+  onClose(cb: () => void): void;
+  close(): void;
+}
+
+/**
+ * Run `command` on a terminal the HOST allocates (`script`, util-linux): the transport itself has no PTY
+ * channel, and the TTY client under test only needs a terminal on its own side.
+ */
+async function openRemoteTty(transport: Ssh2Transport, command: string, cols: number, rows: number): Promise<RemoteTty> {
+  const inner = `stty cols ${cols} rows ${rows}; ${command}`;
+  const channel = await transport.execStream(`exec script -qfec '${inner.replace(/'/g, `'\\''`)}' /dev/null`);
+  return {
+    write: (data) => void channel.stdin.write(data),
+    onData: (cb) => void channel.stdout.on('data', (data: Buffer) => cb(data)),
+    onClose: (cb) => void channel.stdout.once('close', cb),
+    close: () => channel.close?.(),
+  };
+}
+
+async function attachFromRemoteTty(
   transport: Ssh2Transport,
   command: string,
   expected: string,
   close: 'detach' | 'channel',
 ): Promise<string> {
-  const pty = await transport.openPty(command, { cols: 100, rows: 32 });
+  const pty = await openRemoteTty(transport, command, 100, 32);
   let output = '';
   let closed = false;
   pty.onData((data) => {
@@ -194,8 +217,8 @@ describeLive('RemoteMuxLauncher (disposable live SSH host)', () => {
       key: 'live-ssh-fallback',
     });
     const fallbackCommand = 'exec "$HOME/.agent-cockpit/cockpit-mux" attach';
-    await attachFromSshPty(transport, fallbackCommand, 'fallback-ssh-pty', 'channel');
-    await attachFromSshPty(transport, fallbackCommand, 'fallback-ssh-pty', 'detach');
+    await attachFromRemoteTty(transport, fallbackCommand, 'fallback-ssh-pty', 'channel');
+    await attachFromRemoteTty(transport, fallbackCommand, 'fallback-ssh-pty', 'detach');
     const listed = await transport.exec('"$HOME/.agent-cockpit/cockpit-mux" ls');
     expect(listed.code).toBe(0);
     expect(listed.stdout).toContain(fallback.session_id);
@@ -283,9 +306,11 @@ describeLive('RemoteMuxLauncher (disposable live SSH host)', () => {
       enabled: true,
     });
 
-    const broadcastPty = await transport.openPty(
+    const broadcastPty = await openRemoteTty(
+      transport,
       `exec "$HOME/.agent-cockpit/cockpit-mux" attach ${root.session_id}`,
-      { cols: 100, rows: 32 },
+      100,
+      32,
     );
     let broadcastPtyOutput = '';
     let broadcastPtyClosed = false;

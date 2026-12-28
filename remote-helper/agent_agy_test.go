@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-// The agy harness on the helper side (docs/proposals/_active_agy-harness.md, package P1): the typed
+// The agy harness on the helper side (docs/design/agent-pane-controls.md, package P1): the typed
 // spec and its argv and environment, and the broker's ACP proxy. No test runs agy: runAgyStub is a
 // stand-in speaking the wire shapes P0 recorded from agy 1.6.1 (JSON-RPC 2.0 lines with `id` last,
 // string ids on agy's own requests, a lowercase UUID session id agy makes).
@@ -1022,13 +1022,9 @@ func TestAgyNoClientLineReachesAgyOnceAStopHasBegun(t *testing.T) {
 	a.expectMethod(t, acpPromptStarted)
 	stopped := make(chan struct{})
 	go func() { e.b.stop(); close(stopped) }()
-	deadline := time.Now().Add(3 * time.Second)
-	for !slices.Contains(e.stubLines(), agyCancel) {
-		if time.Now().After(deadline) {
-			t.Fatal("the stop sent no session/cancel")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	pollUntil(t, 3*time.Second, 10*time.Millisecond, "the stop sent no session/cancel", func() bool {
+		return slices.Contains(e.stubLines(), agyCancel)
+	})
 	b := attach(t, e.dir, 0)
 	b.state(t)
 	b.send(`{"jsonrpc":"2.0","id":7,"method":"session/set_mode","params":{"sessionId":"` + testAgySession + `","modeId":"plan"}}`)

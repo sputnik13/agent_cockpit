@@ -1,15 +1,12 @@
 {
-  "description": "Pane identity a client derives from its own environment (paneFromEnv in protocol.ts; the Go CLI mirrors it). COCKPIT_CALLBACK_MUX_KEY wins when present (an app launched from a tmux pane leaves its mux daemon a stale TMUX_PANE); otherwise TMUX_PANE; otherwise no pane. A value that is empty, over 128 characters or contains a control character is ignored. `pane: null` means the request is sent without a pane.",
+  "description": "Pane identity a client derives from its own environment (paneFromEnv in protocol.ts; the Go CLI mirrors it). Only COCKPIT_CALLBACK_MUX_KEY names a pane; no other variable is read, so another terminal's pane variable a shell inherited (WEZTERM_PANE here) yields no pane. A mux key that is empty, over 128 characters or contains a control character is ignored. `pane: null` means the request is sent without a pane.",
   "cases": [
     {
-      "name": "tmux pane only",
+      "name": "another terminal's pane variable alone yields no pane",
       "env": {
-        "TMUX_PANE": "%7"
+        "WEZTERM_PANE": "7"
       },
-      "pane": {
-        "kind": "tmux",
-        "id": "%7"
-      }
+      "pane": null
     },
     {
       "name": "mux key only",
@@ -22,9 +19,9 @@
       }
     },
     {
-      "name": "mux key wins over a stale TMUX_PANE",
+      "name": "mux key is used whatever another pane variable holds",
       "env": {
-        "TMUX_PANE": "%0",
+        "WEZTERM_PANE": "0",
         "COCKPIT_CALLBACK_MUX_KEY": "term-2"
       },
       "pane": {
@@ -38,34 +35,28 @@
       "pane": null
     },
     {
-      "name": "empty mux key falls back to TMUX_PANE",
+      "name": "empty mux key does not fall back to another pane variable",
       "env": {
-        "TMUX_PANE": "%7",
-        "COCKPIT_CALLBACK_MUX_KEY": ""
-      },
-      "pane": {
-        "kind": "tmux",
-        "id": "%7"
-      }
-    },
-    {
-      "name": "empty values yield no pane",
-      "env": {
-        "TMUX_PANE": "",
+        "WEZTERM_PANE": "7",
         "COCKPIT_CALLBACK_MUX_KEY": ""
       },
       "pane": null
     },
     {
-      "name": "control character in the mux key is ignored",
+      "name": "empty values yield no pane",
       "env": {
-        "TMUX_PANE": "%7",
+        "WEZTERM_PANE": "",
+        "COCKPIT_CALLBACK_MUX_KEY": ""
+      },
+      "pane": null
+    },
+    {
+      "name": "control character in the mux key is ignored, not replaced by another pane variable",
+      "env": {
+        "WEZTERM_PANE": "7",
         "COCKPIT_CALLBACK_MUX_KEY": "a\nb"
       },
-      "pane": {
-        "kind": "tmux",
-        "id": "%7"
-      }
+      "pane": null
     },
     {
       "name": "oversize mux key is ignored",

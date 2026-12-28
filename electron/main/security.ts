@@ -22,7 +22,7 @@ function buildCsp(): string {
   return [
     "default-src 'self'",
     // 'wasm-unsafe-eval' (NOT 'unsafe-eval') permits WebAssembly instantiation —
-    // required by the WASM-backed control-mode renderer (wterm's libghostty core,
+    // required by the WASM-backed terminal renderer (wterm's libghostty core,
     // added by the wterm migration). It is a narrow directive that allows only
     // WASM compilation, not arbitrary eval, so the sandboxed renderer's
     // defense-in-depth is preserved. The .wasm itself is a same-origin app asset

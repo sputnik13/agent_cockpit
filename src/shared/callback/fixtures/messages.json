@@ -2,13 +2,13 @@
   "description": "Golden callback messages. `requests` are valid requests a client (the cockpit CLI) may send; the TypeScript test runs each through parseCallbackEnvelope/parseOpenArgs and requires them to be accepted. `replies` are replies a client must decode; ids echo the request.",
   "requests": [
     {
-      "name": "open from a tmux pane with a canonical path",
+      "name": "open from a mux pane with a canonical path",
       "request": {
         "v": 1,
         "id": 1,
         "op": "open",
         "pane": {
-          "kind": "tmux",
+          "kind": "mux",
           "id": "%3"
         },
         "args": {

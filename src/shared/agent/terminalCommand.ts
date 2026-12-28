@@ -38,7 +38,7 @@ export function harnessHasTerminalView(harness: HarnessId): boolean {
   }
 }
 
-/** What a harness session id may look like: it can never start with `-` and never holds shell or tmux metacharacters. */
+/** What a harness session id may look like: it can never start with `-` and never holds shell metacharacters. */
 export const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -88,17 +88,6 @@ export function harnessTerminalTail(spec: HarnessTerminalSpec): string[] {
     default:
       return unknownHarness(harness);
   }
-}
-
-const shellQuote = (word: string): string => `'${word.replace(/'/g, `'\\''`)}'`;
-
-/**
- * The same argv as ONE shell command string, for a backend that takes a command string (tmux's
- * `new-session [shell-command]`). Every word is single-quoted, so a value can never be read as
- * shell syntax; the spec is validated first by {@link harnessTerminalTail}.
- */
-export function harnessShellCommand(spec: HarnessTerminalSpec): string {
-  return harnessTerminalTail(spec).map(shellQuote).join(' ');
 }
 
 /** What the mux daemon stores for a harness pane: opaque to it, parsed and re-validated here. */

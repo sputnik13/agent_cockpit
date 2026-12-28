@@ -37,7 +37,7 @@ export function XtermView({
   keepLayoutWhenHidden?: boolean;
   /** Changes whenever an enclosing mux split tree changes its leaf rectangles. */
   layoutEpoch?: string;
-  /** tmux session namespace for this view; defaults to `terminal`. */
+  /** Terminal namespace for this view (`terminal` or the Run panel's `run`); defaults to `terminal`. */
   kind?: TerminalKind;
   /** Bump to force re-acquire after a `registry.reset` (reattach the session). */
   resetToken?: number;
@@ -159,7 +159,7 @@ export function XtermView({
 
   // A terminal selection can be handed to an agent (right-click menu and primary+Shift+K).
   const ask = useAskAgentAffordance({
-    // A hand-off is the project's (its agents), also from a terminal on another host (P4.5: `projectId` may be a scope).
+    // A hand-off is the project's (its agents), also from a terminal on another host (`projectId` may be a scope).
     projectId: projectOfScope(projectId),
     hostRef,
     getSelection: () => entryRef.current?.renderer.getSelection() ?? '',

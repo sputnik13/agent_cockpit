@@ -43,6 +43,7 @@ import {
 import { focusedSubgraph } from './graphLayout';
 import { keyAt, localProject, seedProjects } from '@renderer/testing/locationFixtures';
 import { Toaster, useToastStore } from '../ui';
+import { createFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 function mk(id: string, status: string, opts: Partial<BeadsIssue> = {}): BeadsIssue {
   return {
@@ -93,7 +94,7 @@ const ALL = graphOf(
 const byId = (g: BeadsTaskGraph, id: string): BeadsIssue => g.issues.find((i) => i.id === id)!;
 
 const PROJECT = 'test-project';
-/** The project's home location key (step 4, P4.3): the workgraph slice is keyed by it. */
+/** The project's home location key: the workgraph slice is keyed by it. */
 const K = keyAt('/repo');
 
 function install(graph: BeadsTaskGraph): void {
@@ -110,17 +111,7 @@ async function load(): Promise<void> {
 }
 
 beforeEach(() => {
-  const mem = new Map<string, string>();
-  vi.stubGlobal('localStorage', {
-    getItem: (k: string) => mem.get(k) ?? null,
-    setItem: (k: string, v: string) => void mem.set(k, String(v)),
-    removeItem: (k: string) => void mem.delete(k),
-    clear: () => mem.clear(),
-    key: (i: number) => [...mem.keys()][i] ?? null,
-    get length() {
-      return mem.size;
-    },
-  });
+    vi.stubGlobal('localStorage', createFakeLocalStorage());
   for (const f of Object.values(api.provider)) f.mockReset();
   useBeadsStore.setState({ byLocation: {} });
   seedProjects([localProject(PROJECT, '/repo')], PROJECT);

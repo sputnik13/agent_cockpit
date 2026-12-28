@@ -1,5 +1,5 @@
 /**
- * One writer per agy session (docs/proposals/_active_agy-harness.md "Sessions: resume, history, restore, one writer",
+ * One writer per agy session (docs/design/agent-pane-controls.md "Sessions: resume, history, restore, one writer",
  * decision U4). agy refuses nothing: a second process on a held session took prompts and one of its messages was
  * missing afterwards [P]. Main's lookup in the helper's listing is the only guard, so a resume or restore of an agy
  * session whose listing could not be read is REFUSED (retryable), not launched: the safe failure is no start. This

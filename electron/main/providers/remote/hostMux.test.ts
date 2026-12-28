@@ -13,11 +13,10 @@ import type { ConnectionState, RemoteConnectionSpec } from '../types';
 
 const hoisted = vi.hoisted(() => ({
   settings: {
-    deterministicSessionNames: false,
     muxPersistScrollback: true,
     muxScrollbackLines: 10_000,
     terminalBackend: 'cockpit-mux',
-    devEnv: { mode: 'tmux', memoryMaxMb: 16384 },
+    devEnv: { mode: 'none', memoryMaxMb: 16384 },
   },
   pool: null as unknown,
 }));
@@ -458,7 +457,7 @@ describe('the shared bridge reconnect cycle and the shutdown latch', () => {
     const done = shutdownMuxDaemons([participantOf(t.a), participantOf(t.b)]);
     proceed();
     const result = await done;
-    expect(result).toMatchObject({ stopped: false, failedProjectIds: ['a', 'b'] });
+    expect(result).toMatchObject({ stopped: false, failedProjectIds: [], refusedProjectIds: ['a', 'b'] });
     expect(t.ma.states).toEqual(['reconnecting', 'connected']);
     expect(t.mb.states).toEqual(['reconnecting', 'connected']);
     expect(t.a.isOpen()).toBe(true);
@@ -472,7 +471,7 @@ describe('the shared bridge reconnect cycle and the shutdown latch', () => {
     const done = shutdownMuxDaemons([participantOf(t.a), participantOf(t.b)]);
     proceed();
     const result = await done;
-    expect(result).toMatchObject({ stopped: true, failedProjectIds: [] });
+    expect(result).toMatchObject({ stopped: true, failedProjectIds: [], refusedProjectIds: [] });
     expect(t.ma.machine.current().state).toBe('connected');
     expect(t.mb.machine.current().state).toBe('connected');
     expect(t.ma.states).toEqual(['reconnecting', 'connected']);

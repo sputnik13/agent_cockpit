@@ -76,6 +76,7 @@ export function localStat(absolutePath: string): StatResult {
       size: s.size,
       isDir: s.isDirectory(),
       mtime: s.mtime.toISOString(),
+      isFile: s.isFile(),
     };
   } catch {
     return { exists: false, size: 0, isDir: false, mtime: null };

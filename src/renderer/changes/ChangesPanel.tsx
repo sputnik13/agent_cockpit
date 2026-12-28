@@ -3,35 +3,34 @@ import type { FileChange, FileChangeStatus } from '@shared/ipc/channels';
 import {
   Badge,
   ContextMenu,
+  FilterChip,
   IconButton,
   Panel,
   PanelBody,
   PanelHeaderActions,
   Row,
+  SEARCH_INPUT_CLASS,
+  SearchField,
   Select,
   StateBlock,
   Toolbar,
-  cn,
 } from '@renderer/ui';
 import { useActiveChanges, useChangesStore, type DiffTarget } from './changesStore';
 import { unlistedSelectionOf, useActiveWorktree, useWorktreeStore } from '@renderer/worktree/worktreeStore';
 import { useActiveScope, useActiveProjectId } from '@renderer/workspace/navigationStore';
 import { LocationChip } from '@renderer/locations/LocationChip';
 import { worktreeSelectOptions } from '@renderer/worktree/worktreeOptions';
-import { useFollowTerminalCwd } from './followCwd';
 import { useContentSelection } from '@renderer/content';
 import {
   projectProblemsFilter,
   useProjectsStore,
-  useSessionStore,
-  isDisconnected,
   selectActiveProject,
 } from '@renderer/providerClient';
 import { useSettingsStore } from '@renderer/settings/settingsStore';
 import { isHiddenFromChanges } from '@shared/watch/policy';
 import { fileRowMenu, notifyRowAction, type FileRowDescriptor } from '@renderer/files/rowMenu';
-import { OfflineState } from '@renderer/workspace/panelStates';
-import { CheckIcon, RefreshIcon, SearchIcon } from '../ui/icons';
+import { ShownConnectingState, ShownOfflineState, useShownConnecting, useShownOffline } from '@renderer/workspace/panelStates';
+import { RefreshIcon } from '../ui/icons';
 import {
   ListFooter,
   PathName,
@@ -43,35 +42,6 @@ import {
 } from './changeRows';
 
 /** A filter chip (ui-design-language.md, "Filter chip"): a rounded toggle with a label and a count. */
-function FilterChip({
-  label,
-  count,
-  on,
-  onSelect,
-}: {
-  label: string;
-  count: number;
-  on: boolean;
-  onSelect: () => void;
-}): JSX.Element {
-  return (
-    <button
-      type="button"
-      aria-pressed={on}
-      onClick={onSelect}
-      className={cn(
-        'inline-flex h-[22px] shrink-0 items-center gap-[4px] rounded-full border px-[8px] text-[12px] outline-none focus-ring transition-colors',
-        on ? 'border-accent bg-accent/15 text-fg-strong' : 'border-control-edge text-dim hover:text-fg',
-      )}
-    >
-      {/* The chosen filter carries a check, not only a colour. */}
-      {on ? <CheckIcon size={12} aria-hidden /> : null}
-      {label}{' '}
-      <span className="font-semibold tabular-nums">{count.toLocaleString('en-US')}</span>
-    </button>
-  );
-}
-
 /** A small outlined word on a row ("staged", "binary"). */
 function RowTag({ children }: { children: string }): JSX.Element {
   return (
@@ -142,14 +112,11 @@ function matchesMode(file: FileChange, mode: FilterMode): boolean {
 }
 
 export function ChangesPanel(): JSX.Element {
-  // Auto-follow the active terminal pane's cwd when the toggle is on.
-  useFollowTerminalCwd();
-
   const { changeset, loading, selectedPath, baseline, target, branchPoint, error } = useActiveChanges();
   const worktreeSlice = useActiveWorktree();
   const { worktrees, activeWorktree } = worktreeSlice;
   const adhoc = unlistedSelectionOf(worktreeSlice);
-  // The location the panels show (step 4, P4.3): the Changes slice is keyed by it; a location other than the
+  // The location the panels show: the Changes slice is keyed by it; a location other than the
   // project's home is carried on what this panel opens, so Content reads it there.
   const scope = useActiveScope();
   const key = scope?.key ?? null;
@@ -160,7 +127,10 @@ export function ChangesPanel(): JSX.Element {
   const selectContent = useContentSelection((s) => s.select);
   const activeId = useActiveProjectId();
   const activeProject = useProjectsStore(selectActiveProject);
-  const disconnected = useSessionStore(isDisconnected(activeId));
+  // The presence that reaches the shown location (its own host's), when it is down.
+  const offline = useShownOffline();
+  const disconnected = offline !== null;
+  const connecting = useShownConnecting();
   // Copy and download are confirmed with a toast.
   const onActionComplete = notifyRowAction;
 
@@ -330,12 +300,11 @@ export function ChangesPanel(): JSX.Element {
               label={f.label}
               count={chipCounts[f.id]}
               on={mode === f.id}
-              onSelect={() => setMode(f.id)}
+              onToggle={() => setMode(f.id)}
             />
           ))}
         </div>
-        <label className="ml-auto flex h-[24px] min-w-[96px] max-w-[220px] flex-[1_1_96px] items-center gap-[4px] rounded border border-control-edge bg-bg px-[6px] focus-within:outline focus-within:outline-2 focus-within:outline-[var(--color-focus)]">
-          <SearchIcon size={12} className="shrink-0 text-dim" aria-hidden />
+        <SearchField className="ml-auto min-w-[96px] max-w-[220px] flex-[1_1_96px]">
           <input
             aria-label="Filter files"
             type="text"
@@ -348,14 +317,16 @@ export function ChangesPanel(): JSX.Element {
               }
             }}
             placeholder="Filter files"
-            className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-dim"
+            className={SEARCH_INPUT_CLASS}
           />
-        </label>
+        </SearchField>
       </Toolbar>
 
       <PanelBody>
-        {disconnected && activeId ? (
-          <OfflineState projectId={activeId} what="its changes" />
+        {offline && activeId ? (
+          <ShownOfflineState offline={offline} what="its changes" />
+        ) : connecting ? (
+          <ShownConnectingState connecting={connecting} />
         ) : activeWorktree === null || changeset === null ? (
           loading ? (
             <StateBlock kind="loading" title="Reading changes…" />

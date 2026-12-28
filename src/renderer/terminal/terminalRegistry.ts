@@ -5,15 +5,15 @@ import { projectLogScope, windowLogScope } from '../providerClient/logScope';
 import { useSettingsStore } from '../settings';
 import { type AppSettings } from '@shared/settings';
 import type { TerminalKind, TerminalWriteKind } from '@shared/providers/types';
-import type { TerminalScrollbackLine } from '@shared/providers/types';
-import { createPaneRenderer, type PaneRenderer } from '../tmux/paneRenderer';
+import { createPaneRenderer, type PaneRenderer } from './paneRenderer';
 import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
 import { projectOfScope } from '../windows/scopes';
+import { ipcErrorText } from '../providerClient/ipcError';
 export { XTERM_THEMES } from './xtermThemes';
 
 /** Window event asking the mounted terminal panel to move keyboard focus into
- *  its active xterm (dispatched by the Ctrl+` shortcut after activating the
- *  Dockview terminal panel). Both terminal backends listen for it. */
+ *  its active pane (dispatched by the Ctrl+` shortcut after activating the
+ *  Dockview terminal panel). The Cockpit mux panel listens for it. */
 export const FOCUS_TERMINAL_EVENT = 'ac:focus-terminal';
 
 /**
@@ -60,17 +60,15 @@ export interface TerminalEntry {
   /** Last time the user accessed this terminal (acquire/attach). Background PTY
    *  output does not count, so a chatty inactive project still gets reaped. */
   lastTouched: number;
-  /** Only daemon-backed mux terminals can safely rehydrate durable history. */
-  readonly hydrateScrollback: boolean;
   attachedOnce: boolean;
   dispose: () => void;
 }
 
 const entries = new Map<string, TerminalEntry>();
 const explicitMuxCreates = new Set<string>();
-/** Directory chosen for a session-per-tab terminal that is about to open (consumed by its first open). */
+/** Directory chosen for a mux terminal that is about to open (consumed by its first open). */
 const pendingDirectories = new Map<string, string>();
-/** A harness session chosen for a session-per-tab terminal that is about to open (consumed by its first open). */
+/** A harness session chosen for a mux terminal that is about to open (consumed by its first open). */
 const pendingHarnesses = new Map<string, HarnessTerminalSpec>();
 /**
  * How each terminal's open went, by composite id: what a caller that must know (a hand-off to the harness TUI) reads
@@ -78,12 +76,6 @@ const pendingHarnesses = new Map<string, HarnessTerminalSpec>();
  */
 export type OpenOutcome = { state: 'opening' | 'open' | 'failed' | 'ended'; detail?: string; logged?: boolean };
 const openOutcomes = new Map<string, OpenOutcome>();
-/** Which creation of a (reusable) session-per-tab key this is: `add` sets/clears the harness for the key, bumping it. */
-const generations = new Map<string, number>();
-let generationSeq = 0;
-export function openGeneration(projectId: string, key: string): number | undefined {
-  return generations.get(compositeId(projectId, 'terminal', key));
-}
 /** The recorded outcome of this terminal's open, undefined before it was ever acquired. */
 export function openOutcome(projectId: string, kind: TerminalKind, key: string): OpenOutcome | undefined {
   return openOutcomes.get(compositeId(projectId, kind, key));
@@ -120,14 +112,8 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
   if (existing) return existing;
 
   const s = useSettingsStore.getState().settings;
-  const hydrateScrollback = s.terminalBackend === 'cockpit-mux';
-  // Cockpit mux uses the configured renderer. Keep the legacy terminal backend
-  // on its established DOM xterm implementation, independent of renderer
-  // experiments that belong to mux/control-mode panes.
-  const renderer = createPaneRenderer({
-    settings: s.terminalBackend === 'cockpit-mux' ? s : { ...s, terminalRenderer: 'dom' },
-    projectId,
-  });
+  // Cockpit mux is the only backend: every terminal uses the configured renderer and hydrates the daemon's history.
+  const renderer = createPaneRenderer({ settings: s, projectId });
   const container = renderer.container;
 
   const offData = agentCockpit.events.onTerminalData((e) => {
@@ -207,7 +193,6 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
     kind,
     key,
     opened: false,
-    hydrateScrollback,
     attachedOnce: false,
     syncGeometry: () => {
       const cols = renderer.cols;
@@ -267,7 +252,7 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
         ...(harness ? { harness } : {}),
         cols: geometry.cols,
         rows: geometry.rows,
-        hydrateScrollback,
+        hydrateScrollback: true,
         rendererFeatures: [...(renderer.features ?? [])],
         cellWidth,
         cellHeight,
@@ -311,13 +296,13 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
     // The open that would have consumed the directory is over: a reused key must not inherit it.
     pendingDirectories.delete(compositeId(projectId, kind, key));
     pendingHarnesses.delete(compositeId(projectId, kind, key));
-    const reason = err instanceof Error ? err.message : String(err);
+    const reason = ipcErrorText(err);
     // Main logs every open it refuses; one that failed before reaching main is written here, so "Show in Logs"
     // finds it either way.
     if (!askedMain) {
       logDiagnostic('error', 'terminal', `Terminal could not start: ${reason}`, {
         event: 'terminal.start.failed',
-        // A log names the project, never a terminal scope id (P4.5: an attachment's terminal is keyed by one).
+        // A log names the project, never a terminal scope id (an attachment's terminal is keyed by one).
         scope:
           kind === 'terminal'
             ? windowLogScope(projectOfScope(projectId), { id: key, kind: 'terminal' })
@@ -355,22 +340,20 @@ export function acquire(projectId: string, kind: TerminalKind, key: string): Ter
   return entry;
 }
 
-/** The next open of this session-per-tab terminal starts in `directory` (a new tmux session only). */
+/** The next open of this terminal starts in `directory` (a new mux pane only). */
 export function setTerminalDirectory(projectId: string, key: string, directory: string): void {
   pendingDirectories.set(compositeId(projectId, 'terminal', key), directory);
 }
 
-/** The next open of this session-per-tab terminal runs this harness session instead of the shell (main validates it). */
+/** The next open of this terminal runs this harness session instead of the shell (main validates it). */
 export function setTerminalHarness(projectId: string, key: string, harness: HarnessTerminalSpec): void {
   openOutcomes.delete(compositeId(projectId, 'terminal', key));
-  generations.set(compositeId(projectId, 'terminal', key), ++generationSeq);
   pendingHarnesses.set(compositeId(projectId, 'terminal', key), harness);
 }
 
 /** Forget a harness chosen for a terminal that will not open (closed, or replaced under a reused key). */
 export function clearTerminalHarness(projectId: string, key: string): void {
   openOutcomes.delete(compositeId(projectId, 'terminal', key));
-  generations.set(compositeId(projectId, 'terminal', key), ++generationSeq);
   pendingHarnesses.delete(compositeId(projectId, 'terminal', key));
 }
 
@@ -449,35 +432,13 @@ export function focusEntry(projectId: string | null, kind: TerminalKind, key: st
   if (entry) focus(entry);
 }
 
-/** Refit a mounted renderer by durable mux identity and propagate its PTY size. */
-export function fitEntry(projectId: string | null, kind: TerminalKind, key: string | null): void {
-  if (!projectId || !key) return;
-  const entry = entries.get(compositeId(projectId, kind, key));
-  if (entry) fitTerminal(entry);
-}
-
-/** Public renderer-local history source used by the mux copy overlay. */
-export function scrollbackLines(
-  projectId: string,
-  kind: TerminalKind,
-  key: string,
-  offset: number,
-  limit: number,
-): string[] | null {
-  return (
-    entries.get(compositeId(projectId, kind, key))?.renderer.scrollbackLines?.(offset, limit) ??
-    null
-  );
-}
-
 /**
  * Repopulate a retained mux renderer from daemon-owned history after its host
  * was hidden or rebuilt. The provider's hydration protocol has a sequence
  * barrier, so clearing first cannot drop output emitted during the transition.
- * Legacy terminals remain attached to their live stream and must not replay.
  */
 export async function rehydrateMuxTerminal(entry: TerminalEntry): Promise<void> {
-  if (!entry.hydrateScrollback || !entry.opened) return;
+  if (!entry.opened) return;
   const inFlight = hydrationInFlight.get(entry);
   if (inFlight) return inFlight;
   // Clear immediately before the provider starts its sequence-barrier attach;
@@ -511,52 +472,6 @@ export async function rehydrateMuxTerminal(entry: TerminalEntry): Promise<void> 
   }
 }
 
-/** Rehydrate a mounted mux pane by its stable topology identity. */
-export async function rehydrateMuxTerminalEntry(
-  projectId: string,
-  kind: TerminalKind,
-  key: string,
-): Promise<void> {
-  const entry = entries.get(compositeId(projectId, kind, key));
-  if (entry) await rehydrateMuxTerminal(entry);
-}
-
-/** Query daemon-owned mux history first; the local renderer buffer is a bounded fallback. */
-export async function muxScrollbackLines(
-  projectId: string,
-  kind: TerminalKind,
-  key: string,
-  before: number,
-  count: number,
-): Promise<TerminalScrollbackLine[]> {
-  try {
-    const lines = await agentCockpit.terminal.scrollback(key, before, count, projectId);
-    if (lines.length > 0) return lines;
-  } catch {
-    // Legacy/local terminals do not expose daemon history.
-  }
-  return (scrollbackLines(projectId, kind, key, before, count) ?? []).map((text, line) => ({
-    line: before + line,
-    runs: [{ text, sgr: '' }],
-  }));
-}
-
-export async function setBroadcast(
-  projectId: string,
-  key: string,
-  enabled: boolean,
-): Promise<void> {
-  await agentCockpit.terminal.setBroadcast(key, enabled, projectId);
-}
-
-export async function setBroadcastScope(
-  projectId: string,
-  key: string,
-  scope: 'window' | 'session',
-): Promise<void> {
-  await agentCockpit.terminal.setBroadcastScope(key, scope, projectId);
-}
-
 /** Dispose the terminal for `(projectId, kind, key)` if present (explicit close). */
 export function dispose(projectId: string, kind: TerminalKind, key: string): void {
   entries.get(compositeId(projectId, kind, key))?.dispose();
@@ -567,25 +482,19 @@ export function disposeProject(projectId: string): void {
   for (const e of [...entries.values()]) if (e.projectId === projectId) e.dispose();
 }
 
-/** Dispose every live terminal instance (renderer-side teardown). Used when
- *  switching terminal backends for a clean slate. */
-export function disposeAll(): void {
-  for (const e of [...entries.values()]) e.dispose();
-}
-
 /**
- * Reset a terminal to its startup state: tear down the renderer xterm AND detach
- * the host PTY client from the tmux session (without killing the session), then
- * let the consuming view re-acquire — which re-opens a single fresh PTY that
- * reattaches and repaints, exactly like a fresh app launch. Awaiting the host
- * detach before re-open is essential: re-opening while the old node-pty is still
- * attached would leave two clients on one tmux session (size conflicts + garbled
- * output), which is why a renderer-only reset left the tty broken. No-op if absent.
+ * Reset a terminal to its startup state: tear down the renderer AND detach the
+ * host's attachment from the mux session (without killing the session), then let
+ * the consuming view re-acquire, which re-opens a single fresh attachment that
+ * reattaches and repaints, exactly like a fresh app launch. Awaiting the detach
+ * before re-open is essential: re-opening while the old attachment is still there
+ * would leave two clients on one session (size conflicts + garbled output).
+ * No-op if absent.
  */
 export async function reset(projectId: string, kind: TerminalKind, key: string): Promise<void> {
   dispose(projectId, kind, key); // renderer teardown (term, subs, container)
   try {
-    // kill:false -> kills the old node-pty client but keeps the tmux session.
+    // kill:false -> detaches the old attachment but keeps the mux session.
     await agentCockpit.terminal.close(key, false, projectId);
   } catch {
     // Best effort; the re-acquire below still reattaches if the session survived.
@@ -595,7 +504,7 @@ export async function reset(projectId: string, kind: TerminalKind, key: string):
 /**
  * Dispose every terminal that is detached from the live DOM (i.e. not shown in
  * any mounted panel — the case for non-active projects after a switch) and has
- * not been accessed within `thresholdMs`. The tmux session is left running, so
+ * not been accessed within `thresholdMs`. The mux session is left running, so
  * returning to the project reattaches it. Returns the number reaped.
  */
 export function sweepIdle(thresholdMs: number, now: number = Date.now()): number {

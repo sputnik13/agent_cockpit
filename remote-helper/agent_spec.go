@@ -128,8 +128,11 @@ func parseAgentSpec(raw []byte) (agentSpec, error) {
 }
 
 func (s agentSpec) validate() error {
-	if s.Harness != "pi" && (s.ToolAccess != "" || s.MinVersion != "") {
-		return fmt.Errorf("agent spec: tool access and a minimum version belong to pi")
+	if s.Harness != "pi" && s.ToolAccess != "" {
+		return fmt.Errorf("agent spec: tool access belongs to pi")
+	}
+	if s.Harness != "pi" && s.Harness != "claude" && s.MinVersion != "" {
+		return fmt.Errorf("agent spec: a minimum version belongs to pi and claude")
 	}
 	if s.ForkFrom != "" {
 		if s.Harness != "claude" {
@@ -146,6 +149,10 @@ func (s agentSpec) validate() error {
 	case "claude":
 		if len(s.TrustKeys) > 0 || s.TrustLevel != "" {
 			return fmt.Errorf("agent spec: trust settings belong to codex")
+		}
+		// The CLI is the host's own: the app names the oldest one its SDK speaks to (checkClaude).
+		if _, ok := parsePiVersion(s.MinVersion); !ok {
+			return fmt.Errorf("agent spec: claude needs a minimum version")
 		}
 	case "pi":
 		if len(s.TrustKeys) > 0 || s.TrustLevel != "" {
@@ -363,7 +370,7 @@ const agySkipPermissions = "--dangerously-skip-permissions"
 // agyArgv is `agy acp` for every start (new, restart, restore): the session is created or loaded
 // over the protocol (session/new, session/load), so no session argument exists. Never `login`,
 // `--login`, `--add-dir`, `--agent`, `--ide-mcp-port`, `--log-file`, `--disable-telemetry`,
-// `--process-per-session` or `--sandbox` (docs/proposals/_active_agy-harness.md "Launch").
+// `--process-per-session` or `--sandbox` (docs/design/agent-pane-controls.md "Launch").
 // Checked against fixtures/agy-broker-argv.json.
 func agyArgv(s agentSpec) []string {
 	argv := []string{"acp"}

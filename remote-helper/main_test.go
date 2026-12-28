@@ -196,9 +196,9 @@ func TestCockpitProcessUsesTheLogicalPWDAndTheCanonicalParent(t *testing.T) {
 	// The shell is "in" the symlinked directory: PWD names the link, the kernel's
 	// cwd is the real directory.
 	cmd := childCmd(t, "cockpit", []string{"open", "notes.md"}, map[string]string{
-		callbackSockEnv: sock,
-		"PWD":           link,
-		"TMUX_PANE":     "%9",
+		callbackSockEnv:   sock,
+		"PWD":             link,
+		callbackMuxKeyEnv: "term-9",
 	}, link)
 	if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
 		t.Fatalf("cockpit open: %v, output %q (silent on success)", err, out)
@@ -220,7 +220,7 @@ func TestCockpitProcessUsesTheLogicalPWDAndTheCanonicalParent(t *testing.T) {
 	if request.Args.CanonicalPath != filepath.Join(realResolved, "notes.md") {
 		t.Fatalf("canonicalPath = %s, want %s", request.Args.CanonicalPath, filepath.Join(realResolved, "notes.md"))
 	}
-	if request.Pane == nil || request.Pane.ID != "%9" {
+	if request.Pane == nil || request.Pane.Kind != "mux" || request.Pane.ID != "term-9" {
 		t.Fatalf("pane = %+v", request.Pane)
 	}
 }
@@ -352,7 +352,7 @@ func TestHelperProcessServesTheCLIEndToEnd(t *testing.T) {
 	file := filepath.Join(home, "notes.md")
 	run := func() (int, string) {
 		cmd := exec.Command(cli, "open", file)
-		cmd.Env = []string{asMainEnv + "=1", callbackSockEnv + "=" + sock, "TMUX_PANE=%4"}
+		cmd.Env = []string{asMainEnv + "=1", callbackSockEnv + "=" + sock, callbackMuxKeyEnv + "=term-4"}
 		cmd.Dir = home
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr

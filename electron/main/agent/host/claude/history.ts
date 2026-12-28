@@ -8,6 +8,7 @@ import { clipAgentText, isRewindPoint, type AgentEvent, type AgentSessionInfo } 
 import { imageRefsOfContent } from '@shared/agent/images';
 import type { AgentSessionAction } from '@shared/agent/sessionActions';
 import { ClaudeMapper } from './mapper';
+import { loadClaudeSdk } from '../../claudeSdk/loader';
 
 /** Sessions read for one list, archived and not, before the asked kind is kept. */
 const LIST_SCAN = 200;
@@ -44,7 +45,7 @@ export interface ClaudeSessions {
 
 export const sdkSessions: ClaudeSessions = {
   async list(cwd, opts) {
-    const { listSessions } = await import('@anthropic-ai/claude-agent-sdk');
+    const { listSessions } = await loadClaudeSdk();
     // The SDK lists archived sessions too (`archived: true`); more are read so that 50 of the asked kind remain.
     const rows = await listSessions({ dir: cwd, limit: LIST_SCAN });
     const archived = opts?.archived === true;
@@ -61,7 +62,7 @@ export const sdkSessions: ClaudeSessions = {
       .slice(0, 50);
   },
   async action(id, cwd, action) {
-    const sdk = await import('@anthropic-ai/claude-agent-sdk');
+    const sdk = await loadClaudeSdk();
     switch (action) {
       case 'archive':
         return sdk.archiveSession(id, { dir: cwd });
@@ -72,11 +73,11 @@ export const sdkSessions: ClaudeSessions = {
     }
   },
   async history(id, cwd) {
-    const { getSessionMessages } = await import('@anthropic-ai/claude-agent-sdk');
+    const { getSessionMessages } = await loadClaudeSdk();
     return getSessionMessages(id, { dir: cwd });
   },
   async rename(id, cwd, title) {
-    const { renameSession } = await import('@anthropic-ai/claude-agent-sdk');
+    const { renameSession } = await loadClaudeSdk();
     try {
       await renameSession(id, title, { dir: cwd });
       return true;

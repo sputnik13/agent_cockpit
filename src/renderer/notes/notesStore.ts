@@ -3,6 +3,7 @@ import type { Location } from '@shared/hostProject/keys';
 import { sameLocation } from '@shared/hostProject/panelLocation';
 import type { NoteRecord, ReviewTargetKind } from '@shared/ipc/channels';
 import { agentCockpit, useProjectsStore } from '../providerClient';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 /** Renderer review-notes store, scoped to the active project. */
 interface NotesState {
@@ -14,7 +15,7 @@ interface NotesState {
   add: (body: string, targetKind?: ReviewTargetKind, targetId?: string) => Promise<void>;
   /**
    * Add a note anchored to a file + 1-based line, snapshotting the line text. `location`: the Content tab's location
-   * when it is not the project's home (step 4, P4.3); main records it with the note.
+   * when it is not the project's home; main records it with the note.
    */
   addLineNote: (path: string, line: number, anchorText: string, body: string, location?: Location | null) => Promise<void>;
   update: (id: number, body: string) => Promise<void>;
@@ -43,7 +44,7 @@ export const useNotesStore = create<NotesState>((set, get) => ({
     try {
       set({ notes: await agentCockpit.notes.list(pid), loading: false, error: null });
     } catch (err) {
-      set({ loading: false, error: err instanceof Error ? err.message : String(err) });
+      set({ loading: false, error: ipcErrorText(err) });
     }
   },
 
@@ -107,7 +108,7 @@ export function lineNotesByLine(
   /**
    * The Content tab's location when it is not the project's home (null/absent: the home). Only notes taken at that
    * same location are included, so a file at one location never shows another location's notes on the same path
-   * (step 4, P4.3).
+   *.
    */
   location?: Location | null,
 ): Map<number, NoteRecord[]> {

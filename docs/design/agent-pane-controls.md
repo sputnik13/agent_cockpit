@@ -23,8 +23,10 @@ These are the product decisions behind every control. They are not open for re-d
    write the harness's own config files (Claude settings files, Codex `config.toml`) unless the user
    explicitly asked for a persistent change.
 6. **The user decides.** Approvals and questions are answered only by the user, or by a permission mode
-   the user chose for that session (see [Permission modes](#permission-modes)). No control or default
-   approves anything the user did not choose; the shipped default still asks.
+   the user chose for that session (see [Permission modes](#permission-modes)). No control approves
+   anything by itself. The default for new sessions is the profile's own stored choice; the shipped one is
+   an auto mode by the owner's decision (the harness's classifier or reviewer decides each call and asks
+   when it cannot), and a profile that stores none asks.
 7. **Everything the user has configured stays available** (plugins, MCP servers, skills, hooks). Whether
    they are used is the user's business; the pane must not drop them.
 8. **Minimal first, iterate.** Add the smallest control that makes the capability usable. Do not build
@@ -64,8 +66,9 @@ Claude commands (names from the SDK's initialization result):
 | `@` file mention | control | `@` in the message box lists the session directory's files; the chosen one goes into the message as `@path` (see [File mentions](#file-mentions)) |
 | permission mode (Shift+Tab in the terminal UI, `--permission-mode`) | control | Permissions picker under the message box (Ask, Don't ask, Accept edits, Auto, Plan, Bypass permissions); default for new sessions in Preferences |
 | `/compact` `/clear` `/context` `/usage` `/init` | listed as commands | type them |
-| `/rename <name>` | handled by the pane, both harnesses | renames the tab and the harness's own session (Claude: session title, shown in earlier sessions, written where the transcript is: the SDK locally, the helper's `agent-rename` on a remote host; a session before its first saved turn takes the title when a turn ends; Codex: `thread/name/set`); never sent as a message. Needs a name. A host that cannot rename leaves the tab renamed and says so |
-| harness status items (the host's `harness.yaml`; full reference for people and agents writing it: [harness-yaml.md](../reference/harness-yaml.md)) | plan limits, the context meter and the cost drawn in the control bar under the message box (Claude, Codex, Pi and agy); no separate row | the host's helper (`agent-harness-config`) reads `~/.config/agent-cockpit/harness.yaml` (`$XDG_CONFIG_HOME` honoured; one fixed path, a regular file under 64 KiB) and the app validates it (`version: 1`; per harness (`claude`, `codex`, `pi`, `agy`) `colors`, `separator`, `lines` of item names; unknown items are dropped with a notice logged once, an unusable file means no config; an app older than a section ignores it). Items: `project-name`, `git-branch`, `model`, `model-with-reasoning`, `permission-mode` (alias `approval-mode`), `context-used`, `five-hour-limit`, `weekly-limit`, `task-progress`, `cost`. Each item is shown once. `five-hour-limit` and `weekly-limit` add a limits button after the usage meter (`UsageLimits`, from `configuredLimits` in `limitItems.ts`) showing the quota left per window and, when known, its reset time. `context-used` and `cost` choose the usage meter's parts (`configuredUsage` in `limitItems.ts`): when the file has a section for the session's harness, the context meter (with the in/out token counts it falls back to when the context window is unknown) shows only if that section names `context-used`, and the cost only if it names `cost`; a section naming neither draws no usage meter, and the meter's tooltip and spoken text hold only the parts shown. With no section for the harness (no file, an unusable file, a file for another harness only, an old helper or an unreachable host) Claude and Codex show both, the bar exactly as without a config, and Pi shows the context meter but not the cost: Pi's cost is drawn only when a `pi` section names `cost` (`usageShownFor` in `limitItems.ts`); agy shows the context but never a cost (it reports none). Pi reports no plan limits, so its limit items draw nothing; agy's are read with `agy usage --json` only while an `agy` section names a limit ([Antigravity (agy) levels](#antigravity-agy-levels)). Every other item is already on screen (directory and branch in the pane header; model, effort and permissions as pickers; tasks in the plan), so it is accepted and not drawn again; the pickers do not depend on the file. An item the file does not name, a window the session has no data for, no file, an old helper, an unreachable host or a view without `limits` (an old host) all mean no limits. Tone: 80 % used warns, 95 % is danger; the colour (off with `colors: false`) is backed by a warning glyph and the words "running low" or "almost used up". Width, lowest priority first (thresholds in `em` of the pane font, so they follow the font size, measured on the message box, which spans the pane with no maximum width): the reset times give way below 88em (so in a narrow pane they are in the details only), the quota text below 48em (a glyph remains, warning-shaped when a window is low). The key hint is a line of its own under the message box and does not compete. The button's accessible name, its tooltip and the details it opens (keyboard: Enter or Space opens, Escape closes) always hold every window with its reset, so nothing depends on hover. Nothing is executed: the pane draws each item from the session's own state. Plan windows: Claude reads the SDK's experimental usage call after start and each turn (a failure leaves them out); Codex reads `account/rateLimits/read` at start and follows `account/rateLimits/updated`; agy as above. The file is re-read when a session attaches and when the window is focused again |
+| `/cd <directory>` | handled by the pane (Claude and Codex) | moves the session to another directory: Claude moves its own session there, then main restarts it there resuming the conversation; the binary's own `/cd` (a terminal dialog) is hidden (see [Change directory](#change-directory)) |
+| `/rename <name>` | handled by the pane, every harness; the same call as a rename from the tab strip (`renameAgentTab`) | renames the tab and the harness's own session (Claude: session title, shown in earlier sessions, written where the transcript is: the SDK locally, the helper's `agent-rename` on a remote host; a session before its first saved turn takes the title when a turn ends; Codex: `thread/name/set`; Pi: `set_session_name`); never sent as a message. One title rule (`src/shared/agent/sessionTitle.ts`, replayed by the helper from one fixture) cleans the name for the tab and the session, locally and on a remote host: control and format characters become spaces, white space collapses, at most 200 UTF-16 units, an empty or over-long name is refused. Needs a name. A host that cannot rename leaves the tab renamed and says so |
+| harness status items (the host's `harness.yaml`; full reference for people and agents writing it: [harness-yaml.md](../reference/harness-yaml.md)) | plan limits, the context meter and the cost drawn in the control bar under the message box (Claude, Codex, Pi and agy); no separate row | the host's helper (`agent-harness-config`) reads `~/.config/agent-cockpit/harness.yaml` (`$XDG_CONFIG_HOME` honoured; one fixed path, a regular file under 64 KiB) and the app validates it (`version: 1`; per harness (`claude`, `codex`, `pi`, `agy`) `colors`, `separator`, `lines` of item names; unknown items are dropped with a notice logged once, an unusable file means no config; an app older than a section ignores it). Items: `project-name`, `git-branch`, `model`, `model-with-reasoning`, `permission-mode` (alias `approval-mode`), `context-used`, `five-hour-limit`, `weekly-limit`, `task-progress`, `cost`. Each item is shown once. `five-hour-limit` and `weekly-limit` add a limits button after the usage meter (`UsageLimits`, from `configuredLimits` in `limitItems.ts`) showing the quota left per window and, when known, its reset time. `context-used` and `cost` choose the usage meter's parts (`configuredUsage` in `limitItems.ts`): when the file has a section for the session's harness, the context meter (with the in/out token counts it falls back to when the context window is unknown) shows only if that section names `context-used`, and the cost only if it names `cost`; a section naming neither draws no usage meter, and the meter's tooltip and spoken text hold only the parts shown. With no section for the harness (no file, an unusable file, a file for another harness only, an old helper or an unreachable host) Claude and Codex show both, the bar exactly as without a config, and Pi shows the context meter but not the cost: Pi's cost is drawn only when a `pi` section names `cost` (`usageShownFor` in `limitItems.ts`); agy shows the context but never a cost (it reports none). Pi reports no plan limits, so its limit items draw nothing; agy's are read with `agy usage --json` only while an `agy` section names a limit ([Antigravity (agy) levels](#antigravity-agy-levels)). Every other item is already on screen (directory and branch in the pane header; model, effort and permissions as pickers; tasks in the plan), so it is accepted and not drawn again; the pickers do not depend on the file. An item the file does not name, a window the session has no data for, no file, an old helper, an unreachable host or a view without `limits` (an old host) all mean no limits. Tone: 80 % used warns, 95 % is danger; the colour (off with `colors: false`) is backed by a warning glyph and the words "running low" or "almost used up". Width, lowest priority first (thresholds in `em` of the pane font, so they follow the font size, measured on the message box, which spans the pane with no maximum width): the reset times give way below 88em (so in a narrow pane they are in the details only), the quota text below 48em (a glyph remains, warning-shaped when a window is low). The key hint is a line of its own under the message box and does not compete. The button's accessible name, its tooltip and the details it opens (keyboard: Enter or Space opens, Escape closes) always hold every window with its reset, so nothing depends on hover. Nothing is executed: the pane draws each item from the session's own state. Plan windows: Claude reads the SDK's experimental usage call after start and each turn, and again (at most every 15 s) when the binary sends a `rate_limit_event` (a failure leaves them out); that event raises no transcript notice for a warning, only a refused request says "Rate limit reached" in the transcript; Codex reads `account/rateLimits/read` at start and follows `account/rateLimits/updated`; agy as above. The file is re-read when a session attaches and when the window is focused again |
 | `/output-style` `/advisor` `/autocompact` | control (command hidden) | Style, Advisor and Compact at pickers under the message box, session flag layer only (see [Claude output style, advisor and auto-compact](#claude-output-style-advisor-and-auto-compact)) |
 | model refusals, lost transcript writes | handled by the pane | a warning notice says why a turn stopped or was answered by a fallback model, and when the transcript is incomplete (agent-harness-inventory.md rank 8) |
 | images in a message | control (attach, paste, drop in the composer) | `image` content blocks before the text; see [Images in a prompt](#images-in-a-prompt) |
@@ -75,8 +78,9 @@ Claude commands (names from the SDK's initialization result):
 | `!` at the start of a message | sent as typed | Claude's SDK has no shell escape of the user's own, so the pane does not run one (see [Shell escape](#shell-escape)) |
 | `/config` `/import` `/agents` `/auto-mode-setup` `/heapdump` `/usage-credits` `/extra-usage` `/design-consent` `/design-revoke` | hidden, no control | each needs its own decision |
 
-Codex (`codex app-server`): the `/` list holds `/rename`, `/compact`, `/goal` and `/review` (all handled by the
-pane, see [Thread actions: compact and goal](#thread-actions-compact-and-goal) and
+Codex (`codex app-server`): the `/` list holds `/rename`, `/cd` (over a helper), `/compact`, `/goal` and `/review`
+(all handled by the pane, see [Change directory](#change-directory),
+[Thread actions: compact and goal](#thread-actions-compact-and-goal) and
 [Codex review, turn diff and reasoning summary](#codex-review-turn-diff-and-reasoning-summary)) and the enabled
 skills; none of Codex's other built-in slash commands are offered, and any other `/text` reaches the model as plain
 text.
@@ -92,6 +96,7 @@ The same settings are controls where the protocol supports them:
 | Permissions: Codex's presets Ask for approval, Auto-review ("Approve for me"), Full Access, Read Only; values matching none show as `Custom (...)` | control (one Permissions picker; default for new sessions in Preferences, every preset including Auto-review) | each preset is an approval policy, sandbox and reviewer applied together: `approvalPolicy`, `sandbox` (mode string), `approvalsReviewer` on `thread/start`/`thread/resume`; `approvalPolicy`, `sandboxPolicy` (object), `approvalsReviewer` on `turn/start` |
 | Named permission profiles (`:read-only`, `:workspace`, `:danger-full-access`, user `[permissions.*]`) | not used | selecting one (`permissions` on `thread/start`/`thread/resume`/`turn/start`) is experimental API; `permissionProfile/list` and `activePermissionProfile` in responses are stable in 0.178 |
 | Rename thread | handled by the pane (`/rename`) | `thread/name/set` |
+| Change directory | handled by the pane (`/cd <directory>`, a session over a helper; refused unless idle) | a restart of the app-server in the new directory under the same agent id, `thread/resume` with the new `cwd` (see [Change directory](#change-directory)) |
 | Compact now | handled by the pane (`/compact`; refused while a turn runs) | `thread/compact/start`; the compaction's own `turn/*` and `contextCompaction` item |
 | Goal | handled by the pane (`/goal <objective>`, `/goal clear`, `/goal resume`, `/goal`) and a goal row with Clear and, for a stopped goal, Resume | `thread/goal/set` (`origin: user`; a resume: `status: active` and no objective), `thread/goal/clear`, `thread/goal/get`; `thread/goal/updated`, `thread/goal/cleared` |
 | Review | handled by the adapter (`/review [uncommitted \| base <branch> \| commit <sha> \| <instructions>]`), a turn of its own | `review/start` (`delivery: inline`); items `enteredReviewMode`, `exitedReviewMode` |
@@ -132,6 +137,7 @@ handled by the pane, and so is a typed `!command` ([Shell escape](#shell-escape)
 | Model changed outside the pane | the picker follows, with a notice | `get_state` read again after a run settles and after `thinking_level_changed` |
 | Extension title, status, widgets | a plain-text "Extensions" row at the top of the composer card | `extension_ui_request` `setTitle`, `setStatus`, `setWidget` |
 | MCP server control, subagents | not offered | Pi's RPC has neither |
+| Change directory (`/cd`) | not offered; a typed `/cd` is refused in the pane with why (unless an extension lists a `cd` of its own, which is sent as typed) | Pi keeps sessions per directory, and a resume by `--session-id` in another directory starts a new, empty session; see [Change directory](#change-directory) |
 
 ## How a control is built
 
@@ -159,8 +165,8 @@ Settings (a choice among values; effort, fast mode and speed always name the val
   [Permission modes](#permission-modes).
 - Every picker, the model's included, is a menu (`agent/SessionPickers.tsx`): a choice's `description` is
   its second line, `danger` choices are set apart at the end in the danger tone, and the menu ends with
-  the setting's `note` and "Applies to this session only" (plus the Preferences default for Claude's and
-  Codex's permissions). The menu changes how a choice is offered, not what is sent, and picking the
+  the setting's `note` and "Applies to this session only" (plus the Preferences default for Claude's,
+  Codex's and agy's permissions). The menu changes how a choice is offered, not what is sent, and picking the
   choice already in force sends nothing ([ui-ux-revamp.md](ui-ux-revamp.md) "Native agent pane").
 - An approval event may carry `cwd`, the directory the request applies in; the Codex adapter sets it from
   a command or permissions approval's own `cwd`, and the request card names it in place of the session's
@@ -296,7 +302,7 @@ application menu's Close Window closes only a secondary window (see docs/ARCHITE
 
 Known limits of these keys:
 
-- **Ctrl+W on Linux and Windows** closes an idle agent tab at once with no confirmation, as the strip's × does (it
+- **Ctrl+W on Linux** closes an idle agent tab at once with no confirmation, as the strip's × does (it
   asks only while a turn or an approval is pending). Ctrl+W is also a common "delete the previous word" habit there;
   in an agent tab it closes the tab instead.
 - **Up with images attached** and no text takes the newest message back and adds its images to the ones already
@@ -684,9 +690,9 @@ granular policy. Selecting a named permission profile (`permissions` on `thread/
 field; `permissionProfile/list` and `activePermissionProfile` are in the stable schema), so the pane keeps
 the stable approval policy, sandbox and reviewer fields. Evidence: the 0.178 protocol
 (`ApprovalsReviewer = "user" | "auto_review" | "guardian_subagent"`, the last a legacy alias read as
-`auto_review`), the labels in the 0.178 binary, and the `/permissions` probe above. The reviewer has an
-opt-in Preferences default (`agentPermissions.codex.approvalsReviewer`, below); absent, a new session starts
-with `user`. A codex whose protocol lacks `auto_review` refuses
+`auto_review`), the labels in the 0.178 binary, and the `/permissions` probe above. The reviewer is part of
+the Preferences default (`agentPermissions.codex.approvalsReviewer`, below): the shipped default names
+`auto_review`, and a stored Codex value without it means `user`. A codex whose protocol lacks `auto_review` refuses
 it while parsing the request; the adapter then withdraws the Auto-review preset for that session, says why,
 the picker shows the values with the user answering, and a resume that carried it resumes with `user` (the
 exact refusal text is matched as `unknown variant ... auto_review` and was not seen live).
@@ -694,19 +700,24 @@ exact refusal text is matched as `unknown variant ... auto_review` and was not s
 Rules:
 
 - **Preferences default, session override.** `AppSettings.agentPermissions` holds the mode a new session
-  starts with (default: `default`; `on-request` + `workspace-write`, today's behaviour). The picker by the
+  starts with. The shipped default (`DEFAULT_AGENT_PERMISSIONS`, the owner's decision) is Auto on every harness:
+  Claude `auto`, Codex Auto-review (`on-request` + `workspace-write` + `auto_review`) and agy Auto
+  ([Antigravity (agy) levels](#antigravity-agy-levels)). Ask (`ASK_PERMISSIONS`: Claude `default`, Codex
+  `on-request` + `workspace-write`, agy `default`) was the default before, and stays the baseline for tone and
+  the value of every fallback. The picker by the
   message box changes the running session only. Neither writes the harness's own config (rule 5).
   Preferences shows Codex as one picker of all four presets, Auto-review included, and Claude as all five
   modes, `auto` included. A Codex preset writes `{ approvalPolicy, sandbox }` and, only when it is not
   `user`, `approvalsReviewer` (so Auto-review writes `approvalsReviewer: "auto_review"`; Ask for approval,
-  Full Access and Read Only write the pair alone). An absent reviewer means `user`, so a config that never
-  chose Auto-review starts every session as before. The stored values are matched to a preset on all three
+  Full Access and Read Only write the pair alone). In a stored Codex value an absent reviewer means `user`, so a
+  profile that stored Ask for approval keeps it. The stored values are matched to a preset on all three
   (an absent reviewer read as `user`); values that are no preset show as `Custom (<policy>, <sandbox>)`, with
   `, auto_review` added when the reviewer is set, and are kept until another preset is chosen. Reading a
-  config (`normalizeAgentPermissions`) keeps each valid field and drops an invalid reviewer (it falls back to
-  `user`); a patch from the renderer (`parseAgentPermissions`) is strict: an unknown key or a reviewer that is
+  config (`normalizeAgentPermissions`) decides per field: a stored valid value is kept exactly, and everything
+  else (nothing stored, a value of another shape, an unknown mode) reads as Ask, never the shipped Auto; an
+  absent or invalid Codex reviewer is `user`; a patch from the renderer (`parseAgentPermissions`) is strict: an unknown key or a reviewer that is
   not `user` or `auto_review` (the legacy alias `guardian_subagent` included) refuses the whole patch. Both
-  store an explicit `user` as absent. No stored value is migrated or rewritten.
+  store an explicit `user` as absent. A stored value is rewritten only by the one-time conversion below.
   - Older builds (before the reviewer default) read the key through their own per-field normalizer, which
     drops it: they start new Codex sessions with the pair and the user answering, and their next settings
     save rewrites `config.json` without the key, so this build then reads Ask for approval again (the safe
@@ -714,17 +725,99 @@ Rules:
     lost. An older build's strict patch check never sees the key, since its renderer cannot produce it.
     Checked by running the previous commit's own `normalizeSettings`, `parseAgentPermissions` and
     `ConfigStore.save` on a config carrying the key.
+  - **Auto is in force only where it was written.** A value that is not stored is Ask, because an older
+    build's settings save can drop the key (or one harness of it) at any time, and that must never loosen a
+    profile. The shipped Auto is written in three places: a new profile's first file, the user's choice or Reset
+    in Preferences, and a one-time conversion at startup that turns a STORED earlier default (Ask) into Auto,
+    per harness, after copying the settings file to `config.json.pre-auto-default.bak`. Any other stored choice
+    is kept exactly, the conversion runs once per profile (its marker is in the database), and an Ask chosen
+    afterwards stays Ask. A config file that cannot be read starts sessions at Ask and is never converted. The
+    persisted-data rule, the conversion's steps and what each older build does:
+    [DESIGN.md](../DESIGN.md) "Agent permission defaults (persisted data)".
+  - **The conversion is told once.** A profile whose stored default was converted shows one line under the top
+    bar (`PermissionDefaultsNotice`, beside the notice of windows from deleted projects): new sessions now start
+    at Auto; each converted agent with the level it had and the one it has, by the names of its own picker
+    ("Codex from Ask for approval to Auto-review"); that sessions which already exist keep their own level; the
+    backup's file name and the folder it is in; and where to change the default (Preferences, Agents, Default
+    permissions). Its buttons are **Preferences…** (opens Preferences on the Agents page) and **Dismiss**; either
+    ends it. It is shown only after a conversion that changed something (never on a new profile, one with nothing
+    to convert, or one whose settings file could not be read), in one run of the app: main records it as shown
+    before handing it to the window, keeps it for that run until it is dismissed (so a window that reloads still
+    shows it), and never hands it out in a later run. If that record cannot be written the notice is not shown
+    at all and its content is logged as a WARN instead, so it can neither hold up the start nor come back at
+    every start. A profile an earlier build converted, before the notice existed, is told at its first start
+    with a build that has it.
+  - **The shipped default and the confirm.** What is dangerous did not change: Codex Auto-review still is
+    (`unsafe` in Preferences and in the pane, `confirmed: true` for a pick). The Preferences confirm asks about
+    a dangerous value the profile does not hold now (`newlyDangerous(next, current)`), so the shipped
+    Auto-review of a profile that never changed it is in force with no confirm row, Preferences opens saved,
+    and another harness's default can be changed without confirming it. Once the user moved off Auto-review,
+    going back asks again, through a Reset too: the row's Reset shows the confirm in the row
+    (`requestPermissionDefaultsReset`), and Reset all names it in its own dialog and sends the reset confirmed
+    only then. `settings:set` refuses every dangerous default (`dangerousDefaults`), the shipped one included;
+    `agent:set-permission-defaults` stays the only writer of one. Per-directory consent (`consentedRoot`) is
+    asked as before, whatever the default.
+  - **A harness that cannot run the default starts at Ask and says so.** Claude: a `setPermissionMode` the
+    binary rejects at start, or answers with `default`, leaves the session in the launch mode `default` with a
+    warning notice (a rejected PICK is still thrown). Codex: a codex that does not know `auto_review` gets the
+    retry with `user`, the notice and the withdrawn preset (above); any other refusal of the start is codex's
+    own error, and a stricter value it reports is adopted with a notice. agy: Auto not listed, refused, or not
+    forwarded by an older helper is Ask with a notice ([Antigravity (agy) levels](#antigravity-agy-levels)).
+    A start that names no values (`DEFAULT_CODEX_PERMISSIONS`, a Claude start with no known mode) is Ask.
   - Pi has no Preferences default and no auto mode: it asks before nothing ([Pi tool access](#pi-tool-access)),
-    so there is no reviewer or classifier to choose; its level stays a per-session choice.
-- **Which mode a start uses.** A new session uses the Preferences default; so does a resume chosen from
-  the session picker, which is a new session (a new agent id, so no record of its own) even though it
-  continues an earlier conversation. A restart, like a reattach,
+    so there is no reviewer or classifier to choose; its level stays a per-session choice. Its full level is
+    already what Auto gives the others, so no mode is added for it; Preferences says so in one line under the
+    pickers (`PI_DEFAULT_LINE`: "Pi never asks ...").
+- **Which mode a start uses.** A new session uses the Preferences default. A Claude or Codex **resume** of an
+  earlier conversation (chosen in the session picker, or the Resume button of an ended pane) gets a new agent
+  id, but it is not a new session: it starts at the level that harness session last ran with, from main's own
+  record of the session (the owner's decision; see "The record by harness session" below), and never at the
+  Preferences default in its place. So a conversation held at Ask or Plan continues at Ask or Plan when the
+  Preferences default is Auto.
+  - The level is main's. The start names no level for it: the ended pane's Resume names no approval at all, and
+    the dialog names one only when the user chose one there. Nothing the renderer sends is read as the
+    session's level.
+  - **An approval chosen in the dialog wins.** With an earlier Claude or Codex session selected, the Approval
+    picker opens on "As this session had it" and says what that means under it; every other choice, the
+    Preferences default included, is the user's choice over the session's own level and is named in the start
+    (`checkStartApproval` hands the manager the default's values explicitly on a resume; for a new session a
+    named default stays "nothing named"). The dangerous-approval rule is unchanged: one that is not the
+    Preferences default needs the confirm.
+  - **A dangerous level is never restored silently.** The resume has no confirm of its own, so a recorded
+    level that runs tools with no approval by the user or with no sandbox (Claude bypass; a Codex value holding
+    `never`, `danger-full-access` or the reviewer `auto_review`) is restored only when it IS the Preferences
+    default now, which is what the resume started with before this rule and what a new session starts with
+    unconfirmed. Otherwise the session starts with each dangerous value replaced by Ask's and every other value
+    kept (`resumePermissionsOf`: Full Access and Auto-review become Ask for approval; a custom `never` +
+    `read-only` becomes Read Only, never the wider Ask sandbox), and a warning notice in the pane names the
+    level it had and the one it runs at ("This conversation last ran at Full Access. ... it runs at Ask for
+    approval. Choose Full Access again with the Permissions picker below."). Choosing it again in the pane is
+    the confirm, as for every pick. This was chosen over refusing the start until a confirm is sent: the ended
+    pane has no approval control, a refusal there would leave a conversation that cannot be resumed from its
+    own pane, and starting stricter with a notice is the safer of the two. What the session then runs at is
+    recorded like any start, so a later resume restores that and says nothing.
+  - **No record: the Preferences default, as before.** Main has a record only for a harness session a view of
+    this build has shown on that host (below). A conversation it has none for (one from before this record
+    existed, one started outside the app, one whose entry left the bounded record, or one recorded under
+    another host entry) resumes at the Preferences default. A record that cannot be read (the file, or an
+    entry that holds no values of that harness) is Ask with a notice, never the Preferences default.
+  - A resume that only joined the session already running it (`attached`) starts nothing and reads no record:
+    that session keeps what it runs with.
+  - An agy resume under a new agent id is Ask, always, and Pi has no level
+    ([Antigravity (agy) levels](#antigravity-agy-levels), [Pi tool access](#pi-tool-access)). A harness that
+    cannot run the restored level starts at Ask with a notice, as for any start (above).
+
+  A restart, like a reattach,
   uses the mode the view showed, else the session's record, else the strict fallback below; never the
   Preferences default. A remembered session started again on a project's connect has no view, so it uses
-  the session's record, else the strict fallback. No restore, reattach or restart path enters a dangerous value the user did not
-  confirm for that session (a session started before the Preferences default changed keeps its own record,
-  including its reviewer: a two-key Codex record means `user` on a reattach, a restart and a start-again, and
-  is never filled in from an Auto-review default):
+  the session's record, else the strict fallback. A restore, reattach or restart enters a dangerous value only
+  from the session's own record or view, never from the Preferences default. That record holds what the session
+  was created or last set with: a session created under an Auto-review default (the shipped one, a converted
+  one, or one the user confirmed in Preferences) recorded Auto-review at its start and re-enters it from that
+  record on a restart, a restore and a reattach, with no confirm of its own for that session; a session
+  created otherwise holds a dangerous value only when the user confirmed it in its pane. A session started
+  before the Preferences default changed keeps its own record, including its reviewer: a two-key Codex record
+  means `user` on a reattach, a restart and a start-again, and is never filled in from an Auto-review default:
   - Claude, a view attaching to a binary it did not launch (the manager passes `broker.fresh: false`;
     absent or `true` means the first view of a launch, held to the launch mode): keeps the mode the binary
     reports (it must be one the pane offers; bypass only from a binary started for it) and applies nothing.
@@ -736,6 +829,18 @@ Rules:
     keyed by agent id; for Codex the reviewer too, a record without it meaning `user`) is written only by main: at a launch, and whenever the view's permission settings
     change (a change that passed the confirm and consent gate, or Codex narrowing a value on its own).
     Closing the tab removes it. A record that cannot be written leaves only the strict fallback.
+  - **The record by harness session** (`agent-session-permissions.json` in the app profile, the same module and
+    the same value shapes; keyed by harness, the harness's own session id and the host the session is on,
+    `sessionRecordKey`) holds the same values for Claude and Codex under the conversation's own id, so that
+    they outlive the tab: `BrokerAgentManager.keepRecord` writes it whenever a view's permission values are
+    known and the harness has named its session (at the attach, on every settings change, and when a Codex
+    thread id first arrives). Only main writes it, only from a session's own view or tab record, and only a
+    resume under a new agent id reads it (`resumePermissions`); a new session, a restart, a restore and a
+    reattach never do. It is bounded (`SESSION_RECORD_LIMIT`, 10 000 sessions): past that the entry written
+    longest ago leaves, and that conversation then resumes as one main has no record of. Closing a tab and
+    deleting or archiving an earlier session leave its entry (a deleted session cannot be resumed, so its entry
+    is never read). An older build does not know the file. Not kept for Pi (its level is its tab's record) or
+    agy (a resume is Ask).
 - **Fail closed on the current request.** Claude: an `init`/`status` mode other than the current or
   in-flight one ends the session; a fall back to `default` (stricter) is adopted with a notice;
   `setPermissionMode` answering anything but the target or `default` ends the session. Codex: a reported
@@ -753,7 +858,8 @@ Rules:
   confirmation, for both harnesses: there is no confirm row, and the pane sends the pick with
   `confirmed: true`. Claude `auto` keeps its `changed` badge and is not dangerous (the open question whether
   it should be confirmed like Codex Auto-review is settled by the same decision: neither asks). Preferences
-  keeps its inline confirm for a dangerous default, which applies to every new session: Claude bypass,
+  keeps its inline confirm for a dangerous default the profile does not hold already (so not for the shipped
+  Auto-review while it is in force), which applies to every new session: Claude bypass,
   Codex Full Access and Codex Auto-review (the reviewer `auto_review` is a dangerous value of its own in
   `newlyDangerous`, so a default whose policy and sandbox are unchanged still asks). Main refuses
   `agent:set-setting` for a dangerous value without `confirmed: true` (so a call that is not the user's pick
@@ -768,8 +874,9 @@ Rules:
   session keeps it; a Preferences default (Auto-review included) is recorded the same way at the session's launch;
   nothing else enters it. Paths that set a dangerous value: the pane picker (the
   selection), a Preferences default (its confirm row, then the directory approval at start), a restart or
-  reattach (the view's values, which only a pick or a start set), a restore or resume (the session's record,
-  written only at a launch or after a gated change), a Fork (the source's own values, which only a pick or a start
+  reattach (the view's values, which only a pick or a start set), a restore (the session's record,
+  written only at a launch or after a gated change), a resume under a new agent id (only a dangerous value that
+  is the Preferences default now; any other recorded one is replaced by Ask's, above), a Fork (the source's own values, which only a pick or a start
   set, copied to the new tab's record: see [Fork and stopping one subagent](#fork-and-stopping-one-subagent)),
   Codex narrowing (stricter only) and a subagent thread (never adopted: interrupted when looser).
 - **Codex reviewer, fail closed.** A reported reviewer other than the one applied (or in flight) ends the
@@ -786,7 +893,8 @@ Rules:
   was launched with `--allow-dangerously-skip-permissions`. The helper builds the argv, so its spec has an
   optional `allowBypass` (Claude only), set only when the session starts in bypass. A session started in
   another mode cannot switch to bypass; the picker says so in its note and the adapter refuses it.
-- **Indicator.** A non-default mode shows a `changed` badge, a dangerous one an `unsafe` badge with a
+- **Indicator.** A mode other than Ask shows a `changed` badge (Ask is the baseline, not the shipped default: a
+  new session at Auto shows its badge), a dangerous one an `unsafe` badge with a
   warning glyph, never colour alone. The session header shows the mode the harness reports. For Codex the
   picker shows the choice and the header the applied values as one name (the preset, else
   `Custom (<policy>, <sandbox>, <reviewer>)`), so they differ until the next message takes the choice; the
@@ -798,7 +906,9 @@ Pi asks before nothing and has no sandbox, so its "mode" is which tools it start
 
 - **Two levels, the full one is the default.** A new session starts at `tools-configured` (whatever the
   user's Pi setup selects, extension and MCP tools included; `tone: 'danger'`, the `unsafe` badge). There is
-  no Preferences default for Pi: main chooses the level, the renderer never names one at start.
+  no Preferences default for Pi: main chooses the level, the renderer never names one at start. Pi never
+  asks, so "Auto by default" changes nothing for it: Preferences states that in one line and offers no picker,
+  and the read-only fail-safes below are as before.
   `tools-read-only` starts Pi with `--tools read,grep,find,ls --no-mcp --exclude-tools bash,edit,write`
   (`PI_READ_ONLY_ARGS` in `src/shared/agent/pi.ts`, checked against the Go helper's `piArgv` through
   `src/shared/agent/fixtures/pi-broker-argv.json`).
@@ -808,7 +918,9 @@ Pi asks before nothing and has no sandbox, so its "mode" is which tools it start
   is not one of the two values, or a record file that cannot be read, means read-only with a notice
   (`broker.strictFallback`). A file that cannot be read is never written over in that run, and entries this
   build cannot parse are written back unchanged, so a session set read-only never comes back as a writer.
-- **A change is a restart, only while idle.** `agent:set-setting` for `toolAccess` goes to
+- **A change is a restart, only while idle** (nothing pending or queued, not restoring: the shared rule in
+  [Antigravity (agy) levels](#antigravity-agy-levels), "When a restart can run"; the pane disables the other level
+  meanwhile, with the reason). `agent:set-setting` for `toolAccess` goes to
   `BrokerAgentManager.setToolAccess`: (1) the directory is approved again (`consentedRoot`); (2) the session
   is stopped in the helper and main waits until the helper no longer lists it; (3) the record is written;
   (4) Pi starts under the same agent id with `--session-id <same uuid>` and the new level. A failure after
@@ -830,9 +942,10 @@ terminal path and its own consent text (`AGY_CONSENT_TEXT`). Evidence marks foll
 ([agent-harness-inventory.md](agent-harness-inventory.md)): (P) probed, (U) unverified; "fake" means the rule was
 checked against the fake agy only. What main decides:
 
-- **Which level a start uses.** A new session: the Preferences default (`agentPermissions.agy`, Ask when absent;
-  only Plan, Ask, Accept edits or Skip permissions can be stored, Skip only through `agent:set-permission-defaults`
-  with its confirm row). A resume through `agent:start` (the picker, or Resume on an ended pane: a NEW agent id
+- **Which level a start uses.** A new session: the Preferences default (`agentPermissions.agy`; the shipped one
+  is Auto, `DEFAULT_AGY_LEVEL`, and a profile that stores none reads Ask; Plan, Ask, Accept edits, Auto or Skip permissions can be stored, Skip
+  only through `agent:set-permission-defaults` with its confirm row; a stored value that is none of them reads as
+  Ask). A resume through `agent:start` (the picker, or Resume on an ended pane: a NEW agent id
   naming an existing agy session) is not a new session: it starts at Ask, never the Preferences default, and Ask is
   recorded for the new agent id, so a later reattach or restart of it reads Ask too (the old tab's record is not
   carried over; the user picks a level again). A restart, a restore, a reattach and a level change: the agent id's
@@ -844,13 +957,28 @@ checked against the fake agy only. What main decides:
   (`viewPermissions('agy')` is null): neither Skip from the helper's flag nor a mode agy reported.
 - **Skip permissions of a live process is the helper's `allowBypass`** (what the broker was launched with), read
   from the listing on every attach, never from the record.
-- **Changing to or from Skip permissions** is `setAgyLevel`, Pi's `setToolAccess` sequence: only while the session
-  is idle; the directory checked again (`consentedRoot`); the broker stopped and main waiting until the helper no
-  longer lists it; the record written; agy started again under the same agent id, naming the same session id, with
-  `allowBypass` set or cleared; the adapter then loads the session and sets the mode. Leaving Skip permissions takes
-  only an offered mode (never Auto). Plan, Ask and Accept edits between themselves are a plain `session/set_mode`.
-  `agent:set-setting` sends every agy level through `setAgyLevel` with the consent check; Skip permissions, Auto and
-  any unknown value need `confirmed: true` and the agy consent first.
+- **Changing to or from Skip permissions** is `setAgyLevel`, Pi's `setToolAccess` sequence: only while nothing is
+  under way that the stop would cut (below); the directory checked again (`consentedRoot`); the broker stopped and
+  main waiting until the helper no longer lists it; the record written; agy started again under the same agent id,
+  naming the same session id, with `allowBypass` set or cleared; the adapter then loads the session and sets the
+  mode. Leaving Skip permissions takes only an offered mode (Auto included). Plan, Ask, Accept edits and Auto between
+  themselves are a plain `session/set_mode`. `agent:set-setting` sends every agy level through `setAgyLevel` with
+  the consent check; Skip permissions and any unknown value need `confirmed: true` and the agy consent first (Auto
+  does not: its tone is `AGY_AUTO_TONE`, below).
+- **When a restart can run, one rule for main and the pane** (`src/shared/agent/restartGate.ts`, also Pi's tools):
+  `restartBlocker` refuses while the session is being restored, has no attached view, has ended, has a request
+  waiting (an approval or a question: the stop would cancel the prompt it belongs to), is still starting, runs a
+  turn (or holds one: an agy mode, model or thinking change in flight reads as `running`), or has messages queued.
+  `starting` is never idle here, although the attention feed counts it as idle: on every start, restart, reattach
+  and restore the adapter publishes the Permissions picker when its own `set_mode` settles, before its start ends
+  (and, after a load, before the model and thinking are set again), so the picker shows while the view is still
+  `starting`; a restart then would cut that start (fake). Main checks before consent and again right before the stop
+  (`beforeKill`: a turn or request that began during the awaits refuses it, nothing stopped or written). Its refusal
+  says what blocks the change and what to do (`restartBlockedText`, e.g. "Switching to Skip permissions restarts agy
+  on this session: answer or stop the pending request first."). The pane shows each restarting choice (Skip
+  permissions, and every mode while at Skip) disabled with the same words while a blocker holds; the modes stay
+  offered. A refusal that still comes (a race) shows as main's words in the composer's notice line, without
+  Electron's "Error invoking remote method" wrapper (`ipcErrorText`). The selection is still the confirm.
 - **One writer per session, per host.** A resume, a restart and a restore of an agy session decide the same way
   (`agyStartDecision`): the holders are the live, not exited agy brokers of the same session id in the HOST's
   listing, of every project and in ANY directory (agy's session id names the conversation; a root compared as text
@@ -884,11 +1012,55 @@ checked against the fake agy only. What main decides:
 
 The rules below are what the adapter does and its tests pin.
 
-- **The levels.** Plan, Ask, Accept edits are agy's ACP modes (`plan`, `default`, `accept-edits`), applied at once
-  with `session/set_mode`; Skip permissions is the launch flag `--dangerously-skip-permissions`, changed only by a
-  restart in main (the adapter refuses it with "agy is restarted on this session to change it"). Auto is withheld:
-  never offered, a recorded Auto starts at Ask with a notice. A mode is listed only when the session reports it
-  (Ask always). The setting id and the record key are `agyLevel` (`src/shared/agent/agy.ts`), no other harness's.
+- **The levels.** Plan, Ask, Accept edits and Auto are agy's ACP modes (`plan`, `default`, `accept-edits`, `auto`),
+  applied at once with `session/set_mode`; Skip permissions is the launch flag `--dangerously-skip-permissions`,
+  changed only by a restart in main (the adapter refuses it with "agy is restarted on this session to change it"). A
+  mode is listed only when the session reports it (Ask always). The setting id and the record key are `agyLevel`
+  (`src/shared/agent/agy.ts`), no other harness's.
+- **Auto.** agy's own mode `auto` ("Approve edits and safe commands; ask before irreversible actions"), the level a
+  new session starts at by default. Probed on agy 1.6.4 (2026-12-25, a real session; P): `session/new` lists
+  `default`, `accept-edits`, `auto` and `plan`, the same in `modes.availableModes` and in the `mode` config option,
+  and always starts at `default`; `session/set_mode auto` answers `{}` and agy then reports
+  `current_mode_update(auto)` and `config_option_update(auto)`, which the unrequested-mode rule reads as the mode
+  it set. What the cockpit does:
+  - It is offered only in a session whose agy lists it, and set only by `session/set_mode`, after `session/new`,
+    `session/load` and on every attach like every level (never by `session/set_config_option`, which the client
+    and the helper still refuse for `mode`). The helper's `acpModes` forwards `auto`.
+  - **Not available means Ask, said aloud.** Auto not listed ("Auto is not on offer for this session (agy does
+    not list it): it runs at Ask"), refused by agy at start ("agy refused the Auto level (...): the session runs
+    at Ask"), or refused by a helper older than this app ("This host's helper is older than this app and cannot
+    set the Auto level: the session runs at Ask. Reconnect the project to update it.", told by the helper's own
+    refusal text): the session runs at Ask and shows Ask. The record keeps the level the session was started
+    with, so a later start tries it again. agy's documentation says Auto is not offered where unprivileged user
+    namespaces are blocked (Linux); the probe saw Auto still LISTED on a host whose sandbox could not start, and
+    plain commands then failed closed (exit 71). So "offered" does not prove the sandbox works.
+  - **What Auto does without asking** (probed; said once, in `AGY_AUTO_DESCRIPTION`, which the level's
+    description, the Preferences option and the agy consent text all use): edits, overwrites and deletes in the
+    workspace, sandboxed commands, and reads of files outside the workspace. agy's sandbox blocked a network
+    command; agy then told the model to retry with `rawInput.BypassSandbox: true`, and its own reviewer let that
+    retry run with no request. One request was seen: an `rm -rf` with `BypassSandbox: true` came as
+    `session/request_permission` (allow or deny) with `_meta.antigravity.autoReview` `{ decision: 'escalated',
+    mode: 'auto' }`; a deny ended the turn. The reviewer is agy's own, is not inspectable and may change between
+    agy versions.
+  - **Tone.** `AGY_AUTO_TONE` (`src/shared/agent/agy.ts`) is the one place that decides it: `changed` (a badge,
+    no per-pick confirm, storable as the default without a confirm row). Set to `danger`, the picker, the
+    Preferences option, `isDangerousPermissionChoice`, `newlyDangerous` and the header badge all follow
+    (`agyLevelDangerous`).
+  - **The unrequested-mode rule is unchanged.** Auto is the loosest mode (`modeRank`): a session at Auto takes
+    agy's Auto report as its own; a session at Ask, Plan or Accept edits that agy moves to Auto ends; a session
+    at Auto that agy moves down adopts the stricter mode with a notice. The start notice "agy reported X; the
+    cockpit set it to Y" is told only when agy was at a looser mode than the one set, so not on every Auto start.
+  - **Nothing is watched at Auto** (`watchedKinds('auto')` is empty, like Skip permissions): agy runs edits,
+    commands and deletes with no request by design there, so the un-asked rule below would fire on every command.
+    The probe saw no kind agy reliably asks for at Auto.
+  - **The request card.** A request whose `rawInput.BypassSandbox` is `true`, or that carries
+    `_meta.antigravity.autoReview`, says so before its title (`requestFacts`: "asks to run outside agy's sandbox",
+    "agy's Auto review: escalated").
+  - **A resume and a fork still start at Ask**, whatever the default (the rule for an agy session under a new
+    agent id), and a session with no record or an unreadable one is Ask (`AGY_FALLBACK_LEVEL`).
+  - **Not verified:** whether the `rm -rf` request comes in a normal run (it was seen once); writes outside the
+    workspace; Linux and a remote host; MCP tools and subagents under Auto; Auto after `session/load` or a
+    resume; how Auto combines with the skip flag and with strict rules in agy's own settings.
 - **Skip permissions comes from the process, never the record.** The picker shows it only from the helper's
   `allowBypass` for the live broker; a record saying Skip on a process started without the flag shows Ask with a
   notice. Under the flag every pick is a restart.
@@ -926,7 +1098,7 @@ The rules below are what the adapter does and its tests pin.
   replayed mode report is judged at Ask. A gap during a live load's replay keeps what follows as replay (history),
   until the load's session-ready or its answer.
 - **Un-asked actions.** At Ask and Plan a tool call of kind `execute`, `edit`, `delete` or `move`, at Accept edits one
-  of kind `execute`, `delete` or `move`, that this view saw start and that ran (reached `completed`, or `failed` after
+  of kind `execute`, `delete` or `move` (at Auto and Skip permissions none), that this view saw start and that ran (reached `completed`, or `failed` after
   this view saw it `in_progress`) with no `session/request_permission` for it, shows agy did not ask (a call denied
   in the pane that then completes counts too, with its own notice): its own settings on the host allowed the action. The level then shows "<level>: agy's own
   settings decide" with the `unsafe` badge (picker and setup panel) for the rest of the view, and one notice names
@@ -965,7 +1137,7 @@ The rules below are what the adapter does and its tests pin.
   models, never the 23 model-with-effort ids of `models`), set with `session/set_config_option` for those two ids
   only (`AGY_CONFIG_IDS`). The client's one write site refuses any other id and any other key, and the helper's proxy
   refuses them again (-32014): **never `configId: mode`**, which changes agy's permission mode with no
-  `current_mode_update` (P, fake). A pick must be a value agy offered last; agy's refusal (-32602 for an unknown
+  `current_mode_update` (P, fake; agy 1.6.4 now sends one for it too, and it is still never sent). A pick must be a value agy offered last; agy's refusal (-32602 for an unknown
   value) is shown with its text and records nothing. The Thinking picker is a setting (`thinking`, as Pi's) shown only
   when agy offers two levels or more for the model in use; choosing a model resets it to that model's default (agy
   answers the whole config, which is adopted). Until agy answered a user's pick it holds the turn: a message
@@ -1295,9 +1467,10 @@ Codex or Pi echo of it comes back in.
 (`readPickedImages`, at most 4): each is opened non-blocking and measured on that handle (so a FIFO or device is
 refused without waiting, and what is measured is what is read), must be a regular file within the per-image limit
 (measured before anything is read), and only its first 16 bytes are read until they are an allowed image type, so
-a picked file that is not an image is refused after 16 bytes. The dialog is the user's own choice, so it is not
-confined to the project the way link routing is; a path the model or a transcript mentions is never read, because
-nothing but the dialog's answer reaches a read. A paste or a drop carries the browser's own copy of the bytes
+a picked file that is not an image is refused after 16 bytes. The dialog is the user's own choice, so no project
+confinement applies to it. Nothing but the dialog's answer reaches this read: a path the model or a transcript
+mentions is never read by the picker (a clicked transcript link is a separate route that only asks the Content
+panel to show a regular file). A paste or a drop carries the browser's own copy of the bytes
 (`imageFromFile`); no path crosses IPC. A paste is taken as images only when it carries files and no text: a copy
 from an editor or a page often holds both, and its text pastes as before (as does every paste in a session that
 takes no images). For a remote session the bytes travel with the message over the existing agent channel
@@ -1358,6 +1531,102 @@ probe cannot make); the fallback is pinned by the fake server's tests.
 **Not built.** Documents (PDF) for Claude; Codex `localImage` (it names a path on the host); an images-only
 message; keeping attached images across a pane remount (they are held by the pane, not the draft store).
 
+## Start options
+
+The New agent dialog (`src/renderer/agent/AgentLauncher.tsx`; how it is reached and its other fields:
+[unified-tabs.md](unified-tabs.md) "Creating a tab") lets a new session start with an approval, a model and an
+effort. One definition serves the dialog (what to offer, what the default is) and main (what to accept):
+`src/shared/agent/startOptions.ts`. The rule of this document holds: each is the control the pane already has,
+applied to the started session only, and nothing is written to a harness's own configuration. The dialog
+remembers no defaults and stores no model or approval choice; the one stored value is the effort the session
+itself took, which main keeps in `agent-efforts.json` by agent id and sets again on a start of the same agent id
+(below, "The effort a tab had comes back when its agent id starts again"). No setting is added for any of it.
+
+| Option | What is offered | Default | Where it is enforced |
+| --- | --- | --- | --- |
+| Approval | The harness's own choices in its picker's order (`approvalChoicesFor`): Claude's permission modes, Codex's presets, agy's levels. Pi has no approval step, so none. With an earlier Claude or Codex session selected, also "As this session had it". | A new session: the per-harness Preferences default (`defaultApprovalOf`), listed and marked; a stored Codex pair that is no preset is listed as itself. An earlier Claude or Codex session: "As this session had it" (main's record of the session, else the Preferences default). | `agent:start`, before consent and before anything spawns (`checkStartApproval`); the session's own level is read by the manager from main's record (`resumePermissions`). |
+| Model | "Default" (the harness's own), plus the models a session of that harness reported on that host in this run of the app. | Default. | `agent:start` before consent, and again in `BrokerAgentManager.startWith` before anything is started (`startChoiceRefusal`). |
+| Effort | "Default", plus the efforts (Pi and agy: thinking levels) reported the same way. | Default. | The same. |
+
+- **The request.** `agent:start` takes `AgentStartRequest`: `projectId`, `hostId` (optional: absent
+  means the project folder's host; a named one must be a host the project has a connected presence on, else main
+  refuses the start as `agent-host-not-available` with nothing changed; docs/ARCHITECTURE.md "Agents on Any
+  Host"), `cwd`, `harness`,
+  `resume`, `title`, `place` and the options `approval`, `approvalConfirmed`, `model`, `effort`. Each option is
+  optional, and a start that names none is exactly the start it was before the dialog had them. The dialog
+  names only what differs from the defaults. The answer is `{agentId, unapplied?, attached?}`.
+- **Approval.** Main refuses an approval the harness does not offer (any for Pi; a Codex `custom:` id is never
+  offered, only kept as a stored default) as `not-offered`. An approval that is the Preferences default means
+  "the default" and writes nothing special. A dangerous approval (one that runs tools with no approval by the
+  user or with no sandbox) that is not the Preferences default needs `approvalConfirmed === true`: the dialog
+  shows a checkbox naming it, keeps Start disabled until it is checked, and withdraws the confirmation when
+  the approval or the harness changes; main refuses the start otherwise (`confirm-required`), so a renderer
+  that skipped the checkbox starts nothing. An earlier agy session resumed under a new agent id starts at Ask
+  whatever the default is (see "Antigravity (agy) levels"): the dialog fixes the field at Ask and main refuses
+  anything else. The accepted approval is written as the new session's permission record, exactly as the
+  default is; it never reaches Pi (whose tool level is the record's own, see "Pi tool access").
+- **Approval of an earlier Claude or Codex session.** With one selected and no approval chosen, the dialog
+  shows "As this session had it", a line under the options says what that means (the level it last had; a
+  level that runs tools without asking is not restored unless it is the default; the default when the app has
+  no record of the session), and the start names no approval: the manager reads main's record of the session
+  ("Which mode a start uses" under [Permission modes](#permission-modes)). The dialog is not told that level
+  and sends nothing about it. Any approval chosen there is named in the start, the Preferences default
+  included (chosen there it is a choice over the session's own level; main then hands the manager the
+  default's values explicitly, and accepts a stored Codex default that is no preset by its own id, only on a
+  resume); a dangerous one that is not the Preferences default needs the checkbox as for a new session, and
+  the default needs none. Going back to "New session" shows the default again and a default chosen for the
+  earlier session is then not named.
+- **Order in main.** `agent:start` checks the host, then the approval, then the model and effort against what
+  was reported on that host, then resolves the folder on that host and checks its consent under that host's
+  scope (`consentedRoot`); only then does the manager start, through that host's helper. A refusal at any step starts nothing and writes nothing.
+- **Model and effort are applied after the launch**, with the commands the pane's own pickers send
+  (`setModel`, `setSetting` on `effort` or the thinking level), once the new session's view reports the list
+  that holds the named value (waited for 20 s). One that could not be set is named in `unapplied`; the session
+  then runs with the harness's own and the dialog says so in a toast ("Pick it in the pane"). A resume that
+  attaches to the session already running it starts nothing and applies nothing: the answer carries
+  `attached: true` and names in `unapplied` every option the start named (`approval` appears only here), and
+  the dialog's toast says the session was already running and keeps its own. The dialog offers Show instead of
+  Start for a session it knows is open in a tab, so this is reached only for a running session it could not
+  see.
+- **What "reported" means.** Main keeps, by host and harness, the model and effort lists a session's view
+  reported in this run (`BrokerAgentManager.startChoices`, read through `agent:start-choices {projectId,
+  harness, hostId?}`); a view that has not reported a list yet never empties what an earlier one reported, and nothing
+  is kept across a restart. Until a session of that harness has run on that host in this run the dialog offers
+  only "Default" and says the model and effort can be picked in the pane. No harness is started to learn its
+  lists. Known gap: a Codex session whose current model is not in its own list is still offered that model,
+  and a start naming it is answered `unapplied`.
+- **A different harness starts from its own defaults**: an approval, model or effort chosen for one harness is
+  never carried to another, and each opening of the dialog starts from the defaults.
+- A start through any other entry (a pending agent tab, a restart, a restore, a fork) takes no options and is
+  unchanged, with one exception: the effort.
+- **The effort a tab had comes back when its agent id starts again.** Claude keeps a chosen effort only in the
+  binary that took it (its flag layer); a new binary resuming the conversation shows the conversation's model but
+  runs the model's own effort (seen live: started at medium, restored at high). So main records, by agent id, the
+  effort a Claude or Codex session took (`BrokerAgentManager.setSetting`: the dialog's effort goes through it, as
+  does a pick in the pane), in `userData/agent-efforts.json` (docs/DESIGN.md "Agent effort record (persisted
+  data)"), and when that agent id is started again (a restore after its broker went, a restart, a `/cd`) sets it
+  with the pane's own command once the new view lists it (`reapplyEffort`, waited for as the start options are,
+  not awaited by the start). The value is read again when it is sent, so a pick made meanwhile is what is sent. One
+  the new view does not list (another model, a host whose harness offers other levels) is not set: the picker
+  keeps naming the level the session runs and the pane says the earlier level could not be set again
+  (`effort-not-restored`, naming the harness's own control: Effort, or Codex's Reasoning effort). A model change
+  the session took keeps the record only while the session still holds that level (`keepEffortFor`): both
+  adapters drop a chosen effort exactly when the new model does not offer it, and the view does not tell the
+  chosen value from the one shown, so main applies the same rule to the new model's list (published before the
+  model reply). A dropped level leaves the record, and the user picks one again. The record leaves with the tab. A fork and a resume from the earlier-sessions list are
+  new agent ids and start at the harness's own effort. Pi keeps its thinking level in its own session, and agy's
+  model and thinking have their own memory (`agy-session-choices.json`), so neither is in this record. The model
+  is not recorded: Claude resumes the conversation's model itself; whether a resumed Codex thread runs the model
+  its turns carried is not verified.
+
+Tests: `src/shared/agent/startOptions.test.ts`, the "agent:start with the dialog's options" and
+"agent:start-choices" blocks of `electron/main/agent/ipc.test.ts`, "a start with the dialog's options" in
+`electron/main/agent/brokerManager.test.ts` (the real helper with a stand-in codex), "the effort it was started with
+or last took is set again" in its remembered-session block and its `/cd` effort case (the real helper with a
+stand-in codex and a stand-in claude), `electron/main/agent/effortRecord.test.ts`, the start on another host
+in `electron/main/agent/agentsOnAnyHost.test.ts` (two real helpers) and the "New agent dialog" block of
+`src/renderer/agent/AgentLauncher.test.tsx`.
+
 ## Earlier sessions: archive, delete and Pi's list
 
 The launcher's resume list (`src/renderer/agent/AgentLauncher.tsx`, the row buttons in `EarlierSessionActions.tsx`)
@@ -1378,16 +1647,12 @@ written to a harness's config.
   own (`confirmDeleteDialog` in `electron/main/agent/ipc.ts`), attached to the window the request came from (else
   the main window). It names the session's title (control, bidi and invisible formatting characters removed), its id
   and the directory, says it cannot be undone, and warns when the session was active a moment ago. It always says
-  what no terminal backend lets main see (`TERMINAL_STANDING_CAVEAT`): a session a terminal tab reached on its own,
-  started at a shell prompt, in a new Codex window, or switched to inside the harness (`/resume`, `/clear`). It says
-  that the cockpit does not detect a session open in a session-per-tab terminal tab (`TERMINAL_TAB_CAVEAT`) only while
-  such a tab may exist: the backend in force is session-per-tab, or the cockpit's tmux socket lists a session-per-tab
-  terminal session (the prefix `TERMINAL_SESSION_PREFIX` the managers name them with), or tmux cannot tell
-  (`terminalCaveats` in `electron/main/agent/terminalHolds.ts`; only no tmux, "no server running" or a socket file
-  that does not exist answers "none": a socket tmux may not reach, a timeout or any other error is unknown). It says
-  that the cockpit-mux daemon is not running, so its tabs were not checked and a session in one may still be running
-  (`MUX_STOPPED_CAVEAT`), when no daemon answers and its home keeps a `state.db`, or when connecting to it fails. A
-  check that fails shows both. Its
+  what main cannot see of a terminal tab (`TERMINAL_STANDING_CAVEAT` in `electron/main/agent/ipc.ts`): a session a
+  terminal tab reached on its own, started at a shell prompt, in a new Codex window, or switched to inside the harness
+  (`/resume`, `/clear`). It says that the cockpit-mux daemon is not running, so its tabs were not checked and a session
+  in one may still be running (`MUX_STOPPED_CAVEAT`), when no daemon answers and its home keeps a `state.db`, or when
+  connecting to it fails (`terminalCaveats` in `electron/main/agent/terminalHolds.ts`). A check that fails shows both.
+  Its
   buttons are Cancel and "Delete permanently"; Cancel is the default and what a dismissed dialog answers, and only
   "Delete permanently" deletes. Nothing the renderer sends can skip that dialog. After it, main checks the holders
   again (a tab may have taken the session meanwhile). Archive and delete are separate buttons and separate requests:
@@ -1448,9 +1713,7 @@ written to a harness's config.
   for it (absent or unreadable; this lasts until the next start, which rebuilds it). An entry the store cannot read
   as facts (a harness it does not know, a field it rejects) is still counted when it names a harness and a session
   id; an entry that names neither, or sits under a key the store does not accept as an id, is not.
-- **Not counted by main.** A harness window of the session-per-tab backend (Open in terminal runs the harness as the
-  tmux session's command; tmux keeps no spec main reads), of this or any other project: the delete dialog says so
-  while such a tab may exist (above). The tmux control-mode backend offers no harness window. A harness typed at a
+- **Not counted by main.** A harness typed at a
   shell prompt of any terminal tab, a new Codex window (it records no session id), and a session a window switched to
   inside the harness (`/resume`, `/clear`: the spec names only the session it started with): the dialog always says
   so. The windows a cockpit-mux daemon recorded before an unclean stop (a host reboot, a crash), while no daemon
@@ -1497,6 +1760,103 @@ written to a harness's config.
   update it." in the list's place, never an empty list.
 - **Not built.** Claude actions on a remote host; deleting several sessions at once; a Codex `/archive` or
   `/delete` typed in the pane.
+
+## Change directory
+
+A typed `/cd <directory>` moves a running session to another working directory, where the session reports
+`capabilities.changeDirectory` (Claude and Codex over a helper). It is a command the pane runs itself, never a message,
+and it is a **restart**: the harness is stopped and started again in the new directory under the same agent id,
+resuming the same conversation. Neither harness can move a running session's directory over its own protocol in a
+way that keeps the broker, the tab memory and the single-writer lookup right, so a restart is the one way, and the
+pane says so (the command's description, and the notice the new view shows: "Moved to X. Claude was restarted there
+and resumed this conversation.").
+
+- **What the pane takes.** `parseCdCommand` (`src/renderer/agent/cdCommand.ts`) over `parseCdText`/`checkCdPath`
+  (`src/shared/agent/changeDirectory.ts`, the one definition, checked again in main and by the host's
+  `parseCommand`, which takes only an absolute path and only as sent: one the check would trim is refused): one line, no control, invisible formatting or default-ignorable character, no space character but
+  U+0020, at most 4096 characters; one pair of matching quotes around the whole argument is taken off. Refused while
+  a turn runs, and before the message box is cleared. A session without the capability (Pi, agy, an older host)
+  refuses it in the pane with why, unless it lists a `cd` command of its own, which is sent as typed. Images go with
+  a message, never with `/cd`.
+- **Main resolves and checks first** (`agent:change-directory`, `electron/main/agent/ipc.ts`). The directory is
+  resolved against the session's own directory (`cdTarget`, `electron/main/agent/changeDirectory.ts`): `~` is this
+  computer's home for a session here and refused for a remote one (this machine does not know the host's home). Then
+  the consent check of the session's harness ON THE SESSION'S HOST (`checkConsent`, with the project's
+  `ConsentScope`, so a remote path is resolved on its own host). Not approved: main answers with the real path and
+  the pane asks in place (the approval disclosure, **Approve and move**, Cancel; an edit of the message box withdraws
+  it), and nothing has changed. The manager checks consent again inside its start lock (`consentedRoot`), so an
+  approval removed meanwhile is a refusal (`agent-consent-required`) before anything changes. The RESOLVED real path
+  is checked with `checkCdPath` before the approval is asked for (`realCdPath`): a link to a name the host's `cd` would
+  refuse fails there, never after an approval was recorded. Everything after uses the root `consentedRoot` returned,
+  never the text asked for.
+- **The move** (`BrokerAgentManager.changeDirectory`). Only while the session is attached and idle, with nothing
+  waiting or queued, not while it is being started again, and not for a fork with no turn of its own (its restart
+  forks again from its source, in the source's directory). The same directory answers "Already in X" and restarts
+  nothing, unless a move is owed (below). Then, in `relaunchAt` (shared with the Pi tool level and agy's levels): the
+  directory and the trust decision are checked; **Claude** first moves its own running session there (`relocate`); the
+  broker is stopped and main waits until the helper lists it gone; the session is started in the new directory with
+  the same permissions, resuming its session id (`resume`), only when the session had a conversation. **Codex** (and a
+  Claude session with no conversation yet, which is not moved first) is checked idle again after the awaits, right
+  before the stop (`beforeKill`), so a turn that started meanwhile is never cut; that leaves only the stop's own round
+  trip open.
+- **When the move and the restart come apart** (Claude). From the moment the binary confirms the move, the
+  conversation is in the new directory: the tab memory names it (`SessionRestorer.moved`; the window record's
+  directory follows, `WindowRegistry.moved`) and the move is owed its restart (`relocations`, this run of the app,
+  until the agent id's next start). While it is owed: the listing reports the session in the new directory (so the
+  restore pass and the mux report never write the broker's old root back), Restart starts it there, no `/cd` is
+  "Already in X" (a `/cd` back to the broker's directory is a move of the binary, then a restart), and the single-writer
+  lookup finds the broker by its session id whatever its root (see "Launch and consent" in unified-tabs.md), so a resume
+  from the launcher in either directory reaches it.
+  - A stop that fails is tried again (`CD_STOP_ATTEMPTS`); one that keeps failing leaves the broker running in its old
+    directory with the binary moved, latched (every command but `stop` and `cd` refused), and says so
+    (`cdNotRestarted`: "type /cd X again to finish the move"). The same `/cd` goes through the host's latch (the host
+    answers it with the first move's answer) and finishes the move.
+  - A move sent with no answer (the `cd` reply's own 60 s, `CD_REPLY_TIMEOUT_MS`, ran out, or the view's connection
+    closed) is an **unknown outcome**, never a refusal (as a rewind's apply): `cdUnanswered` says to type the same
+    `/cd` again, which is safe, because the binary answers `changed: false` for the directory it is already in (a new
+    view's host asks it again; the latched host joins the first move). The tab memory keeps the old directory until a
+    move is confirmed.
+  - **The latch is per attached view.** It lives in the view's host (`HostSession.move`), so it does not survive a
+    detach and attach (a lost connection, the view closed and opened again): the new view's host knows no move, takes
+    messages again, and opens at the broker's own directory (the helper's listing as it is, `found.root`), not the one
+    the binary moved to. Until the same `/cd` finishes the move, that view's `@` mention search, its history read and
+    Rewind (its directory and file check) use that stale directory; the history may read as missing, since the
+    transcript moved with the binary. Main's owed move (`relocations`) is kept across a reattach in the same run, so
+    the listing, Restart and the next `/cd` still go by it.
+  - A stop that worked and a start that failed leaves an ended tab whose Restart resumes in the new directory.
+  The notice is shown only by a view of the session that started.
+- **Claude** moves through the binary's own `set_cwd` control request (`ClaudeAdapter.changeDirectory`; the SDK's
+  runtime has `Query.setCwd`, which its types do not list). The binary relocates the transcript to the new directory's
+  project folder, so the SDK's history read and the helper's `claudeHistory`, both keyed by directory, find the
+  conversation after the restart. It refuses while a turn runs, a path that is not a directory, one a `Cd(...)`
+  permission rule blocks, and a network path. A directory Claude Code has not trusted answers `needs_trust`: the pane
+  never accepts it, because accepting writes Claude's own config (`projects[dir].hasTrustDialogAccepted`), and says to
+  accept the prompt once in a terminal there or to start a new session there. A move that lands elsewhere than asked,
+  or leaves the transcript behind, is moved back and refused; a move back the binary does not confirm (refused,
+  elsewhere again, without the transcript, or no answer) is `ChangeDirectoryStranded`, and the host stops the session
+  with a notice saying where the conversation may be, rather than let it go on in a directory main did not check. From
+  the hand-off on, the host refuses every other command but `stop` and `cd` (`MOVING`); the host also refuses the move
+  while a rewind apply, a compaction or a goal change is in flight. The capability needs a helper (the manager restarts the session) and an SDK with
+  `setCwd`; the binary's own `/cd` (a terminal dialog, unavailable over the SDK) is never listed.
+- **Codex** needs no move first: `thread/resume` takes `cwd`, and the app-server started in the new directory resumes
+  the thread there. The capability needs a helper.
+- **Pi: not offered.** Pi stores a session under its directory (`~/.pi/agent/sessions/--<directory>--`), and
+  `--session-id` in another directory looks only there: Pi warns "No project session found" and starts a new, empty
+  session under that id (read in Pi 1.10.0's source). Moving a conversation needs Pi's
+  `--fork <session file> --session-id <new>` ("fork this session into the current directory"), which gives the
+  session a NEW id: a helper launch field, a new resume fact and a new permission-record key. Not built.
+- **agy: not offered.** ACP `session/load` takes a `cwd`, but whether agy loads a conversation in another directory
+  than the one it was made in was not verified (it needs a real agy), its `session/list` filters by exact directory,
+  and the resume holder lookup (`agyStartDecision`) refuses a holder in another directory.
+- **Not verified live:** no real Claude or Codex was run. Claude's `set_cwd` answers and its trust rule are from the
+  binary (2.1.335) and the SDK runtime (0.3.335), exercised against the fake SDK and a stand-in `claude` over the real
+  helper; Codex's from the generated 0.178 schema and a stand-in app-server. Whether a moved Codex thread is listed
+  under its new directory in the launcher's earlier sessions (`thread/list` by `cwd`) was not seen.
+- **Known residuals.** An owed move (`relocations`) lives in this run of the app: an app restart before the move is
+  finished forgets it, so the restore pass then writes the broker's old directory back into the tab memory while the
+  binary runs in the new one (a later Restart there finds no transcript; the conversation is kept under the new
+  directory and resumable from the launcher there). Whether the real binary's `set_cwd` is idempotent as the stand-in
+  is (`changed: false` where it already is) is read from the binary, not run.
 
 ## Shell escape
 
@@ -1648,7 +2008,14 @@ Codex lists as signed out can be signed in from the setup panel. The code is in
   request this session showed (by its elicitation id); any other id is ignored.
 - **Forms are question cards.** `parseElicitationForm` accepts only the flat schemas MCP allows (at most 20 fields of
   string, number, integer, boolean, single choice by `enum` or `oneOf`, or a multi-select array; at most 50 choices;
-  duplicate choice values refused; a field named `__proto__`, which an answer could not carry, refused). Anything
+  duplicate choice values refused; a field named `__proto__`, which an answer could not carry, refused).
+  **One label rule for every harness** (`src/shared/agent/choiceLabels.ts`, `labelChoices`, used by the MCP form
+  parser and by agy's question parser): a choice's label has its invisible characters deleted (not turned into
+  spaces) and is clipped at 120 characters; a choice with no visible label shows its value; an answer is found by
+  its label, so two choices that read the same are told apart by their value (`Yes`, `Yes (b)`), and a question
+  whose labels still clash after that (a label that already reads `Yes (b)`, or two long labels equal up to the
+  clip) is refused: an MCP form is offered for Decline only, and agy's question is declined whole, with no
+  question card, even when only one of its properties clashes. Equal values are refused as well, for agy too. Anything
   else is the decline-only card. Each field is one question (`f0`, `f1`, ...; Yes/No for a boolean; `optional:
   true` for a field the schema does not require). The answers are checked against the schema before the request is
   answered (`formContent`: required fields, lengths, the `email`, `uri`, `date` and `date-time` formats, number
@@ -1789,8 +2156,7 @@ is; a listed file is put back whole, which also undoes a shell command's later c
    sees the change. Codex says how many turns and how many of the user's messages are removed, quotes the
    message, says codex will not remember them and that no file is changed, and that it cannot be undone. Both then
    carry the delete dialog's terminal-tab caveats, one paragraph each: the standing one (a session a terminal tab
-   reached on its own is not seen), the session-per-tab one while such a tab may run a harness, and the stopped
-   cockpit-mux one (`terminalCaveats`; an unreadable answer shows both). Buttons Cancel (the default and the Escape
+   reached on its own is not seen) and the stopped cockpit-mux one (`terminalCaveats`; an unreadable answer shows both). Buttons Cancel (the default and the Escape
    answer) and "Rewind files" / "Remove from history".
 7. Checks 1 to 3 again (a turn may have started, a tab may have taken the session while the dialog was open), then
    sends the **apply** (`mode: 'apply'` with what the dry run showed). The adapter runs its dry run again and refuses
@@ -1925,6 +2291,80 @@ mode, Source) the Content panel shows, in the scheme in force. Nothing is specif
 Tests: `transcriptDiagrams.test.tsx`, `DiagramFrame.test.tsx`; the built app: `scripts/screenshots/verify-agent-diagrams.mjs`
 ([TEST_PLAN.md](../TEST_PLAN.md) "Agent transcript diagrams").
 
+## Claude Agent SDK download
+
+The Claude adapter runs Anthropic's Claude Agent SDK in the app's main process, on the user's computer, for every
+Claude session wherever it runs (a session on another host runs only the `claude` CLI there, under the helper). The
+packaged app ships no file of the SDK (docs/BUILD.md "Claude Agent SDK: not packaged; downloaded by the user into the
+app's profile"); it is downloaded once the user agrees, into the app's own profile, and loaded from there.
+
+**Where it lives.** `<userData>/sdk/<version>`, app-private: no system npm, Node or global `node_modules` is used or
+needed, the app itself writes nothing outside `<userData>/sdk` and `<userData>/claude-sdk-consent.json` (Electron's
+`net.fetch` does use Chromium's HTTP cache and cookie jar in the same profile, as any request of the app does), and the loader
+(`loadClaudeSdk`, `electron/main/agent/claudeSdk/loader.ts`) imports `sdk.mjs` there by its absolute file URL, outside
+the asar, which Node never resolves through `node_modules`, `NODE_PATH` or a global prefix: a copy installed anywhere
+else on the computer is never picked up. Development (`npm run dev`) and the tests resolve the devDependency in
+`node_modules` (`COCKPIT_CLAUDE_SDK_FROM_PROFILE=1` makes a development run use its profile's install instead).
+Types are build-time only (`import type`).
+
+**Consent (main confirms itself).** The first time a Claude start needs the SDK, main shows its own native dialog
+(`confirmSdkDownloadDialog`, `electron/main/agent/claudeSdk/dialog.ts`) naming Anthropic's Claude Agent SDK, the
+version, its approximate size, that it comes from the npm registry into the app's profile, and that it is used
+under Anthropic's terms (https://code.claude.com/docs/en/legal-and-compliance). Cancel is the default and the
+dismiss answer; only Download agrees. The renderer has no "confirmed" flag: the Install action
+(`agent:claude-sdk-install`) only asks main to run the same flow. The answer is remembered per version in
+`claude-sdk-consent.json` (a new file, written only after the dialog; a file that cannot be read counts as no
+answer). Who may cause what (`EnsureHow`):
+
+| Caller | Not asked yet | Agreed | Cancelled |
+|---|---|---|---|
+| A start, restart or fork (`start`) | asks | downloads | refused, not asked again |
+| Install / Retry (`install`) | asks | downloads | asks again |
+| A restore or a view attaching (`background`) | refused | refused | refused |
+
+A restore never asks and never downloads: a remembered Claude tab whose SDK is missing is left not running with a
+reason (nothing written, no `halted`), and its Restart asks. A view of a Claude broker that still runs waits
+(`connecting`, "install it to attach") and attaches by itself once the SDK is installed.
+
+**Download and verification** (`download.ts`). An HTTPS GET of the version's registry document
+(`https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/<version>`), whose `dist.integrity` must list the
+sha512 integrity pinned in `electron/main/agent/claudeSdk/pin.json`, then of the tarball
+(`…/-/claude-agent-sdk-<version>.tgz`, a URL built from the pin, never taken from the answer), whose sha512 must be
+the pinned one: so the bytes are both the pinned and the published ones. Bounded: 2 MB for the document, 32 MB for
+the tarball, 30 s to the headers, 30 s between chunks, 10 minutes overall. Electron's `net.fetch` makes the requests
+(`redirect: 'manual'`), so the system proxy settings apply as they do to the app's windows. Where the fetch hands back
+the redirect (a 3xx or an opaque redirect), it is followed only within the registry's origin, at most three times;
+Electron's `net.fetch` may instead reject a redirect it was told not to follow, which fails closed (shown as offline
+or refused), never as a download from elsewhere. Either way the content is held to the pinned hash. A body whose
+length differs from its `Content-Length` is cut short, except under a `Content-Encoding` (the registry or a proxy may
+gzip an answer: fetch decodes it and keeps the encoded length); the size caps count decoded bytes. Only that one tarball is fetched: never the SDK's per-platform packages (which carry a
+`claude` executable) or its peers, and nothing of it is run (no npm, no install scripts).
+
+**Unpacking** (`tar.ts`, `installer.ts`). Node's zlib (output capped) and a small ustar reader (pax `path` and GNU
+long names read; anything else refused). Only regular files and directories under `package/` are accepted; the whole
+archive is refused for a symbolic or hard link, a device or FIFO, an absolute path, a backslash, a `.`/`..`/empty
+segment, a control character, a path outside `package/`, a duplicate path (also by case), more than 2000 entries, a
+file over 32 MB or a total over 64 MB, a wrong header checksum, an archive that ends early, or a `package.json` that
+is not the pinned version. Everything is checked in memory before anything is written; files are written `0644` with
+`wx` into `.incoming-<uuid>` beside the target, the install marker (`.cockpit-sdk-install.json`, the pin's version
+and integrity) is written last, and the directory is renamed into place. A directory without a marker that names the
+pin is never loaded; leftovers of a failed or interrupted install are removed by the next one. Concurrent first uses
+share one dialog and one download (single flight). The files are verified at install only: a load checks the marker
+(the pin's version and integrity) and that `sdk.mjs` exists, never the files' hashes, so an install that is marked but
+later damaged (a disk fault, an edit by something with access to the profile) is loaded as it is and is not repaired
+by itself; removing `<userData>/sdk/<version>` makes the next start download it again.
+
+**What the user sees.** Until it is installed the launcher shows Claude unavailable with "SDK not installed" (never
+"not found on PATH"; `ClaudeAdapter.probe`, and for a presence on another host the agent IPC, since the SDK is this
+computer's) and an Install button; after a failure the reason (offline, interrupted, integrity mismatch, refused
+package, disk full) and Retry. A pending start, an ended pane and a waiting view offer the same action. Nothing else
+is affected: Codex, Pi and agy, and Claude in a terminal tab (the `claude` CLI itself), need no SDK.
+
+**Updating the pin.** A new SDK version changes `package.json` (the devDependency), `package-lock.json` and
+`pin.json` (version, integrity, unpacked size) together; `pin.test.ts` fails until they agree, and
+`src/shared/agent/claude.test.ts` until `CLAUDE_MIN_VERSION` moves. Installs of earlier versions stay in the
+profile (not removed).
+
 ## Compatibility rules
 
 - **Additive protocol.** A new op or event must not break an older host. A host started by an older build
@@ -1963,6 +2403,17 @@ Tests: `transcriptDiagrams.test.tsx`, `DiagramFrame.test.tsx`; the built app: `s
   update it." before anything starts, and the limits are left out (the view stops asking). `HOST_PROTOCOL` is
   unchanged: the limits are the existing `limits` event, and an older host never reports `capabilities.fork` or
   `rateLimits` for agy, so it shows no Fork and no limits.
+- The app ships no Claude CLI: a Claude session runs the `claude` on the login PATH of the host it runs on (a
+  remote host needs Claude Code installed there), and every start names `minVersion: CLAUDE_MIN_VERSION`, the
+  pinned SDK's `claudeCodeVersion` (`src/shared/agent/claude.ts`; a test fails when the SDK moves and the floor
+  does not). The helper refuses a missing `claude`, an unreadable version or one older than the floor before any
+  broker exists, with both versions in the text and no path; main names the host in the tab's text ("Claude Code
+  2.0.0 on host-a is older than this app supports. It needs 2.1.335 or newer. Update Claude Code on host-a, then
+  start again.", `claudeRefusal` in `electron/main/agent/host/claude/refusal.ts`). A helper older than the check
+  refuses the field (`minimum version belong to pi`, or `unknown field "minVersion"`); the app turns that into "The
+  helper on host-a is older than this app and cannot check its Claude Code version. Reconnect the project to update
+  it." A broker that already runs keeps its CLI: attaching to it asks no version. This computer's launcher greys
+  Claude out when `claude` is not on the PATH ("claude was not found on PATH") or older than the floor.
 - A helper older than Pi refuses the `pi` harness or the `toolAccess`/`minVersion` spec fields; the app turns
   that into "This host's helper is older than this app. Reconnect the project to update it." A Pi older than
   `PI_MIN_VERSION` (1.10.0), a missing `pi` or an unreadable version is refused by the helper before any
@@ -2019,17 +2470,18 @@ Tests: `transcriptDiagrams.test.tsx`, `DiagramFrame.test.tsx`; the built app: `s
 - Agent output is untrusted. Assistant text goes through the sanitizing Markdown renderer; user text, tool
   input and output, reasoning and errors stay plain text. A control must never render harness-provided
   strings as markup. A local-file link in assistant text (a relative one resolves against the session's
-  directory) opens in the Content viewer on a click, only for a file inside the project root, a listed
-  worktree, or the session's own directory; the session directory never counts when it is `/`, the user's
-  home directory (local projects) or an ancestor of the project root, so a session there opens only project
-  and worktree files. Anything else (for example `~/.ssh`) is refused with a notice (`openLinkTarget` with
-  `confine` and `sessionDir`; see [ARCHITECTURE.md](../ARCHITECTURE.md) "Link routing (single authority)");
+  directory) opens in the Content viewer on a click, for any existing file: inside the project root or a listed
+  worktree as a project file, anywhere else as an external file (the owner works across projects; the click only
+  asks the Content panel to show it, and the file read refuses anything that is not a regular file, so a link to a
+  device or a pipe shows a message). Another scheme is refused and a missing file
+  reported, each with a notice (`openLinkTarget` with `confine`; see [ARCHITECTURE.md](../ARCHITECTURE.md) "Link
+  routing (single authority)");
   an http(s) link opens externally.
 
 ## How to explore the SDKs for the next capability
 
 Do this before designing. Use probes that start no turn, so they cost no quota, and never touch the user's
-real profile or the `-L agent-cockpit` tmux socket. Put probe scripts in the scratchpad or a temp directory
+real profile or the default mux home and its daemon. Put probe scripts in the scratchpad or a temp directory
 and delete them.
 
 Claude (`@anthropic-ai/claude-agent-sdk`, types in `node_modules/.../sdk.d.ts`):
@@ -2071,7 +2523,7 @@ Codex (`codex app-server`, version floor `CODEX_MIN_VERSION`):
 4. Keep it session-only. Validate every value against what the adapter last offered. A value that takes the
    user out of approvals or loosens the sandbox is `danger` (`isDangerousPermission`; a choice standing for
    several values, like a Codex preset, is checked as a whole by `isDangerousPermissionChoice`): the user's
-   pick is the confirm (sent with `confirmed: true`, which main requires), consent, never a default, and fail closed when the harness reports it unasked; a value the installed harness
+   pick is the confirm (sent with `confirmed: true`, which main requires), consent, a default only by the owner's decision (as Codex Auto-review is: see "The shipped default and the confirm"), and fail closed when the harness reports it unasked; a value the installed harness
    may not know is withdrawn with a reason when it refuses it. When the harness's own UI groups values into
    presets, offer its presets as one control with its names, and show values that match none as `Custom (...)`.
    An action (not a mode) that runs outside the sandbox, like the [shell escape](#shell-escape), is confirmed each
@@ -2092,6 +2544,10 @@ Capability gaps (protocol or SDK supports it, the pane does not) are ranked in
 notes; that list replaces the gap list that was kept here. Decisions still open, and one implemented
 behaviour recorded here because its probe evidence lives nowhere else:
 
+- Change directory: whether the pane may accept Claude Code's trust of a new directory (`set_cwd` with
+  `trust_accepted`, which writes Claude's own config; refused today), whether to build Pi's move as a fork into the new
+  directory (a new session id), and agy's move once `session/load` in another directory is verified (see
+  [Change directory](#change-directory)).
 - Whether Codex MCP control is worth a persistent config write, which needs explicit approval
   (enable/disable exists only as `config/value/write`).
 - Whether the Preferences default should also take the selection as the confirm, as the pane now does.

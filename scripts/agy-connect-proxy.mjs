@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // An allowlisting HTTP proxy for the sandboxed agy runs (layer L3 of
-// docs/proposals/_active_agy-harness.md, "Live testing under an operating-system sandbox").
+// docs/design/agent-pane-controls.md, "Live testing under an operating-system sandbox").
 // The sandbox lets agy reach one loopback port: this proxy. It tunnels CONNECT only to host names on the
 // allowlist, on port 443, and records every name it connected and every name it refused. A plain-HTTP proxy
 // request is refused unless its host is in `map` (a test-only name served by a local fake endpoint).

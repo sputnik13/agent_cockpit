@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * `registerWindowMoveIpc` (P4.6): moves, deletes and merges run one at a time (a delete enumerates a project's windows
+ * `registerWindowMoveIpc`: moves, deletes and merges run one at a time (a delete enumerates a project's windows
  * and moves each; a concurrent move or second delete would race it), and every reply is typed.
  */
 import { describe, expect, it, vi } from 'vitest';
@@ -53,6 +53,7 @@ function rig(over: { listedThrows?: boolean } = {}) {
     directory: '/w',
     spec: null,
     listMuxTopology: async () => empty,
+    isHarnessTerminal: async () => false,
     moveMuxWindow: async (windowId) => {
       log.push(`start ${windowId}`);
       await gates.get(windowId)?.promise;
@@ -65,7 +66,6 @@ function rig(over: { listedThrows?: boolean } = {}) {
     isNameOnly: () => false,
     promote: () => undefined,
     demote: () => true,
-    backend: () => 'cockpit-mux',
     agents: { record: () => null, moveRecord: () => undefined, moveTab: () => true, moveView: () => undefined, reconcile: () => undefined },
     terminals: {
       scope: (scopeId) => ({ ...scope, listMuxTopology: async () => topology(scopeId === 'p-a' ? 'k-1' : 'k-2') }),

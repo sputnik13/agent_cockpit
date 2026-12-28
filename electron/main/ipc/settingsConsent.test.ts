@@ -7,16 +7,16 @@
 import { homedir } from 'node:os';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Channels } from '@shared/ipc/channels';
+import { DEFAULT_AGENT_PERMISSIONS } from '@shared/agent/permissions';
 
 const h = vi.hoisted(() => {
   const state = {
     handlers: new Map<string, (e: unknown, req?: unknown) => Promise<unknown>>(),
-    settings: { deterministicSessionNames: false, tmuxPauseMode: false },
+    settings: {},
     saved: [] as unknown[],
     sessions: new Map<string, unknown>(),
   };
-  class RemoteProvider {}
-  return { ...state, RemoteProvider };
+  return state;
 });
 
 vi.mock('electron', () => ({
@@ -34,7 +34,7 @@ vi.mock('../providers', () => ({
     setWatchListener: () => undefined,
     onEviction: () => () => undefined,
     get: (id: string) => h.sessions.get(id),
-    getActive: () => undefined,
+    listOpen: () => [...h.sessions.keys()],
     callbackReady: () => Promise.resolve(),
     touch: () => undefined,
   },
@@ -44,8 +44,6 @@ vi.mock('../providers', () => ({
   // A distinct source per call, tagged with the project it was built for.
   localCallbackEnvironment: (projectId: string) => Object.assign(() => undefined, { projectId }),
 }));
-vi.mock('../providers/local/controlManager', () => ({ createLocalControlManager: () => ({}) }));
-vi.mock('../providers/remote', () => ({ RemoteProvider: h.RemoteProvider }));
 vi.mock('../store/projects', () => ({
   addProject: () => undefined,
   getProject: (id: string) => ({ id, connection: { kind: 'local', rootPath: `/repo/${id}` } }),
@@ -71,16 +69,10 @@ vi.mock('../config', () => ({
   loadSettings: () => h.settings,
   saveSettings: (patch: unknown) => {
     h.saved.push(patch);
-    return h.settings;
+    return { ...h.settings, ...(patch as object) };
   },
 }));
 vi.mock('../fonts', () => ({ listSystemFonts: async () => [] }));
-vi.mock('../sessions', () => ({
-  killCockpitSession: () => undefined,
-  killDetachedCockpitSessions: () => undefined,
-  listCockpitSessions: () => [],
-}));
-
 import { registerIpc } from './index';
 
 const call = (channel: string, req?: unknown): Promise<unknown> => {
@@ -127,10 +119,30 @@ describe('settings:set and consent records', () => {
       /explicit confirmation/,
     );
     await refused({ ...ok, codex: { ...ok.codex, approvalsReviewer: 'guardian_subagent' } }).toThrow(/invalid agent permission/);
-    // agy (AT28): Skip permissions only through agent:set-permission-defaults with its confirm; Auto is never a default.
+    // agy (AT28): Skip permissions only through agent:set-permission-defaults with its confirm; an unknown level never.
     await refused({ ...ok, agy: { agyLevel: 'skip-permissions' } }).toThrow(/explicit confirmation/);
-    await refused({ ...ok, agy: { agyLevel: 'auto' } }).toThrow(/invalid agent permission/);
+    await refused({ ...ok, agy: { agyLevel: 'yolo' } }).toThrow(/invalid agent permission/);
+    // The shipped default itself holds Codex Auto-review: settings:set refuses it too, whatever the profile holds.
+    await refused(DEFAULT_AGENT_PERMISSIONS).toThrow(/explicit confirmation/);
     expect(h.saved).toHaveLength(1);
+    // agy Auto is not dangerous: a level like Plan.
+    await call(Channels.settingsSet, { patch: { agentPermissions: { ...ok, agy: { agyLevel: 'auto' } } } });
+    expect(h.saved).toHaveLength(2);
+  });
+
+  it('a patch naming a terminal backend is only saved: nothing is asked of any session', async () => {
+    const asked: string[] = [];
+    const remote = new Proxy({}, { get: (_target, name) => (asked.push(String(name)), undefined) });
+    h.sessions.set('r1', remote);
+    try {
+      for (const terminalBackend of ['cockpit-mux', 'a-value-of-an-older-build']) {
+        await call(Channels.settingsSet, { patch: { terminalBackend } });
+      }
+      expect(h.saved).toEqual([{ terminalBackend: 'cockpit-mux' }, { terminalBackend: 'a-value-of-an-older-build' }]);
+      expect(asked).toEqual([]);
+    } finally {
+      h.sessions.delete('r1');
+    }
   });
 
   it('an empty or consent-only patch saves nothing consent-shaped', async () => {
@@ -140,8 +152,7 @@ describe('settings:set and consent records', () => {
   });
 });
 
-// The renderer's half of the directory floor (`isTooBroadDirectory`) for a local project's agent links needs this
-// machine's home; it comes from main, the one place that can read it.
+// The renderer shows this machine's home (Maintenance, the log viewer); it comes from main, the one place that can read it.
 describe('app:home-dir', () => {
   it("answers this machine's home directory", async () => {
     expect(await call(Channels.appHomeDir)).toEqual({ home: homedir() });

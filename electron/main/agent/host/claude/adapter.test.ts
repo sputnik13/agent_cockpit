@@ -1,4 +1,5 @@
 /** PROVISIONAL: messages are shaped by the SDK types, not recorded transcripts. */
+import type { ClaudeSdkState } from '@shared/agent/claudeSdk';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,9 +10,9 @@ import { emptyAgentView, foldAgentEvent } from '@shared/agent/fold';
 import { pngImage } from '@shared/agent/fixtures/images';
 import { HostSession } from '../session';
 import { EventLog } from '../log';
-import { unpackedAsarPath } from './binaryPath';
-import { BYPASS_NEEDS_START, ClaudeAdapter, promptContent } from './adapter';
-import type { StartOptions } from '../adapter';
+import { CLAUDE_MIN_VERSION } from '@shared/agent/claude';
+import { BYPASS_NEEDS_START, CLAUDE_EXECUTABLE, ClaudeAdapter, needsTrustText, promptContent, SET_CWD_UNSUPPORTED, strandedText } from './adapter';
+import { ChangeDirectoryStranded, type StartOptions } from '../adapter';
 import { BrokerError, HELPER_TOO_OLD_TO_RENAME } from '../broker';
 import { ClaudeMapper } from './mapper';
 import { rejectedMcpServers } from './rejected';
@@ -53,6 +54,9 @@ function fakeSdk(init: Record<string, unknown> = {}) {
     /** What `rewindFiles` answers (null: the method is absent), and every call made of it. */
     rewindAnswer: null as null | ((id: string, dryRun: boolean) => unknown),
     rewinds: [] as { id: string; dryRun: boolean }[],
+    /** What `setCwd` answers (null: the method is absent; an Error rejects), and every directory asked for. */
+    setCwdAnswer: null as null | ((path: string) => unknown),
+    cwds: [] as string[],
     push(m: unknown) {
       queue.push(m);
       wake?.();
@@ -112,6 +116,17 @@ function fakeSdk(init: Record<string, unknown> = {}) {
       return async (id: string, o?: { dryRun?: boolean }) => {
         state.rewinds.push({ id, dryRun: o?.dryRun === true });
         return answer(id, o?.dryRun === true);
+      };
+    },
+    get setCwd() {
+      const answer = state.setCwdAnswer;
+      if (!answer) return undefined;
+      return async (path: string, ...rest: unknown[]) => {
+        state.cwds.push(path);
+        if (rest.length > 0) throw new Error(`setCwd was given more than the path: ${JSON.stringify(rest)}`);
+        const a = answer(path);
+        if (a instanceof Error) throw a;
+        return a;
       };
     },
     close: () => {
@@ -911,6 +926,37 @@ describe('ClaudeAdapter plan limits', () => {
     await adapter.stop();
   });
 
+  const settle = async () => {
+    for (let i = 0; i < 8; i += 1) await tick();
+  };
+  const event = (status: 'allowed' | 'allowed_warning' | 'rejected', rateLimitType: 'five_hour' | 'seven_day' = 'five_hour') => ({
+    type: 'rate_limit_event' as const,
+    rate_limit_info: { status, rateLimitType, utilization: 0.9 },
+    uuid: 'u-rl',
+    session_id: 's',
+  });
+
+  it('a rate-limit warning raises no notice; it re-reads the plan windows for the usage area', async () => {
+    const t = await started({}, {}, (st) => (st.usageAnswer = usage));
+    const before = t.state.usageCalls.length;
+    t.state.usageAnswer = { ...usage, rate_limits: { ...usage.rate_limits, five_hour: { utilization: 91, resets_at: null } } };
+    t.state.push(event('allowed_warning'));
+    t.state.push(event('allowed'));
+    await settle();
+    expect(t.of('notice').filter((n) => n.code === 'rate-limit')).toEqual([]);
+    expect(t.state.usageCalls.length).toBe(before + 1); // the second event came inside the throttle
+    expect(t.of('limits').at(-1)).toEqual({ type: 'limits', fiveHour: { used: 91 }, sevenDay: { used: 40 } });
+    await t.adapter.stop();
+  });
+
+  it('a refusal is still said in the transcript, and the usage area is updated too', async () => {
+    const t = await started({}, {}, (st) => (st.usageAnswer = usage));
+    t.state.push(event('rejected', 'seven_day'));
+    await settle();
+    expect(t.of('notice').filter((n) => n.code === 'rate-limit').map((n) => n.text)).toEqual(['Rate limit reached (seven_day)']);
+    await t.adapter.stop();
+  });
+
   it('publishes nothing when the answer has no limits or the call fails', async () => {
     const none = await started({}, {}, (st) => (st.usageAnswer = { rate_limits_available: false, rate_limits: null }));
     expect(none.of('limits')).toEqual([]);
@@ -966,6 +1012,46 @@ describe('ClaudeAdapter rename', () => {
     await adapter.rename('here');
     expect(local).toHaveBeenCalledWith('S3', '/r', 'here');
     expect(claudeRename).not.toHaveBeenCalled();
+    await adapter.stop();
+  });
+
+  it('a local and a remote session store the same cleaned title (one rule before both writes)', async () => {
+    // A newline, a bidi override, a zero-width space and a tab: the SDK alone would keep them all.
+    const dirty = `  fix${String.fromCharCode(0x0a)}login${String.fromCharCode(0x202e)}now${String.fromCharCode(0x200b)}${String.fromCharCode(0x09)}please  `;
+    const sdk = fakeSdk();
+    const local = vi.fn(async (_id: string, _cwd: string, _title: string) => true);
+    const here = new ClaudeAdapter({ queryFn: sdk.queryFn, sessions: sessionsWith(local), statusDelayMs: 0 });
+    await here.start({ cwd: '/r', resume: 'S1' }, () => undefined);
+    await tick();
+    await here.rename(dirty);
+    const remoteSdk = fakeSdk();
+    const claudeRename = vi.fn(async (_cwd: string, _id: string, _title: string) => true);
+    const client = { remote: true, claudeRename, setSession: async () => undefined, stop: vi.fn() } as never;
+    const there = new ClaudeAdapter({ queryFn: remoteSdk.queryFn, sessions: sessionsWith(vi.fn(async () => true)), statusDelayMs: 0 });
+    await there.start({ cwd: '/srv/x', broker: { client, id: 'a', from: 0, sessionId: 'S2', fresh: true } }, () => undefined);
+    await tick();
+    await there.rename(dirty);
+    expect(local.mock.calls[0]![2]).toBe('fix login now please');
+    expect(claudeRename.mock.calls[0]![2]).toBe('fix login now please');
+    // Nothing left to name the session after cleaning: refused, nothing written.
+    await expect(here.rename(String.fromCharCode(0x200b, 0x0a))).rejects.toThrow('Give the session a name');
+    expect(local).toHaveBeenCalledTimes(1);
+    await here.stop();
+    await there.stop();
+  });
+
+  it('a title that a session with no transcript keeps is the cleaned one', async () => {
+    const sdk = fakeSdk();
+    const rename = vi.fn(async (_id: string, _cwd: string, _title: string) => rename.mock.calls.length > 1);
+    const adapter = new ClaudeAdapter({ queryFn: sdk.queryFn, sessions: sessionsWith(rename), statusDelayMs: 0 });
+    await adapter.start({ cwd: '/r' }, () => undefined);
+    await tick();
+    await adapter.rename(`early${String.fromCharCode(0x0a)}name`);
+    adapter.send('hello');
+    sdk.state.push(result);
+    await tick();
+    await tick();
+    expect(rename.mock.calls.map((c) => c[2])).toEqual(['early name', 'early name']);
     await adapter.stop();
   });
 
@@ -1184,10 +1270,60 @@ describe('ClaudeMapper', () => {
   });
 });
 
-describe('unpackedAsarPath', () => {
-  it('redirects only a path inside app.asar', () => {
-    expect(unpackedAsarPath('/A/app.asar/n/claude', '/')).toBe('/A/app.asar.unpacked/n/claude');
-    expect(unpackedAsarPath('/repo/n/claude', '/')).toBeUndefined();
+describe("the host's own Claude CLI (none is shipped)", () => {
+  it('names the bare executable to the SDK, which never runs it (the broker spawns the binary)', async () => {
+    const { state, adapter } = await started();
+    // Without a path the SDK looks for its own platform package, which the app does not ship, and throws.
+    expect(state.options!.pathToClaudeCodeExecutable).toBe('claude');
+    expect(CLAUDE_EXECUTABLE).not.toMatch(/\.(c|m)?js$|\.tsx?$|\.jsx$/);
+    expect(typeof state.options!.spawnClaudeCodeProcess).toBe('function');
+    await adapter.stop();
+  });
+
+  const probe = (version: () => Promise<string>, auth: () => Promise<boolean | null> = async () => true) =>
+    new ClaudeAdapter({ queryFn: fakeSdk().queryFn, version, auth }).probe();
+
+  it("is available on this computer only with a CLI on the PATH at least the SDK's floor", async () => {
+    expect(await probe(async () => `${CLAUDE_MIN_VERSION} (Claude Code)`)).toEqual({ available: true, version: `${CLAUDE_MIN_VERSION} (Claude Code)` });
+    expect(await probe(async () => '99.0.0 (Claude Code)')).toMatchObject({ available: true });
+    expect(await probe(async () => Promise.reject(new Error('spawn claude ENOENT')))).toEqual({
+      available: false,
+      reason: 'claude was not found on PATH',
+    });
+    expect(await probe(async () => '2.0.0 (Claude Code)')).toEqual({
+      available: false,
+      version: '2.0.0 (Claude Code)',
+      reason: `Claude Code ${CLAUDE_MIN_VERSION} or newer is required`,
+    });
+    expect(await probe(async () => '')).toEqual({ available: false, reason: `Claude Code ${CLAUDE_MIN_VERSION} or newer is required` });
+  });
+
+  it("says 'SDK not installed' (never 'not found on PATH') until Anthropic's SDK is in the app's profile, and asks the CLI nothing", async () => {
+    let asked = 0;
+    const version = async () => {
+      asked++;
+      return Promise.reject(new Error('spawn claude ENOENT'));
+    };
+    const adapter = (sdk: ClaudeSdkState) => new ClaudeAdapter({ queryFn: fakeSdk().queryFn, version, auth: async () => true, sdkState: () => sdk });
+    expect(await adapter({ status: 'missing' }).probe()).toEqual({ available: false, reason: 'SDK not installed', sdk: { status: 'missing' } });
+    expect(await adapter({ status: 'declined' }).probe()).toMatchObject({ available: false, sdk: { status: 'declined' } });
+    const failed = await adapter({ status: 'failed', kind: 'integrity', detail: '' }).probe();
+    expect(failed.reason).toContain('SDK not installed');
+    expect(failed.reason).toContain('checksum');
+    expect(asked).toBe(0);
+    // Installed: the CLI's own checks as before.
+    expect(await adapter({ status: 'installed' }).probe()).toEqual({ available: false, reason: 'claude was not found on PATH' });
+  });
+
+  it('checks the sign-in only for a CLI that may run', async () => {
+    let asked = 0;
+    const auth = async () => {
+      asked++;
+      return false;
+    };
+    expect(await probe(async () => '1.0.0', auth)).toMatchObject({ available: false, reason: expect.stringContaining('or newer') });
+    expect(asked).toBe(0);
+    expect(await probe(async () => CLAUDE_MIN_VERSION, auth)).toMatchObject({ available: false, reason: expect.stringContaining('signed out') });
   });
 });
 
@@ -1270,6 +1406,38 @@ describe('ClaudeAdapter permission mode', () => {
     // The harness reporting the mode asked for is fine.
     state.push(status(mode));
     await tick();
+    expect(of('status')).toEqual([]);
+    await adapter.stop();
+  });
+
+  it('a Claude that refuses Auto at start (a binary or an account without it) starts at Ask, with a notice; it never fails the start', async () => {
+    const { state, adapter, events, of } = await started({}, { permissions: { permissionMode: 'auto' } }, (st) => st.refuse.add('auto'));
+    expect(state.modes).toEqual(['auto']);
+    expect(permSetting(events).current).toBe('default');
+    expect(of('session').at(-1)!.setup.permissionMode).toBe('default');
+    expect(of('notice').filter((n) => n.code === 'permission-mode')).toEqual([
+      expect.objectContaining({ level: 'warn', text: 'Claude did not take the Auto mode (Cannot set permission mode to auto): this session asks before tools that are not already allowed (Ask).' }),
+    ]);
+    expect(of('status')).toEqual([]);
+    // The mode it runs in is the one shown: a report of the refused mode afterwards ends the session.
+    state.push(status('auto'));
+    await tick();
+    expect(of('status').at(-1)).toMatchObject({ state: 'ended' });
+    await adapter.stop();
+  });
+
+  it('a Claude that answers Auto with the asking mode is adopted at Ask, with a notice', async () => {
+    const { adapter, events } = await started({}, { permissions: { permissionMode: 'auto' } }, (st) => (st.answer = 'default'));
+    expect(permSetting(events).current).toBe('default');
+    expect(events.some((e) => e.type === 'notice' && e.code === 'permission-mode' && /"auto" was not applied/.test(e.text))).toBe(true);
+    await adapter.stop();
+  });
+
+  it('a pick Claude refuses in a running session is thrown to the picker, and the mode stays', async () => {
+    const { state, adapter, events, of } = await started();
+    state.refuse.add('auto');
+    await expect(adapter.setSetting('permissionMode', 'auto')).rejects.toThrow(/Cannot set permission mode to auto/);
+    expect(permSetting(events).current).toBe('default');
     expect(of('status')).toEqual([]);
     await adapter.stop();
   });
@@ -2234,6 +2402,104 @@ describe('ClaudeAdapter under the host session: queued messages sent together', 
     await tick();
     expect(((await prompts.next()).value as SDKUserMessage).message.content).toBe('/compact');
     expect(rows().map((r) => r.text)).toEqual(['first', 'a\nb', 'c\nd', '/compact']);
+    await adapter.stop();
+  });
+});
+
+describe('ClaudeAdapter /cd (set_cwd)', () => {
+  const client = { remote: false, setSession: async () => undefined, stop: vi.fn() } as never;
+  async function moving(answer: ((path: string) => unknown) | null, broker = true) {
+    const sdk = fakeSdk();
+    sdk.state.setCwdAnswer = answer;
+    const events: AgentEvent[] = [];
+    const adapter = new ClaudeAdapter({ queryFn: sdk.queryFn, statusDelayMs: 0 });
+    await adapter.start({ cwd: '/r', ...(broker ? { broker: { client, id: 'a', from: 0, sessionId: 'S1', fresh: true } } : {}) }, (e) => events.push(e));
+    await tick();
+    const commands = () => events.filter((e) => e.type === 'commands').at(-1) as Extract<AgentEvent, { type: 'commands' }> | undefined;
+    return { ...sdk, adapter, commands };
+  }
+  const ok = (path: string) => ({ status: 'ok', cwd: path, changed: true, transcript_relocated: true });
+
+  it("offers the pane's /cd over a helper with an SDK that can move the session, in place of the binary's", async () => {
+    const { adapter, commands } = await moving(ok, true);
+    expect(adapter.capabilities().changeDirectory).toBe('relocate');
+    expect(commands()!.commands.map((c) => c.name)).toEqual(['cd', 'review']);
+    await adapter.stop();
+    for (const [answer, broker] of [
+      [null, true],
+      [ok, false],
+    ] as const) {
+      const other = await moving(answer, broker);
+      expect(other.adapter.capabilities().changeDirectory).toBeUndefined();
+      expect(other.commands()!.commands.map((c) => c.name)).toEqual(['review']);
+      await other.adapter.stop();
+    }
+  });
+
+  it('asks the binary to move with the path alone, never accepting trust for it', async () => {
+    const { adapter, state } = await moving(ok);
+    await adapter.changeDirectory('/r2');
+    expect(state.cwds).toEqual(['/r2']);
+    await adapter.stop();
+  });
+
+  it("refuses a directory Claude Code has not trusted, and the binary's own refusals, without moving back", async () => {
+    const trust = await moving(() => ({ status: 'needs_trust', directory: '/r2', trust_root: '/' }));
+    await expect(trust.adapter.changeDirectory('/r2')).rejects.toThrow(needsTrustText('/r2'));
+    expect(trust.state.cwds).toEqual(['/r2']);
+    await trust.adapter.stop();
+    const busy = await moving(() => ({ status: 'rejected', reason: 'busy', message: 'Cannot change directory while a turn is running' }));
+    await expect(busy.adapter.changeDirectory('/r2')).rejects.toThrow('Cannot change directory while a turn is running');
+    expect(busy.state.cwds).toEqual(['/r2']);
+    await busy.adapter.stop();
+    const odd = await moving(() => ({ status: 'maybe' }));
+    await expect(odd.adapter.changeDirectory('/r2')).rejects.toThrow('Claude did not say whether it moved');
+    await odd.adapter.stop();
+  });
+
+  it('moves back from another directory than asked, or from a move that left the conversation behind', async () => {
+    const elsewhere = await moving((p) => (p === '/r2' ? ok('/elsewhere') : ok(p)));
+    await expect(elsewhere.adapter.changeDirectory('/r2')).rejects.toThrow('instead of /r2, so it was moved back');
+    expect(elsewhere.state.cwds).toEqual(['/r2', '/r']);
+    await elsewhere.adapter.stop();
+    const behind = await moving((p) => ({ ...ok(p), transcript_relocated: p === '/r' }));
+    await expect(behind.adapter.changeDirectory('/r2')).rejects.toThrow('could not move the conversation');
+    expect(behind.state.cwds).toEqual(['/r2', '/r']);
+    await behind.adapter.stop();
+  });
+
+  it('fails closed when the move back is not confirmed: refused, answered elsewhere, without its conversation, or thrown', async () => {
+    const backs: Array<[string, (p: string) => unknown]> = [
+      ['refused', () => ({ status: 'needs_trust', directory: '/r' })],
+      ['rejected', () => ({ status: 'rejected', message: 'no' })],
+      ['elsewhere', () => ok('/other')],
+      ['left behind', (p) => ({ ...ok(p), transcript_relocated: false })],
+      ['thrown', () => new Error('the binary went away')],
+    ];
+    for (const [what, back] of backs) {
+      const s = await moving((p) => (p === '/r2' ? ok('/elsewhere') : back(p)));
+      const err = await s.adapter.changeDirectory('/r2').then(() => null, (e: unknown) => e);
+      expect(err, what).toBeInstanceOf(ChangeDirectoryStranded);
+      expect((err as Error).message, what).toBe(strandedText('/elsewhere', '/r2', '/r'));
+      expect(s.state.cwds, what).toEqual(['/r2', '/r']);
+      await s.adapter.stop();
+    }
+    // The conversation left behind and not taken back either: stranded in the asked directory, said so.
+    const behind = await moving((p) => ({ ...ok(p), transcript_relocated: false }));
+    await expect(behind.adapter.changeDirectory('/r2')).rejects.toThrow(strandedText('/r2', '/r2', '/r'));
+    await behind.adapter.stop();
+  });
+
+  it('answers a move to the directory it is already in (asked again) as done', async () => {
+    const s = await moving((p) => ({ status: 'ok', cwd: p, changed: false }));
+    await s.adapter.changeDirectory('/r2');
+    expect(s.state.cwds).toEqual(['/r2']);
+    await s.adapter.stop();
+  });
+
+  it('refuses where the SDK has no setCwd', async () => {
+    const { adapter } = await moving(null);
+    await expect(adapter.changeDirectory('/r2')).rejects.toThrow(SET_CWD_UNSUPPORTED);
     await adapter.stop();
   });
 });

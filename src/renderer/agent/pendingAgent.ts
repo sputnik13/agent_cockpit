@@ -10,13 +10,24 @@
  *
  * State lives in `harnessStore`, not in a component, so a hidden or remounted body can
  * never start a second host, and every await re-checks that the tab still exists.
+ *
+ * A HOST: a tab may name a host other than the project folder's (`hostId`); every question it asks main (the folder,
+ * the approval, the start) names that host, and main checks each against its own list and the project's presence
+ * there. A tab whose host is not connected WAITS (docs/design/unified-tabs.md "A tab that waits for its host"): it
+ * is accepted at once, shows that host's offline card, and asks nothing until the presence is connected. Then the
+ * folder is checked on that host (one that is missing ends the tab with the reason), and the approval is asked in
+ * the tab. A waiting tab is memory only, like every pending tab.
  */
 import { HARNESS_LABELS, isConsentRequired, type HarnessId } from '@shared/agent/types';
 import type { AgentPanePlace } from '@shared/agent/panes';
-import { agentCockpit } from '../providerClient';
+import { agentCockpit, useSessionStore } from '../providerClient';
+import { FOLDER_CHECK_DEFERRED } from '@shared/folders';
+import { reconnectPresence } from '../presence/reconnect';
+import { agentPresenceConnected, projectFolderHostOf } from './agentPresence';
 import { useWorkspaceTabsStore } from '../workspace/workspaceTabsStore';
 import { PENDING_AGENT_PREFIX, useHarnessStore } from './harnessStore';
 import { useDraftStore } from './draftStore';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 let seq = 0;
 
@@ -36,40 +47,118 @@ const nextPendingId = (): string => {
 const inFlight = new Set<string>();
 const flightKey = (projectId: string, id: string): string => `${projectId}\u0000${id}`;
 
-const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 const pendingTab = (projectId: string, id: string) =>
   useHarnessStore.getState().byProject[projectId]?.tabs.find((t) => t.agentId === id && t.pending);
 
-/** Open a pending tab for `harness` in `cwd` and resolve its consent. Returns the pending tab's agent id. */
-export function openPendingAgent(projectId: string, harness: HarnessId, cwd: string, place?: AgentPanePlace): string {
+/**
+ * Open a pending tab for `harness` in `cwd` and resolve its consent. Returns the pending tab's agent id. `hostId`
+ * names the host the session runs on; one that is the project folder's (or absent) is the project's own presence.
+ * A host that is not connected is asked for at once (the attach a create does, no window made) and the tab waits.
+ */
+export function openPendingAgent(
+  projectId: string,
+  harness: HarnessId,
+  cwd: string,
+  place?: AgentPanePlace,
+  hostId?: string | null,
+): string {
   const id = nextPendingId();
-  useHarnessStore
-    .getState()
-    .addTab(
-      projectId,
-      { agentId: id, title: HARNESS_LABELS[harness], harness, sessionId: null, cwd, pending: { cwd, phase: 'checking', ...(place ? { place } : {}) } },
-      true,
-    );
+  const home = projectFolderHostOf(projectId);
+  const away = hostId && hostId !== home ? hostId : undefined;
+  // Only a tab that NAMES its host waits: a caller with no host to name asks at once, as it always did.
+  const waits = !!hostId && !agentPresenceConnected(projectId, away);
+  useHarnessStore.getState().addTab(
+    projectId,
+    {
+      agentId: id,
+      title: HARNESS_LABELS[harness],
+      harness,
+      sessionId: null,
+      cwd,
+      ...(away ? { hostId: away } : {}),
+      pending: { cwd, phase: waits ? 'waiting' : 'checking', ...(waits ? { waited: true } : {}), ...(place ? { place } : {}) },
+    },
+    true,
+  );
   useWorkspaceTabsStore.getState().setActive(projectId, `agent:${id}`);
-  void resolvePending(projectId, id);
+  if (!waits) {
+    void resolvePending(projectId, id);
+    return id;
+  }
+  watchWaiting();
+  void reconnectPresence(projectId, hostId, cwd).then(
+    (refusal) => {
+      // Not a host that is down: nothing will ever connect it (an unknown host or project).
+      if (refusal && refusal.reason !== 'host-not-connected' && refusal.reason !== 'directory-missing') {
+        useHarnessStore.getState().patchPending(projectId, id, { phase: 'error', error: refusal.message });
+      }
+    },
+    () => undefined,
+  );
   return id;
 }
 
-/** Ask main for the record; consented starts the host, otherwise wait for Start. */
+let unwatch: (() => void) | null = null;
+
+/**
+ * Start every waiting tab whose presence is connected now (by any route: the offline card's Reconnect, the status
+ * bar, Hosts, the project being opened). One subscription for the app, installed with the first waiting tab; it
+ * reads each tab's own project and host, never the active project.
+ */
+function watchWaiting(): void {
+  if (unwatch) return;
+  unwatch = useSessionStore.subscribe(() => {
+    for (const [projectId, slice] of Object.entries(useHarnessStore.getState().byProject)) {
+      for (const tab of slice.tabs) {
+        if (tab.pending?.phase === 'waiting' && agentPresenceConnected(projectId, tab.hostId)) void resolvePending(projectId, tab.agentId);
+      }
+    }
+  });
+}
+
+/** Test-only: drop the subscription and the in-flight marks. */
+export function resetPendingAgentsForTest(): void {
+  unwatch?.();
+  unwatch = null;
+  inFlight.clear();
+}
+
+/**
+ * Ask main about the tab: its host must be connected (else the tab waits), a tab that waited has its folder checked
+ * on that host first, then the record; consented starts the host, otherwise wait for Start.
+ */
 export async function resolvePending(projectId: string, id: string): Promise<void> {
   const tab = pendingTab(projectId, id);
   const key = flightKey(projectId, id);
   if (!tab?.pending || !tab.harness || inFlight.has(key)) return;
+  const { hostId } = tab;
+  if (tab.pending.waited && !agentPresenceConnected(projectId, hostId)) {
+    // Its host went down again (or is still down after "Try again"): keep waiting, ask nothing.
+    watchWaiting();
+    useHarnessStore.getState().patchPending(projectId, id, { phase: 'waiting', error: '' });
+    return;
+  }
   inFlight.add(key);
   useHarnessStore.getState().patchPending(projectId, id, { phase: 'checking', error: '' });
   try {
-    const { consented } = await agentCockpit.agent.consentCheck(tab.harness, tab.pending.cwd, projectId);
+    if (tab.pending.waited) {
+      // The dialog could not check the folder while the host was down: it is checked now, before any approval is asked.
+      const checked = await agentCockpit.folders.check({ projectId, hostId: hostId ?? projectFolderHostOf(projectId) ?? '', path: tab.pending.cwd });
+      if (!pendingTab(projectId, id)) return;
+      if (!checked.ok && !FOLDER_CHECK_DEFERRED.includes(checked.reason)) {
+        useHarnessStore.getState().patchPending(projectId, id, { phase: 'error', error: checked.message });
+        return;
+      }
+    }
+    const { consented } = await (hostId
+      ? agentCockpit.agent.consentCheck(tab.harness, tab.pending.cwd, projectId, hostId)
+      : agentCockpit.agent.consentCheck(tab.harness, tab.pending.cwd, projectId));
     if (!pendingTab(projectId, id)) return;
     if (consented) await launchPending(projectId, id);
     else useHarnessStore.getState().patchPending(projectId, id, { phase: 'asking' });
   } catch (e) {
-    useHarnessStore.getState().patchPending(projectId, id, { phase: 'error', error: msg(e) });
+    useHarnessStore.getState().patchPending(projectId, id, { phase: 'error', error: ipcErrorText(e) });
   } finally {
     inFlight.delete(key);
   }
@@ -83,11 +172,13 @@ export async function startPending(projectId: string, id: string): Promise<void>
   inFlight.add(key);
   useHarnessStore.getState().patchPending(projectId, id, { phase: 'starting', error: '' });
   try {
-    await agentCockpit.agent.consentRecord(tab.harness, tab.pending.cwd, projectId);
+    await (tab.hostId
+      ? agentCockpit.agent.consentRecord(tab.harness, tab.pending.cwd, projectId, tab.hostId)
+      : agentCockpit.agent.consentRecord(tab.harness, tab.pending.cwd, projectId));
     if (!pendingTab(projectId, id)) return;
     await launchPending(projectId, id);
   } catch (e) {
-    useHarnessStore.getState().patchPending(projectId, id, { phase: 'error', error: msg(e) });
+    useHarnessStore.getState().patchPending(projectId, id, { phase: 'error', error: ipcErrorText(e) });
   } finally {
     inFlight.delete(key);
   }
@@ -97,16 +188,16 @@ export async function startPending(projectId: string, id: string): Promise<void>
 async function launchPending(projectId: string, id: string): Promise<void> {
   const tab = pendingTab(projectId, id);
   if (!tab?.pending || !tab.harness) return;
-  const { harness, title } = tab;
+  const { harness, title, hostId } = tab;
   const { cwd, place } = tab.pending;
   useHarnessStore.getState().patchPending(projectId, id, { phase: 'starting', error: '' });
   let agentId: string;
   try {
-    agentId = await agentCockpit.agent.start({ projectId, cwd, harness, title, ...(place ? { place } : {}) });
+    agentId = await agentCockpit.agent.start({ projectId, ...(hostId ? { hostId } : {}), cwd, harness, title, ...(place ? { place } : {}) });
   } catch (e) {
     // Main refused: the approval is not (or no longer) on record, so ask again instead of failing.
     if (isConsentRequired(e)) useHarnessStore.getState().patchPending(projectId, id, { phase: 'asking', error: '' });
-    else useHarnessStore.getState().patchPending(projectId, id, { phase: 'error', error: msg(e) });
+    else useHarnessStore.getState().patchPending(projectId, id, { phase: 'error', error: ipcErrorText(e) });
     return;
   }
   if (!pendingTab(projectId, id)) {
@@ -121,7 +212,7 @@ async function launchPending(projectId: string, id: string): Promise<void> {
   useDraftStore.getState().move(projectId, id, agentId);
   useHarnessStore
     .getState()
-    .replaceTab(projectId, id, { agentId, title, harness, sessionId: null, cwd });
+    .replaceTab(projectId, id, { agentId, title, harness, sessionId: null, cwd, ...(hostId ? { hostId } : {}) });
 }
 
 /** Cancel / close of a pending tab: nothing to end, the tab just goes. */

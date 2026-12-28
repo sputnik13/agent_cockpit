@@ -1,21 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { agentCockpit, projectProblemsFilter, selectActiveProject, useProjectsStore, useSessionStore } from '../providerClient';
-import { ipcErrorText } from '../providerClient/ipcError';
+import { agentCockpit, selectActiveProject, useProjectsStore } from '../providerClient';
 import { XtermView } from '../terminal/XtermView';
 import * as registry from '../terminal/terminalRegistry';
-import { useSettingsStore } from '../settings';
 import { usePanelFocusOverride } from '../workspace/panelFocusContext';
-import { selectActiveView, useTmuxStore } from '../tmux/tmuxStore';
-import { PaneXterm, firstPaneId } from '../tmux/PaneXterm';
-import {
-  RUN_WINDOW,
-  acquireControlSession,
-  controlBridgeReady,
-  createReservedWindow,
-  releaseControlSession,
-  whenReady,
-} from '../tmux/controlSession';
-import { Button, DropdownMenu, IconButton, PanelHeaderActions, StateBlock, type MenuEntry } from '../ui';
+import { Button, DropdownMenu, IconButton, PanelHeaderActions, StateBlock, showToast, type MenuEntry } from '../ui';
+import { ipcErrorText } from '../providerClient/ipcError';
 import { NoProjectState } from '../workspace/panelStates';
 import { ChevronDownIcon, RefreshIcon, StopIcon } from '../ui/icons';
 import { selectRecent, useRunHistoryStore, type RunActivity } from './runHistoryStore';
@@ -48,15 +37,13 @@ function RunStateLine({ activity }: { activity: RunActivity }): JSX.Element {
 
 /**
  * Per-project Run surface: an editable command bound to the active project's
- * persisted run command, plus a persistent tty with Run/Stop controls. The tty
- * backend follows the terminal-backend setting: in `session-per-tab` mode it is
- * a dedicated `run` tmux session via XtermView; in `control-mode` it is the
- * control session's `run-1` window pane.
+ * persisted run command, plus a persistent tty with Run/Stop controls: a
+ * dedicated terminal with key `run` (an `XtermView` of kind `run`), separate
+ * from the project's terminal tabs.
  */
 const RUN_KEY = 'run';
 
 export function RunPanel(): JSX.Element {
-  const backend = useSettingsStore((s) => s.settings.terminalBackend);
   const activeId = useProjectsStore((s) => s.activeId);
   const project = useProjectsStore(selectActiveProject);
   const setRunCommand = useProjectsStore((s) => s.setRunCommand);
@@ -64,18 +51,6 @@ export function RunPanel(): JSX.Element {
   const [draft, setDraft] = useState(saved);
   const [resetToken, setResetToken] = useState(0);
 
-  const control = backend === 'control-mode';
-  const windowOrder = useTmuxStore((s) => selectActiveView(s).windowOrder);
-  const windows = useTmuxStore((s) => selectActiveView(s).windows);
-  // The control session the run window lives in failed to open (or ended): say so rather than wait forever.
-  const runOpenError = useTmuxStore((s) => selectActiveView(s).openError);
-  // While main reattaches a dropped link, an open that failed meanwhile is not a failure yet (as in the terminal).
-  const reconnecting = useSessionStore((s) => (activeId ? s.statuses[activeId]?.state === 'reconnecting' : false));
-  const runWindowId = control ? windowOrder.find((id) => windows[id]?.name === RUN_WINDOW) ?? null : null;
-  const runPaneId = control && runWindowId ? firstPaneId(windows[runWindowId]?.layout ?? null) : null;
-  // Per-project guard so the on-demand create fires at most once per project
-  // (runWindowId stays null until tmux's %window-add lands in the store).
-  const creatingRunFor = useRef<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const recent = useRunHistoryStore(selectRecent(activeId));
   const activity = useRunHistoryStore((s) => (activeId ? s.activity[activeId] : undefined));
@@ -94,24 +69,6 @@ export function RunPanel(): JSX.Element {
     setDraft(saved);
   }, [activeId, saved]);
 
-  // In control mode, share the project's control session with the terminal panel.
-  useEffect(() => {
-    if (!control || !activeId || !controlBridgeReady()) return;
-    acquireControlSession(activeId);
-    return () => releaseControlSession();
-  }, [control, activeId]);
-
-  // On-demand creation: opening the Run panel while `showRunPanel` is off (so
-  // ensureWindows never created `run-1`) creates the window now. Guarded per
-  // project so it fires once; reconcile keeps that single survivor afterward.
-  useEffect(() => {
-    if (!control || !activeId || !controlBridgeReady()) return;
-    if (runWindowId || creatingRunFor.current === activeId) return;
-    creatingRunFor.current = activeId;
-    // Named: the project may no longer be on screen once its session is ready.
-    void whenReady(activeId).then(() => createReservedWindow(RUN_WINDOW, activeId));
-  }, [control, activeId, runWindowId]);
-
   if (!activeId) {
     return (
       <NoProjectState detail="Open a project to set and run its command." />
@@ -123,33 +80,34 @@ export function RunPanel(): JSX.Element {
     if (next !== saved) void setRunCommand(activeId, next.length > 0 ? next : null);
   };
 
-  /** Type into the run terminal; false when there is none to type into yet (control mode before `run-1` exists). */
-  const sendToTty = (data: string): boolean => {
-    if (control) {
-      if (!runPaneId) return false;
-      void useTmuxStore.getState().sendInput(activeId, runPaneId, data);
+  /** Type into the run terminal (named: the write reaches this project's own run terminal). */
+  const sendToTty = async (data: string): Promise<boolean> => {
+    try {
+      await agentCockpit.terminal.write(RUN_KEY, data, undefined, activeId);
       return true;
+    } catch (err) {
+      showToast({ tone: 'error', message: 'Could not send to the run terminal', detail: ipcErrorText(err) });
+      return false;
     }
-    void agentCockpit.terminal.write(RUN_KEY, data, undefined, activeId);
-    return true;
   };
 
+  // The state line records an action only once the write was accepted.
   const run = (): void => {
     const cmd = draft.trim();
     if (!cmd) return;
     persist();
-    if (sendToTty(`${cmd}\n`)) useRunHistoryStore.getState().recordRun(activeId, cmd);
+    void sendToTty(`${cmd}\n`).then((ok) => {
+      if (ok) useRunHistoryStore.getState().recordRun(activeId, cmd);
+    });
   };
   const stop = (): void => {
-    if (sendToTty('\x03')) useRunHistoryStore.getState().recordStop(activeId); // Ctrl-C
+    void sendToTty('\x03').then((ok) => {
+      // Ctrl-C
+      if (ok) useRunHistoryStore.getState().recordStop(activeId);
+    });
   };
   const reset = (): void => {
-    if (control) {
-      // Named: `-t %N` is only unique per tmux server, so the reset must reach this project's own.
-      if (runPaneId) void useTmuxStore.getState().command(`respawn-pane -k -t ${runPaneId}`, activeId);
-    } else {
-      void registry.reset(activeId, 'run', RUN_KEY).then(() => setResetToken((n) => n + 1));
-    }
+    void registry.reset(activeId, 'run', RUN_KEY).then(() => setResetToken((n) => n + 1));
   };
 
   const field =
@@ -166,11 +124,17 @@ export function RunPanel(): JSX.Element {
       },
     })),
     { type: 'separator' },
-    { label: 'Clear recent commands', onSelect: () => useRunHistoryStore.getState().clearRecent(activeId) },
+    {
+      label: 'Clear recent commands',
+      onSelect: () => {
+        useRunHistoryStore.getState().clearRecent(activeId);
+        // The menu (and its item) is gone: put the keyboard back on the command field, after the menu has closed.
+        window.setTimeout(() => inputRef.current?.focus(), 0);
+      },
+    },
   ];
-  // Nothing set up yet for this project: say what the panel is for, above the (empty) run terminal. Not while the
-  // body itself is a state (the run window starting or failed), which already fills the panel.
-  const firstUse = saved === '' && recent.length === 0 && !activity && !(control && !runPaneId);
+  // Nothing set up yet for this project: say what the panel is for, above the (empty) run terminal.
+  const firstUse = saved === '' && recent.length === 0 && !activity;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
@@ -231,38 +195,7 @@ export function RunPanel(): JSX.Element {
         </div>
       ) : null}
       <div className="relative min-h-0 flex-1">
-        {control ? (
-          runPaneId ? (
-            <PaneXterm projectId={activeId} paneId={runPaneId} />
-          ) : (
-            runOpenError && reconnecting ? (
-              <StateBlock kind="loading" title="Reconnecting to the run window…" />
-            ) : runOpenError ? (
-              <StateBlock
-                kind="error"
-                title="The run window could not start"
-                detail={ipcErrorText(runOpenError)}
-                logged
-                logsFilter={projectProblemsFilter(activeId)}
-                actions={[{ label: 'Retry', primary: true, onAction: () => acquireControlSession(activeId) }]}
-              />
-            ) : (
-              <StateBlock
-                kind="loading"
-                title="Starting the run window…"
-                detail="Run uses its own tmux window, separate from your terminal tabs."
-              />
-            )
-          )
-        ) : (
-          <XtermView
-            projectId={activeId}
-            terminalKey={RUN_KEY}
-            kind="run"
-            visible
-            resetToken={resetToken}
-          />
-        )}
+        <XtermView projectId={activeId} terminalKey={RUN_KEY} kind="run" visible resetToken={resetToken} />
       </div>
     </div>
   );

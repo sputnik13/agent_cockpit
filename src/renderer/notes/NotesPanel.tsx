@@ -5,10 +5,13 @@ import { useProjectsStore } from '../providerClient';
 import {
   Badge,
   Button,
+  FilterChip,
   IconButton,
   Panel,
   PanelBody,
   PanelHeaderActions,
+  SEARCH_INPUT_CLASS,
+  SearchField,
   StateBlock,
   Toolbar,
   ToolbarSpacer,
@@ -18,45 +21,29 @@ import {
 import { NoProjectState } from '../workspace/panelStates';
 import { useWorkspaceControlsStore } from '../workspace/workspaceControlsStore';
 import { PanelIds } from '../workspace/panelIds';
-import { CheckIcon, CloseIcon, CopyIcon, RefreshIcon, SearchIcon } from '../ui/icons';
+import { focusPanel } from '../workspace/panelFocus';
+import { CheckIcon, CloseIcon, CopyIcon, RefreshIcon } from '../ui/icons';
 import type { NoteRecord } from '@shared/ipc/channels';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 const DEFAULT_FILTER: NoteFilter = { open: true, resolved: false, text: '' };
 
 /** A filter chip (ui-design-language.md, "Filter chip"): a rounded toggle with a label and a count. */
-function FilterChip({
-  label,
-  count,
-  on,
-  onToggle,
-}: {
-  label: string;
-  count: number;
-  on: boolean;
-  onToggle: () => void;
-}): JSX.Element {
-  return (
-    <button
-      type="button"
-      aria-pressed={on}
-      onClick={onToggle}
-      className={cn(
-        'inline-flex h-[22px] shrink-0 items-center gap-[4px] rounded-full border px-[8px] text-[12px] outline-none focus-ring transition-colors',
-        on ? 'border-accent bg-accent/15 text-fg-strong' : 'border-control-edge text-dim hover:text-fg',
-      )}
-    >
-      {on ? <CheckIcon size={12} aria-hidden /> : null}
-      {label}
-      <span className="font-semibold tabular-nums">{count}</span>
-    </button>
-  );
-}
-
 function NoteRow({ note }: { note: NoteRecord }): JSX.Element {
   const setResolved = useNotesStore((s) => s.setResolved);
   const remove = useNotesStore((s) => s.remove);
   const resolved = isResolved(note);
   const ref = lineRef(note);
+  // A failed write says so (the list is unchanged); a finished one may remove the focused button from the list
+  // (resolving while only Open shows, deleting), so the keyboard goes back into the panel.
+  const act = async (what: string, run: () => Promise<void>): Promise<void> => {
+    try {
+      await run();
+      focusPanel(PanelIds.notes);
+    } catch (err) {
+      showToast({ tone: 'error', message: `Could not ${what}`, detail: ipcErrorText(err) });
+    }
+  };
   return (
     <li className="flex items-start gap-[8px] border-l-2 border-transparent px-[8px] py-[6px] hover:bg-elev">
       <span className="w-[44px] shrink-0 pt-[1px] font-mono text-[11px] text-dim" title={ref ? `Line ${note.line}` : undefined}>
@@ -79,15 +66,15 @@ function NoteRow({ note }: { note: NoteRecord }): JSX.Element {
         </div>
       </div>
       {resolved ? (
-        <IconButton label="Reopen note" size="sm" onClick={() => void setResolved(note.id, false)}>
+        <IconButton label="Reopen note" size="sm" onClick={() => void act('reopen the note', () => setResolved(note.id, false))}>
           <RefreshIcon />
         </IconButton>
       ) : (
-        <IconButton label="Resolve note" size="sm" onClick={() => void setResolved(note.id, true)}>
+        <IconButton label="Resolve note" size="sm" onClick={() => void act('resolve the note', () => setResolved(note.id, true))}>
           <CheckIcon />
         </IconButton>
       )}
-      <IconButton label="Delete note" size="sm" onClick={() => void remove(note.id)}>
+      <IconButton label="Delete note" size="sm" onClick={() => void act('delete the note', () => remove(note.id))}>
         <CloseIcon />
       </IconButton>
     </li>
@@ -129,7 +116,7 @@ export function NotesPanel(): JSX.Element {
       await navigator.clipboard.writeText(await exportMarkdown());
       showToast({ tone: 'success', message: 'Copied all notes as Markdown' });
     } catch (err) {
-      showToast({ tone: 'error', message: 'Could not copy the notes', detail: err instanceof Error ? err.message : String(err) });
+      showToast({ tone: 'error', message: 'Could not copy the notes', detail: ipcErrorText(err) });
     }
   }
 
@@ -209,17 +196,16 @@ export function NotesPanel(): JSX.Element {
           />
         </div>
         <ToolbarSpacer />
-        <label className="flex h-[24px] w-[160px] items-center gap-[4px] rounded border border-control-edge bg-bg px-[6px] focus-within:outline focus-within:outline-2 focus-within:outline-[var(--color-focus)]">
-          <SearchIcon size={12} className="text-dim" aria-hidden />
+        <SearchField className="w-[160px]">
           <input
             type="search"
             aria-label="Filter notes"
             placeholder="Filter notes"
             value={filter.text}
             onChange={(e) => setFilter((f) => ({ ...f, text: e.target.value }))}
-            className="min-w-0 flex-1 bg-transparent text-[12px] text-fg outline-none placeholder:text-dim"
+            className={SEARCH_INPUT_CLASS}
           />
-        </label>
+        </SearchField>
       </Toolbar>
       <PanelBody>{body()}</PanelBody>
       <div className="flex shrink-0 flex-col gap-[4px] border-t border-edge bg-panel px-[8px] py-[6px]">

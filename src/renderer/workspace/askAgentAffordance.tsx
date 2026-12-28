@@ -1,7 +1,6 @@
 /**
  * "Ask an agent" for a terminal view (docs/design/unified-tabs.md "Hand-offs"): the entry
- * points shared by every terminal surface, so the control-mode pane and the session-per-tab / mux
- * terminal behave the same.
+ * points of every terminal view (`XtermView`), so every terminal behaves the same.
  *
  * - A right-click on a terminal that HAS a selection opens a one-item menu at the pointer. With no selection
  *   nothing is intercepted, so a program that uses the right button (mouse reporting) is untouched.

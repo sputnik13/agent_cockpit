@@ -123,7 +123,7 @@ func normalisePath(p string) string {
 	for len(out) > 1 && strings.HasSuffix(out, string(filepath.Separator)) {
 		out = out[:len(out)-1]
 	}
-	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+	if runtime.GOOS == "darwin" {
 		out = strings.ToLower(out)
 	}
 	return out

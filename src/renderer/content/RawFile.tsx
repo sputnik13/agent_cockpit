@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useProjectsStore } from '../providerClient';
 import { ipcErrorText } from '../providerClient/ipcError';
 import { resolveLanguage } from './highlight/languages';
 import { useHighlightedTokens } from './highlight/useHighlightedTokens';
 import { CodeLineTokens } from './highlight/CodeTokens';
-import { lineNotesByLine, useNotesStore } from '../notes';
+import { useLineNotes } from './useLineNotes';
 import { BinaryPlaceholder } from './BinaryPlaceholder';
 import { CodeRow } from './CodeRow';
-import { contentReads, useContentAddress, useContentLocation } from './contentLocation';
+import { contentReads, useContentAddress } from './contentLocation';
 
 /**
  * RawFile's classification of a path's bytes once its ONE `readFile` call
@@ -118,6 +117,7 @@ export function RawFile({
     | { kind: 'binary'; sizeBytes: number }
     | { kind: 'too-large'; sizeBytes: number }
     | { kind: 'missing' }
+    | { kind: 'not-regular' }
   >({ kind: 'loading' });
 
   const readAt = useContentAddress();
@@ -136,6 +136,10 @@ export function RawFile({
       if (r.content !== null) {
         setState({ kind: 'text', content: r.content });
         onBinaryConfirmed?.({ kind: 'text', sizeBytes: r.sizeBytes });
+      } else if (r.notRegular === true) {
+        // A device, FIFO, socket or directory: never read (main refused it at the stat); the view says so.
+        setState({ kind: 'not-regular' });
+        onBinaryConfirmed?.({ kind: 'missing' });
       } else if (r.truncated) {
         setState({ kind: 'too-large', sizeBytes: r.sizeBytes });
         onBinaryConfirmed?.({ kind: 'too-large', sizeBytes: r.sizeBytes });
@@ -191,6 +195,8 @@ export function RawFile({
           File too large to display inline ({fmtSize(state.sizeBytes)}).
         </div>
       );
+    case 'not-regular':
+      return <div style={{ padding: 16, color: 'var(--fg-dim)' }}>Not a regular file (a device, pipe, socket or directory), so it is not shown.</div>;
     case 'missing':
       return highlight ? (
         <BinaryPlaceholder mode="rendered" reason="missing" />
@@ -242,23 +248,11 @@ function RawText({
   // entirely rather than computing and discarding it.
   const hl = useHighlightedTokens(content, highlight ? lang : null);
 
-  // Line notes are those taken at this tab's location (step 4, P4.3; null: the project's home).
-  const location = useContentLocation();
-  const notes = useNotesStore((s) => s.notes);
-  const load = useNotesStore((s) => s.load);
-  const addLineNote = useNotesStore((s) => s.addLineNote);
-  const removeNote = useNotesStore((s) => s.remove);
-  const activeId = useProjectsStore((s) => s.activeId);
-  const [composing, setComposing] = useState<number | null>(null);
-
-  // Load the active project's notes so this file's anchors render even when the
-  // Notes panel is closed (idempotent; the store holds one slice per project).
-  useEffect(() => {
-    void load();
-  }, [activeId, load]);
+  // Line notes are those taken at this tab's location (step 4; null: the project's home).
+  // Also loads the active project's notes, so this file's anchors render with the Notes panel closed.
+  const { notesByLine, composing, setComposing, addNote, removeNote } = useLineNotes(filePath);
 
   const textLines = useMemo(() => content.split('\n'), [content]);
-  const notesByLine = useMemo(() => lineNotesByLine(notes, filePath, location), [notes, filePath, location]);
   // Re-check `highlight` here too, not just via the hook's own lang===null
   // gate: if `highlight` flips true→false, `hl` can still read a stale
   // 'ready' state for one render until the hook's effect catches up. Gating
@@ -294,11 +288,11 @@ function RawText({
             liveText={text}
             onAddNote={setComposing}
             onSubmitNote={(body) => {
-              void addLineNote(filePath, lineNo, text, body, location);
+              addNote(lineNo, text, body);
               setComposing(null);
             }}
             onCancelNote={() => setComposing(null)}
-            onDeleteNote={(id) => void removeNote(id)}
+            onDeleteNote={removeNote}
           >
             {tokenLines?.[i] ? <CodeLineTokens line={tokenLines[i]} /> : text}
           </CodeRow>

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import {
   existsSync,
   mkdtempSync,
@@ -12,10 +12,10 @@ import {
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { basename, dirname, join, resolve } from 'node:path';
+import { isAppOrMuxExecutable, processTable } from './lib/process-table.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const runRoot = mkdtempSync(join(tmpdir(), 'agent-cockpit-mux-e2e-run-'));
-const socket = `ac-e2e-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
 const readyFile = join(runRoot, 'runner-ready');
 const sigkillCheck = process.argv.includes('--verify-sigkill-cleanup');
 const selfTestEntrypoint =
@@ -33,36 +33,6 @@ let receivedSignal = null;
 let runnerIdentity = null;
 let signalEscalationTimer;
 
-function processTable() {
-  return execFileSync('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,lstart=,command='], {
-    encoding: 'utf8',
-  })
-    .split('\n')
-    .map((line) => {
-      const match = line
-        .trim()
-        .match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w+\s+\w+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/);
-      return match
-        ? {
-            pid: Number(match[1]),
-            ppid: Number(match[2]),
-            pgid: Number(match[3]),
-            state: match[4],
-            started: match[5],
-            command: match[6],
-          }
-        : null;
-    })
-    .filter(Boolean);
-}
-
-function isAppOrMuxExecutable(entry) {
-  return (
-    /(?:^|[\/\s])cockpit-mux(?:-[^/\s]+)?(?:\s|$)/.test(entry.command) ||
-    entry.command.includes('Agent Cockpit.app/Contents/MacOS/Agent Cockpit')
-  );
-}
-
 function commandIsInRunRoot(entry) {
   // /var/folders and /private/var/folders may refer to the same macOS path.
   return entry.command.includes(basename(runRoot));
@@ -77,7 +47,6 @@ function writeJsonAtomically(path, value) {
 function startGuardian() {
   if (selfTest || process.env.COCKPIT_E2E_ROOT_FILE)
     writeFileSync(process.env.COCKPIT_E2E_ROOT_FILE ?? join(runRoot, 'run-root'), runRoot);
-  writeFileSync(join(runRoot, 'tmux-socket'), socket);
   const owner = processTable().find((entry) => entry.pid === process.pid);
   if (!owner) throw new Error('could not capture e2e supervisor process identity for guardian');
   writeJsonAtomically(join(runRoot, 'supervisor-owner.json'), owner);
@@ -86,7 +55,6 @@ function startGuardian() {
     [
       join(root, 'scripts', 'mux-e2e-guardian.mjs'),
       runRoot,
-      socket,
       process.env.COCKPIT_E2E_GUARDIAN_REPORT ?? '',
     ],
     {
@@ -213,25 +181,6 @@ function signalObservedGroup(pgid, signal) {
   }
 }
 
-function killTestTmuxServer() {
-  try {
-    execFileSync('tmux', ['-L', socket, 'kill-server'], { stdio: 'ignore' });
-  } catch {
-    // The unique test server may never have started or may already be gone.
-  }
-}
-
-function testTmuxServerIsGone() {
-  try {
-    execFileSync('tmux', ['-L', socket, 'display-message', '-p', '#{socket_path}'], {
-      stdio: 'ignore',
-    });
-    return false;
-  } catch {
-    return true;
-  }
-}
-
 async function waitUntil(predicate, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -256,13 +205,9 @@ async function cleanup(runner, pgid) {
     rememberOwnedProcessGroups();
     return ![...observedGroups.keys()].some((group) => liveGroupMembers(group).length > 0);
   }, 2_000);
-  killTestTmuxServer();
-  await waitUntil(testTmuxServerIsGone, 2_000);
-  if (!testTmuxServerIsGone())
-    throw new Error(`isolated tmux server for socket ${socket} survived teardown`);
 
   // Mux daemons are detached by Electron; their --home path is unique to this
-  // run. Never use a broad pkill or touch the developer's default tmux socket.
+  // run. Never use a broad pkill or touch the developer's own mux daemon.
   const scopedMux = () =>
     processTable().filter((entry) => commandIsInRunRoot(entry) && isAppOrMuxExecutable(entry));
   for (const entry of scopedMux()) {
@@ -356,7 +301,6 @@ if (!selfTest && process.env.COCKPIT_E2E_GREP) {
 
 const env = {
   ...process.env,
-  AC_TMUX_SOCKET: socket,
   COCKPIT_E2E_TEMP_ROOT: runRoot,
   COCKPIT_E2E_RESULTS_DIR: join(runRoot, 'results'),
   COCKPIT_E2E_READY_FILE: readyFile,
@@ -409,7 +353,6 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
             process.kill(entry.pid, 'SIGKILL');
           } catch {}
         }
-        killTestTmuxServer();
       } catch {}
     }, 2_000);
     signalEscalationTimer.unref();
@@ -475,7 +418,7 @@ if (selfTestInterrupt && receivedSignal !== 'SIGINT')
   throw new Error('interrupt cleanup self-test did not observe SIGINT');
 if (sigkillCheck) {
   console.log(
-    'SIGKILL cleanup passed: the Playwright process group, scoped mux/app, and isolated tmux server were reaped.',
+    'SIGKILL cleanup passed: the Playwright process group, scoped mux/app were reaped.',
   );
 } else if (selfTest) {
   try {

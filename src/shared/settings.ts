@@ -22,10 +22,10 @@ import {
 export type ThemeId = 'solarized-dark' | 'solarized-light';
 
 /**
- * Keys kept in the file for older builds and derived from other settings; they have no row in Preferences and a
+ * Keys kept in the file for older builds, derived from other settings or fixed; they have no row in Preferences and a
  * settings patch does not set them (normalizing derives them again).
  */
-export const LEGACY_MIRROR_KEYS = ['theme'] as const;
+export const LEGACY_MIRROR_KEYS = ['theme', 'terminalBackend'] as const;
 
 /**
  * The `theme` an older build should read for a scheme: Solarized Light for a light scheme, else Solarized Dark. A user
@@ -38,23 +38,17 @@ export function legacyThemeFor(scheme: AnySchemeId, stored?: unknown): ThemeId {
 }
 
 /**
- * Terminal backend: `session-per-tab` runs one tmux session per terminal tab
- * (the original model); `control-mode` drives a single per-project `tmux -CC`
- * control session mapping tmux windows->tabs and panes->splits.
+ * The terminal backend. Cockpit mux is the only one: the value is a constant, written to the settings file only so an
+ * older build that opens the profile reads it (docs/DESIGN.md "Terminal backend default"). Whatever a file holds for
+ * it, or none, normalizes to this value; nothing is migrated.
  */
-export type TerminalBackend = 'session-per-tab' | 'control-mode' | 'cockpit-mux';
+export const TERMINAL_BACKEND = 'cockpit-mux';
+export type TerminalBackend = typeof TERMINAL_BACKEND;
 
 /**
- * xterm renderer for control-mode panes. `dom` is xterm's built-in renderer
- * (no addon) — broadly compatible and artifact-free. `webgl` paints to a GPU
- * canvas (cheaper layout for large grids) but is opt-in: on this xterm line it
- * can briefly show stale cells right after a pane first loads. Canvas is
- * intentionally absent — xterm deprecated it and there is no clean release for
- * our xterm major, so the realistic choices are `dom` (default) and `webgl`.
- */
-/**
- * Control-mode pane renderer. `dom` and `webgl` both use the xterm.js adapter
- * (the latter loads xterm's WebGL addon); `wterm` uses the wterm adapter (DOM
+ * Terminal pane renderer. `dom` and `webgl` both use the xterm.js adapter
+ * (the latter loads xterm's WebGL addon, opt-in: it can briefly show stale
+ * cells right after a pane first loads); `wterm` uses the wterm adapter (DOM
  * rendering + the libghostty VT core). Default `dom`.
  */
 export type TerminalRenderer = 'dom' | 'webgl' | 'wterm';
@@ -70,21 +64,21 @@ export const MUX_SCROLLBACK_LINES_MAX = 1_000_000;
 export type DiagramWidth = 'centered' | 'natural' | 'fit';
 
 /**
- * How a project's dev environment (its control-mode tmux server and therefore
- * every pane / process beneath it) is launched on the host. `systemd-scope`
- * wraps the tmux server in a memory-capped systemd transient scope (the default,
- * Linux + lingering only); `tmux` is straight tmux with no cap — both an explicit
- * choice AND the automatic, surfaced fallback when a host can't support the scope.
- * (`devcontainer` is reserved for a future mode and is not offered here.)
+ * How a remote host's terminals (the Cockpit mux daemon and every pane beneath it)
+ * are started. `systemd-scope` starts the daemon in a memory-capped systemd
+ * transient scope (the default, Linux + lingering only); `none` starts it with no
+ * cap, both an explicit choice and the automatic, surfaced fallback when a host
+ * cannot run the scope. A stored value other than `systemd-scope` (an older
+ * build's uncapped value included) reads as `none`; an older build reads `none` as
+ * its default, the cap.
  */
-export type DevEnvMode = 'systemd-scope' | 'tmux';
+export type DevEnvMode = 'systemd-scope' | 'none';
 
 export interface DevEnvConfig {
   mode: DevEnvMode;
-  /** Hard memory cap (MB) applied to each project's tmux server in
-   *  `systemd-scope` mode (`MemoryMax`). Ignored by `tmux` mode. */
+  /** Hard memory cap (MB) of the host's scope in `systemd-scope` mode (`MemoryMax`). Ignored by `none`. */
   memoryMaxMb: number;
-  /** `TasksMax` (process/task limit) of the `systemd-scope` cap. Ignored by `tmux` mode. */
+  /** `TasksMax` (process/task limit) of the `systemd-scope` cap. Ignored by `none`. */
   tasksMax: number;
 }
 
@@ -116,13 +110,13 @@ export interface AppSettings {
   fontFamily: string;
   /** Base monospace font size in px. */
   fontSize: number;
-  /** Which terminal backend the workbench uses. */
+  /** Legacy mirror for older builds ({@link LEGACY_MIRROR_KEYS}): always {@link TERMINAL_BACKEND}. */
   terminalBackend: TerminalBackend;
   /** Persist Cockpit-mux screen content and scrollback for crash recovery. */
   muxPersistScrollback: boolean;
   /** Target number of physical lines retained in each live Cockpit-mux pane. */
   muxScrollbackLines: number;
-  /** xterm renderer for control-mode panes. */
+  /** Terminal pane renderer. */
   terminalRenderer: TerminalRenderer;
   /**
    * Show all changed files in the Changes panel, including entries the watch
@@ -131,28 +125,26 @@ export interface AppSettings {
    */
   showAllChanges: boolean;
   /**
-   * Show the Run panel and create its dedicated `run-1` tmux window. Off by
-   * default — the panel consumes a lot of space and isn't always useful. When
-   * off, the Run panel is omitted from the default layout and `run-1` is not
-   * created on attach; it remains available in the Panels reopen menu and is
-   * created on demand when opened. An already-existing `run-1` is never reaped
-   * because of this setting.
+   * Show the Run panel in the default layout. Off by default — the panel
+   * consumes a lot of space and isn't always useful. When off it remains
+   * available in the Panels reopen menu; its terminal is created on demand when
+   * it is opened, and an existing one is never ended because of this setting.
    */
   showRunPanel: boolean;
   /**
    * Idle timeout (minutes) after which an unused remote session is aged out
-   * (disconnected via clean teardown; the project stays in the list and
-   * server-side tmux survives). `0` disables aging-out entirely. Default 20.
+   * (disconnected via clean teardown; the project stays in the list and the
+   * host's mux daemon and its panes keep running). `0` disables aging-out entirely. Default 20.
    */
   sessionIdleTimeoutMin: number;
   /**
    * How each project's dev environment is launched on the host (global, applies
-   * to all projects for now). Default: `systemd-scope` capped at 16 GB; falls
-   * back to straight `tmux` (surfaced) on hosts that can't support the scope.
+   * to all projects for now). Default: `systemd-scope` (see {@link DevEnvMode});
+   * falls back to `none` (surfaced) on hosts that can't support the scope.
    */
   devEnv: DevEnvConfig;
   /**
-   * Enable byobu/screen-style keybindings in the control-mode terminal: a
+   * Enable byobu/screen-style keybindings in the terminal: a
    * `Ctrl+a` prefix (z=zoom, n/p=next/prev tab, a=literal Ctrl+a) plus
    * Shift+Arrow pane navigation. On by default so Cockpit mux follows the
    * established Byobu contract; `Ctrl+a,a` forwards a literal Ctrl+a to the
@@ -161,37 +153,11 @@ export interface AppSettings {
    */
   byobuKeybindings: boolean;
   /**
-   * When on, the Changes view auto-selects the worktree matching the active
-   * terminal pane's current directory (longest-prefix match against the known
-   * worktree list). Updates within ~1.5 s of a `cd`. Off by default.
+   * When on, the active worktree follows the session directory of the shown agent tab
+   * (longest-prefix match against the known worktree list; `worktreeForCwd`). It does not
+   * follow a terminal pane's directory. Off by default.
    */
   followTerminalCwd: boolean;
-  /**
-   * Derive tmux session names from a hash of the project ROOT (local rootPath /
-   * remote repo path) instead of the per-machine random project id. When on,
-   * opening the same project from different client machines maps to the SAME
-   * tmux session, so they share it (attach to the same panes). Off by default —
-   * turning it on changes session names, leaving any existing per-machine
-   * sessions orphaned (one-time). Resolved at session-open time, so toggling
-   * never renames a live session. Mainly useful for remote projects.
-   */
-  deterministicSessionNames: boolean;
-  /**
-   * Enable tmux server-side flow control (pause-mode) for control-mode terminals
-   * on tmux >= 3.2. When on, the client sets `refresh-client -fpause-after=N` so
-   * tmux pauses a pane's output (and the client resumes + re-seeds it on focus)
-   * if the client falls behind — bounding memory for a flooding pane. Off by
-   * default: it switches `%output` to `%extended-output` server-side and needs
-   * live verification per host, so it is opt-in. No effect on tmux < 3.2.
-   */
-  tmuxPauseMode: boolean;
-  /**
-   * Use tmux format subscriptions (`refresh-client -B`) for control-mode pane
-   * titles and mouse flags on tmux >= 3.2, instead of screen-scraping titles and
-   * polling `display-message` for mouse mode. tmux pushes `%subscription-changed`
-   * when a subscribed format changes. Off by default: experimental and host-
-   * dependent. On tmux < 3.2 (or when off) the scrape/poll path is used. */
-  tmuxFormatSubscriptions: boolean;
   /**
    * Comfortable column count for the workgraph side-by-side `Columns` view. Up to
    * this many pinned-epic columns fill the panel; pinning beyond it is
@@ -294,7 +260,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   darkScheme: DEFAULT_DARK_SCHEME_ID,
   fontFamily: 'SF Mono',
   fontSize: 13,
-  terminalBackend: 'control-mode',
+  terminalBackend: TERMINAL_BACKEND,
   muxPersistScrollback: true,
   muxScrollbackLines: 10_000,
   terminalRenderer: 'dom',
@@ -304,9 +270,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   devEnv: { mode: 'systemd-scope', memoryMaxMb: DEFAULT_DEV_ENV_MEMORY_MB, tasksMax: DEFAULT_DEV_ENV_TASKS_MAX },
   byobuKeybindings: true,
   followTerminalCwd: false,
-  deterministicSessionNames: false,
-  tmuxPauseMode: false,
-  tmuxFormatSubscriptions: false,
   workgraphColumnsSoftCap: 2,
   wrapLines: false,
   renderedDiffHighlighting: true,
@@ -315,6 +278,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   diagramWidth: 'centered',
   agentConsent: emptyAgentConsent(),
   agentNotify: false,
+  // The shipped default: what a brand-new profile's first file records and what Reset goes back to. A value that is
+  // NOT stored reads as Ask (`normalizeAgentPermissions`), so `normalizeSettings({})` differs from this in this key.
   agentPermissions: DEFAULT_AGENT_PERMISSIONS,
   agentIdleMinutes: 0,
 };
@@ -333,7 +298,7 @@ export const SESSION_IDLE_TIMEOUT_MAX_MIN = 1440;
 export const WORKGRAPH_COLUMNS_SOFT_CAP_MIN = 1;
 export const WORKGRAPH_COLUMNS_SOFT_CAP_MAX = 6;
 
-/** Floor for the dev-env memory cap (MB). Below this a tmux server can't run. */
+/** Floor for the dev-env memory cap (MB). Below this the mux daemon and a shell can't run. */
 export const DEV_ENV_MEMORY_MIN_MB = 256;
 /**
  * Bounds for `structuredFoldMaxMb` (MB). Name and bounds PINNED here — see
@@ -401,19 +366,6 @@ export const FONT_FAMILY_OPTIONS: SelectOptionDef[] = [
   'monospace',
 ].map((f) => ({ value: f, label: f }));
 
-export const FONT_SIZE_OPTIONS: SelectOptionDef[] = [10, 11, 12, 13, 14, 15, 16, 18, 20].map(
-  (n) => ({
-    value: String(n),
-    label: `${n}px`,
-  }),
-);
-
-export const TERMINAL_BACKEND_OPTIONS: SelectOptionDef[] = [
-  { value: 'session-per-tab', label: 'Session per tab' },
-  { value: 'control-mode', label: 'tmux control mode (-CC)' },
-  { value: 'cockpit-mux', label: 'Cockpit mux (experimental)' },
-];
-
 export const TERMINAL_RENDERER_OPTIONS: SelectOptionDef[] = [
   { value: 'dom', label: 'xterm.js — DOM (default)' },
   { value: 'webgl', label: 'xterm.js — WebGL (experimental)' },
@@ -437,7 +389,7 @@ export const AGENT_IDLE_OPTIONS: SelectOptionDef[] = [
 
 export const DEV_ENV_MODE_OPTIONS: SelectOptionDef[] = [
   { value: 'systemd-scope', label: 'systemd scope (memory-capped)' },
-  { value: 'tmux', label: 'Straight tmux (no cap)' },
+  { value: 'none', label: 'No cap' },
 ];
 
 /** Full font-family stack (chosen family + monospace fallback) for CSS/xterm. */
@@ -445,20 +397,11 @@ export function fontStack(family: string): string {
   return family === 'monospace' ? 'monospace' : `'${family}', ui-monospace, monospace`;
 }
 
-export interface NormalizeSettingsOptions {
-  /**
-   * Backend used only when the supplied settings do not name one. The Electron
-   * main process supplies the platform- and install-aware default; shared and
-   * renderer callers retain the conservative control-mode baseline.
-   */
-  defaultTerminalBackend?: TerminalBackend;
-}
-
-/** Merge a partial/untrusted config object onto defaults with light validation. */
-export function normalizeSettings(
-  input: unknown,
-  options: NormalizeSettingsOptions = {},
-): AppSettings {
+/**
+ * Merge a partial/untrusted config object onto defaults with light validation. A key this build does not know (the
+ * settings of the removed terminal backends included) is dropped, so a save that writes the result no longer has it.
+ */
+export function normalizeSettings(input: unknown): AppSettings {
   const o = (input && typeof input === 'object' ? input : {}) as Partial<AppSettings>;
   // The scheme: a known `colorScheme`, else the one an older build's `theme` names (its two values are the same
   // schemes here), else the default. `theme` is then written back as the scheme's light/dark kind for older builds,
@@ -482,17 +425,8 @@ export function normalizeSettings(
     typeof o.fontSize === 'number' && o.fontSize >= 8 && o.fontSize <= 32
       ? o.fontSize
       : DEFAULT_SETTINGS.fontSize;
-  const defaultTerminalBackend =
-    options.defaultTerminalBackend === 'session-per-tab' ||
-    options.defaultTerminalBackend === 'cockpit-mux'
-      ? options.defaultTerminalBackend
-      : 'control-mode';
-  const terminalBackend: TerminalBackend =
-    o.terminalBackend === 'session-per-tab' ||
-    o.terminalBackend === 'control-mode' ||
-    o.terminalBackend === 'cockpit-mux'
-      ? o.terminalBackend
-      : defaultTerminalBackend;
+  // The one backend, whatever the input holds (a mirror, never a choice).
+  const terminalBackend: TerminalBackend = TERMINAL_BACKEND;
   // Mux recovery is useful by default, but a strict false is a privacy choice.
   // Missing or malformed values retain the backwards-compatible durable default.
   const muxPersistScrollback = o.muxPersistScrollback !== false;
@@ -515,9 +449,6 @@ export function normalizeSettings(
   // explicit false for users who need Ctrl+A as readline's beginning-of-line.
   const byobuKeybindings = o.byobuKeybindings !== false;
   const followTerminalCwd = o.followTerminalCwd === true;
-  const deterministicSessionNames = o.deterministicSessionNames === true;
-  const tmuxPauseMode = o.tmuxPauseMode === true;
-  const tmuxFormatSubscriptions = o.tmuxFormatSubscriptions === true;
   const wrapLines = o.wrapLines === true;
   // Default true (unlike the other opt-in booleans above): this preserves
   // the pre-toggle behavior of always showing diff highlighting for anyone
@@ -542,10 +473,11 @@ export function normalizeSettings(
     typeof rawIdle === 'number' && Number.isFinite(rawIdle) && rawIdle >= 0
       ? Math.min(Math.floor(rawIdle), SESSION_IDLE_TIMEOUT_MAX_MIN)
       : DEFAULT_SETTINGS.sessionIdleTimeoutMin;
-  // devEnv: mode falls back to the default on anything but the two valid values;
+  // devEnv: `systemd-scope` or no string is the cap; any other string means no cap;
   // memoryMaxMb must be a finite number >= the floor (else default), floored.
-  const dm = (o.devEnv && typeof o.devEnv === 'object' ? o.devEnv : {}) as Partial<DevEnvConfig>;
-  const devEnvMode: DevEnvMode = dm.mode === 'tmux' ? 'tmux' : 'systemd-scope';
+  const dm = (o.devEnv && typeof o.devEnv === 'object' ? o.devEnv : {}) as Partial<Record<keyof DevEnvConfig, unknown>>;
+  const devEnvMode: DevEnvMode =
+    typeof dm.mode === 'string' && dm.mode !== 'systemd-scope' ? 'none' : 'systemd-scope';
   const rawMem = dm.memoryMaxMb;
   const memoryMaxMb =
     typeof rawMem === 'number' && Number.isFinite(rawMem) && rawMem >= DEV_ENV_MEMORY_MIN_MB
@@ -606,9 +538,6 @@ export function normalizeSettings(
     devEnv,
     byobuKeybindings,
     followTerminalCwd,
-    deterministicSessionNames,
-    tmuxPauseMode,
-    tmuxFormatSubscriptions,
     workgraphColumnsSoftCap,
     wrapLines,
     renderedDiffHighlighting,

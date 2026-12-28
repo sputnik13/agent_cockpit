@@ -76,7 +76,7 @@ export function ContentViewer({
       </Panel>
     );
   }
-  // A tab opened at a location other than the project's home reads there (step 4, P4.3).
+  // A tab opened at a location other than the project's home reads there.
   return (
     <ContentProjectContext.Provider value={projectId ?? activeId}>
       <ContentLocationContext.Provider value={selection.location ?? null}>
@@ -256,7 +256,7 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
   // otherwise-stable FileContent instance is not needed here: ContentViewer
   // remounts FileContent per selection (its own `key` above), so a fresh
   // mount always starts with `stale=false`.
-  // Which watch the tab's file is under: the tab's location, else the project's home (step 4, P4.3). An event names
+  // Which watch the tab's file is under: the tab's location, else the project's home. An event names
   // the location it was watched at; one for another location (the same relative path in another directory) is not
   // this file. An event without a location (an older main) is the home's.
   const homeProject = useProjectsStore(selectActiveProject);
@@ -562,7 +562,7 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
   }, [findable]);
 
   // A tab opened at a location away from the project's home that main REFUSES (no record it owns names the location
-  // any more, or its host is down): one honest state with a way out, never a spinner (P4.3). Keyed on the typed
+  // any more, or its host is down): one honest state with a way out, never a spinner. Keyed on the typed
   // refusal only; any other failed read shows that view's own error.
   const refusal = diff.kind === 'error' && diff.refused ? diff : source.kind === 'error' && source.refused ? source : null;
   if (location && refusal) {
@@ -795,7 +795,7 @@ function LocationUnavailable({
           title="This file's directory is not available"
           detail={`${selection.path} in ${location.root} on ${hostName}: ${reason}`}
           actions={[
-            { label: 'Open in the project directory', onAction: openAtHome, primary: true },
+            { label: 'Open in the project folder', onAction: openAtHome, primary: true },
             { label: 'Close tab', onAction: close },
           ]}
         />

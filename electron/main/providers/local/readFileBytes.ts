@@ -59,6 +59,8 @@ export async function localReadFileBytes(
   const st = localStat(abs);
   if (!st.exists) return { bytesBase64: null, sizeBytes: 0, exists: false, reason: 'missing' };
   if (st.isDir) return { bytesBase64: null, sizeBytes: st.size, exists: true, reason: 'is-dir' };
+  // A device or FIFO reports size 0 and its read never ends: only a regular file is read.
+  if (st.isFile === false) return { bytesBase64: null, sizeBytes: 0, exists: true, reason: 'not-regular' };
   if (st.size > FILE_BYTES_CAP) {
     return { bytesBase64: null, sizeBytes: st.size, exists: true, reason: 'too-large' };
   }

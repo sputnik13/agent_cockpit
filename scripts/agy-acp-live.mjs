@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Opt-in tier 1 tooling for docs/proposals/_active_agy-harness.md ("Live testing under an operating-system
+// Opt-in tier 1 tooling for docs/design/agent-pane-controls.md ("Live testing under an operating-system
 // sandbox"): drives `agy acp` directly, under the strict sandbox profile, so that agy cannot change the
 // machine. It never runs in an automated suite.
 //

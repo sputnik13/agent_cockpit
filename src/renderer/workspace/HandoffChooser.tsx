@@ -8,6 +8,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Button, Dialog } from '../ui';
 import type { HandoffResult } from './handoff';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 export interface ChooserOption {
   id: string;
@@ -79,7 +80,7 @@ export function HandoffChooser({
           onOpenChange(false);
         } else setError(result.message);
       })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      .catch((e: unknown) => setError(ipcErrorText(e)))
       .finally(() => setBusy(false));
   };
 

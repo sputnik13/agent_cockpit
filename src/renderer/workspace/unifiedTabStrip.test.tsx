@@ -9,11 +9,11 @@ import type { StripTab } from './useUnifiedStrip';
 afterEach(cleanup);
 
 const term = (id: string, label: string): StripTab => ({
-  key: { kind: 'terminal', backend: 'control', epoch: 'e', id },
-  id: `term:control:e:${id}`,
+  key: { kind: 'terminal', backend: 'mux', epoch: 'e', id },
+  id: `term:mux:e:${id}`,
   label,
   type: 'terminal',
-  backend: 'control',
+  backend: 'mux',
 });
 const agent = (id: string, label: string): StripTab => ({
   key: { kind: 'agent', id },
@@ -29,7 +29,7 @@ function setup(tabs: StripTab[], activeId: string | null, over: Record<string, u
     onClose: vi.fn(),
     onRename: vi.fn(),
     onMove: vi.fn(),
-    onCreate: vi.fn(),
+    onNewTerminal: vi.fn(),
   };
   render(<UnifiedTabStrip tabs={tabs} activeId={activeId} {...fns} {...over} />);
   return fns;
@@ -94,9 +94,9 @@ describe('UnifiedTabStrip accessibility (UT15)', () => {
     expect(close.tabIndex).toBe(-1);
     expect(close.className).toContain('focus-ring');
     fireEvent.click(close);
-    expect(onClose).toHaveBeenCalledWith('term:control:e:@1');
+    expect(onClose).toHaveBeenCalledWith('term:mux:e:@1');
     fireEvent.keyDown(screen.getByRole('tab', { name: 'two' }), { key: 'Delete' });
-    expect(onClose).toHaveBeenLastCalledWith('term:control:e:@2');
+    expect(onClose).toHaveBeenLastCalledWith('term:mux:e:@2');
   });
 
   it('moves focus with arrows (wrapping), Home and End without activating', () => {
@@ -120,7 +120,7 @@ describe('UnifiedTabStrip accessibility (UT15)', () => {
     const { onSelect, onRename } = setup(tabs3, 'agent:a1');
     const [t1, ta] = screen.getAllByRole('tab');
     fireEvent.keyDown(t1!, { key: 'Enter' });
-    expect(onSelect).toHaveBeenLastCalledWith('term:control:e:@1');
+    expect(onSelect).toHaveBeenLastCalledWith('term:mux:e:@1');
     fireEvent.keyDown(ta!, { key: ' ' });
     expect(onSelect).toHaveBeenLastCalledWith('agent:a1');
     // U6/UT17: an agent tab renames like any other (its commit reaches the same callback).
@@ -133,11 +133,11 @@ describe('UnifiedTabStrip accessibility (UT15)', () => {
     const input = screen.getByLabelText('Rename one');
     fireEvent.change(input, { target: { value: 'renamed' } });
     fireEvent.keyDown(input, { key: 'Enter' });
-    expect(onRename).toHaveBeenCalledWith('term:control:e:@1', 'renamed');
+    expect(onRename).toHaveBeenCalledWith('term:mux:e:@1', 'renamed');
   });
 
   it('double-click renames an agent tab; a pending agent tab (no session yet) cannot be renamed', () => {
-    setup([term('@1', 'one'), agent('a1', 'Agent'), { ...agent('pending:x', 'Claude'), pending: true }], 'term:control:e:@1');
+    setup([term('@1', 'one'), agent('a1', 'Agent'), { ...agent('pending:x', 'Claude'), pending: true }], 'term:mux:e:@1');
     const [, ta, tp] = screen.getAllByRole('tab');
     fireEvent.doubleClick(ta!);
     expect(screen.getByLabelText('Rename Agent')).toBeInTheDocument();
@@ -177,7 +177,7 @@ describe('UnifiedTabStrip overflow (UT14)', () => {
       const { onSelect } = setup(many, many[0]!.id);
       const scroller = screen.getByRole('tablist').parentElement!; // the grid wrapper scrolls
       expect(scroller.className).toContain('overflow-x-auto');
-      expect(scroller.contains(screen.getByRole('button', { name: 'New tab' }))).toBe(false);
+      expect(scroller.contains(screen.getByRole('button', { name: 'New terminal' }))).toBe(false);
       fireEvent.pointerDown(screen.getByRole('button', { name: 'All tabs' }), { button: 0, ctrlKey: false });
       const items = await screen.findAllByRole('menuitemcheckbox');
       expect(items).toHaveLength(20);
@@ -185,7 +185,7 @@ describe('UnifiedTabStrip overflow (UT14)', () => {
       expect(screen.getByRole('menuitemcheckbox', { name: 'tab 0' })).toHaveAttribute('aria-checked', 'true');
       expect(screen.getByRole('menuitemcheckbox', { name: 'tab 17' })).toHaveAttribute('aria-checked', 'false');
       fireEvent.click(screen.getByRole('menuitemcheckbox', { name: 'tab 17' }));
-      expect(onSelect).toHaveBeenCalledWith('term:control:e:@17');
+      expect(onSelect).toHaveBeenCalledWith('term:mux:e:@17');
     } finally {
       restore();
     }
@@ -207,7 +207,7 @@ describe('UnifiedTabStrip overflow (UT14)', () => {
     const prev = proto.scrollIntoView;
     proto.scrollIntoView = spy;
     try {
-      const props = { onSelect: vi.fn(), onClose: vi.fn(), onRename: vi.fn(), onMove: vi.fn(), onCreate: vi.fn() };
+      const props = { onSelect: vi.fn(), onClose: vi.fn(), onRename: vi.fn(), onMove: vi.fn(), onNewTerminal: vi.fn() };
       const { rerender } = render(<UnifiedTabStrip tabs={many} activeId={many[0]!.id} {...props} />);
       spy.mockClear();
       rerender(<UnifiedTabStrip tabs={many} activeId={many[15]!.id} {...props} />);
@@ -269,7 +269,7 @@ describe('tab context in the tooltip (UT16, U9)', () => {
     setup(
       [
         { ...agent('a1', 'Fix'), directory: '/repo/wt', branch: 'feat/x' },
-        { ...term('@1', 'one'), backend: 'cockpit-mux' as never, directory: '/repo', branch: 'main' },
+        { ...term('@1', 'one'), directory: '/repo', branch: 'main' },
         agent('a2', 'Plain'),
       ],
       'agent:a1',
@@ -279,30 +279,6 @@ describe('tab context in the tooltip (UT16, U9)', () => {
       'one\n/repo · branch main',
       'Plain\nClaude',
     ]);
-  });
-
-  it('a control-mode terminal tab asks once per hover, shows the answer, and never polls', async () => {
-    vi.useFakeTimers();
-    try {
-      const describe = vi.fn().mockResolvedValue({ directory: '/repo/sub', branch: 'dev' });
-      setup([{ ...term('@1', 'one'), contextOnDemand: true }, agent('a1', 'A')], 'agent:a1', { onDescribeTab: describe });
-      const t = screen.getAllByRole('tab')[0]!;
-      expect(t).toHaveAttribute('title', 'one');
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(describe).not.toHaveBeenCalled(); // nothing before the tooltip is wanted, nothing on a timer
-      fireEvent.mouseEnter(t);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(describe).toHaveBeenCalledTimes(1);
-      expect(describe).toHaveBeenCalledWith('term:control:e:@1');
-      expect(t).toHaveAttribute('title', 'one\n/repo/sub · branch dev');
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(describe).toHaveBeenCalledTimes(1);
-      // Only control-mode terminal tabs ask: an agent tab never does.
-      fireEvent.mouseEnter(screen.getAllByRole('tab')[1]!);
-      expect(describe).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });
 
@@ -328,7 +304,7 @@ describe('UnifiedTabStrip tab menu (package 14)', () => {
     fireEvent.keyDown(t, { key: 'F10', shiftKey: true });
     expect(await screen.findByRole('menuitem', { name: 'Move right' })).toHaveAttribute('aria-disabled', 'true');
     fireEvent.click(screen.getByRole('menuitem', { name: 'Close tab' }));
-    expect(fns.onClose).toHaveBeenCalledWith('term:control:e:@2');
+    expect(fns.onClose).toHaveBeenCalledWith('term:mux:e:@2');
   });
 
   it('Rename from the menu starts the inline rename of that tab', async () => {
@@ -339,7 +315,7 @@ describe('UnifiedTabStrip tab menu (package 14)', () => {
   });
 
   it('a pending agent tab has nothing to name: Rename is off and says why', async () => {
-    setup([term('@1', 'one'), { ...agent('p', 'Starting'), pending: true }], 'term:control:e:@1');
+    setup([term('@1', 'one'), { ...agent('p', 'Starting'), pending: true }], 'term:mux:e:@1');
     fireEvent.contextMenu(screen.getAllByRole('tab')[1]!, { clientX: 1, clientY: 1 });
     const rename = await screen.findByRole('menuitem', { name: 'Rename' });
     expect(rename).toHaveAttribute('aria-disabled', 'true');
@@ -380,7 +356,7 @@ describe('UnifiedTabStrip overflow order and pane actions (package 14)', () => {
     const restore = widths(2000, 400);
     try {
       const needs: StripTab = { ...agent('n', 'Needs input'), attention: 'needs-you' };
-      setup([term('@1', 'one'), term('@2', 'two'), needs], 'term:control:e:@1');
+      setup([term('@1', 'one'), term('@2', 'two'), needs], 'term:mux:e:@1');
       fireEvent.pointerDown(screen.getByRole('button', { name: 'All tabs' }), { button: 0, ctrlKey: false });
       const items = await screen.findAllByRole('menuitemcheckbox');
       expect(items.map((i) => i.textContent)).toEqual(['Needs input', 'one', 'two']);
@@ -416,13 +392,13 @@ describe('UnifiedTabStrip overflow order and pane actions (package 14)', () => {
   });
 });
 
-describe('UnifiedTabStrip window drag (P4.6)', () => {
-  it('a tab that can never move (a tmux window) starts no window drag; a movable one does, and ends it when it goes', async () => {
+describe('UnifiedTabStrip window drag', () => {
+  it('a tab that can never move (no menu item) starts no window drag; a movable one does, and ends it when it goes', async () => {
     const { currentWindowDrag, resetWindowDragForTest } = await import('../windows/windowDrag');
     resetWindowDragForTest();
     const mux: StripTab = { key: { kind: 'terminal', backend: 'mux', epoch: 'e', id: 'w1' }, id: 'term:mux:e:w1', label: 'web', type: 'terminal', backend: 'mux' };
-    const moveMenu = (t: StripTab) => (t.backend === 'control' || t.backend === 'session' ? null : {});
-    const fns = { onSelect: vi.fn(), onClose: vi.fn(), onRename: vi.fn(), onMove: vi.fn(), onCreate: vi.fn() };
+    const moveMenu = (t: StripTab) => (t.label === 'shell' ? null : {});
+    const fns = { onSelect: vi.fn(), onClose: vi.fn(), onRename: vi.fn(), onMove: vi.fn(), onNewTerminal: vi.fn() };
     const view = render(
       <UnifiedTabStrip tabs={[term('@1', 'shell'), mux]} activeId={null} {...fns} projectId="p1" moveMenu={moveMenu} onMoveToProject={vi.fn()} />,
     );
@@ -437,5 +413,105 @@ describe('UnifiedTabStrip window drag (P4.6)', () => {
     view.rerender(<UnifiedTabStrip tabs={[term('@1', 'shell')]} activeId={null} {...fns} projectId="p1" moveMenu={moveMenu} onMoveToProject={vi.fn()} />);
     expect(currentWindowDrag()).toBeNull();
     resetWindowDragForTest();
+  });
+});
+
+describe('creating a tab from the strip', () => {
+  const openMenu = async (): Promise<HTMLElement> => {
+    fireEvent.pointerDown(screen.getByRole('button', { name: 'More ways to open a tab' }), { button: 0, ctrlKey: false });
+    return screen.findByRole('menu');
+  };
+
+  it('+ opens a terminal at once: no menu, no dialog', () => {
+    const onNewAgent = vi.fn();
+    const fns = setup(tabs3, 'agent:a1', { onNewAgent, onNewTerminalIn: vi.fn() });
+    fireEvent.click(screen.getByRole('button', { name: 'New terminal' }));
+    expect(fns.onNewTerminal).toHaveBeenCalledTimes(1);
+    expect(onNewAgent).not.toHaveBeenCalled();
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('the chevron menu holds New terminal, New agent… and New terminal in another folder…, each with its own action', async () => {
+    const onNewAgent = vi.fn();
+    const onNewTerminalIn = vi.fn();
+    const fns = setup(tabs3, 'agent:a1', { onNewAgent, onNewTerminalIn });
+    const menu = await openMenu();
+    expect([...menu.querySelectorAll('[role="menuitem"]')].map((el) => el.textContent?.replace(/[⌘⇧]|Ctrl\+|Shift\+|T$/g, '').trim())).toEqual([
+      'New terminal',
+      'New agent…',
+      'New terminal in another folder…',
+    ]);
+    // No entry per harness: the harness is chosen in the dialog.
+    expect(menu.textContent).not.toMatch(/Claude|Codex|Antigravity/);
+    fireEvent.click(screen.getByRole('menuitem', { name: /New agent…/ }));
+    expect(onNewAgent).toHaveBeenCalledTimes(1);
+    await openMenu();
+    fireEvent.click(screen.getByRole('menuitem', { name: /New terminal in another folder…/ }));
+    expect(onNewTerminalIn).toHaveBeenCalledTimes(1);
+    await openMenu();
+    fireEvent.click(screen.getByRole('menuitem', { name: /^New terminal(?! in)/ }));
+    expect(fns.onNewTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it('where no agent can start, New agent… is listed disabled with the reason', async () => {
+    setup(tabs3, 'agent:a1', { agentsDisabledReason: 'This project has no directory to start an agent session in.' });
+    await openMenu();
+    const item = screen.getByRole('menuitem', { name: /New agent…/ });
+    expect(item).toHaveAttribute('aria-disabled', 'true');
+    expect(item).toHaveAttribute('title', 'This project has no directory to start an agent session in.');
+  });
+});
+
+describe('a tab’s folder hint', () => {
+  it('is drawn after the name only for a tab that has one, and is part of what a screen reader hears', () => {
+    setup([{ ...term('@1', 'shell'), folderHint: 'api' }, { ...term('@2', 'shell'), folderHint: 'web' }, term('@3', 'build')], 'term:mux:e:@1');
+    expect([...document.querySelectorAll('[data-tab-folder-hint]')].map((el) => el.textContent)).toEqual([', in api', ', in web']);
+    // (jsdom's name computation trims the hidden words; a browser keeps the space.)
+    expect(screen.getByRole('tab', { name: /^shell, in ?api$/ })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /^build$/ })).toBeInTheDocument();
+  });
+});
+
+describe('UnifiedTabStrip: "New <kind> in…" (the same work elsewhere)', () => {
+  const items = async (index: number): Promise<string[]> => {
+    fireEvent.contextMenu(screen.getAllByRole('tab')[index]!, { clientX: 1, clientY: 1 });
+    const menu = await screen.findByRole('menu');
+    return [...menu.querySelectorAll('[role="menuitem"]')].map((el) => el.textContent ?? '');
+  };
+
+  it('names the tab’s own kind (a terminal, or its agent) and hands the tab asked from to the caller; nothing else happens', async () => {
+    const onNewLike = vi.fn();
+    const codex: StripTab = { ...agent('a2', 'Review'), harness: 'codex' };
+    const fns = setup([term('@1', 'one'), codex], 'term:mux:e:@1', { onNewLike });
+    expect(await items(0)).toContain('New terminal in…');
+    fireEvent.click(screen.getByRole('menuitem', { name: 'New terminal in…' }));
+    expect(onNewLike).toHaveBeenLastCalledWith('term:mux:e:@1');
+    cleanup();
+    setup([term('@1', 'one'), codex], 'term:mux:e:@1', { onNewLike });
+    const agentItems = await items(1);
+    expect(agentItems).toContain('New Codex in…');
+    expect(agentItems).not.toContain('New terminal in…');
+    fireEvent.click(screen.getByRole('menuitem', { name: 'New Codex in…' }));
+    expect(onNewLike).toHaveBeenLastCalledWith('agent:a2');
+    // The tab asked from is not closed, moved or selected by it.
+    expect(fns.onClose).not.toHaveBeenCalled();
+    expect(fns.onMove).not.toHaveBeenCalled();
+  });
+
+  it('is not offered on a tab that is not a session yet (pending, or waiting for its host), on an agent of an unknown kind, or where the caller offers none', async () => {
+    const onNewLike = vi.fn();
+    const pending: StripTab = { ...agent('p1', 'Claude'), pending: true };
+    const waiting: StripTab = { ...term('@9', 'shell'), waiting: true } as StripTab;
+    const unknown: StripTab = { ...agent('u1', 'Agent'), harness: null };
+    setup([pending, waiting, unknown], 'agent:p1', { onNewLike });
+    for (const index of [0, 1, 2]) {
+      expect((await items(index)).filter((label) => /^New .* in…$/.test(label))).toEqual([]);
+      fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+      cleanup();
+      setup([pending, waiting, unknown], 'agent:p1', { onNewLike });
+    }
+    cleanup();
+    setup([term('@1', 'one')], 'term:mux:e:@1');
+    expect((await items(0)).filter((label) => /^New .* in…$/.test(label))).toEqual([]);
   });
 });

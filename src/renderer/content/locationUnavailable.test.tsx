@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * A Content tab whose read fails never spins for good (P4.3 review, edit 2). A tab at a location away from the
+ * A Content tab whose read fails never spins for good. A tab at a location away from the
  * project's home that main no longer serves (its agent window closed) says which directory is not available and
  * offers a way out; a failed read at the home says it failed. Both used to leave the loading spinner up forever,
  * because the read promises had no `.catch`.
@@ -14,26 +14,28 @@ import { tabIdFor } from './tabState';
 import { useSettingsStore } from '@renderer/settings/settingsStore';
 import { DEFAULT_SETTINGS } from '@shared/settings';
 
-const { getDiffBundle, locationDiffBundle, readFile, locationReadFile, project, watchHandlers } = vi.hoisted(() => ({
+const { getDiffBundle, locationDiffBundle, readFile, locationReadFile, saveAs, locationSaveAs, project, watchHandlers } = vi.hoisted(() => ({
   watchHandlers: [] as Array<(e: unknown) => void>,
   getDiffBundle: vi.fn(),
   locationDiffBundle: vi.fn(),
   readFile: vi.fn(),
   locationReadFile: vi.fn(),
+  saveAs: vi.fn(),
+  locationSaveAs: vi.fn(),
   project: { id: 'p1', name: 'repo', connection: { kind: 'local', rootPath: '/repo' } },
 }));
 
 vi.mock('../providerClient', () => ({
   agentCockpit: {
     provider: { getDiffBundle, readFile, readFileBytes: vi.fn() },
-    location: { getDiffBundle: locationDiffBundle, readFile: locationReadFile, readFileBytes: vi.fn() },
+    location: { getDiffBundle: locationDiffBundle, readFile: locationReadFile, readFileBytes: vi.fn(), saveAs: locationSaveAs },
     events: {
       onWatch: (h: (e: unknown) => void) => {
         watchHandlers.push(h);
         return () => void watchHandlers.splice(watchHandlers.indexOf(h), 1);
       },
     },
-    files: { saveAs: vi.fn() },
+    files: { saveAs },
     notes: { list: vi.fn().mockResolvedValue([]), create: vi.fn(), update: vi.fn(), remove: vi.fn() },
   },
   useProjectsStore: Object.assign(
@@ -95,13 +97,13 @@ describe('a Content tab whose read fails', () => {
     expect(selectTabs('p1')(useContentSelection.getState()).tabs).toEqual([]);
   });
 
-  it('"Open in the project directory" replaces the tab with the same path at the home', async () => {
+  it('"Open in the project folder" replaces the tab with the same path in the project folder', async () => {
     locationDiffBundle.mockRejectedValue(REFUSED);
     const selection = awaySelection();
     useContentSelection.getState().select('p1', selection);
     render(<ContentViewer selection={selection} />);
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Open in the project directory' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Open in the project folder' }));
     const { tabs, activeId } = selectTabs('p1')(useContentSelection.getState());
     expect(tabs).toHaveLength(1);
     expect(tabs[0].selection.location).toBeUndefined();
@@ -131,6 +133,30 @@ describe('a Content tab whose read fails', () => {
     expect(readFile).not.toHaveBeenCalled();
   });
 
+  it("a Markdown file's own source read refused at a location: the unavailable state, not the source's error", async () => {
+    // The diff answers; only the source read that Rendered Markdown hoists is refused (the refusal is read per source).
+    locationDiffBundle.mockResolvedValue({ patch: '', oldContent: null, newContent: null });
+    locationReadFile.mockRejectedValue(
+      new Error("Error invoking remote method 'location:read-file': Error: location refused: no record names /agent-dir"),
+    );
+    useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS, contentMode: 'rendered' } });
+    render(<ContentViewer selection={{ path: 'notes.md', worktreePath: '', kind: 'file', location: AWAY }} />);
+
+    expect(await screen.findByText("This file's directory is not available")).toBeInTheDocument();
+    expect(screen.getByText(/notes\.md in \/agent-dir on this computer/)).toBeInTheDocument();
+  });
+
+  it("a Markdown file's source read that fails for another reason at a location is not the unavailable state", async () => {
+    locationDiffBundle.mockResolvedValue({ patch: '', oldContent: null, newContent: null });
+    locationReadFile.mockRejectedValue(new Error('helper unavailable'));
+    useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS, contentMode: 'rendered' } });
+    render(<ContentViewer selection={{ path: 'notes.md', worktreePath: '', kind: 'file', location: AWAY }} />);
+
+    await waitFor(() => expect(locationReadFile).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+    expect(screen.queryByText("This file's directory is not available")).not.toBeInTheDocument();
+  });
+
   it('at the home: says the diff could not be read instead of spinning', async () => {
     getDiffBundle.mockRejectedValue(new Error('helper unavailable'));
     useSettingsStore.setState({ settings: { ...DEFAULT_SETTINGS } });
@@ -148,6 +174,34 @@ describe('a Content tab whose read fails', () => {
     render(<ContentViewer selection={selection} />);
 
     expect(await screen.findByText(/Could not read the file: .*helper unavailable/)).toBeInTheDocument();
+  });
+});
+
+describe('Download after a failed diff', () => {
+  it('stays available when the diff failed for a reason other than a refusal (the file may be there; a failed export says so)', async () => {
+    // At the home a deleted file whose diff also failed gets the same: nothing here can tell it was deleted,
+    // and the export's own failure toast is the honest answer.
+    getDiffBundle.mockRejectedValue(new Error('helper unavailable'));
+    saveAs.mockResolvedValue(null);
+    render(<ContentViewer selection={{ path: 'src/a.ts', worktreePath: '', kind: 'change' }} />);
+
+    expect(await screen.findByText('Could not read the diff')).toBeInTheDocument();
+    const button = screen.getByRole('button', { name: 'Download file…' });
+    expect(button).toBeEnabled();
+    fireEvent.click(button);
+    expect(saveAs).toHaveBeenCalledWith('src/a.ts', expect.objectContaining({ projectId: 'p1' }));
+  });
+
+  it('at a location whose diff failed (not a git repository): Download goes through the location', async () => {
+    locationDiffBundle.mockRejectedValue(new Error('fatal: not a git repository (or any of the parent directories): .git'));
+    locationReadFile.mockResolvedValue({ path: 'notes.txt', content: 'x', sizeBytes: 1, truncated: false });
+    locationSaveAs.mockResolvedValue(null);
+    render(<ContentViewer selection={{ path: 'notes.txt', worktreePath: '', kind: 'file', location: AWAY }} />);
+
+    const button = await screen.findByRole('button', { name: 'Download file…' });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    expect(locationSaveAs).toHaveBeenCalledWith(AWAY, 'notes.txt', expect.anything());
   });
 });
 

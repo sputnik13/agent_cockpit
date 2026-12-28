@@ -39,7 +39,6 @@ export type {
   TerminalHandle,
   TerminalKind,
   TerminalOpenOptions,
-  TerminalPaneState,
   TerminalScrollbackLine,
   TerminalWriteKind,
   WatchEvent,

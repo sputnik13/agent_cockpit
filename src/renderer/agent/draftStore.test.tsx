@@ -1,29 +1,9 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
+import { agentApi as api, flush } from '../testing/agentPaneHarness';
 import { emptyAgentView, foldAgentEvent, type AgentSnapshot } from '@shared/agent/fold';
-
-const api = vi.hoisted(() => {
-  const fake = {
-    agent: {
-      snapshot: vi.fn(),
-      attach: vi.fn(),
-      send: vi.fn(),
-      close: vi.fn(),
-      interrupt: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
 
 import { resetAgentStoreForTest } from './agentStore';
 import { AgentPane } from './AgentPane';
@@ -33,11 +13,6 @@ import { useHarnessStore } from './harnessStore';
 const snap = (agentId: string): AgentSnapshot => {
   const view = foldAgentEvent(emptyAgentView('e'), { epoch: 'e', seq: 1, event: { type: 'status', state: 'idle' } });
   return { ...view, agentId, cwd: '/repo', harness: 'claude', link: 'attached', linkDetail: null };
-};
-const flush = async (): Promise<void> => {
-  await act(async () => {
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-  });
 };
 const box = (c: HTMLElement): HTMLTextAreaElement => c.querySelector('textarea')!;
 

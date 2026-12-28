@@ -16,6 +16,7 @@
  */
 import { computeFoldModelSync } from './foldCore';
 import type { FoldFormat, FoldModel } from './foldModel';
+import { createWorkerClient } from '../workerClient';
 
 // Fold cache entries are dominated by the cache KEY, which embeds the full
 // source text (same content-addressing shape as highlighter.ts's token
@@ -33,67 +34,11 @@ import type { FoldFormat, FoldModel } from './foldModel';
 const MAX_FOLD_CACHE_ENTRIES = 8;
 const foldCache = new Map<string, FoldModel>();
 
-// Worker lifecycle. `workerDisabled` latches true under test (no functional
-// Worker in the vitest environment) or if the worker ever fails to start/run,
-// so we permanently fall back to inline compute rather than hang.
-let worker: Worker | null = null;
-let workerDisabled = import.meta.env?.MODE === 'test';
-let seq = 0;
-const pending = new Map<number, (m: FoldModel | null) => void>();
-
-// Test-only seam (see `__setWorkerFactoryForTest` below): lets
-// foldClient.test.ts simulate worker construction failure / postMessage
-// throw / onerror / an error reply deterministically. `ensureWorker` only
-// reaches the dynamic import below when this is unset, and it is unset for
-// the whole suite unless a test explicitly opts in — so vitest never
-// evaluates the `?worker` virtual module.
-let workerFactoryOverride: (() => Worker) | null = null;
-
-async function ensureWorker(): Promise<Worker | null> {
-  if (workerDisabled) return null;
-  if (worker) return worker;
-  try {
-    // Dynamic import so the `?worker` virtual module is never evaluated under
-    // test (where vite's worker transform isn't wired up) — mirrors
-    // highlighter.ts's `ensureWorker` exactly.
-    const w = workerFactoryOverride
-      ? workerFactoryOverride()
-      : new (await import('./foldWorker?worker')).default();
-    w.onmessage = (e: MessageEvent<{ id: number; model?: FoldModel; error?: string }>): void => {
-      const resolve = pending.get(e.data.id);
-      if (!resolve) return;
-      pending.delete(e.data.id);
-      resolve(e.data.error != null ? null : (e.data.model ?? null));
-    };
-    w.onerror = (): void => {
-      // Worker crashed: disable it, and unblock anything waiting (null → inline).
-      workerDisabled = true;
-      worker = null;
-      for (const resolve of pending.values()) resolve(null);
-      pending.clear();
-    };
-    worker = w;
-    return w;
-  } catch {
-    workerDisabled = true;
-    return null;
-  }
-}
-
-/** Computes via the worker; resolves null on any worker-side failure so the
- *  caller can fall back to inline. */
-function computeViaWorker(w: Worker, text: string, format: FoldFormat): Promise<FoldModel | null> {
-  return new Promise<FoldModel | null>((resolve) => {
-    const id = (seq += 1);
-    pending.set(id, resolve);
-    try {
-      w.postMessage({ id, text, format });
-    } catch {
-      pending.delete(id);
-      resolve(null);
-    }
-  });
-}
+const client = createWorkerClient<{ text: string; format: FoldFormat }, FoldModel>(
+  // Dynamic import so the `?worker` virtual module is never evaluated under test.
+  async () => new (await import('./foldWorker?worker')).default(),
+  (data) => data.model as FoldModel | undefined,
+);
 
 /**
  * Computes the fold model for `text`/`format`. Served from the content-
@@ -108,8 +53,7 @@ export async function computeFoldModel(text: string, format: FoldFormat): Promis
   const cached = foldCache.get(cacheKey);
   if (cached) return cached;
 
-  const w = await ensureWorker();
-  const fromWorker = w ? await computeViaWorker(w, text, format) : null;
+  const fromWorker = await client.request({ text, format });
   const out = fromWorker ?? computeFoldModelSync(text, format);
 
   // Re-insert at the end for insertion-order eviction of the oldest entry.
@@ -128,19 +72,7 @@ export function __resetFoldClientForTest(): void {
   foldCache.clear();
 }
 
-/**
- * Test-only: overrides how `ensureWorker` obtains a `Worker` instance, and
- * un-latches `workerDisabled` for the duration of the override so a test can
- * drive the worker branch deterministically without ever letting vitest
- * evaluate the `./foldWorker?worker` virtual module. Pass `null` to restore
- * the default (test-latched, no worker) state. Always drops any cached
- * worker/pending callbacks so the next `computeFoldModel` call re-attempts
- * construction cleanly via the new factory (or the production dynamic-import
- * path once cleared).
- */
+/** Test-only: obtain the Worker from `factory` (see `WorkerClient.setFactoryForTest`); `null` restores the default. */
 export function __setWorkerFactoryForTest(factory: (() => Worker) | null): void {
-  workerFactoryOverride = factory;
-  workerDisabled = factory ? false : import.meta.env?.MODE === 'test';
-  worker = null;
-  pending.clear();
+  client.setFactoryForTest(factory);
 }

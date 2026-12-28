@@ -1,5 +1,5 @@
 /**
- * Pi as a native harness (docs/proposals/pi-harness.md). `pi --mode rpc` runs as the child of the helper's broker on
+ * Pi as a native harness (docs/design/agent-pane-controls.md). `pi --mode rpc` runs as the child of the helper's broker on
  * the session's host; this adapter is a view of it: it attaches, reads `get_state` and the session's recent history,
  * maps Pi's events onto the pane's, and sends fifteen command types and no others ({@link PI_COMMANDS}).
  *
@@ -40,7 +40,7 @@
  * its own shown as one command row: refused at the read-only tool level (Pi runs it whatever the tools are) and while
  * a run or a compaction goes; Interrupt is `abort_bash`; after {@link SHELL_TIMEOUT_MS} the adapter stops it.
  */
-import { execFile } from 'node:child_process';
+import { firstLineVersion } from '../versionProbe';
 import { randomUUID } from 'node:crypto';
 import {
   clipAgentText,
@@ -206,11 +206,7 @@ function piCommand(v: unknown): AgentCommand | null {
   };
 }
 
-function piVersion(): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile('pi', ['--version'], { timeout: 10_000 }, (err, stdout) => (err ? reject(err) : resolve(String(stdout).trim().split('\n')[0] ?? '')));
-  });
-}
+const piVersion = (): Promise<string> => firstLineVersion('pi');
 
 interface Dialog {
   id: string;

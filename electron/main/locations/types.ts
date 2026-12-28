@@ -32,8 +32,8 @@ export type LocationReads = Pick<WorkspaceProvider, LocationReadMethod>;
 
 /**
  * What a holder subscribes a location's watches through (today: the holder's provider). `rooted`: the source's primary
- * watch covers the working tree only (a provider's worktree watch rooted at a directory that is not its root, P4.3's
- * panel hold), with none of the git-state and `.beads` signals a provider's own `subscribeWatch` has. A location whose
+ * watch covers the working tree only (a provider's worktree watch rooted at a directory that is not its root, as a
+ * panel hold's), with none of the git-state and `.beads` signals a provider's own `subscribeWatch` has. A location whose
  * primary is rooted takes a full source's primary as soon as a holder with one joins (see `LocationManager.hold`).
  */
 export type LocationWatchSource = Pick<WorkspaceProvider, 'subscribeWatch' | 'subscribeWorktreeWatch'> & {

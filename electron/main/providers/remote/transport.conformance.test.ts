@@ -5,32 +5,34 @@
  * `createRemoteTransport()` returns) over a host pool of `Ssh2Transport`s. Asserts:
  *   - connect builds the expected config for privateKey and for agent fallback,
  *     and errors when neither is available (FR7);
- *   - the installed hostVerifier rejects a mismatched key with phase 'hostkey'
- *     and accepts an unknown host under TOFU (FR8);
+ *   - the installed hostVerifier rejects a mismatched key with phase 'hostkey',
+ *     and an unknown host connects only after the user's yes recorded its key
+ *     (FR8; the host-key rules themselves are in transport.hostkey.test.ts);
  *   - exec captures stdout/stderr separately, returns code (null on signal),
  *     never rejects on non-zero, rejects when not connected (OQ-3);
- *   - openPty uses xterm-256color + modes {ECHO:0,ISIG:0}; openShell defaults
- *     to xterm-256color; resize maps to setWindow rows-first;
- *   - execStream/openPty/openShell deliver raw bytes — a >0x7E powerline
- *     sequence (0xE2 0x96 0x88) survives unmodified end to end (FR4).
+ *   - execStream delivers raw bytes: a >0x7E powerline sequence
+ *     (0xE2 0x96 0x88) survives unmodified end to end (FR4);
+ *   - no channel asks the server for a PTY, and the transport has no member
+ *     that could.
  */
 import { EventEmitter } from 'node:events';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { createServer, Socket, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FILE_BYTES_CAP } from '@shared/providers/fileBytesCap';
 import type { RemoteConnectionSpec } from '../types';
 import { Ssh2Transport } from './transport';
+import { HostKeyTrust } from './knownHosts';
 import { HostLinkPool, LONG_LIVED_CHANNEL_BUDGET, SSH_KEEPALIVE } from './hostLink';
 import { SharedHostTransport } from './sharedTransport';
 import {
   ChannelOpenRefusedError,
   RemoteTransportError,
-  type PtyChannel,
+  type DuplexChannel,
   type RemoteTransport,
 } from './transportTypes';
 import { readFileBytesOverTransport } from './index';
@@ -95,6 +97,7 @@ interface FakeStats {
   size: number;
   mtime: number;
   isDirectory(): boolean;
+  isFile(): boolean;
 }
 
 /** An SFTP status error the way ssh2 builds it: an Error whose `code` is the status code. */
@@ -104,8 +107,9 @@ function sftpStatusError(message: string, code: number): Error {
 
 /** A fake ssh2 `SFTPWrapper`: `stat`/`createReadStream` over a canned buffer,
  *  plus an `end()` call counter so tests can assert the D2 channel-per-call
- *  lifecycle (opened fresh per operation, released exactly once). */
-class FakeSftp {
+ *  lifecycle (opened fresh per operation, released exactly once). An event
+ *  emitter, as the real one is (the transport listens for its `close`). */
+class FakeSftp extends EventEmitter {
   endCallCount = 0;
   fastPutCalls: Array<{ localPath: string; remotePath: string }> = [];
   chmodCalls: Array<{ path: string; mode: number | string }> = [];
@@ -130,7 +134,9 @@ class FakeSftp {
     private readonly data: Buffer,
     private readonly missing: boolean,
     private readonly streamFails: boolean,
-  ) {}
+  ) {
+    super();
+  }
 
   stat(path: string, cb: (err: Error | undefined, stats?: FakeStats) => void): void {
     queueMicrotask(() => {
@@ -142,6 +148,7 @@ class FakeSftp {
         size: this.data.length,
         mtime: 1_700_000_000, // seconds since epoch (ssh2 convention)
         isDirectory: () => false,
+        isFile: () => true,
       });
     });
   }
@@ -345,11 +352,29 @@ class FakeSocket extends EventEmitter {
   }
 }
 
+/**
+ * The trust every test transport uses: the app's known-hosts file is a file under
+ * the test's own `tmp`, and the user answers yes to a first-use question (each one
+ * counted). Never the real profile, never a real dialog.
+ */
+const firstUseQuestions: string[] = [];
+const testTrust = new HostKeyTrust({
+  pinnedPath: () => join(tmp, 'app_known_hosts'),
+  confirm: async (question) => {
+    firstUseQuestions.push(`${question.host}:${question.port}`);
+    return true;
+  },
+  notify: () => undefined,
+});
+
 /** Subclass exposing the fake client through the protected createClient() seam. */
 class TestTransport extends Ssh2Transport {
   readonly sockets: FakeSocket[] = [];
   constructor(readonly fake: FakeClient = new FakeClient()) {
     super();
+  }
+  protected override hostKeyTrust(): HostKeyTrust {
+    return testTrust;
   }
   protected override createClient(): never {
     return this.fake as never;
@@ -434,6 +459,7 @@ let prevHome: string | undefined;
 
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), 'kh-'));
+  firstUseQuestions.length = 0;
   prevAuthSock = process.env.SSH_AUTH_SOCK;
   prevHome = process.env.HOME;
 });
@@ -457,7 +483,7 @@ function writeSshConfig(contents: string): string {
   return home;
 }
 
-/** Build a transport whose hostKeyPolicy points at an empty known_hosts (TOFU). */
+/** A hostKeyPolicy that points at an empty known_hosts: every host is unknown, so the user is asked. */
 function tofuPolicy() {
   const path = join(tmp, 'known_hosts_empty');
   writeFileSync(path, '');
@@ -553,12 +579,28 @@ describe.each(SUBJECTS)('%s', (_name, make) => {
       expect(t.state()).toBe('connected');
     });
 
-    it('hostVerifier accepts an unknown host under TOFU (FR8)', async () => {
+    it('an unknown host connects only after the user accepted its key, which is then recorded (FR8)', async () => {
+      process.env.SSH_AUTH_SOCK = '/tmp/agent.sock';
+      const t = make();
+      const presented = makeKey();
+      t.fake.presentHostKey = presented.wire;
+      await t.connect(SPEC, { hostKeyPolicy: tofuPolicy() });
+      expect(t.state()).toBe('connected');
+      expect(firstUseQuestions).toEqual([`${SPEC.host}:${SPEC.port}`]);
+      expect(readFileSync(join(tmp, 'app_known_hosts'), 'utf8')).toContain(
+        `[${SPEC.host}]:${SPEC.port} ${presented.sshLine}`,
+      );
+    });
+
+    it('an unknown host is refused without a question when the policy forbids first use (FR8)', async () => {
       process.env.SSH_AUTH_SOCK = '/tmp/agent.sock';
       const t = make();
       t.fake.presentHostKey = makeKey().wire;
-      await t.connect(SPEC, { hostKeyPolicy: tofuPolicy() });
-      expect(t.state()).toBe('connected');
+      const policy = { ...tofuPolicy(), tofu: false };
+      await expect(t.connect(SPEC, { hostKeyPolicy: policy })).rejects.toMatchObject({ phase: 'hostkey' });
+      expect(t.state()).toBe('failed');
+      expect(firstUseQuestions).toEqual([]);
+      expect(existsSync(join(tmp, 'app_known_hosts'))).toBe(false);
     });
 
     describe('connected operations', () => {
@@ -596,21 +638,14 @@ describe.each(SUBJECTS)('%s', (_name, make) => {
         await expect(p).resolves.toMatchObject({ code: null });
       });
 
-      it('openPty uses xterm-256color + modes {ECHO:0,ISIG:0}', async () => {
-        await t.openPty('tmux -CC', { cols: 220, rows: 50 });
-        const call = t.fake.execCalls.at(-1)!;
-        const pty = call.opts?.['pty'] as Record<string, unknown>;
-        expect(pty['term']).toBe('xterm-256color');
-        expect(pty['modes']).toEqual({ ECHO: 0, ISIG: 0 });
-        expect(pty['cols']).toBe(220);
-        expect(pty['rows']).toBe(50);
-      });
-
-      it('openShell defaults term to xterm-256color and resize maps to rows-first setWindow', async () => {
-        const ch = await t.openShell({ cols: 80, rows: 24 });
-        expect(t.fake.shellCalls.at(-1)!.opts['term']).toBe('xterm-256color');
-        ch.resize(120, 40);
-        expect(t.fake.shellCalls.at(-1)!.channel.setWindowArgs).toEqual([40, 120, 0, 0]);
+      it('opens no channel with a PTY, and has no member that could', async () => {
+        void t.exec('whoami');
+        await t.execStream('exec helper');
+        await settle();
+        expect(t.fake.execCalls).toHaveLength(2);
+        for (const call of t.fake.execCalls) expect(call.opts?.['pty']).toBeUndefined();
+        expect(t.fake.shellCalls).toEqual([]);
+        for (const name of ['openPty', 'openShell']) expect(name in t).toBe(false);
       });
 
       it('execStream delivers raw >0x7E bytes undecoded (FR4)', async () => {
@@ -784,28 +819,6 @@ describe.each(SUBJECTS)('%s', (_name, make) => {
           expect(sftp.plainRenameCalls).toEqual([]);
           expect([...sftp.files]).toEqual([DEST]);
         });
-      });
-
-      it('openPty delivers raw >0x7E bytes undecoded (FR4)', async () => {
-        const pty = await t.openPty('tmux -CC', { cols: 80, rows: 24 });
-        const call = t.fake.execCalls.at(-1)!;
-        const received: Uint8Array[] = [];
-        pty.onData((b) => received.push(b));
-        const powerline = Buffer.from([0xe2, 0x96, 0x88]);
-        call.channel.emit('data', powerline);
-        await Promise.resolve();
-        expect(Buffer.concat(received.map((u) => Buffer.from(u))).equals(powerline)).toBe(true);
-      });
-
-      it('openShell delivers raw >0x7E bytes undecoded (FR4)', async () => {
-        const shell = await t.openShell({ cols: 80, rows: 24 });
-        const ch = t.fake.shellCalls.at(-1)!.channel;
-        const received: Uint8Array[] = [];
-        shell.onData((b) => received.push(b));
-        const powerline = Buffer.from([0xe2, 0x96, 0x88]);
-        ch.emit('data', powerline);
-        await Promise.resolve();
-        expect(Buffer.concat(received.map((u) => Buffer.from(u))).equals(powerline)).toBe(true);
       });
     });
 
@@ -989,6 +1002,7 @@ describe.each(SUBJECTS)('%s', (_name, make) => {
         size: SAMPLE.length,
         isDir: false,
         mtime: new Date(1_700_000_000 * 1000).toISOString(),
+        isFile: true,
       });
       expect(t.fake.sftpInstances).toHaveLength(1);
       expect(t.fake.sftpInstances[0]!.endCallCount).toBe(1);
@@ -1189,10 +1203,13 @@ describe('Ssh2Transport under the host pool', () => {
     const link = pool.linkFor(SPEC, { hostKeyPolicy: tofuPolicy() });
     expect(link.budget()).toBe(LONG_LIVED_CHANNEL_BUDGET);
     await t.execStream('exec mux bridge');
-    await t.openShell({ cols: 80, rows: 24 });
+    await t.execStream('exec another');
     expect(wires).toHaveLength(2);
-    expect(wires[1]!.fake.execCalls.map((c) => c.command)).toEqual(['exec helper', 'exec mux bridge']);
-    expect(wires[1]!.fake.shellCalls).toHaveLength(1);
+    expect(wires[1]!.fake.execCalls.map((c) => c.command)).toEqual([
+      'exec helper',
+      'exec mux bridge',
+      'exec another',
+    ]);
     expect(fake.execCalls).toHaveLength(0);
   });
 });
@@ -1284,14 +1301,14 @@ describe('closing a channel whose connection is already gone', () => {
     throw new Error('Invalid Zlib instance');
   };
 
-  it('Ssh2Transport: a PTY close does not throw when ssh2 throws on the dead protocol', async () => {
+  it('Ssh2Transport: a stream close does not throw when ssh2 throws on the dead protocol', async () => {
     const t = new TestTransport();
     await t.connect(SPEC, { hostKeyPolicy: tofuPolicy() });
-    const ptyP = t.openPty('tmux -CC', { cols: 80, rows: 24 });
+    const streamP = t.execStream('exec helper');
     await settle();
-    const pty = await ptyP;
+    const stream = await streamP;
     t.fake.execCalls[0]!.channel.close = deadClose;
-    expect(() => pty.close()).not.toThrow();
+    expect(() => stream.close?.()).not.toThrow();
   });
 
   it('Ssh2Transport: an exec timeout still resolves when the close throws', async () => {
@@ -1303,7 +1320,19 @@ describe('closing a channel whose connection is already gone', () => {
     await expect(execP).resolves.toMatchObject({ code: null });
   });
 
-  it('SharedHostTransport: a connection loss with open PTYs neither rejects nor skips a slot release', async () => {
+  /** A stream that never closes by itself and whose forced close throws, as on a dead protocol. */
+  const throwingStream = (): DuplexChannel => {
+    const stdout = new Readable({ read: () => undefined });
+    return {
+      stdin: new Writable({ write: (_chunk, _encoding, done) => done() }),
+      stdout,
+      stderr: new Readable({ read: () => undefined }),
+      close: deadClose,
+    };
+  };
+
+  it('SharedHostTransport: a connection loss with open streams neither rejects nor skips a slot release', async () => {
+    vi.useFakeTimers();
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown): void => {
       unhandled.push(reason);
@@ -1311,64 +1340,198 @@ describe('closing a channel whose connection is already gone', () => {
     process.on('unhandledRejection', onUnhandled);
     try {
       const slots: Array<{ release: ReturnType<typeof vi.fn> }> = [];
-      const throwingPty = (): PtyChannel => ({
-        write: () => undefined,
-        onData: () => undefined,
-        onClose: () => undefined,
-        close: deadClose,
-        resize: () => undefined,
-      });
+      const streams: DuplexChannel[] = [];
       const link = {
         acquire: async () => undefined,
         release: vi.fn(),
         openChannel: async () => {
           const slot = { release: vi.fn() };
           slots.push(slot);
-          return { value: throwingPty(), slot };
+          const value = throwingStream();
+          streams.push(value);
+          return { value, slot };
         },
       };
       const t = new SharedHostTransport({ linkFor: () => link } as unknown as HostLinkPool);
       await t.connect(SPEC);
-      const a = await t.openPty('tmux -CC', { cols: 80, rows: 24 });
-      await t.openShell({ cols: 80, rows: 24 });
+      await t.execStream('exec helper');
+      await t.execStream('exec mux bridge');
 
       t.connectionLost();
-      await settle();
-      await settle();
+      // Past the grace period every stream is force-closed, and that close throws.
+      await vi.advanceTimersByTimeAsync(2_000);
 
       expect(unhandled).toEqual([]);
       expect(t.state()).toBe('disconnected');
-      expect(slots.map((s) => s.release.mock.calls.length)).toEqual([1, 1]);
       expect(link.release).toHaveBeenCalledTimes(1);
-      // A later close by the owner is harmless and releases nothing twice.
-      expect(() => a.close()).not.toThrow();
-      expect(slots[0]!.release).toHaveBeenCalledTimes(1);
+      // The channels of the dead connection close; each slot is released once.
+      for (const stream of streams) stream.stdout.destroy();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(slots.map((s) => s.release.mock.calls.length)).toEqual([1, 1]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      vi.useRealTimers();
+    }
+  });
+
+  it("SharedHostTransport: a connection loss reports disconnected before it closes the consumer's other channels", async () => {
+    const seen: string[] = [];
+    const link = {
+      acquire: async () => undefined,
+      release: vi.fn(),
+      openChannel: async () => ({ value: stream, slot: { release: vi.fn() } }),
+    };
+    const t = new SharedHostTransport({ linkFor: () => link } as unknown as HostLinkPool);
+    // What a channel owner (the mux bridge) observes at the moment its channel is closed for the loss.
+    const stream: DuplexChannel = {
+      ...throwingStream(),
+      stdin: Object.assign(new Writable({ write: (_chunk, _encoding, done) => done() }), {
+        end: () => void seen.push(t.state()),
+      }) as unknown as Writable,
+    };
+    await t.connect(SPEC);
+    await t.execStream('exec mux bridge');
+    expect(t.state()).toBe('connected');
+
+    t.connectionLost();
+
+    expect(seen).toEqual(['disconnected']);
+  });
+
+  it('SharedHostTransport: a state handler that throws on the loss keeps nothing from the handlers after it, the channels or the link', async () => {
+    const stdin = new Writable({ write: (_chunk, _encoding, done) => done() });
+    const stream: DuplexChannel = { ...throwingStream(), stdin };
+    const link = {
+      acquire: async () => undefined,
+      release: vi.fn(),
+      openChannel: async () => ({ value: stream, slot: { release: vi.fn() } }),
+    };
+    const t = new SharedHostTransport({ linkFor: () => link } as unknown as HostLinkPool);
+    // A status owner that fails as it handles the loss (it closed a dead channel, which threw).
+    t.onStateChange((state) => {
+      if (state === 'disconnected') throw new Error('Invalid Zlib instance');
+    });
+    const after: string[] = [];
+    t.onStateChange((state) => after.push(state));
+    await t.connect(SPEC);
+    await t.execStream('exec helper');
+
+    expect(() => t.connectionLost()).not.toThrow();
+
+    expect(after).toEqual(['connecting', 'connected', 'disconnected']);
+    expect(t.state()).toBe('disconnected');
+    expect(stdin.writableEnded).toBe(true);
+    expect(link.release).toHaveBeenCalledTimes(1);
+  });
+
+  /** A byte read whose stream throws from destroy(), as a channel op on a dead protocol does. */
+  const throwingRead = (): Readable =>
+    Object.assign(new Readable({ read: () => undefined }), {
+      destroy: (): never => {
+        throw new Error('Invalid Zlib instance');
+      },
+    });
+
+  it('SharedHostTransport: a loss with a read whose close throws rejects nothing, and still closes the other channels', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const stdin = new Writable({ write: (_chunk, _encoding, done) => done() });
+      const values: unknown[] = [throwingRead(), { ...throwingStream(), stdin }];
+      const link = {
+        acquire: async () => undefined,
+        release: vi.fn(),
+        openChannel: async () => ({ value: values.shift(), slot: { release: vi.fn() } }),
+      };
+      const t = new SharedHostTransport({ linkFor: () => link } as unknown as HostLinkPool);
+      await t.connect(SPEC);
+      await t.createReadStream('/srv/a/blob.bin');
+      await t.execStream('exec helper');
+
+      t.connectionLost();
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(unhandled).toEqual([]);
+      expect(t.state()).toBe('disconnected');
+      expect(stdin.writableEnded).toBe(true);
+      expect(link.release).toHaveBeenCalledTimes(1);
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
   });
 
-  it('SharedHostTransport: disconnect with an open PTY whose close throws still resolves and releases the link', async () => {
-    const slot = { release: vi.fn() };
+  it('SharedHostTransport: disconnect with a read whose close throws still resolves, reports disconnected and releases the link', async () => {
     const link = {
       acquire: async () => undefined,
       release: vi.fn(),
-      openChannel: async () => ({
-        value: {
-          write: () => undefined,
-          onData: () => undefined,
-          onClose: () => undefined,
-          close: deadClose,
-          resize: () => undefined,
-        } satisfies PtyChannel,
-        slot,
-      }),
+      openChannel: async () => ({ value: throwingRead(), slot: { release: vi.fn() } }),
     };
     const t = new SharedHostTransport({ linkFor: () => link } as unknown as HostLinkPool);
     await t.connect(SPEC);
-    await t.openPty('tmux -CC', { cols: 80, rows: 24 });
+    await t.createReadStream('/srv/a/blob.bin');
+
     await expect(t.disconnect()).resolves.toBeUndefined();
-    expect(slot.release).toHaveBeenCalledTimes(1);
+
+    expect(t.state()).toBe('disconnected');
     expect(link.release).toHaveBeenCalledTimes(1);
   });
+
+  it('SharedHostTransport: a channel the link hands over after the disconnect is closed and its slot released, never handed out', async () => {
+    const slot = { release: vi.fn() };
+    const stream = throwingStream();
+    let handOver!: () => void;
+    const link = {
+      acquire: async () => undefined,
+      release: vi.fn(),
+      // A link that answers late whatever the abort signal says.
+      openChannel: () =>
+        new Promise((resolve) => {
+          handOver = () => resolve({ value: stream, slot });
+        }),
+    };
+    const t = new SharedHostTransport({ linkFor: () => link } as unknown as HostLinkPool);
+    await t.connect(SPEC);
+    const pending = t.execStream('exec mux bridge');
+    const refused = expect(pending).rejects.toBeInstanceOf(RemoteTransportError);
+    await t.disconnect();
+    handOver();
+    await refused;
+    expect(slot.release).toHaveBeenCalledTimes(1);
+    expect(stream.stdin.writableEnded).toBe(true);
+  });
+
+  it('SharedHostTransport: disconnect with an open stream whose close throws still resolves and releases the link', async () => {
+    vi.useFakeTimers();
+    try {
+      const slot = { release: vi.fn() };
+      const link = {
+        acquire: async () => undefined,
+        release: vi.fn(),
+        openChannel: async () => ({ value: throwingStream(), slot }),
+      };
+      const t = new SharedHostTransport({ linkFor: () => link } as unknown as HostLinkPool);
+      await t.connect(SPEC);
+      await t.execStream('exec helper');
+      const disconnecting = t.disconnect();
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(disconnecting).resolves.toBeUndefined();
+      expect(link.release).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('the transport has no PTY channel', () => {
+  it.each(['transportTypes.ts', 'transport.ts', 'sharedTransport.ts', 'transportFactory.ts', 'fakeHostWire.ts'])(
+    '%s neither declares nor requests one',
+    (file) => {
+      const source = readFileSync(join(__dirname, file), 'utf8');
+      expect(source).not.toMatch(/openPty|openShell|PtyChannel|\bpty\s*:|\.shell\(|setWindow/);
+    },
+  );
 });

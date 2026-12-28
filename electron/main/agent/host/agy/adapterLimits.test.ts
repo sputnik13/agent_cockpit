@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * Wave A3 rank 35 (docs/proposals/_active_agy-harness.md AT-A3-2): agy's plan limits in the pane, read through the
+ * Wave A3 rank 35 (docs/design/agent-pane-controls.md AT-A3-2): agy's plan limits in the pane, read through the
  * helper's `agent-usage agy` through main's reader of the host (here an {@link AgyUsageReader} over a stub read) over the
  * in-memory stand-in for the helper's ACP proxy. No agy, no helper, no model, and never `/usage` as a prompt. The "wanted"
  * gate (harness.yaml) and the per-host sharing over the production client factory are in `agyManager.test.ts`.
@@ -11,13 +11,10 @@ import { HELPER_TOO_OLD_FOR_AGY_USAGE, type AgyUsageGroup, type BrokerClient } f
 import type { StartOptions } from '../adapter';
 import { AgyAdapter } from './adapter';
 import { memoryAgyChoices } from './choices';
+import { flush, startAgy } from './agyRig';
 import { FakeAcpProxy } from './fakeAcpProxy';
 import { AgyUsageReader, agyLimitsWanted, groupOf, limitsOfGroup } from './limits';
 import { parseHarnessStatus } from '@shared/agent/harnessStatus';
-
-const flush = async (): Promise<void> => {
-  for (let i = 0; i < 10; i++) await new Promise<void>((r) => setImmediate(r));
-};
 
 const GROUPS: AgyUsageGroup[] = [
   { name: 'Gemini', models: ['gemini-neon'], fiveHour: { remaining: 0.75, resetsAt: 1_800_000_000 }, weekly: { remaining: 0.5 } },
@@ -28,26 +25,18 @@ function setup(
   usage: () => Promise<AgyUsageGroup[] | null>,
   o: { reader?: AgyUsageReader; clock?: { t: number }; minMs?: number; noReader?: boolean } = {},
 ) {
-  const t = new FakeAcpProxy();
-  const events: AgentEvent[] = [];
   const agyUsage = vi.fn(usage);
-  const client = { stop: vi.fn(async () => {}) } as unknown as BrokerClient;
   const clock = o.clock ?? { t: 1_000_000 };
   const reader = o.reader ?? new AgyUsageReader(o.minMs);
   const debug: string[] = [];
-  const adapter = new AgyAdapter({
-    transport: () => t,
-    version: async () => '1.6.1',
-    settleWaitMs: 50,
-    stateTimeoutMs: 200,
-    choices: memoryAgyChoices(),
-    now: () => clock.t,
-    debug: (m: string) => debug.push(m),
-  });
-  const broker = { client, id: 'broker-1', from: 0, sessionId: '', ...(o.noReader ? {} : { agyUsage: (now: number) => reader.read('host-1', now, agyUsage) }) };
-  const so = { cwd: '/w', broker } as StartOptions;
-  const started = adapter.start(so, (e) => events.push(e));
-  started.catch(() => undefined);
+  const { adapter, t, events, client, started } = startAgy(
+    {},
+    {
+      choices: memoryAgyChoices(),
+      adapter: { now: () => clock.t, debug: (m: string) => debug.push(m) },
+      broker: o.noReader ? {} : { agyUsage: (now: number) => reader.read('host-1', now, agyUsage) },
+    },
+  );
   return { adapter, t, events, agyUsage, client, clock, started, debug, reader };
 }
 

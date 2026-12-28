@@ -69,7 +69,6 @@ describe('the top bar', () => {
 
   it('leaves room for the OS window controls on the side the platform draws them', () => {
     expect(windowChrome('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Electron/42')).toBe('mac');
-    expect(windowChrome('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Electron/42')).toBe('windows');
     expect(windowChrome('Mozilla/5.0 (X11; Linux x86_64) Electron/42')).toBe('frame');
     const ua = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh) Electron/42');
     renderBar();
@@ -279,9 +278,16 @@ describe('the project tabs', () => {
     useSessionStore.setState({ statuses: { r1: { state: 'failed' } as ConnectionStatus } });
     renderBar();
     const [localTab, remoteTab] = screen.getAllByRole('tab');
-    // Visible: index, status dot and label only (attention marks when any): no host chip, code, host or user.
-    expect(localTab).toHaveTextContent(/^1alpha$/);
-    expect(remoteTab).toHaveTextContent(/^2far$/);
+    // Visible: index, status dot and label only (attention marks when any): no host chip, code, host or user. A
+    // project with a failed host adds the one `! host` badge, which names no host in sight.
+    const seen = (tab: HTMLElement): string => {
+      const copy = tab.cloneNode(true) as HTMLElement;
+      copy.querySelectorAll('.sr-only').forEach((n) => n.remove());
+      return copy.textContent ?? '';
+    };
+    expect(seen(localTab!)).toMatch(/^1alpha$/);
+    expect(seen(remoteTab!)).toMatch(/^2far! host$/);
+    expect(localTab!.querySelector('[data-project-host-badge]')).toBeNull();
     for (const tab of [localTab!, remoteTab!]) {
       expect(within(tab).queryByRole('img', { name: /^host / })).toBeNull();
       expect(tab.textContent).not.toMatch(/loc|bui|build|alice/);

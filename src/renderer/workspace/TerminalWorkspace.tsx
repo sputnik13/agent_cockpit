@@ -5,18 +5,20 @@
  * Bodies are KEPT MOUNTED and hidden (`hidden` class = display:none) when inactive,
  * never unmounted: the terminal backend body (one for all terminal tabs; it shows its
  * own current window) and one `AgentPane` per agent tab, so a composer draft, scroll
- * position and the xterm/tmux state survive a tab switch. A hidden host measures 0x0
- * and control-mode gates client-size pushes and refresh queueing on `isHostVisible`; session-per-tab and the mux
- * fit only a non-zero container.
+ * position and the terminal state survive a tab switch. A hidden host measures 0x0, and
+ * the mux terminals fit only a non-zero container.
  *
  * Agent bodies are siblings of the terminal body, outside its
  * `data-terminal-shortcut-scope` root, so terminal shortcuts never fire in an agent.
- * Local projects only for agent tabs (agent sessions are local-only).
+ *
+ * Creating a tab (docs/design/unified-tabs.md "Creating a tab"): primary+T and the strip's `+` open a terminal at
+ * once on the active tab's host, in its folder (main creates it and answers with the window); primary+Shift+T and
+ * "New agent…" open the New agent dialog; "New terminal in another folder…" opens the Host and Folder controls.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { HARNESS_IDS, HARNESS_LABELS, type HarnessId } from '@shared/agent/types';
+import type { HarnessId } from '@shared/agent/types';
 import { harnessHasTerminalView } from '@shared/agent/terminalCommand';
-import { agentCockpit, useProjectsStore, useSessionStore } from '../providerClient';
+import { useProjectsStore, usePresenceStore } from '../providerClient';
 import { Button, ConfirmDialog, PanelHeaderActions, cn, showToast, usePanelHeaderSlot } from '../ui';
 import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
 import { StripActionsSlotProvider } from './stripActionsSlot';
@@ -31,10 +33,14 @@ import { muxSliceOf, useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { terminalPaneOf } from '../terminal/muxTopologyModel';
 import { agentSlotKey, useAgentStore } from '../agent/agentStore';
 import { emptyHarnessSlice, useHarnessStore } from '../agent/harnessStore';
+import { useAgentWindowsStore } from '../agent/agentWindowsStore';
 import { TerminalPanel } from '../terminal/TerminalPanel';
-import { UnifiedTabStrip, newSessionLabel, stripTabDomId } from './UnifiedTabStrip';
+import { UnifiedTabStrip, stripTabDomId } from './UnifiedTabStrip';
 import { flushUnifiedSelect, registerUnifiedClose, registerUnifiedCreate, registerUnifiedNewTab, registerUnifiedSelect, registerUnifiedTabNav, type UnifiedSelectOptions } from './unifiedTabNav';
-import { harnessOfShortcut, isMacPlatform, matchNewWindowShortcut, matchTabShortcut } from './tabShortcuts';
+import { isMacPlatform, matchTabShortcut } from './tabShortcuts';
+import { windowOwnsCreateChord } from './createChordTarget';
+import { useWorkspaceControlsStore } from './workspaceControlsStore';
+import { PanelIds } from './panelIds';
 import { isModalDialogOpen, isTerminalKeyboardTarget } from '../terminal/keyboardScope';
 import { useWorkspaceTabsStore } from './workspaceTabsStore';
 import { useUnifiedStrip, type UnifiedStrip } from './useUnifiedStrip';
@@ -43,8 +49,7 @@ import { focusRequestCard } from '../attention/requestFocus';
 import { useSettingsStore } from '../settings';
 import { useShownWorktree, useWorktreeStore } from '../worktree/worktreeStore';
 import { useNavigationStore, useShownKey } from './navigationStore';
-import { LOCAL_HOST_ID } from '@shared/hosts';
-import type { TerminalWindowInfo, WindowCreateRequest, WindowCreateResult } from '@shared/windows';
+import { LOCAL_HOST_ID, LOCAL_HOST_NAME } from '@shared/hosts';
 import { ScopedTerminalPanel } from '../terminal/TerminalPanel';
 import { muxTabActionsFor } from '../terminal/muxTabActions';
 import {
@@ -54,18 +59,22 @@ import {
   useTerminalWindowsStore,
 } from '../windows/terminalWindowsStore';
 import { recordOfTab, windowIdOfRecord } from '../windows/offHomeTabs';
-import { useScopeStatusStore } from '../windows/scopeStatusStore';
-import type { OpenedScope } from '../windows/terminalWindowsStore';
+import { presenceScopeId, showsOfflineCard } from '../presence/presence';
+import { folderForPresence, reconnectPresence } from '../presence/reconnect';
+import { WaitingTabBody } from '../windows/WaitingTabBody';
+import { useActiveTabPlaceStore } from '../presence/activeTabPlaceStore';
+import { selectWaitingTabs, useWaitingTabsStore, waitingTabOf } from '../windows/waitingTabsStore';
 import { OfflineCard } from '../windows/OfflineCard';
-import { NewWindowDialog, type NewWindowDefaults } from '../windows/NewWindowDialog';
+import { NewTerminalDialog } from '../windows/NewTerminalDialog';
+import type { HostChoice, HostFolder } from '../folders/HostFolderControl';
 import { MoveToProjectDialog } from '../windows/MoveToProjectDialog';
 import { moveAvailability } from '../windows/windowMove';
 import { moveByDrop, toastMoved } from '../windows/moveOutcome';
 import { registerWindowMover } from '../windows/windowDrag';
 import type { StripTab } from './useUnifiedStrip';
-import { createOffHomeTerminal } from '../windows/offHomeCreate';
+import { createTerminalAt, tabWhenListed } from '../windows/createTerminal';
 import { useHostsStore } from '../hosts/hostsStore';
-import { worktreeForCwd } from '../changes/followCwd';
+import { worktreeForCwd } from '../worktree/worktreeForCwd';
 import { FOCUS_TERMINAL_EVENT } from '../terminal/terminalRegistry';
 import { subscribeMuxCreateFailure } from '../terminal/muxTabActions';
 import { isTabRenameFocused } from '../terminal/renameFocusGuard';
@@ -95,8 +104,8 @@ import {
   useMuxHarnessRecognition,
   useResumablePaneKey,
 } from './twoViews';
+import { ipcErrorText } from '../providerClient/ipcError';
 
-const msg = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 /** How long a created terminal tab may take to become the shown one before its focus request lapses. */
 const FOCUS_NEW_TAB_MS = 6000;
@@ -142,16 +151,19 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
   const [startFailure, setStartFailure] = useState<{ message: string; logged: boolean } | null>(null);
   const [launcherOpen, setLauncherOpen] = useState(false);
   const [launcherDir, setLauncherDir] = useState<string | null>(null);
-  // `forget`: a window on another host that is not connected (P4.5): closing it forgets main's record only.
-  const [closing, setClosing] = useState<{ id: string; label: string; kind: 'agent' | 'terminal' | 'harness' | 'forget' } | null>(
+  /** The host the New agent dialog opens on (the active tab's), and the harness when a tab's "New <harness> in…" opened it. */
+  const [launcherHost, setLauncherHost] = useState<string | null>(null);
+  const [launcherHarness, setLauncherHarness] = useState<HarnessId | null>(null);
+  // `forget`: a window on another host that is not connected: closing it forgets main's record only.
+  const [closing, setClosing] = useState<{ id: string; label: string; kind: 'agent' | 'harness' | 'forget' } | null>(
     null,
   );
-  /** The New window dialog (⇧⌘O) while open, with the defaults it opened with (the active window's host and directory). */
-  const [newWindow, setNewWindow] = useState<NewWindowDefaults | null>(null);
+  /** "New terminal in another folder…" while open, with the host and folder it opened with (the active tab's). */
+  const [newTerminal, setNewTerminal] = useState<HostFolder | null>(null);
   const [closeBusy, setCloseBusy] = useState(false);
   /** Two views: the agent tab awaiting the "a turn is running" confirmation. */
   const [switchAsk, setSwitchAsk] = useState<{ agentId: string; label: string } | null>(null);
-  /** The tab whose window the Move to project dialog moves (P4.6), held while it is open. */
+  /** The tab whose window the Move to project dialog moves, held while it is open. */
   const [moving, setMoving] = useState<StripTab | null>(null);
   const bySlot = useAgentStore((s) => s.bySlot);
   // Reset per-project transient UI on a project switch (adjusting state during render).
@@ -162,10 +174,12 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
     setStartFailure(null);
     setLauncherOpen(false);
     setLauncherDir(null);
+    setLauncherHost(null);
+    setLauncherHarness(null);
     setClosing(null);
     setCloseBusy(false);
     setSwitchAsk(null);
-    setNewWindow(null);
+    setNewTerminal(null);
     setMoving(null);
   }
 
@@ -217,13 +231,10 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
   }, [hasTabs, startFailure]);
   const stripRef = useRef(strip);
   stripRef.current = strip;
-  const backend = useSettingsStore((st) => st.settings.terminalBackend);
   // The mux backend could not start: its topology has never been read for this project (the panel polls it). Only
   // while the project is connected: a link that is down shows its offline state and keeps the last screen.
-  const connected = useSessionStore((s) => s.statuses[projectId]?.state === 'connected');
-  const muxLoadError = useMuxTopologyStore((s) =>
-    backend === 'cockpit-mux' && connected ? (s.loadError[projectId] ?? null) : null,
-  );
+  const connected = usePresenceStore((s) => s.statuses[projectId]?.state === 'connected');
+  const muxLoadError = useMuxTopologyStore((s) => (connected ? (s.loadError[projectId] ?? null) : null));
 
   // Which harness session each tab holds (live view first, else the registry's), for the launcher's Show: a native
   // tab, or a terminal tab running the harness (so a session open in either view is never started a second time).
@@ -245,13 +256,12 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
   }, [bySlot, slice.tabs, projectId, harnessLinks, strip.tabs, toggling]);
 
   const reportClose = (p: Promise<boolean>): void => {
-    void p.catch((e: unknown) => setCreateError(msg(e)));
+    void p.catch((e: unknown) => setCreateError(ipcErrorText(e)));
   };
   /**
-   * Strip close routing: an agent tab asks only while a turn or approval is pending;
-   * a control-mode tmux tab goes through the same Force close consent its own header
-   * used (closing the last one respawns a window, as the dialog says); every
-   * other tab closes at once.
+   * Strip close routing: an agent tab asks only while a turn or approval is pending; a
+   * terminal running a harness asks once; a window on another host that is down asks
+   * before only its record goes; every other tab closes at once.
    */
   const requestClose = (id: string): void => {
     const tab = strip.tabs.find((t) => t.id === id);
@@ -264,16 +274,17 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
       else reportClose(strip.close(id));
       return;
     }
+    if (tab.waiting) {
+      // Nothing was created yet (or main refused it): the tab only leaves the strip.
+      reportClose(strip.close(id));
+      return;
+    }
     if (tab.key.kind === 'terminal' && tab.key.backend === 'host') {
-      // A window on another host (P4.5): connected, the daemon ends it at once like any mux tab; connecting or
+      // A window on another host: connected, the daemon ends it at once like any mux tab; connecting or
       // reconnecting, the close is refused with the reason (`closeOffHome`); down (disconnected, failed, never
       // connected), only main's record can go and the window may keep running on the host, so the user is asked first.
       if (tab.offline) setClosing({ id, label: tab.label, kind: 'forget' });
       else reportClose(strip.close(id));
-      return;
-    }
-    if (backend === 'control-mode') {
-      setClosing({ id, label: tab.label, kind: 'terminal' });
       return;
     }
     // A terminal running a harness cannot tell whether a turn is running (that is the native view's feed), so it
@@ -290,7 +301,7 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
   useEffect(
     () =>
       registerUnifiedClose(projectId, (windowId) => {
-        // Home tabs only: a window on another host has its own daemon, whose window ids repeat the home's (P4.5).
+        // Home tabs only: a window on another host has its own daemon, whose window ids repeat the home's.
         const tab = stripRef.current.tabs.find(
           (t) => t.key.kind === 'terminal' && t.key.backend !== 'host' && t.key.id === windowId,
         );
@@ -308,35 +319,87 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
       .then(() => setClosing(null))
       .catch((e: unknown) => {
         setClosing(null);
-        setCreateError(msg(e));
+        setCreateError(ipcErrorText(e));
       })
       .finally(() => setCloseBusy(false));
   };
   const activeTab = strip.tabs.find((t) => t.id === strip.activeId) ?? null;
 
-  // ---- Windows on other hosts (step 4, P4.5) ----
+  // ---- Windows on other hosts ----
   // Each attachment of the project to another host has a body of its own (the same mux panel, addressed by the
   // attachment's scope id), mounted once and hidden like every other body; the home body is hidden while one shows.
   const offHomeRecords = useTerminalWindowsStore(selectTerminalWindows(projectId));
   const openedScopes = useTerminalWindowsStore(selectOpenedScopes(projectId));
-  const offHomeScopes = useMemo(
-    () => (backend === 'cockpit-mux' ? scopesOf(offHomeRecords, openedScopes) : []),
-    [backend, offHomeRecords, openedScopes],
-  );
+  const offHomeScopes = useMemo(() => scopesOf(offHomeRecords, openedScopes), [offHomeRecords, openedScopes]);
   const offHomeActive = activeTab?.key.kind === 'terminal' && activeTab.key.backend === 'host' ? activeTab : null;
   const offHomeRecord = offHomeActive ? recordOfTab(offHomeRecords, offHomeActive.id) : null;
-  const offHomeLive = useScopeStatusStore(
-    (st) => !!offHomeRecord && st.byScope[offHomeRecord.scopeId]?.status.state === 'connected',
-  );
-  const offHomeHostName = useHostsStore((st) =>
-    offHomeRecord ? (st.hosts.find((h) => h.hostId === offHomeRecord.hostId)?.name ?? 'That host') : null,
-  );
+  // A terminal that waits for its host (memory only): its tab is in the same namespace and has no record.
+  const waitingTabs = useWaitingTabsStore(selectWaitingTabs(projectId));
+  const waitingActive = offHomeActive ? waitingTabOf(waitingTabs, offHomeActive.id) : null;
   const homeHostId = useNavigationStore((st) => st.scopes[projectId]?.home?.hostId ?? null) ?? LOCAL_HOST_ID;
   const homeHostIdRef = useRef(homeHostId);
   homeHostIdRef.current = homeHostId;
-  /** "Here" when the active tab is a window on another host: that window's record and whether its host is up. */
-  const offHomeHereRef = useRef<{ record: TerminalWindowInfo; live: boolean; hostName: string } | null>(null);
-  offHomeHereRef.current = offHomeRecord ? { record: offHomeRecord, live: offHomeLive, hostName: offHomeHostName ?? 'That host' } : null;
+  // ---- The presence of the active tab ----
+  // ONE value for every tab: the host the shown tab runs on and that presence's key in the presence store (the
+  // project id on the project folder's host). The body, the offline card and Reconnect all go by it. An agent tab
+  // runs on the project folder's host unless its tab names another (`StripTab.host`, set for every agent on one).
+  const agentAwayHostId =
+    activeTab?.type === 'agent' && activeTab.host && activeTab.host.hostId !== homeHostId ? activeTab.host.hostId : null;
+  const activeHostId = offHomeRecord?.hostId ?? waitingActive?.hostId ?? agentAwayHostId ?? homeHostId;
+  const activeScopeId = offHomeRecord?.scopeId ?? presenceScopeId(projectId, activeHostId, homeHostId);
+  const activeStatus = usePresenceStore((st) => st.statuses[activeScopeId] ?? null);
+  const activeCard = showsOfflineCard({ projectFolder: activeScopeId === projectId, status: activeStatus });
+  const offHomeLive = !!offHomeRecord && activeStatus?.state === 'connected';
+  const activeHostName = useHostsStore(
+    (st) => st.hosts.find((h) => h.hostId === activeHostId)?.name ?? (activeHostId === LOCAL_HOST_ID ? LOCAL_HOST_NAME : 'That host'),
+  );
+  // The active tab's host and folder: where ⌘T opens a terminal, and what the create dialogs start from. A tab whose
+  // folder was not kept (a terminal of an older build) stands for the project's own folder.
+  const agentFolderOfActive =
+    activeTab?.key.kind === 'agent'
+      ? (bySlot[agentSlotKey(projectId, activeTab.key.id)]?.cwd ??
+        slice.tabs.find((t) => t.agentId === activeTab.key.id)?.cwd ??
+        activeTab.directory ??
+        null)
+      : null;
+  const homeFolderOfActive =
+    activeTab?.key.kind === 'agent'
+      ? (agentFolderOfActive ?? defaultDirectory)
+      : activeTab?.key.kind === 'terminal' && activeTab.key.backend !== 'host'
+        ? (activeTab.startedIn ?? defaultDirectory)
+        : defaultDirectory;
+  const here: HostFolder | null = offHomeRecord
+    ? { hostId: offHomeRecord.hostId, path: offHomeRecord.directory }
+    : waitingActive
+      ? { hostId: waitingActive.hostId, path: waitingActive.directory }
+      : agentAwayHostId
+        ? // An agent on another host: its own folder there (never the project folder's path, which is another host's).
+          agentFolderOfActive
+          ? { hostId: agentAwayHostId, path: agentFolderOfActive }
+          : null
+        : homeFolderOfActive
+          ? { hostId: homeHostId, path: homeFolderOfActive }
+          : null;
+  const hereRef = useRef(here);
+  hereRef.current = here;
+  // The hosts a terminal can be opened on (the listed hosts; the project folder's host is always one of them).
+  const listedHosts = useHostsStore((st) => st.hosts);
+  const homeState = usePresenceStore((st) => st.statuses[projectId]?.state ?? null);
+  const hostChoices = useMemo<HostChoice[]>(() => {
+    const found = listedHosts.map((h) => ({ hostId: h.hostId, name: h.name, state: h.state }));
+    if (found.some((h) => h.hostId === homeHostId)) return found;
+    return [{ hostId: homeHostId, name: homeHostId === LOCAL_HOST_ID ? LOCAL_HOST_NAME : 'The project folder’s host', state: homeState }, ...found];
+  }, [listedHosts, homeHostId, homeState]);
+  // The folders the project uses: its own, then each tab's (quick picks; the control drops repeats).
+  const projectFolders = useMemo<HostFolder[]>(() => {
+    const found: HostFolder[] = [];
+    if (projectPath) found.push({ hostId: homeHostId, path: projectPath });
+    for (const t of strip.tabs) {
+      if (t.directory && t.host?.hostId) found.push({ hostId: t.host.hostId, path: t.directory });
+      else if (t.directory && !(t.key.kind === 'terminal' && t.key.backend === 'host')) found.push({ hostId: homeHostId, path: t.directory });
+    }
+    return found;
+  }, [projectPath, homeHostId, strip.tabs]);
   // Showing a window on another host shows its daemon window in the attachment's body (its own topology decides
   // which window it shows; the strip only names the record).
   const offHomeTopology = useMuxTopologyStore((st) => (offHomeRecord ? muxSliceOf(st, offHomeRecord.scopeId).snapshot : null));
@@ -350,9 +413,27 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
   }, [offHomeRecord, offHomeLive, offHomeTopology]);
   // An agent whose pane sits in a terminal window's split shows inside that window (the terminal body), not as its own body.
   const agentActive = activeTab?.type === 'agent' && !activeTab.inSplit ? activeTab : null;
-  // With "follow terminal cwd" on, showing an agent tab selects the worktree its session directory is in,
-  // as the control-mode terminal pane already does (changes/followCwd.ts). The LOCATION the panels show follows
-  // the agent window by itself when they follow the active window (workspace/navigationStore.ts, step 4 P4.3);
+  // A tab that still waits shows its host's offline card (also before main reported anything for that host).
+  const waitingCard = waitingActive?.phase === 'waiting' && activeStatus?.state !== 'connected';
+  // An agent tab says its own link in its body, with two exceptions that show its host's offline card: a tab that
+  // waits for its host to start, and a tab on another host that is down (main lists nothing for it: the tab is its
+  // record, and has no body).
+  const agentTabActive = agentActive ? (slice.tabs.find((t) => t.agentId === agentActive.key.id) ?? null) : null;
+  const agentWaiting = agentTabActive?.pending?.phase === 'waiting' ? agentTabActive : null;
+  const agentCard =
+    !!agentActive &&
+    activeStatus?.state !== 'connected' &&
+    (agentTabActive ? agentWaiting !== null : agentAwayHostId !== null);
+  const cardShown = waitingActive ? waitingCard : agentActive ? agentCard : activeCard;
+  // Where the shown tab runs, in one value, for the status bar (presence/activeTabPlaceStore.ts).
+  const placeLabel = activeTab?.label ?? null;
+  const placeDirectory = here && here.hostId === activeHostId ? here.path : null;
+  useEffect(() => {
+    useActiveTabPlaceStore.getState().set(projectId, { label: placeLabel, hostId: activeHostId, directory: placeDirectory });
+  }, [projectId, placeLabel, activeHostId, placeDirectory]);
+  // With "follow terminal cwd" on, showing an agent tab selects the worktree its session directory is in
+  // (worktree/worktreeForCwd.ts). The LOCATION the panels show follows
+  // the agent window by itself when they follow the active window (workspace/navigationStore.ts);
   // within that location this selects the listed worktree the directory is in, and leaves the selection alone
   // when it is in none (a directory outside every worktree is another location, never an ad-hoc selection).
   // Switching away from the agent tab leaves the selection where it is, as a terminal does. Any agent tab counts,
@@ -377,7 +458,7 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
       : strip.tabs.find((t) => t.type === 'terminal' && t.backend !== 'host');
 
   // ---- Two views of one session (workspace/twoViews.ts) ----
-  const support = useHarnessTerminalSupport(projectId, backend, rootPath !== null);
+  const support = useHarnessTerminalSupport(projectId, rootPath !== null);
   const twoViewsHost = useMemo(
     () => ({
       projectId,
@@ -388,21 +469,17 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
   const links = useHarnessTabsStore((s) => s.byProject[projectId]);
   const termActive = activeTab?.type === 'terminal' ? activeTab : null;
   const activeWindowId =
-    termActive && termActive.key.kind === 'terminal' && termActive.key.backend !== 'host' && backend === 'cockpit-mux'
-      ? termActive.key.id
-      : null;
+    termActive && termActive.key.kind === 'terminal' && termActive.key.backend !== 'host' ? termActive.key.id : null;
   const muxWindows = useMemo(
     () =>
-      backend === 'cockpit-mux'
-        ? // A window on another host (P4.5) is not the home daemon's: its id is a record id, never a window id.
-          strip.tabs.flatMap((t) => (t.key.kind === 'terminal' && t.key.backend !== 'host' ? [{ tabId: t.id, windowId: t.key.id }] : []))
-        : [],
-    [backend, strip.tabs],
+      // A window on another host is not the home daemon's: its id is a record id, never a window id.
+      strip.tabs.flatMap((t) => (t.key.kind === 'terminal' && t.key.backend !== 'host' ? [{ tabId: t.id, windowId: t.key.id }] : [])),
+    [strip.tabs],
   );
-  useMuxHarnessRecognition(projectId, backend, muxWindows, support.open);
+  useMuxHarnessRecognition(projectId, muxWindows, support.open);
   // A mux harness window is created next to an existing window of the daemon; with none (every tab was closed) the
   // create has nothing to start from, so the two-views toggle could only fail and is not offered until one exists.
-  const muxHasNoSource = backend === 'cockpit-mux' && muxWindows.length === 0;
+  const muxHasNoSource = muxWindows.length === 0;
   const tuiLink = termActive ? (links?.[termActive.id] ?? null) : null;
   const resumeKey = useResumablePaneKey(projectId, activeWindowId, !!tuiLink, support.resume);
   // A switch that ended while another project was on screen reports its failure when the user is back.
@@ -434,7 +511,7 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
         .then((r) => {
           if (!r.ok) report(r.message);
         })
-        .catch((e: unknown) => report(msg(e)));
+        .catch((e: unknown) => report(ipcErrorText(e)));
     },
     [projectId],
   );
@@ -476,7 +553,7 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
       window.dispatchEvent(new Event(FOCUS_TERMINAL_EVENT));
     }
   }, []);
-  const focusNewTabRef = useRef<{ before: Set<string> } | null>(null);
+  const focusNewTabRef = useRef<{ before: Set<string> } | { tabId: string } | null>(null);
   const focusNewTabTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** Stop waiting for a created tab to show (it showed, was refused, or never became the shown tab). */
   const clearFocusNewTab = useCallback((): void => {
@@ -511,7 +588,7 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
     },
     [selectAndFocus],
   );
-  // Backend shortcut handlers (control-mode, byobu prefix, mux) delegate here.
+  // The mux panel's shortcut handlers (byobu prefix, primary+Shift+[/]) delegate here.
   useEffect(() => registerUnifiedTabNav(projectId, cycle), [projectId, cycle]);
   // The attention jump and a notification click select a tab through this same path (a click's
   // `selectAndFocus`), and read the strip's own order and active tab; nothing else is touched.
@@ -541,13 +618,43 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
       reason,
       message,
     });
-    const terminalTabs = () =>
-      stripRef.current.termReady
-        ? stripRef.current.tabs
-            // A window on another host takes no hand-off in this build (P4.5; `typeAtPrompt` refuses it too).
-            .filter((t) => t.type === 'terminal' && t.backend !== 'host')
-            .map((t) => ({ id: t.id, label: t.label, active: t.id === stripRef.current.activeId }))
-        : [];
+    // ---- The hand-off's host rule ----
+    // A command is typed only into a terminal on the host it comes from: a path in it means nothing on any other
+    // host. The rule compares hosts; which host the project folder is on never decides.
+    /** The host a strip tab runs on. */
+    const hostOfTab = (t: StripTab): string =>
+      t.host?.hostId ?? (t.key.kind === 'terminal' && t.key.backend === 'host' ? t.key.epoch : homeHostIdRef.current);
+    /**
+     * The host a hand-off comes from: its agent's (the tab's, else main's record of it); with no agent, the project
+     * folder's. Null when an agent is named and nothing says where it runs: then nothing is listed and nothing typed.
+     */
+    const sourceHostOf = (source?: { agentId: string } | null): string | null => {
+      if (!source) return homeHostIdRef.current;
+      const tab = stripRef.current.tabs.find((t) => t.type === 'agent' && t.key.id === source.agentId);
+      if (tab) return hostOfTab(tab);
+      return useAgentWindowsStore.getState().facts[projectId]?.[source.agentId]?.hostId ?? null;
+    };
+    const hostNameOf = (hostId: string): string =>
+      useHostsStore.getState().hosts.find((h) => h.hostId === hostId)?.name ?? (hostId === LOCAL_HOST_ID ? LOCAL_HOST_NAME : 'that host');
+    /** A terminal tab that is open on its host now: its presence connected and listed (a waiting tab never is). */
+    const usable = (t: StripTab): boolean =>
+      t.type === 'terminal' && !t.waiting && (t.backend === 'host' ? !!t.scopeId && !t.offline : stripRef.current.termReady);
+    const terminalTabs = (source?: { agentId: string } | null) => {
+      const hostId = sourceHostOf(source);
+      if (hostId === null) return [];
+      return stripRef.current.tabs
+        .filter((t) => usable(t) && hostOfTab(t) === hostId)
+        .map((t) => ({ id: t.id, label: t.label, active: t.id === stripRef.current.activeId }));
+    };
+    const terminalHostNote = (source?: { agentId: string } | null): string | null => {
+      const hostId = sourceHostOf(source);
+      if (hostId === null) return 'The agent this command comes from is not open, so no terminal tab is listed.';
+      const elsewhere = stripRef.current.tabs.some((t) => t.type === 'terminal' && hostOfTab(t) !== hostId);
+      if (!elsewhere) return null;
+      return source
+        ? `Only terminal tabs on ${hostNameOf(hostId)} are listed: the agent runs there, and the paths in its command are paths on that host.`
+        : `Only terminal tabs on ${hostNameOf(hostId)} are listed.`;
+    };
     const waitFor = async <T,>(read: () => T | null, ms: number): Promise<T | null> => {
       for (let waited = 0; waited <= ms; waited += 50) {
         const found = read();
@@ -556,10 +663,11 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
       }
       return null;
     };
-    /** An agent's working directory: its live session's, else the one its tab was opened with. */
+    /** An agent's working directory: its live session's, else the one its tab was opened with, else main's record's. */
     const agentDirectory = (agentId: string): string | null =>
       useAgentStore.getState().bySlot[agentSlotKey(projectId, agentId)]?.cwd ??
       useHarnessStore.getState().byProject[projectId]?.tabs.find((t) => t.agentId === agentId)?.cwd ??
+      useAgentWindowsStore.getState().facts[projectId]?.[agentId]?.directory ??
       null;
     /** Selects the agent's tab and puts the caret at the end of its composer, where the new text is. */
     const showComposer = (agentId: string): void => {
@@ -576,6 +684,7 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
     };
     return {
       terminalTabs,
+      terminalHostNote,
       agentTabs: () =>
         stripRef.current.tabs
           .filter((t) => t.type === 'agent' && !t.pending)
@@ -599,29 +708,47 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
         const strip = (): UnifiedStrip | null => (live() ? stripRef.current : null);
         const first = strip();
         if (!first) return refused('tab-gone', 'The project changed before the text could be typed.');
+        // Read before anything is awaited: the host this hand-off comes from.
+        const sourceHostId = sourceHostOf(source);
+        if (sourceHostId === null) {
+          return refused('unavailable', 'The agent this command comes from is not open any more, so nothing was typed.');
+        }
+        const SWITCHED = 'You switched projects while the new terminal opened. It was left open in the original project and nothing was typed.';
         let tabId: string;
-        if (target === 'new') {
+        if (target === 'new' && sourceHostId !== homeHostIdRef.current) {
+          // The agent runs on another of the project's hosts: main creates the terminal there, in the agent's folder.
+          const dir = source ? agentDirectory(source.agentId) : null;
+          if (!dir) {
+            return refused('unavailable', `The agent’s folder is not known, so a terminal was not opened on ${hostNameOf(sourceHostId)}.`);
+          }
+          const outcome = await createTerminalAt(projectId, sourceHostId, dir, live).catch(
+            (e: unknown): { ok: false; message: string } => ({ ok: false, message: ipcErrorText(e) }),
+          );
+          if (!outcome.ok) return refused('failed', outcome.message);
+          if (!live()) return refused('failed', SWITCHED);
+          const listed = outcome.created.tabId ?? (await tabWhenListed(projectId, outcome.created, 4000));
+          if (!live()) return refused('failed', SWITCHED);
+          // Its strip tab carries the record (the presence it is typed through) a beat after main answered.
+          const shown = listed ? await waitFor(() => (strip()?.tabs.some((t) => t.id === listed && usable(t)) ? listed : live() ? null : listed), 4000) : null;
+          if (!shown) return refused('failed', 'The new terminal tab did not appear.');
+          tabId = shown;
+        } else if (target === 'new') {
           const before = new Set(terminalTabs().map((t) => t.id));
           const dir = source ? agentDirectory(source.agentId) : null;
           try {
             await first.create('terminal', dir ? { directory: dir } : undefined);
           } catch (e) {
-            return refused('failed', msg(e));
+            return refused('failed', ipcErrorText(e));
           }
           const created = await waitFor(() => {
             const s = strip();
             if (!s) return 'switched' as const;
             return (
-              // A home terminal only: the new tab opens at the home, never as a window on another host.
+              // A terminal on the project folder's host only: that is where this create opens it.
               s.tabs.find((t) => t.type === 'terminal' && t.backend !== 'host' && !before.has(t.id) && s.termReady)?.id ?? null
             );
           }, 4000);
-          if (created === 'switched') {
-            return refused(
-              'failed',
-              'You switched projects while the new terminal opened. It was left open in the original project and nothing was typed.',
-            );
-          }
+          if (created === 'switched') return refused('failed', SWITCHED);
           if (!created) return refused('failed', 'The new terminal tab did not appear.');
           tabId = created;
         } else {
@@ -629,18 +756,31 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
         }
         const cur = strip();
         const tab = cur?.tabs.find((t) => t.id === tabId && t.type === 'terminal');
-        if (!cur || !tab || tab.key.kind !== 'terminal' || !cur.termReady) {
+        if (!cur || !tab || tab.key.kind !== 'terminal' || !usable(tab)) {
+          return refused('tab-gone', target === 'new' && !live() ? SWITCHED : 'That terminal tab was closed. Choose another one.');
+        }
+        // Checked at the moment of sending, whatever the chooser listed: only a terminal on the source's host.
+        const tabHostId = hostOfTab(tab);
+        if (tabHostId !== sourceHostId) {
           return refused(
-            'tab-gone',
-            target === 'new' && !live()
-              ? 'You switched projects while the new terminal opened. It was left open in the original project and nothing was typed.'
-              : 'That terminal tab was closed. Choose another one.',
+            'refused',
+            `That terminal is on ${hostNameOf(tabHostId)} and this command is for ${hostNameOf(sourceHostId)}. Choose a terminal tab on ${hostNameOf(sourceHostId)}.`,
           );
         }
-        const result = await typeAtPrompt(projectId, tab.key, checked.text, () => {
-          // Showing the tab is for the project on screen only: after a switch it would select a tab here.
-          strip()?.select(tabId);
-        });
+        // A tab that is not on the project folder's host is typed through its own presence, named by main's record.
+        const record =
+          tab.key.backend === 'host' ? recordOfTab(selectTerminalWindows(projectId)(useTerminalWindowsStore.getState()), tab.id) : null;
+        const away = record?.backendRef ? { scopeId: record.scopeId, paneKey: record.backendRef } : undefined;
+        const result = await typeAtPrompt(
+          projectId,
+          tab.key,
+          checked.text,
+          () => {
+            // Showing the tab is for the project on screen only: after a switch it would select a tab here.
+            strip()?.select(tabId);
+          },
+          away,
+        );
         if (!result.ok) return result;
         // The user may have switched project while this ran: the text was typed where it was addressed,
         // but nothing may be selected or focused on the project now on screen.
@@ -672,9 +812,10 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
   useEffect(() => () => useAskAgentStore.getState().close(), [projectId]);
 
   /**
-   * Set while a terminal tab this workspace just created is awaited: the terminal tabs that existed when it was
-   * asked for. The backends report the new tab a beat after the create resolves (tmux, mux), so the strip makes
-   * it the shown tab later and it has no id here yet: the first shown terminal tab that was not in `before` is it.
+   * `focusNewTabRef` is set while a terminal tab this workspace just created is awaited as the shown tab: the tab's
+   * id when main named it (`tabId`), else the terminal tabs that existed when it was asked for (`before`: the first
+   * shown terminal tab that was not among them is it). Its body shows a beat after the create resolves (from an
+   * agent tab the terminal body is still hidden then), so focus follows the tab once it is the shown one.
    */
   /** Focus may move only when nothing else holds it: the page body, or somewhere inside this workspace. */
   const focusIsFree = (): boolean => {
@@ -685,97 +826,241 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
   focusIsFreeRef.current = focusIsFree;
   useEffect(() => {
     const awaited = focusNewTabRef.current;
-    // A home create is awaited: a window on another host shown meanwhile is never it.
-    if (!awaited || activeTab?.type !== 'terminal' || activeTab.backend === 'host' || awaited.before.has(activeTab.id)) return;
+    if (!awaited || activeTab?.type !== 'terminal') return;
+    if ('tabId' in awaited ? activeTab.id !== awaited.tabId : awaited.before.has(activeTab.id)) return;
     clearFocusNewTab();
     const id = activeTab.id;
-    // The user may have moved on to another panel while the backend caught up: never take focus from it.
-    if (focusIsFree()) requestAnimationFrame(() => focusBodyRef.current(id));
+    // The user may have moved on to another panel while the backend caught up, or before the frame ran: never take
+    // focus from it (checked again inside the frame, REL-015).
+    if (focusIsFree()) {
+      requestAnimationFrame(() => {
+        if (focusIsFreeRef.current()) focusBodyRef.current(id);
+      });
+    }
   }, [activeTab, clearFocusNewTab]);
   useEffect(() => {
     clearFocusNewTab();
   }, [projectId, clearFocusNewTab]);
   useEffect(() => clearFocusNewTab, [clearFocusNewTab]);
+  /** Stop a focus wait that never ends (the tab never became the shown one): a later unrelated tab must not take focus. */
+  const lapseFocusNewTab = useCallback((): void => {
+    if (focusNewTabTimer.current) clearTimeout(focusNewTabTimer.current);
+    focusNewTabTimer.current = setTimeout(clearFocusNewTab, FOCUS_NEW_TAB_MS);
+  }, [clearFocusNewTab]);
   /**
-   * Open a terminal window in attachment `scope` (another host, P4.5) and show it once main recorded it. Runs in the
-   * background: a failure is said here, or kept for the project until the user is back in it.
+   * Show the terminal tab main created and give it the keyboard once it is the shown tab, unless the user moved on
+   * to another panel meanwhile (checked again inside the frame, REL-015).
    */
-  const openOffHomeTerminal = useCallback(
-    (scope: OpenedScope): void => {
+  const showCreatedTab = useCallback(
+    (tabId: string): void => {
+      if (stripRef.current.activeId === tabId) {
+        // Already the shown tab: no change will run the effect above.
+        clearFocusNewTab();
+        if (focusIsFreeRef.current()) {
+          requestAnimationFrame(() => {
+            if (projectRef.current === projectId && focusIsFreeRef.current()) focusBodyRef.current(tabId);
+          });
+        }
+        return;
+      }
+      focusNewTabRef.current = { tabId };
+      lapseFocusNewTab();
+      // The strip shows a saved agent tab (or the tab the user chose meanwhile) over the terminal the daemon
+      // shows: name the new tab.
+      useWorkspaceTabsStore.getState().setActive(projectId, tabId);
+    },
+    [projectId, clearFocusNewTab, lapseFocusNewTab],
+  );
+  /**
+   * Connect this project's presence on `hostId`: the attach a create does, with no window made (`connectOnly`).
+   * The SAME call for every host, the project folder's included; main decides and the presence store hears the
+   * outcome. Resolves to main's refusal, or null once the presence is connected.
+   */
+  const connectPresence = useCallback(
+    (hostId: string, directory: string) => reconnectPresence(projectId, hostId, directory),
+    [projectId],
+  );
+  /**
+   * Open a terminal on `hostId` in `directory` and show it: main creates it and answers with the window
+   * (windows/createTerminal.ts). Resolves to why it was refused, or null. Nothing is shown or selected once the
+   * user left the project.
+   */
+  const openTerminalAt = useCallback(
+    async (hostId: string, directory: string): Promise<string | null> => {
       setCreateError(null);
-      const report = (message: string): void => {
-        if (projectRef.current === projectId) setCreateError(message);
-        else postToggleNotice(projectId, message);
+      // A host whose presence is not connected: the tab is accepted and waits (never a refusal to "reconnect
+      // first"). It shows that host's offline card; the terminal is created once the presence is connected.
+      const scopeId = presenceScopeId(projectId, hostId, homeHostIdRef.current);
+      if (usePresenceStore.getState().statuses[scopeId]?.state !== 'connected') {
+        const waiting = useWaitingTabsStore.getState().add(projectId, hostId, directory);
+        useWorkspaceTabsStore.getState().setActive(projectId, waiting.id);
+        // Ask for the host at once (the attach a create does, no window made); the card says how it goes.
+        void connectPresence(hostId, directory).then(
+          (refusal) => {
+            if (refusal && refusal.reason !== 'host-not-connected' && refusal.reason !== 'directory-missing') {
+              // Not a host that is down: nothing will ever connect it (an unknown host or project).
+              useWaitingTabsStore.getState().setPhase(projectId, waiting.id, 'ended', refusal.message);
+            }
+          },
+          () => undefined,
+        );
+        return null;
+      }
+      const outcome = await createTerminalAt(projectId, hostId, directory, () => projectRef.current === projectId).catch(
+        (e: unknown) => ({ ok: false as const, message: ipcErrorText(e) }),
+      );
+      if (!outcome.ok) return outcome.message;
+      if (projectRef.current !== projectId) return null;
+      if (outcome.created.tabId) showCreatedTab(outcome.created.tabId);
+      else {
+        // The read after the create failed: the tab is shown when a listing names it.
+        void tabWhenListed(projectId, outcome.created, FOCUS_NEW_TAB_MS).then((tabId) => {
+          if (tabId && projectRef.current === projectId) showCreatedTab(tabId);
+        });
+      }
+      return null;
+    },
+    [projectId, showCreatedTab, connectPresence],
+  );
+  /**
+   * A waiting tab whose host is connected now: main is asked for its terminal, which takes the tab's place in the
+   * strip (and the selection, when the waiting tab was the shown one). A refusal (the folder is missing on that
+   * host) ends the tab with the reason. The phase moves synchronously, so one tab is never asked for twice.
+   */
+  const openWaitingTab = useCallback(
+    async (tabId: string): Promise<void> => {
+      const waitingOf = (): ReturnType<typeof waitingTabOf> =>
+        waitingTabOf(selectWaitingTabs(projectId)(useWaitingTabsStore.getState()), tabId);
+      const tab = waitingOf();
+      if (!tab || tab.phase !== 'waiting') return;
+      useWaitingTabsStore.getState().setPhase(projectId, tabId, 'opening');
+      const outcome = await createTerminalAt(projectId, tab.hostId, tab.directory, () => projectRef.current === projectId).catch(
+        (e: unknown) => ({ ok: false as const, message: ipcErrorText(e) }),
+      );
+      if (!outcome.ok) {
+        useWaitingTabsStore.getState().setPhase(projectId, tabId, 'ended', outcome.message);
+        return;
+      }
+      const place = (createdId: string | null): void => {
+        const wasShown = useWorkspaceTabsStore.getState().byProject[projectId]?.active === tabId;
+        // The terminal takes the waiting tab's slot (and the selection it held).
+        if (createdId) useWorkspaceTabsStore.getState().replaceKey(projectId, tabId, createdId);
+        useWaitingTabsStore.getState().remove(projectId, tabId);
+        if (createdId && wasShown && projectRef.current === projectId) showCreatedTab(createdId);
       };
-      void createOffHomeTerminal(projectId, scope)
-        .then((tabId) => {
-          if (!tabId || projectRef.current !== projectId) return;
-          // The user may have moved on to another panel meanwhile: show the tab, never take focus from it.
-          if (focusIsFreeRef.current()) selectAndFocusRef.current(tabId);
-          else stripRef.current.select(tabId);
-        })
-        .catch((e: unknown) => report(msg(e)));
+      if (outcome.created.tabId) place(outcome.created.tabId);
+      else place(await tabWhenListed(projectId, outcome.created, FOCUS_NEW_TAB_MS));
+    },
+    [projectId, showCreatedTab],
+  );
+  // The waiting tabs whose presence is connected (by any route: this card's Reconnect, the status bar, Hosts).
+  const readyWaiting = usePresenceStore((st) =>
+    waitingTabs
+      .filter((w) => w.phase === 'waiting' && st.statuses[presenceScopeId(projectId, w.hostId, homeHostId)]?.state === 'connected')
+      .map((w) => w.id)
+      .join('\n'),
+  );
+  useEffect(() => {
+    if (!readyWaiting) return;
+    for (const id of readyWaiting.split('\n')) void openWaitingTab(id);
+  }, [readyWaiting, openWaitingTab]);
+  /** A create that was refused, said here (as the empty strip's body when there is no tab), or kept for the project. */
+  const reportRefusal = useCallback(
+    (message: string): void => {
+      if (projectRef.current !== projectId) {
+        postToggleNotice(projectId, message);
+        return;
+      }
+      setCreateError(message);
+      if (stripRef.current.tabs.length === 0) setStartFailure({ message, logged: false });
     },
     [projectId],
   );
-  /** Create a tab at the project's home: in `directory`, else where the active tab would open one. */
-  const createHomeTab = useCallback(
-    (kind: 'terminal' | HarnessId, directory?: string): void => {
-      // From an agent tab the terminal body is still hidden when the create resolves, so a focus request now lands
-      // nowhere: focus follows the new tab once it is the shown one (effect above).
-      if (kind === 'terminal') {
-        focusNewTabRef.current = {
-          before: new Set(stripRef.current.tabs.filter((t) => t.type === 'terminal' && t.backend !== 'host').map((t) => t.id)),
-        };
-        // A tab that never becomes the shown one (the backend reported none, or the user chose another) must not
-        // leave this armed: a later unrelated terminal tab would take focus.
-        if (focusNewTabTimer.current) clearTimeout(focusNewTabTimer.current);
-        focusNewTabTimer.current = setTimeout(clearFocusNewTab, FOCUS_NEW_TAB_MS);
-      }
-      void stripRef.current
-        .create(kind, directory !== undefined ? { directory } : undefined)
-        .then(() => {
-          if (kind === 'terminal' && focusIsFree()) {
-            requestAnimationFrame(() => window.dispatchEvent(new Event(FOCUS_TERMINAL_EVENT)));
-          }
-          // An agent tab focuses its own input/Start button as it mounts or resolves.
-        })
-        .catch((e: unknown) => {
-          clearFocusNewTab();
-          setCreateError(msg(e));
-        });
-    },
-    [clearFocusNewTab],
-  );
-  /** Create a tab (menu, shortcut, empty state) and put keyboard focus in it once it shows. */
+  /** A new terminal at once on the active tab's host, in the active tab's folder (⌘T, the `+` button). */
+  const newTerminalHere = useCallback((): void => {
+    const at = hereRef.current;
+    if (!at) {
+      // A project with no folder of its own: the terminal backend opens the tab where it starts a shell by default.
+      focusNewTabRef.current = { before: new Set(stripRef.current.tabs.filter((t) => t.type === 'terminal').map((t) => t.id)) };
+      lapseFocusNewTab();
+      void stripRef.current.create('terminal').catch((e: unknown) => {
+        clearFocusNewTab();
+        setCreateError(ipcErrorText(e));
+      });
+      return;
+    }
+    void openTerminalAt(at.hostId, at.path).then((refusal) => {
+      if (refusal) reportRefusal(refusal);
+    });
+  }, [openTerminalAt, reportRefusal, lapseFocusNewTab, clearFocusNewTab]);
+  /** Create a tab without a dialog (the ⌘T delegate, a refused move's "Open a new terminal there"). */
   const createTab = useCallback(
     (kind: 'terminal' | HarnessId): void => {
-      // "Here" on a window on another host (P4.5) is that host and that window's directory.
-      const here = offHomeHereRef.current;
-      if (here) {
-        if (kind !== 'terminal') {
-          setCreateError(
-            `${HARNESS_LABELS[kind]} sessions start on this project's home host in this build, not on ${here.hostName}.`,
-          );
-          return;
-        }
-        if (!here.live) {
-          setCreateError(`${here.hostName} is not connected. Reconnect it first.`);
-          return;
-        }
-        openOffHomeTerminal({ scopeId: here.record.scopeId, hostId: here.record.hostId, directory: here.record.directory });
+      if (kind === 'terminal') {
+        newTerminalHere();
         return;
       }
-      createHomeTab(kind);
+      const at = hereRef.current;
+      if (at && at.hostId !== homeHostIdRef.current) {
+        // From a tab on another host: the session starts there, in that tab's folder (main checks the host, the
+        // folder and the approval for that host). The tab opens at once and asks in the tab.
+        setCreateError(null);
+        openPendingAgent(projectId, kind, at.path, undefined, at.hostId);
+        return;
+      }
+      // An agent tab opens at once and asks for the folder's approval in the tab (`onCreateAgent`).
+      void stripRef.current.create(kind).catch((e: unknown) => setCreateError(ipcErrorText(e)));
     },
-    [openOffHomeTerminal, createHomeTab],
+    [projectId, newTerminalHere],
   );
-  // The backends' new-tab shortcuts (control-mode and mux primary+T) delegate here.
+  /** The New agent dialog (⇧⌘T, "New agent…"), starting from the active tab's folder. */
+  const openAgentDialog = useCallback((): void => {
+    if (!agentPathRef.current) {
+      setCreateError('This project has no directory to start an agent session in.');
+      return;
+    }
+    setCreateError(null);
+    const at = hereRef.current;
+    // The dialog starts from the active tab's host and folder (a path is a path on that host).
+    setLauncherDir(at ? at.path : defaultDirectoryRef.current);
+    setLauncherHost(at ? at.hostId : null);
+    setLauncherHarness(null);
+    setLauncherOpen(true);
+  }, []);
+  /**
+   * A tab's "New <kind> in…": the same work elsewhere. The agent dialog with that tab's harness chosen, or the
+   * terminal's Host and Folder dialog, starting from the tab's own host and folder. Nothing moves.
+   */
+  const openNewLike = useCallback((id: string): void => {
+    const tab = stripRef.current.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    setCreateError(null);
+    const hostId = tab.host?.hostId ?? homeHostIdRef.current;
+    const path = tab.directory ?? (hostId === homeHostIdRef.current ? defaultDirectoryRef.current : null) ?? '';
+    if (tab.type === 'agent' && tab.harness) {
+      if (!agentPathRef.current) {
+        setCreateError('This project has no directory to start an agent session in.');
+        return;
+      }
+      setLauncherDir(path);
+      setLauncherHost(hostId);
+      setLauncherHarness(tab.harness);
+      setLauncherOpen(true);
+      return;
+    }
+    setNewTerminal({ hostId, path });
+  }, []);
+  /** "New terminal in another folder…": the Host and Folder controls, starting from the active tab's. */
+  const openNewTerminalIn = useCallback((): void => {
+    setCreateError(null);
+    setNewTerminal(hereRef.current ?? { hostId: homeHostIdRef.current, path: defaultDirectoryRef.current ?? '' });
+  }, []);
+  // The mux panel's new-tab shortcut (primary+T) delegates here.
   useEffect(() => registerUnifiedCreate(projectId, () => createTab('terminal')), [projectId, createTab]);
-  // A refused move's "Open a new terminal there" (P4.6) opens its tab here once this project is connected.
+  // A refused move's "Open a new terminal there" opens its tab here once this project is connected.
   useEffect(() => (connected ? registerUnifiedNewTab(projectId, (kind) => createTab(kind)) : undefined), [projectId, connected, createTab]);
 
-  // ---- Moving a window to another project (step 4, P4.6) ----
+  // ---- Moving a window to another project ----
   /**
    * Run a move of tab `id`; once main moved it (and the stores were read again), the strip selects the moved tab's
    * neighbour when it was the shown one, as a close does. The user stays in this project. The move can take seconds
@@ -829,98 +1114,41 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
   );
   const moveMenu = useCallback(
     (tab: StripTab): { disabled?: string } | null => {
+      // A tab that waits for its host is no window yet: there is nothing to move.
+      if (tab.waiting) return null;
       const avail = moveAvailability(projectId, tab);
       if (!avail.offered) return null;
       return avail.disabled ? { disabled: avail.disabled } : {};
     },
     [projectId],
   );
-  /** Open the New window dialog with the active window's host and directory as its defaults. */
-  const openNewWindow = useCallback((): void => {
-    const here = offHomeHereRef.current;
-    if (here) {
-      setNewWindow({ hostId: here.record.hostId, directory: here.record.directory });
-      return;
-    }
-    const fallback = (): NewWindowDefaults => ({ hostId: homeHostIdRef.current, directory: defaultDirectoryRef.current ?? '' });
-    void stripRef.current
-      .launchDirectory()
-      .then((dir) => {
-        if (projectRef.current !== projectId) return;
-        setNewWindow(dir ? { hostId: homeHostIdRef.current, directory: dir } : fallback());
-      })
-      .catch(() => {
-        if (projectRef.current === projectId) setNewWindow(fallback());
-      });
-  }, [projectId]);
-  const openNewWindowRef = useRef(openNewWindow);
-  openNewWindowRef.current = openNewWindow;
-  /** Main accepted a New window request (or asks for an agent's approval): open it where it belongs. */
-  const onNewWindowAccepted = useCallback(
-    async (request: WindowCreateRequest, result: WindowCreateResult): Promise<string | null> => {
-      if (projectRef.current !== projectId) return 'The project changed before the window opened.';
-      if (request.kind === 'agent' && request.harness) {
-        // The pending tab asks for the approval (or starts at once when approved); agents start at the home only.
-        openPendingAgent(projectId, request.harness, result.ok ? result.directory : request.directory);
-        return null;
-      }
-      if (!result.ok) return result.message;
-      if (result.scopeId === projectId) createHomeTab('terminal', result.directory);
-      else openOffHomeTerminal({ scopeId: result.scopeId, hostId: result.hostId, directory: result.directory });
-      return null;
-    },
-    [projectId, createHomeTab, openOffHomeTerminal],
-  );
-  /** Reconnect a window's host for this project: the same attach a New window does, with no window made. */
-  const reconnectOffHome = useCallback(
-    async (record: TerminalWindowInfo): Promise<string | null> => {
-      const result = await agentCockpit.windows.create({
-        projectId,
-        hostId: record.hostId,
-        kind: 'terminal',
-        directory: record.directory,
-      });
-      return result.ok ? null : result.message;
-    },
-    [projectId],
-  );
   const rootRef = useRef<HTMLDivElement | null>(null);
-  // New-tab shortcuts (see tabShortcuts.ts) while focus is in this workspace. Inside the terminal
-  // scope the backends own primary+T (and the shell keeps Ctrl+T off macOS), except session-per-tab on
-  // macOS, which has no handler of its own.
+  // The create shortcuts (see tabShortcuts.ts) wherever the window has the keyboard and nothing else owns it
+  // (`windowOwnsCreateChord`: also with nothing focused, from the panel host root, from another panel): primary+T
+  // opens a terminal at once, primary+Shift+T the New agent dialog. Inside the terminal scope the mux panel owns
+  // primary+T (and delegates here); never from a text field, a menu, the All projects area or with a dialog open.
+  // This workspace stays mounted while its panel is a background tab or behind a maximized group, so the panel is
+  // brought on screen first (`showPanel`; one already on screen is left as it is): what the key opens is seen.
   useEffect(() => {
     const isMac = isMacPlatform();
     const onKey = (e: KeyboardEvent): void => {
       if (e.defaultPrevented || e.isComposing) return;
-      // ⇧⌘O (P4.5): New window…, from a terminal or agent body or the strip; never from a text field or a dialog.
-      if (matchNewWindowShortcut(e, isMac)) {
-        const root = rootRef.current;
-        if (!root || !(e.target instanceof Node) || !(root.contains(e.target) || headerSlot?.contains(e.target))) return;
-        if (e.target instanceof HTMLInputElement || isModalDialogOpen()) return;
-        e.preventDefault();
-        e.stopPropagation();
-        openNewWindowRef.current();
-        return;
-      }
       const action = matchTabShortcut(e, isMac);
       if (!action) return;
-      const root = rootRef.current;
-      if (!root || !(e.target instanceof Node) || !(root.contains(e.target) || headerSlot?.contains(e.target))) return;
-      if (e.target instanceof HTMLInputElement) return;
-      const b = useSettingsStore.getState().settings.terminalBackend;
-      if (action === 'new-terminal' && isTerminalKeyboardTarget(e.target) && !(b === 'session-per-tab' && isMac)) return;
-      const kind = action === 'new-terminal' ? 'terminal' : harnessOfShortcut(action);
-      if (!kind) return;
+      if (!rootRef.current || !windowOwnsCreateChord(e.target, rootRef.current)) return;
+      if (action === 'new-terminal' && isTerminalKeyboardTarget(e.target)) return;
       e.preventDefault();
       e.stopPropagation();
-      createTab(kind);
+      useWorkspaceControlsStore.getState().showPanel(PanelIds.terminal);
+      if (action === 'new-terminal') newTerminalHere();
+      else openAgentDialog();
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [createTab, headerSlot]);
+  }, [newTerminalHere, openAgentDialog]);
   // ⌘⇧[ / ⌘⇧] anywhere in this workspace OUTSIDE the terminal shortcut scope (an agent body, the
-  // strip), where no backend handler listens. Inside the scope the backends handle (and delegate
-  // to `cycle`), except session-per-tab, which has no handler of its own.
+  // strip), where no terminal handler listens. Inside the scope the mux panel handles them (and delegates
+  // to `cycle`).
   /**
    * primary+W with focus in the active agent tab's own body closes that tab through the strip's close (`requestClose`:
    * it asks first while a turn or an approval is pending). The menu's Close Window never closes the main window, so
@@ -948,7 +1176,7 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
     if (e.code !== 'BracketLeft' && e.code !== 'BracketRight') return;
     const primary = navigator.platform.toUpperCase().includes('MAC') ? e.metaKey : e.ctrlKey;
     if (!primary || e.target instanceof HTMLInputElement) return;
-    if (isTerminalKeyboardTarget(e.target) && (backend === 'control-mode' || backend === 'cockpit-mux')) return;
+    if (isTerminalKeyboardTarget(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
     cycle(e.code === 'BracketLeft' ? -1 : 1);
@@ -980,10 +1208,9 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
           onSelect={selectAndFocus}
           onClose={requestClose}
           onRename={(id, name) =>
-            void strip.rename(id, name).catch((e: unknown) => setCreateError(msg(e)))
+            void strip.rename(id, name).catch((e: unknown) => setCreateError(ipcErrorText(e)))
           }
           onMove={strip.move}
-          onDescribeTab={strip.describe}
           projectId={projectId}
           moveMenu={moveMenu}
           onMoveToProject={(id) => {
@@ -992,10 +1219,11 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
             movingNeighbour.current = neighbourOf(id);
             setMoving(tab);
           }}
-          onCreate={createTab}
-          {...(projectPath ? { onNewWindow: openNewWindow } : {})}
+          onNewTerminal={newTerminalHere}
+          onNewTerminalIn={openNewTerminalIn}
+          onNewLike={openNewLike}
           {...(projectPath
-            ? {}
+            ? { onNewAgent: openAgentDialog }
             : { agentsDisabledReason: 'This project has no directory to start an agent session in.' })}
           {...(projectPath && besideTargetOf(strip.activeId)
             ? {
@@ -1012,24 +1240,7 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
                       openPendingAgent(projectId, harness, cwd, { paneId, direction: 'horizontal' });
                     })
                     .catch((e: unknown) => {
-                      if (projectRef.current === projectId) setCreateError(msg(e));
-                    });
-                },
-              }
-            : {})}
-          {...(projectPath
-            ? {
-                onNewWithOptions: () => {
-                  void strip
-                    .launchDirectory()
-                    .then((dir) => {
-                      // The project changed while the directory was read: this answer is not for it.
-                      if (projectRef.current !== projectId) return;
-                      setLauncherDir(dir);
-                      setLauncherOpen(true);
-                    })
-                    .catch((e: unknown) => {
-                      if (projectRef.current === projectId) setCreateError(msg(e));
+                      if (projectRef.current === projectId) setCreateError(ipcErrorText(e));
                     });
                 },
               }
@@ -1070,7 +1281,7 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
             <TerminalPanel hideTabStrip active={!offHomeActive} />
           </StripActionsSlotProvider>
         </div>
-        {/* One body per attachment of the project to another host (P4.5), mounted once and hidden unless its window
+        {/* One body per attachment of the project to another host, mounted once and hidden unless its window
             is the shown tab. The scope id never reaches the DOM (it holds a NUL). */}
         {offHomeScopes.map((scope) => {
           const shown = offHomeRecord?.scopeId === scope.scopeId;
@@ -1086,15 +1297,36 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
             </div>
           );
         })}
-        {offHomeActive && offHomeRecord && !offHomeLive ? (
+        {/* ONE offline card for every tab, by the presence of the shown tab: a tab on the project folder's host and
+            a tab on any other host get the same card and the same Reconnect. An agent tab's own body says its link. */}
+        {waitingActive && !waitingCard ? (
+          <div className="absolute inset-0 z-10 bg-bg">
+            <WaitingTabBody
+              phase={waitingActive.phase === 'ended' ? 'ended' : 'opening'}
+              {...(waitingActive.message !== undefined ? { message: waitingActive.message } : {})}
+              hostName={activeHostName}
+              directory={waitingActive.directory}
+              onClose={() => requestClose(waitingActive.id)}
+            />
+          </div>
+        ) : cardShown ? (
           <div className="absolute inset-0 z-10 bg-bg">
             <OfflineCard
-              hostId={offHomeRecord.hostId}
-              scopeId={offHomeRecord.scopeId}
+              hostId={activeHostId}
+              scopeId={activeScopeId}
+              {...(waitingActive
+                ? { waitingFor: `A new terminal in ${waitingActive.directory} opens here when ${activeHostName} is connected.` }
+                : agentWaiting?.pending
+                  ? { waitingFor: `A new ${agentWaiting.title} session in ${agentWaiting.pending.cwd} starts here when ${activeHostName} is connected.` }
+                  : {})}
               others={strip.tabs
-                .filter((t) => t.id !== offHomeActive.id && t.host?.hostId === offHomeRecord.hostId)
+                .filter((t) => t.id !== activeTab?.id && (t.host ? t.host.hostId === activeHostId : activeHostId === homeHostId))
                 .map((t) => t.label)}
-              onReconnect={() => reconnectOffHome(offHomeRecord)}
+              onReconnect={() =>
+                connectPresence(activeHostId, here?.hostId === activeHostId ? here.path : folderForPresence(projectId, activeHostId)).then(
+                  (refusal) => refusal?.message ?? null,
+                )
+              }
             />
           </div>
         ) : null}
@@ -1114,7 +1346,7 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
               onRetry={() => useMuxTopologyStore.getState().clearLoadError(projectId)}
             />
           </div>
-        ) : strip.termReady && (!projectPath || slice.loaded || listFailed) && strip.tabs.length === 0 && backend !== 'control-mode' && startFailure ? (
+        ) : strip.termReady && (!projectPath || slice.loaded || listFailed) && strip.tabs.length === 0 && startFailure ? (
           <div className="absolute inset-0 z-10 bg-bg" data-empty-strip>
             <TerminalFailedState
               reason={startFailure.message}
@@ -1123,11 +1355,11 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
               onRetry={() => {
                 setStartFailure(null);
                 setCreateError(null);
-                createTab('terminal');
+                newTerminalHere();
               }}
             />
           </div>
-        ) : strip.termReady && (!projectPath || slice.loaded || listFailed) && strip.tabs.length === 0 && backend !== 'control-mode' ? (
+        ) : strip.termReady && (!projectPath || slice.loaded || listFailed) && strip.tabs.length === 0 ? (
           <div
             className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-bg p-4"
             data-empty-strip
@@ -1135,21 +1367,21 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
             <div className="text-[13px] text-fg-strong">No tabs yet</div>
             <div className="text-xs text-dim">Start a terminal or an agent session in this project.</div>
             <div className="flex flex-wrap justify-center gap-2">
-              <Button size="lg" variant="primary" onClick={() => createTab('terminal')}>
+              <Button size="lg" variant="primary" onClick={newTerminalHere}>
                 New terminal
               </Button>
-              {/* One button per harness, in `HARNESS_IDS` order, like the `+` menu. */}
-              {HARNESS_IDS.map((harness) => (
-                <Button
-                  key={harness}
-                  size="lg"
-                  disabled={!projectPath}
-                  title={projectPath ? undefined : 'This project has no directory to start an agent session in.'}
-                  onClick={() => createTab(harness)}
-                >
-                  {newSessionLabel(harness)}
-                </Button>
-              ))}
+              {/* The same three ways to open a tab as the strip's + and its menu. */}
+              <Button
+                size="lg"
+                disabled={!projectPath}
+                title={projectPath ? undefined : 'This project has no directory to start an agent session in.'}
+                onClick={openAgentDialog}
+              >
+                New agent…
+              </Button>
+              <Button size="lg" onClick={openNewTerminalIn}>
+                New terminal in another folder…
+              </Button>
             </div>
           </div>
         ) : null}
@@ -1173,7 +1405,9 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
                   projectId={projectId}
                   agentId={tab.agentId}
                   active={active}
-                  {...(support.open && tab.harness && harnessHasTerminalView(tab.harness) && !muxHasNoSource
+                  // The harness terminal view opens in the project folder's own terminal body: a session on another
+                  // host has the native view only.
+                  {...(support.open && !tab.hostId && tab.harness && harnessHasTerminalView(tab.harness) && !muxHasNoSource
                     ? {
                         twoViews: {
                           onSwitch: () => requestSwitchToTui(tab.agentId),
@@ -1195,12 +1429,21 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
           projectId={projectId}
           controlled={{ open: launcherOpen, onOpenChange: setLauncherOpen }}
           initialDirectory={launcherDir}
-          onCreated={(agentId, title, harness, cwd) => {
-            useHarnessStore.getState().addTab(projectId, { agentId, title, harness, sessionId: null, cwd }, true);
+          initialHost={launcherHost}
+          initialHarness={launcherHarness}
+          hosts={hostChoices}
+          onCreated={(agentId, title, harness, cwd, hostId) => {
+            useHarnessStore
+              .getState()
+              .addTab(projectId, { agentId, title, harness, sessionId: null, cwd, ...(hostId ? { hostId } : {}) }, true);
             useWorkspaceTabsStore.getState().setActive(projectId, `agent:${agentId}`);
           }}
+          // A host that is not connected: the tab opens at once and waits for it (agent/pendingAgent.ts).
+          onWait={(harness, hostId, cwd) => openPendingAgent(projectId, harness, cwd, undefined, hostId)}
           shownSessions={shown}
           onShow={(tabId) => strip.select(tabId)}
+          tabFolder={here}
+          projectFolders={projectFolders}
           {...(support.open ? { onOpenInTerminal: openInTerminal } : {})}
         />
       ) : null}
@@ -1218,14 +1461,22 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
           afterMoved(tab.id, movingNeighbour.current, true);
         }}
       />
-      <NewWindowDialog
-        open={newWindow !== null}
+      <NewTerminalDialog
+        open={newTerminal !== null}
         onOpenChange={(next) => {
-          if (!next) setNewWindow(null);
+          if (!next) setNewTerminal(null);
         }}
         projectId={projectId}
-        defaults={newWindow ?? { hostId: homeHostId, directory: defaultDirectory ?? '' }}
-        onAccepted={onNewWindowAccepted}
+        defaults={newTerminal ?? { hostId: homeHostId, path: defaultDirectory ?? '' }}
+        hosts={hostChoices}
+        tabFolder={here}
+        projectFolders={projectFolders}
+        onCreate={openTerminalAt}
+        onOpened={() => {
+          // The dialog had the keyboard while the tab opened: hand it to the terminal that now shows.
+          const id = stripRef.current.activeId;
+          if (id && projectRef.current === projectId) requestAnimationFrame(() => focusBodyRef.current(id));
+        }}
       />
       {askRequest ? (
         <AskAgentChooser key={askRequest.seq} request={askRequest} onClose={() => useAskAgentStore.getState().close()} />
@@ -1254,26 +1505,20 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
           if (!next && !closeBusy) setClosing(null);
         }}
         busy={closeBusy}
-        title={
-          closing?.kind === 'agent' || closing?.kind === 'harness' || closing?.kind === 'forget'
-            ? `Close “${closing.label}”?`
-            : `Force close “${closing?.label ?? ''}”?`
-        }
-        keepLabel={closing?.kind === 'agent' || closing?.kind === 'harness' || closing?.kind === 'forget' ? 'Keep' : 'Keep tab'}
+        title={`Close “${closing?.label ?? ''}”?`}
+        keepLabel="Keep"
         confirmLabel={
           closing?.kind === 'forget'
             ? closeBusy
               ? 'Closing…'
               : 'Close tab'
             : closing?.kind === 'agent'
-            ? closeBusy
-              ? 'Ending…'
-              : 'End session and close tab'
-            : closing?.kind === 'harness'
               ? closeBusy
                 ? 'Ending…'
+                : 'End session and close tab'
+              : closeBusy
+                ? 'Ending…'
                 : 'End harness and close tab'
-              : 'End its panes and close'
         }
         onConfirm={confirmClose}
       >
@@ -1287,20 +1532,10 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
             Closing the tab ends this agent session. A turn in progress is stopped and a pending approval or question
             is declined.
           </>
-        ) : closing?.kind === 'harness' ? (
+        ) : (
           <>
             Closing the tab ends the harness running in it. If it is in the middle of a turn or waiting for an answer,
             that is lost. The session itself stays in the harness&rsquo;s history and can be resumed.
-          </>
-        ) : (
-          <>
-            <p>
-              This ends every pane in this tab and the programs running in them. Unsaved work in them is lost, and
-              this cannot be undone.
-            </p>
-            {backend === 'control-mode' && strip.tabs.filter((t) => t.type === 'terminal').length <= 1 && (
-              <p className="mt-[8px] text-dim">A new tab opens on its own, because this is the last one.</p>
-            )}
           </>
         )}
       </ConfirmDialog>

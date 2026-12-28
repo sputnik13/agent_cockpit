@@ -110,11 +110,12 @@ func runAgentStart(args []string, stdin io.Reader, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "agent-start:", err)
 		return 2
 	}
-	if spec.Harness == "pi" {
-		if refusal := checkPi(spec.MinVersion); refusal != "" {
-			fmt.Fprintln(stderr, "agent-start:", refusal)
-			return 1
-		}
+	// The version floor of a harness the app checks it for (Pi, Claude), before anything else looks for the binary:
+	// a missing or older binary is refused in fixed words, never with a path. An attach to a broker that already
+	// runs never comes here: its binary keeps running whatever its version.
+	if refusal := checkHarnessVersion(spec); refusal != "" {
+		fmt.Fprintln(stderr, "agent-start:", refusal)
+		return 1
 	}
 	if _, err = exec.LookPath(spec.Harness); err != nil {
 		fmt.Fprintln(stderr, "agent-start:", err)
@@ -357,55 +358,93 @@ func runAgentSession(args []string, out, stderr io.Writer) int {
 	return 0
 }
 
-// Why a Pi start is refused. Fixed words, never a path: the app maps each to the sentence its tab
-// shows (piRefusal in electron/main/agent/host/pi/refusal.ts).
+// Why a Pi or Claude start is refused. Fixed words, never a path: the app maps each to the sentence its tab
+// shows (piRefusal in electron/main/agent/host/pi/refusal.ts, claudeRefusal in
+// electron/main/agent/host/claude/refusal.ts).
 const (
-	piRefusedNotFound   = "pi-refused: not-found"
-	piRefusedUnreadable = "pi-refused: version-unreadable"
-	piRefusedTooOld     = "pi-refused: too-old" // followed by the host's version and the floor
-	piVersionTimeout    = 15 * time.Second
+	piRefusedNotFound       = "pi-refused: not-found"
+	piRefusedUnreadable     = "pi-refused: version-unreadable"
+	piRefusedTooOld         = "pi-refused: too-old" // followed by the host's version and the floor
+	claudeRefusedNotFound   = "claude-refused: not-found"
+	claudeRefusedUnreadable = "claude-refused: version-unreadable"
+	claudeRefusedTooOld     = "claude-refused: too-old" // followed by the host's version and the floor
+	harnessVersionTimeout   = 15 * time.Second
 )
+
+// versionRefusals are the fixed words of one harness's version check.
+type versionRefusals struct{ notFound, unreadable, tooOld string }
+
+var (
+	piVersionRefusals     = versionRefusals{piRefusedNotFound, piRefusedUnreadable, piRefusedTooOld}
+	claudeVersionRefusals = versionRefusals{claudeRefusedNotFound, claudeRefusedUnreadable, claudeRefusedTooOld}
+)
+
+// checkHarnessVersion is the version check of a start, for the harnesses whose spec names a floor (validate requires
+// one for Pi and Claude), and "" for any other harness.
+func checkHarnessVersion(spec agentSpec) string {
+	switch spec.Harness {
+	case "pi":
+		return checkPi(spec.MinVersion)
+	case "claude":
+		return checkClaude(spec.MinVersion)
+	}
+	return ""
+}
 
 // checkPi runs `pi --version` under the environment Pi would start with (D4: Pi has no
 // handshake, so its version is checked at every start) and returns why the start is refused, or
 // "" when this Pi is at least minVersion. A Pi newer than tested is allowed.
 func checkPi(minVersion string) string {
+	return checkVersion("pi", piEnv(os.Environ()), minVersion, piVersionRefusals)
+}
+
+// checkClaude runs `claude --version` under the environment the broker starts Claude with: the app's SDK speaks a
+// protocol the CLI must be at least as new as (the SDK's claudeCodeVersion), and the CLI is the host's own, found on
+// its login PATH. A newer CLI is allowed.
+func checkClaude(minVersion string) string {
+	return checkVersion("claude", claudeEnv(os.Environ()), minVersion, claudeVersionRefusals)
+}
+
+// checkVersion runs `<name> --version` (found on PATH) with env, from /, in its own process group, for at most
+// harnessVersionTimeout and 4 KB of output, and compares the leading major.minor.patch of its first line with
+// minVersion. It returns why the start is refused, or "" when the binary is at least minVersion.
+func checkVersion(name string, env []string, minVersion string, words versionRefusals) string {
 	need, ok := parsePiVersion(minVersion)
 	if !ok {
-		return piRefusedUnreadable
+		return words.unreadable
 	}
-	bin, err := exec.LookPath("pi")
+	bin, err := exec.LookPath(name)
 	if err != nil {
-		return piRefusedNotFound
+		return words.notFound
 	}
 	cmd := exec.Command(bin, "--version")
-	cmd.Env = piEnv(os.Environ())
+	cmd.Env = env
 	cmd.Dir = "/"
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var out bytes.Buffer
 	cmd.Stdout = &limitedWriter{w: &out, n: 4096}
 	if err := cmd.Start(); err != nil {
-		return piRefusedUnreadable
+		return words.unreadable
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err = <-done:
-	case <-time.After(piVersionTimeout):
+	case <-time.After(harnessVersionTimeout):
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		<-done
-		return piRefusedUnreadable
+		return words.unreadable
 	}
 	if err != nil {
-		return piRefusedUnreadable // typically node is missing: pi cannot run at all
+		return words.unreadable // typically a missing interpreter: the binary cannot run at all
 	}
 	first, _, _ := strings.Cut(strings.TrimSpace(out.String()), "\n")
 	have, ok := parsePiVersion(first)
 	if !ok {
-		return piRefusedUnreadable
+		return words.unreadable
 	}
 	if !piVersionAtLeast(have, need) {
-		return fmt.Sprintf("%s %d.%d.%d %d.%d.%d", piRefusedTooOld, have[0], have[1], have[2], need[0], need[1], need[2])
+		return fmt.Sprintf("%s %d.%d.%d %d.%d.%d", words.tooOld, have[0], have[1], have[2], need[0], need[1], need[2])
 	}
 	return ""
 }

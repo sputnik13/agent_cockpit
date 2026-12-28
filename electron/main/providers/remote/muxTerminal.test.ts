@@ -684,6 +684,34 @@ describe('RemoteMuxTerminalManager', () => {
     });
   });
 
+  it('a split and a new window attach with the source terminal\'s renderer features and cell size', async () => {
+    const request = vi.fn(async (method: string) => {
+      if (method === 'session.create') return { session_id: 'session-root', pane_id: 'pane-root' };
+      if (method === 'pane.split') return { session_id: 'session-split', pane_id: 'pane-split' };
+      if (method === 'window.new') return { session_id: 'session-window', pane_id: 'pane-window' };
+      if (method === 'session.attach') {
+        return { seed: new Uint8Array(), resume_sequence: 1 };
+      }
+      if (method === 'pane.output') return { outputs: [] };
+      return {};
+    });
+    const connection = {
+      open: vi.fn(async () => {}),
+      current: () => ({ request }),
+      close: vi.fn(),
+      onAttached: new Set<(epoch: number) => void>(),
+    };
+    const manager = new RemoteMuxTerminalManager(connection, '/workspace');
+    await manager.open({ key: 'root', cols: 80, rows: 24, rendererFeatures: ['direct_graphics_v1'], cellWidth: 9, cellHeight: 18 });
+    await manager.split('root', 'split', 'vertical');
+    await manager.newWindow('root', 'window');
+    for (const sessionId of ['session-split', 'session-window']) {
+      const attach = request.mock.calls.find((c) => c[0] === 'session.attach' && (c[1] as { session_id?: string } | undefined)?.session_id === sessionId);
+      expect(attach, sessionId).toBeTruthy();
+      expect(attach![1], sessionId).toMatchObject({ renderer_features: ['direct_graphics_v1'], cell_width: 9, cell_height: 18 });
+    }
+  });
+
   it('creates a new window in an explicit directory instead of the source pane directory', async () => {
     const request = vi.fn(async (method: string) => {
       if (method === 'session.create') return { session_id: 'session-root', pane_id: 'pane-root' };

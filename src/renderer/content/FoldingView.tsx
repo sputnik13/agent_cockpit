@@ -7,7 +7,6 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
-import { useProjectsStore } from '../providerClient';
 import { ipcErrorText } from '../providerClient/ipcError';
 import { useActiveWorktree, useWorktreeStore } from '@renderer/worktree/worktreeStore';
 import { subscribeWatch } from '../watch/hub';
@@ -18,7 +17,7 @@ import { resolveLanguage } from './highlight/languages';
 import { useHighlightedTokens } from './highlight/useHighlightedTokens';
 import { CodeLineTokens, splitTokenLineAt } from './highlight/CodeTokens';
 import type { TokenLine } from './highlight/highlighter';
-import { lineNotesByLine, useNotesStore } from '../notes';
+import { useLineNotes } from './useLineNotes';
 import { BinaryPlaceholder } from './BinaryPlaceholder';
 import type { RawFileConfirmation } from './RawFile';
 import { CodeRow } from './CodeRow';
@@ -533,7 +532,7 @@ export function FoldingView({
   onBinaryConfirmed,
 }: FoldingViewProps): JSX.Element {
   const cacheKey = readCacheKey(worktreePath, filePath, gitRef, maxBytes);
-  // A tab read at a location other than the project's home (step 4, P4.3) is never cached: the cache's watch
+  // A tab read at a location other than the project's home is never cached: the cache's watch
   // invalidation matches the project's own watch events only, so a cached read there could go stale unseen.
   const location = useContentLocation();
   const readAt = useContentAddress();
@@ -662,18 +661,8 @@ function FoldingText({ content, filePath, format, gitRef, wrap }: FoldingTextPro
   const hl = useHighlightedTokens(content, lang);
   const foldModelState = useFoldModel(content, format);
 
-  // Line notes are those taken at this tab's location (step 4, P4.3; null: the project's home).
-  const location = useContentLocation();
-  const notes = useNotesStore((s) => s.notes);
-  const load = useNotesStore((s) => s.load);
-  const addLineNote = useNotesStore((s) => s.addLineNote);
-  const removeNote = useNotesStore((s) => s.remove);
-  const activeId = useProjectsStore((s) => s.activeId);
-  const [composing, setComposing] = useState<number | null>(null);
-
-  useEffect(() => {
-    void load();
-  }, [activeId, load]);
+  // Line notes are those taken at this tab's location (step 4; null: the project's home).
+  const { notesByLine, composing, setComposing, addNote, removeNote } = useLineNotes(filePath);
 
   // Collapsed region START offsets. Default: every region expanded.
   // Explicitly reset on filePath/gitRef change (belt-and-braces alongside
@@ -696,7 +685,6 @@ function FoldingText({ content, filePath, format, gitRef, wrap }: FoldingTextPro
   };
 
   const textLines = useMemo(() => content.split('\n'), [content]);
-  const notesByLine = useMemo(() => lineNotesByLine(notes, filePath, location), [notes, filePath, location]);
   const tokenLines = lang !== null && hl.state === 'ready' ? hl.lines : null;
   const starts = useMemo(() => lineStartOffsets(content), [content]);
 
@@ -860,11 +848,11 @@ function FoldingText({ content, filePath, format, gitRef, wrap }: FoldingTextPro
         liveText={liveText}
         onAddNote={setComposing}
         onSubmitNote={(body) => {
-          void addLineNote(filePath, lineNo, liveText, body, location);
+          addNote(lineNo, liveText, body);
           setComposing(null);
         }}
         onCancelNote={() => setComposing(null)}
-        onDeleteNote={(id) => void removeNote(id)}
+        onDeleteNote={removeNote}
         beforeCode={
           <FoldToggleCell
             region={chevronRegion}

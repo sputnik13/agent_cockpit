@@ -9,6 +9,7 @@
  *   backend reports when a command ends or its exit code, so the panel states only what it did and when.
  */
 import { create } from 'zustand';
+import { withoutKey } from '../lib/recordOps';
 
 export const MAX_RECENT_COMMANDS = 10;
 const STORAGE_PREFIX = 'agent-cockpit:run-recent:';
@@ -94,13 +95,7 @@ export const useRunHistoryStore = create<RunHistoryState>((set, get) => ({
   },
   evict: (projectId) => {
     saveRecent(projectId, []);
-    set((s) => {
-      const recent = { ...s.recent };
-      const activity = { ...s.activity };
-      delete recent[projectId];
-      delete activity[projectId];
-      return { recent, activity };
-    });
+    set((s) => ({ recent: withoutKey(s.recent, projectId), activity: withoutKey(s.activity, projectId) }));
   },
 }));
 

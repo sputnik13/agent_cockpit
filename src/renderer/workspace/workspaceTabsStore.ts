@@ -13,6 +13,7 @@
  * disconnected or in error is reported as not authoritative and its tabs are kept.
  */
 import { create } from 'zustand';
+import { withoutKey } from '../lib/recordOps';
 
 /** A pending agent tab's id starts with this; its strip key (`agent:pending-…`) is never persisted. */
 export const PENDING_AGENT_PREFIX = 'pending-';
@@ -23,14 +24,17 @@ const persistable = (slice: WorkspaceTabsSlice): WorkspaceTabsSlice => ({
 });
 
 /**
- * `host`: a recorded cockpit-mux terminal window on a host other than the project's home (step 4, P4.5); its epoch is
+ * `mux`: a terminal window of the project's home mux daemon. `host`: a recorded cockpit-mux terminal window on a host other than the project's home; its epoch is
  * the host id and its id the window record's id (`windows/offHomeTabs.ts`).
  */
-export type TerminalBackendId = 'control' | 'session' | 'mux' | 'host';
+export type TerminalBackendId = 'mux' | 'host';
 
 export type TabKey =
   | { kind: 'terminal'; backend: TerminalBackendId; epoch: string; id: string }
   | { kind: 'agent'; id: string };
+
+/** A terminal tab's name until the user renames it: never its directory (the tooltip and the folder hint say that). */
+export const DEFAULT_TERMINAL_LABEL = 'shell';
 
 /** A stable string for a key; the unit stored in the saved order. */
 export function tabKeyId(key: TabKey): string {
@@ -230,8 +234,7 @@ export const useWorkspaceTabsStore = create<WorkspaceTabsState>((set, get) => ({
     }
     set((s) => {
       if (!(projectId in s.byProject)) return s;
-      const next = { ...s.byProject };
-      delete next[projectId];
+      const next = withoutKey(s.byProject, projectId);
       return { byProject: next };
     });
   },

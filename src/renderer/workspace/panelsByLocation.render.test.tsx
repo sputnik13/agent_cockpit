@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * Render-level A -> B -> A (step 4, P4.3): through project switches, every COMMITTED render of the Changes, Workgraph
+ * Render-level A -> B -> A: through project switches, every COMMITTED render of the Changes, Workgraph
  * and Explorer panels shows only the data of the location the active project (as the navigation value has it) shows. A probe subscribed to the
  * same navigation value re-renders in the same commit as the panel; its layout effect reads the DOM of that commit
  * before paint.

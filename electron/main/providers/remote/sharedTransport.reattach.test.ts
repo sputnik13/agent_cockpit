@@ -3,10 +3,10 @@
  * docs/ARCHITECTURE.md "Shared SSH Connection per Host"), through the real RemoteProvider
  * wiring: projects connect through `connect()` on one host connection (its own
  * SharedHostTransport and a fake helper over the pool), each project's transport is
- * a SharedHostTransport over a pool of fake physical connections, its tmux control
- * manager and the mux bridge manager wired the way the provider wires it. No SSH.
+ * a SharedHostTransport over a pool of fake physical connections, and a mux bridge
+ * manager wired the way the provider wires it. No SSH.
  *
- * The invariant: a control channel or mux bridge that is reopened on a NEW SSH
+ * The invariant: a mux bridge that is reopened on a NEW SSH
  * connection of the pool raises a fresh `attached` epoch and nothing else. The
  * project's transport emits no state change, its machine goes connected ->
  * reconnecting -> connected only through the manager hooks (observability), and
@@ -16,11 +16,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConnectionState, RemoteConnectionSpec } from '../types';
-import type { TmuxNotification } from '@shared/tmux';
 
 const hoisted = vi.hoisted(() => ({
   settings: {
-    deterministicSessionNames: false,
     muxPersistScrollback: true,
     muxScrollbackLines: 10_000,
   },
@@ -59,7 +57,9 @@ interface Project {
   transportEvents: ConnectionState[];
   /** Machine states after the project came up. */
   statuses: string[];
-  /** `attached` epochs of the control manager. */
+  /** The project's mux bridge, wired as the provider wires its own. */
+  bridge: RemoteMuxConnectionManager;
+  /** `attached` epochs of the bridge. */
   epochs: number[];
 }
 
@@ -93,19 +93,22 @@ async function project(id: string, remotePath: string): Promise<Project> {
   const { transport, machine } = internals;
   await provider.connect();
   expect(machine.current().state).toBe('connected');
+  // Wired exactly as the provider wires its bridge manager (the launcher only adds provisioning in front
+  // of the same execStream).
+  const bridge = new RemoteMuxConnectionManager(() => transport.execStream(`bridge ${id}`), id);
+  wireMuxConnectionStatus(bridge, machine, 'remote');
   const p: Project = {
     provider,
     transport,
     machine,
     transportEvents: [],
     statuses: [],
+    bridge,
     epochs: [],
   };
   transport.onStateChange((s) => p.transportEvents.push(s));
   provider.onStatusChange((s) => p.statuses.push(s.state));
-  provider.tmuxControl().onNotification((n: TmuxNotification) => {
-    if (n.type === 'attached') p.epochs.push(n.epoch);
-  });
+  bridge.onAttached.add((epoch) => p.epochs.push(epoch));
   projects.push(p);
   return p;
 }
@@ -116,31 +119,32 @@ beforeEach(() => {
     vi.spyOn(console, level).mockImplementation(() => undefined);
 });
 afterEach(() => {
-  for (const p of projects.splice(0)) p.provider.tmuxControl().close();
+  for (const p of projects.splice(0)) p.bridge.close();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
-describe('a control channel reopened on a new pooled connection', () => {
+describe('a mux bridge reopened on a new pooled connection', () => {
   it('raises a fresh epoch and nothing else; the other project on the host sees nothing', async () => {
-    // The server allows 2 sessions per connection: the host's one helper and A's control channel fill it.
-    usePool({ configure: (w) => (w.sessionLimit = 2) });
+    usePool({ budget: 1 });
     const a = await project('proj-a', '/srv/a');
     const b = await project('proj-b', '/srv/b');
-    await a.provider.tmuxControl().open();
+    await a.bridge.open();
     expect(a.epochs).toEqual([1]);
-    expect(wires).toHaveLength(1);
+    expect(wires).toHaveLength(2); // the host helper fills connection 1 (budget 1); the bridge went to connection 2
 
-    // A's control channel drops on its own (the connection stays up), and before
-    // the reattach B takes the freed session for a terminal.
-    wires[0]!.ptys[0]!.drop();
-    await b.transport.openShell({ cols: 80, rows: 24 });
+    // The bridge's daemon side ends (the connection stays up); before the reattach (500 ms backoff) B takes
+    // the freed channel on connection 2.
+    wires[1]!.duplexes[0]!.stdout.end();
+    await vi.advanceTimersByTimeAsync(10);
+    await b.transport.execStream('other');
+    expect(wires[1]!.longLivedOpen()).toBe(1);
     await vi.advanceTimersByTimeAsync(1_000);
 
-    // The reattach was refused on connection 1 and opened on a new connection 2.
-    expect(wires).toHaveLength(2);
-    expect(wires[1]!.ptys).toHaveLength(1);
-    expect(wires[1]!.ptys[0]!.closed).toBe(false);
+    // The reattach found connection 2 full and opened on a new connection 3.
+    expect(wires).toHaveLength(3);
+    expect(wires[2]!.streamCommands).toEqual(['bridge proj-a']);
+    expect(wires[2]!.longLivedOpen()).toBe(1);
     expect(a.epochs).toEqual([1, 2]);
     // Nothing else: no transport state change, status only through the manager hooks.
     expect(a.transportEvents).toEqual([]);
@@ -150,39 +154,8 @@ describe('a control channel reopened on a new pooled connection', () => {
     expect(b.transportEvents).toEqual([]);
     expect(b.statuses).toEqual([]);
     expect(b.epochs).toEqual([]);
-    // Two handshakes in all: the pool's original connection and the new one.
-    expect(wires.map((w) => w.connectCalls.length)).toEqual([1, 1]);
-  });
-
-  it('a mux bridge reopened on a new pooled connection raises a fresh mux epoch and nothing else', async () => {
-    usePool({ budget: 1 });
-    const a = await project('proj-a', '/srv/a');
-    const b = await project('proj-b', '/srv/b');
-    // Wired exactly as RemoteProvider.muxConnection() wires its manager (the launcher only adds
-    // provisioning in front of the same execStream).
-    const bridge = new RemoteMuxConnectionManager(() => a.transport.execStream('bridge'), 'proj-a');
-    wireMuxConnectionStatus(bridge, a.machine, 'remote');
-    const muxEpochs: number[] = [];
-    bridge.onAttached.add((epoch) => muxEpochs.push(epoch));
-    await bridge.open();
-    expect(muxEpochs).toEqual([1]);
-    expect(wires).toHaveLength(2); // the host helper fills connection 1 (budget 1); the bridge went to connection 2
-
-    // The bridge's daemon side ends; before the reattach (500 ms backoff) B fills connection 2.
-    wires[1]!.duplexes[0]!.stdout.end();
-    await vi.advanceTimersByTimeAsync(10);
-    await b.transport.openShell({ cols: 80, rows: 24 });
-    expect(wires[1]!.longLivedOpen()).toBe(1);
-    await vi.advanceTimersByTimeAsync(1_000);
-
-    expect(wires).toHaveLength(3);
-    expect(wires[2]!.duplexes).toHaveLength(1);
-    expect(muxEpochs).toEqual([1, 2]);
-    expect(a.transportEvents).toEqual([]);
-    expect(a.statuses).toEqual(['reconnecting', 'connected']);
-    expect(b.transportEvents).toEqual([]);
-    expect(b.statuses).toEqual([]);
-    bridge.close();
+    // One handshake per connection.
+    expect(wires.map((w) => w.connectCalls.length)).toEqual([1, 1, 1]);
   });
 });
 
@@ -191,8 +164,8 @@ describe('the shared connection drops', () => {
     usePool();
     const a = await project('proj-a', '/srv/a');
     const b = await project('proj-b', '/srv/b');
-    await a.provider.tmuxControl().open();
-    await b.provider.tmuxControl().open();
+    await a.bridge.open();
+    await b.bridge.open();
     expect(wires).toHaveLength(1);
 
     wires[0]!.drop();
@@ -207,14 +180,14 @@ describe('the shared connection drops', () => {
     await b.provider.connect();
     expect(wires).toHaveLength(2);
 
-    // A's control manager keeps retrying on its backoff schedule; every attempt is refused
+    // A's bridge keeps retrying on its backoff schedule; every attempt is refused
     // because A itself is not connected, so it never gets a channel or a new epoch.
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(wires[1]!.ptyCommands.some((cmd) => cmd.includes('proj-a'))).toBe(false);
+    expect(wires[1]!.streamCommands).not.toContain('bridge proj-a');
     expect(a.epochs).toEqual([1]);
     expect(a.machine.current().state).toBe('disconnected');
-    // B's own manager, whose project did reconnect, reattached on the new connection with a fresh epoch.
-    expect(wires[1]!.ptyCommands.some((cmd) => cmd.includes('proj-b'))).toBe(true);
+    // B's own bridge, whose project did reconnect, reattached on the new connection with a fresh epoch.
+    expect(wires[1]!.streamCommands).toContain('bridge proj-b');
     expect(b.epochs).toEqual([1, 2]);
     expect(b.statuses.slice(0, 2)).toEqual(['disconnected', 'connecting']);
   });

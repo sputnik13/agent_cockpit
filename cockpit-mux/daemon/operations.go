@@ -49,7 +49,6 @@ const (
 )
 
 var (
-	ErrSessionExists      = errors.New("mux session already exists")
 	ErrSessionNotFound    = errors.New("mux session not found")
 	ErrPaneNotFound       = errors.New("mux pane not found")
 	ErrInvalidGeometry    = errors.New("mux pane geometry must be non-zero")
@@ -2841,13 +2840,6 @@ func firstString(values []string) string {
 		return ""
 	}
 	return values[0]
-}
-
-func firstTopologyPaneID(panes []TopologyPane) string {
-	if len(panes) == 0 {
-		return ""
-	}
-	return panes[0].PaneID
 }
 
 // shutdown is the safe cold-restart gate. The process-level handler stops the

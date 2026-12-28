@@ -1,11 +1,10 @@
 /**
- * Production deps of `windows:move` and of projects as names (step 4, P4.6): the store, the session manager, the
+ * Production deps of `windows:move` and of projects as names: the store, the session manager, the
  * agent registry and tab memory, and the terminal recorder. Built once in main's `whenReady`, after the store is open.
  */
 import { parseTerminalScopeId } from '@shared/hostProject/scope';
 import { agentManager, agentPanes, agentWindows, attentionLedger, forgetOrphanAgentTab, moveAgentTab } from '../agent';
 import { destroyMuxWindowChecked } from '../agent/muxPanes';
-import { loadSettings } from '../config';
 import { logger } from '../logger';
 import { callbackBroker, sessionManager } from '../providers';
 import type { ConnectionSpec, WorkspaceProvider } from '../providers/types';
@@ -18,8 +17,9 @@ import {
   getProjectMetaOn,
   listHomelessProjectsOn,
   promoteHomelessProjectOn,
+  renameHomelessProjectOn,
 } from '../store/projectMeta';
-import { getProject, removeProject } from '../store/projects';
+import { getProject, removeProject, updateProject } from '../store/projects';
 import { getDb } from '../store/sqlite';
 import { deleteWindowOn, getWindowOn, listWindowsOn, orphanWindowsOn, type WindowRecord } from '../store/windows';
 import type { HostsService } from '../hosts';
@@ -27,7 +27,7 @@ import { scopeSpecFrom } from './index';
 import type { MoveScope, MoveWindowDeps } from './moveWindow';
 import { moveWindow } from './moveWindow';
 import type { ProjectLifecycleDeps } from './projectLifecycle';
-import { closeProjectWindow, forgetOrphanRecord, listProjectWindows, muxPaneOwner } from './moveWiringCore';
+import { closeProjectWindow, forgetOrphanRecord, listProjectWindows, muxPaneOwner, recordKeptHomeWindows } from './moveWiringCore';
 import type { TerminalRecorder } from './terminalRecords';
 import type { WindowMoveIpcDeps } from './moveIpc';
 import { terminalWindowsOf } from './windowsCreateIpc';
@@ -77,7 +77,6 @@ export function createWindowMoveDeps(opts: {
         return false;
       }
     },
-    backend: () => loadSettings().terminalBackend,
     agents: {
       record: (agentId) => agentWindows.get(agentId),
       moveRecord: (agentId, toProjectId) => agentWindows.move(agentId, toProjectId),
@@ -104,10 +103,11 @@ export function createWindowMoveDeps(opts: {
           directory: rootOf(spec) ?? '/',
           spec,
           listMuxTopology: () => provider.listMuxTopology(),
+          destroyPane: (sessionId) => provider.destroyMuxSession(sessionId),
           moveMuxWindow: (windowId, target) => provider.moveMuxWindow(windowId, target),
         };
       },
-      movedOut: (scopeId, keys) => opts.recorder.closed(scopeId, keys),
+      movedOut: (scopeId, keys) => opts.recorder.movedOut(scopeId, keys),
       movedIn: (projectId, hostId, spec, directory, paneKey) => opts.recorder.movedIn(projectId, hostId, spec, directory, paneKey),
     },
     windowsChanged: opts.windowsChanged,
@@ -119,7 +119,6 @@ export function createWindowMoveDeps(opts: {
     listProjectWindows(
       {
         agentWindowIds: (id) => agentWindows.list(id).map((r) => r.id),
-        muxBackend: () => loadSettings().terminalBackend === 'cockpit-mux',
         homeTopology: async (id) => {
           const home = sessionManager.homeLocationOf(id);
           if (!home) throw new Error('the project has no home');
@@ -144,6 +143,14 @@ export function createWindowMoveDeps(opts: {
     listNameOnly: () =>
       listHomelessProjectsOn(getDb()).map((m) => ({ id: m.projectId, label: m.label ?? '', sortOrder: m.sortOrder ?? 0 })),
     removeNameOnly: (projectId) => void deleteHomelessProjectOn(getDb(), projectId),
+    // Only the stored name, never the connection, so no session is closed (a name is not a connection).
+    rename: (projectId, label) => {
+      if (getProject(projectId)) {
+        updateProject(projectId, { label });
+        return true;
+      }
+      return renameHomelessProjectOn(getDb(), projectId, label);
+    },
     openRecordCount: (projectId) => {
       const listing = listWindowsOn(getDb(), { projectId });
       return listing.records.filter((r) => r.closedAt === null).length + listing.unreadable.length;
@@ -166,15 +173,11 @@ export function createWindowMoveDeps(opts: {
         destroyMuxWindowChecked(provider, agentPanes, projectId, sessionId, windowId, (win) => destroyed(win.panes.map((p) => p.key))),
       recordClosed: (scopeId, keys) => opts.recorder.closed(scopeId, keys),
     }),
-    recordHomeWindows: (projectId, windows) => {
-      const home = sessionManager.homeLocationOf(projectId);
-      const spec = (getProject(projectId)?.connection as ConnectionSpec | undefined) ?? null;
-      if (!home) return;
-      for (const w of windows) {
-        if (w.kind !== 'terminal' || w.scopeId !== projectId) continue;
-        opts.recorder.movedIn(projectId, home.hostId, spec, rootOf(spec) ?? '/', w.paneKey);
-      }
-    },
+    recordHomeWindows: recordKeptHomeWindows({
+      homeOf: (projectId) => sessionManager.homeLocationOf(projectId),
+      specOf: (projectId) => (getProject(projectId)?.connection as ConnectionSpec | undefined) ?? null,
+      recorder: opts.recorder,
+    }),
     orphanRecords: () => {
       const db = getDb();
       return orphanWindowsOn(db)

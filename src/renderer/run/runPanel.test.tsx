@@ -4,16 +4,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import '@testing-library/jest-dom/vitest';
 
 const _api = vi.hoisted(() => {
-  const tmuxControl = {
-    open: vi.fn().mockResolvedValue('agent-cockpit-test'),
-    close: vi.fn().mockResolvedValue(undefined),
-    command: vi.fn().mockResolvedValue({ num: 1, error: false, lines: [] }),
-    input: vi.fn().mockResolvedValue(undefined),
-    resize: vi.fn().mockResolvedValue(undefined),
-    capturePane: vi.fn().mockResolvedValue([]),
-  };
-  const events = { onTmux: vi.fn(() => () => {}) };
-  const fake = { tmuxControl, events };
+  const terminal = { write: vi.fn().mockResolvedValue(undefined) };
+  const fake = { terminal };
   const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
   w.api = fake;
   w.matchMedia ??= (q: string) => ({
@@ -21,134 +13,77 @@ const _api = vi.hoisted(() => {
     addListener: () => {}, removeListener: () => {},
     addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false,
   });
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
   return fake;
 });
+const reg = vi.hoisted(() => ({ reset: vi.fn().mockResolvedValue(undefined) }));
+
+// The run terminal itself (an XtermView over the terminal registry) is covered by terminal.test.tsx; here it is a
+// stand-in that shows which terminal the panel mounts.
+vi.mock('../terminal/XtermView', () => ({
+  XtermView: (p: { projectId: string; terminalKey: string; kind?: string; visible: boolean; resetToken: number }) => (
+    <div
+      data-testid="run-terminal"
+      data-project={p.projectId}
+      data-key={p.terminalKey}
+      data-kind={p.kind}
+      data-visible={String(p.visible)}
+      data-reset={String(p.resetToken)}
+    />
+  ),
+}));
+vi.mock('../terminal/terminalRegistry', () => ({ reset: reg.reset }));
 
 import { RunPanel } from './RunPanel';
-import { useTmuxStore, emptyView, type WindowState } from '../tmux/tmuxStore';
-import { resetControlSession } from '../tmux/controlSession';
-import * as paneRegistry from '../tmux/controlPaneRegistry';
-import { useProjectsStore, useSessionStore } from '../providerClient';
-import { useSettingsStore } from '../settings';
+import { useProjectsStore } from '../providerClient';
 import { recentStorageKey, useRunHistoryStore } from './runHistoryStore';
+import { useToastStore } from '../ui';
+import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 const ACTIVE = 'proj-run';
-const leaf = (paneId: string): WindowState['layout'] => ({ type: 'leaf', paneId, w: 80, h: 24, x: 0, y: 0 });
-
-/** Replace the active project's view slice (the panel renders the active slice). */
-function setActiveSlice(partial: Partial<ReturnType<typeof emptyView>>): void {
-  useTmuxStore.setState((st) => ({
-    activeProjectId: ACTIVE,
-    byProject: { ...st.byProject, [ACTIVE]: { ...emptyView(), isOpen: true, ...partial } },
-  }));
-}
 
 beforeEach(() => {
-  resetControlSession();
-  useTmuxStore.getState().reset();
-  useTmuxStore.getState().setActiveProject(ACTIVE);
   useProjectsStore.setState({ activeId: ACTIVE });
-  useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: 'control-mode' } }));
+  _api.terminal.write.mockClear();
+  reg.reset.mockClear();
 });
 afterEach(() => {
   cleanup();
-  paneRegistry.disposeAll();
-  paneRegistry.stopReaper();
 });
 
-describe('RunPanel control-mode binding', () => {
-  it('binds the run pane when a window literally named run-1 has a layout', async () => {
-    const { container } = render(<RunPanel />);
-    act(() => {
-      setActiveSlice({
-        windowOrder: ['@1'],
-        windows: { '@1': { windowId: '@1', name: 'run-1', layout: leaf('%7') } },
-        panes: { '%7': { paneId: '%7', windowId: '@1' } },
-      });
-    });
-    // Bound to the run-1 survivor's pane → the pane host (xterm) is mounted,
-    // not the "Starting the run window…" placeholder.
-    expect(screen.queryByText('Starting the run window…')).not.toBeInTheDocument();
-    expect(container.querySelector('.ac-term')).not.toBeNull();
-  });
-
-  it('does NOT bind to a survivor named run-2 (reconcile must rename it to run-1)', () => {
+describe('RunPanel run terminal', () => {
+  it('mounts the project\'s own run terminal (key run, kind run), shown at once with no starting state', () => {
     render(<RunPanel />);
-    act(() => {
-      setActiveSlice({
-        windowOrder: ['@1'],
-        // A run survivor that was NOT renamed to run-1 leaves Run dead.
-        windows: { '@1': { windowId: '@1', name: 'run-2', layout: leaf('%7') } },
-        panes: { '%7': { paneId: '%7', windowId: '@1' } },
-      });
-    });
-    expect(screen.getByText('Starting the run window…')).toBeInTheDocument();
-  });
-
-  it('shows why the run window could not start, with Retry', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    _api.tmuxControl.open.mockRejectedValueOnce(new Error('tmux is not available'));
-    render(<RunPanel />);
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('The run window could not start');
-    expect(alert).toHaveTextContent('tmux is not available');
-    expect(screen.getByRole('button', { name: 'Show in Logs' })).toBeInTheDocument();
-    _api.tmuxControl.open.mockClear();
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    });
-    expect(_api.tmuxControl.open).toHaveBeenCalled();
+    const term = screen.getByTestId('run-terminal');
+    expect(term).toHaveAttribute('data-project', ACTIVE);
+    expect(term).toHaveAttribute('data-key', 'run');
+    expect(term).toHaveAttribute('data-kind', 'run');
+    expect(term).toHaveAttribute('data-visible', 'true');
     expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(/Starting the run window/)).toBeNull();
   });
 
-  it('shows reconnecting, not the failure, when the open fails while main reattaches a dropped link', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    useSessionStore.getState().setStatus(ACTIVE, { state: 'reconnecting', since: new Date().toISOString() });
-    try {
-      _api.tmuxControl.open.mockRejectedValueOnce(new Error('tmux control channel closed'));
-      render(<RunPanel />);
-      expect(await screen.findByText('Reconnecting to the run window…')).toBeInTheDocument();
-      expect(screen.queryByRole('alert')).toBeNull();
-    } finally {
-      useSessionStore.getState().setStatus(ACTIVE, { state: 'connected', since: new Date().toISOString() });
-    }
+  it('Restart resets the run terminal of this project, then remounts it with a new token', async () => {
+    render(<RunPanel />);
+    expect(screen.getByTestId('run-terminal')).toHaveAttribute('data-reset', '0');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Restart the run terminal' }));
+    });
+    expect(reg.reset).toHaveBeenCalledWith(ACTIVE, 'run', 'run');
+    expect(screen.getByTestId('run-terminal')).toHaveAttribute('data-reset', '1');
   });
 });
 
 describe('RunPanel command field, recent commands and state line', () => {
   const setRunCommand = vi.fn().mockResolvedValue(undefined);
-  /** A bound run-1 pane, so Run and Stop reach tmux. */
-  function bindRunPane(): void {
-    act(() => {
-      setActiveSlice({
-        windowOrder: ['@1'],
-        windows: { '@1': { windowId: '@1', name: 'run-1', layout: leaf('%7') } },
-        panes: { '%7': { paneId: '%7', windowId: '@1' } },
-      });
-    });
-  }
   beforeEach(() => {
     // This setup has no usable localStorage, so install a Map-backed fake (as workspaceTabsStore.test.ts does).
-    const store = new Map<string, string>();
-    (globalThis as unknown as { localStorage: Storage }).localStorage = {
-      getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-      setItem: (k: string, v: string) => void store.set(k, String(v)),
-      removeItem: (k: string) => void store.delete(k),
-      clear: () => store.clear(),
-    } as unknown as Storage;
+    installFakeLocalStorage();
     useRunHistoryStore.setState({ recent: {}, activity: {} });
     useProjectsStore.setState({ setRunCommand } as never);
-    _api.tmuxControl.input.mockClear();
   });
 
   it('labels the command field and says what the panel is for until something is run', async () => {
     render(<RunPanel />);
-    bindRunPane();
     const field = screen.getByLabelText('Command');
     expect(field).toHaveAttribute('placeholder', 'e.g. npm run dev');
     expect(screen.getByText('Run a command and keep its output here')).toBeInTheDocument();
@@ -156,7 +91,8 @@ describe('RunPanel command field, recent commands and state line', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Run' }));
     });
-    expect(_api.tmuxControl.input).toHaveBeenCalled();
+    // The command and its newline go to this project's run terminal.
+    expect(_api.terminal.write).toHaveBeenCalledWith('run', 'npm test\n', undefined, ACTIVE);
     expect(screen.queryByText('Run a command and keep its output here')).toBeNull();
     // The state line says what Run did and when, never that the command is running or finished.
     const line = screen.getByText(/^Ran$/).closest('[role="status"]')!;
@@ -168,7 +104,6 @@ describe('RunPanel command field, recent commands and state line', () => {
 
   it('adds when Stop sent Ctrl-C to the state line', async () => {
     render(<RunPanel />);
-    bindRunPane();
     fireEvent.change(screen.getByLabelText('Command'), { target: { value: 'npm run dev' } });
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Run' }));
@@ -176,35 +111,49 @@ describe('RunPanel command field, recent commands and state line', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
     });
+    expect(_api.terminal.write).toHaveBeenLastCalledWith('run', '\x03', undefined, ACTIVE);
     expect(screen.getByText(/Stop \(Ctrl-C\) sent at/)).toBeInTheDocument();
   });
 
   it('offers recent commands; choosing one fills the field without running it', async () => {
     localStorage.setItem(recentStorageKey(ACTIVE), JSON.stringify(['npm run build', 'npm test']));
     render(<RunPanel />);
-    bindRunPane();
     expect(screen.queryByText('Run a command and keep its output here')).toBeNull();
     fireEvent.pointerDown(screen.getByRole('button', { name: 'Recent commands' }), { button: 0, ctrlKey: false });
     const menu = await screen.findByRole('menu', { name: 'Recent commands' });
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'npm test' }));
     expect(screen.getByLabelText('Command')).toHaveValue('npm test');
     await waitFor(() => expect(screen.getByLabelText('Command')).toHaveFocus());
-    expect(_api.tmuxControl.input).not.toHaveBeenCalled();
+    expect(_api.terminal.write).not.toHaveBeenCalled();
+  });
+
+  it('records Ran only when the write was accepted, and says so when it was not', async () => {
+    render(<RunPanel />);
+    fireEvent.change(screen.getByLabelText('Command'), { target: { value: 'npm run dev' } });
+    _api.terminal.write.mockRejectedValueOnce(new Error('pane gone'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }));
+    });
+    expect(screen.queryByText('Ran')).toBeNull();
+    expect(useToastStore.getState().toasts[0]).toMatchObject({ tone: 'error', message: 'Could not send to the run terminal' });
+    useToastStore.setState({ toasts: [] });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }));
+    });
+    expect(screen.getByText('Ran')).toBeInTheDocument();
+  });
+
+  it('returns focus to the command field after Clear recent commands', async () => {
+    localStorage.setItem(recentStorageKey(ACTIVE), JSON.stringify(['npm test']));
+    render(<RunPanel />);
+    fireEvent.pointerDown(screen.getByRole('button', { name: 'Recent commands' }), { button: 0, ctrlKey: false });
+    const menu = await screen.findByRole('menu', { name: 'Recent commands' });
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Clear recent commands' }));
+    await waitFor(() => expect(screen.getByLabelText('Command')).toHaveFocus());
   });
 
   it('has no recent-commands button before anything was run', () => {
     render(<RunPanel />);
     expect(screen.queryByRole('button', { name: 'Recent commands' })).toBeNull();
-  });
-
-  it('records nothing when there is no run window to type into yet', async () => {
-    render(<RunPanel />);
-    fireEvent.change(screen.getByLabelText('Command'), { target: { value: 'npm test' } });
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Run' }));
-    });
-    expect(_api.tmuxControl.input).not.toHaveBeenCalled();
-    expect(screen.queryByText(/^Ran$/)).toBeNull();
-    expect(useRunHistoryStore.getState().activity[ACTIVE]).toBeUndefined();
   });
 });

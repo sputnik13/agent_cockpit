@@ -232,7 +232,7 @@ describe('CallbackBroker decision (scenario 4)', () => {
         v: 1,
         id: 5,
         op: 'open',
-        pane: { kind: 'x', id: '1' },
+        pane: { kind: 'mux', id: '' },
         args: { path: '/a' },
       }),
     ).toMatchObject({
@@ -240,6 +240,15 @@ describe('CallbackBroker decision (scenario 4)', () => {
       ok: false,
       error: { code: 'bad-request' },
     });
+  });
+
+  it('treats a pane of another kind (one an older build sent) as no pane, not a refusal', async () => {
+    const { broker, events } = rig();
+    expect(
+      broker.handle('p', openRequest('/repo/a.md', { id: 4, pane: { kind: 'screen', id: '%4' } })),
+    ).not.toMatchObject({ ok: false });
+    await vi.waitFor(() => expect(events).toHaveLength(1));
+    expect(events[0]).not.toHaveProperty('pane');
   });
 
   it('applies the cheap checks in order: envelope, allowlist, rate limit, status, bounds', () => {
@@ -371,12 +380,12 @@ describe('CallbackBroker decision (scenario 4)', () => {
 describe('CallbackBroker identity (scenario 2)', () => {
   it('records the pane as attribution and accepts a request without one', async () => {
     const { broker, events } = rig();
-    broker.handle('p', openRequest('/repo/a.md', { id: 1, pane: { kind: 'tmux', id: '%4' } }));
+    broker.handle('p', openRequest('/repo/a.md', { id: 1, pane: { kind: 'mux', id: 'term-4' } }));
     broker.handle('p', openRequest('/repo/b.md', { id: 2, pane: { kind: 'mux', id: 'term-1' } }));
     broker.handle('p', openRequest('/repo/c.md', { id: 3 }));
     await vi.waitFor(() => expect(events).toHaveLength(3));
     const byPath = new Map(events.map((e) => [e.selection.path, e]));
-    expect(byPath.get('a.md')!.pane).toEqual({ kind: 'tmux', id: '%4' });
+    expect(byPath.get('a.md')!.pane).toEqual({ kind: 'mux', id: 'term-4' });
     expect(byPath.get('b.md')!.pane).toEqual({ kind: 'mux', id: 'term-1' });
     expect(byPath.get('c.md')).not.toHaveProperty('pane');
   });
@@ -421,7 +430,7 @@ describe('CallbackBroker identity (scenario 2)', () => {
     await broker.startLocalListener('p');
     await callbackRequest(
       broker.localSocketPath('p')!,
-      openRequest('/repo/a.md', { pane: { kind: 'tmux', id: '%1' } }),
+      openRequest('/repo/a.md', { pane: { kind: 'mux', id: 'term-1' } }),
     );
     await vi.waitFor(() => expect(events).toHaveLength(1));
     await broker.stopListener('p');
@@ -587,7 +596,7 @@ describe('CallbackBroker listener start/stop', () => {
   });
 });
 
-describe('CallbackBroker: a mux pane whose window moved to another project (P4.6)', () => {
+describe('CallbackBroker: a mux pane whose window moved to another project', () => {
   it("opens in the project main's record now gives the pane, against ITS root, only while it is connected", async () => {
     const roots: Record<string, string> = { p: '/repo', q: '/other' };
     const { broker, events, status } = rig({ projectRootOf: (id) => roots[id] ?? null });
@@ -595,8 +604,8 @@ describe('CallbackBroker: a mux pane whose window moved to another project (P4.6
     status.set('q', 'connected');
     broker.handle('p', openRequest('/other/x.md', { id: 1, pane: { kind: 'mux', id: 'moved-key' } }));
     broker.handle('p', openRequest('/repo/y.md', { id: 2, pane: { kind: 'mux', id: 'stays' } }));
-    // A tmux pane is never redirected, whatever its id.
-    broker.handle('p', openRequest('/repo/z.md', { id: 3, pane: { kind: 'tmux', id: 'moved-key' } }));
+    // A request with no pane is never redirected.
+    broker.handle('p', openRequest('/repo/z.md', { id: 3 }));
     await vi.waitFor(() => expect(events).toHaveLength(3));
     const byPath = new Map(events.map((e) => [e.selection.path, e.projectId]));
     expect(byPath.get('x.md')).toBe('q');

@@ -12,6 +12,10 @@ again (the host and project model added Go to, the location chip, moving windows
 and the Hosts dialog's address edit; the All projects area added a second dock); where that
 touches a list below it says so, and the records of that work are
 [ui-host-project-model.md](ui-host-project-model.md) and [ui-global-area.md](ui-global-area.md).
+Cockpit mux has since become the only terminal backend: the two others were removed, and with
+them the strip's Split right, Split down, Zoom, Refresh menu and Kill pane actions, the
+active-pane mark and label, and the "could not start" cases of a control session. Where an "as
+built" list below names one of them it says it was removed.
 
 The revamp keeps the app's identity: the same workbench layout, the same Solarized-based colour
 roles, the same components. It changes four things:
@@ -159,13 +163,15 @@ Mockup: [02-terminal](../../design/mockups/ux-revamp/02-terminal.html).
 
 - Pane actions (split right, split down, zoom, refresh) move to the right end of the window
   strip. The separate pane toolbar is removed.
-- **Refresh** keeps click and shift-click and gains a menu that names the two actions: "Redraw
-  this tab" and "Reload from tmux", each with one line on what it does.
+- **Refresh** keeps click and shift-click and gains a menu that names the two actions, each with
+  one line on what it does (built, then removed with the backend it served).
 - The active pane of a split is marked by a line along its top edge and a small floating label
   (pane number, program, size). The label is an overlay: it takes no rows, so the size reported to
-  tmux is unchanged. The status bar also names the active pane.
+  the terminal backend is unchanged. The status bar also names the active pane (the mark was built
+  and removed with the backend it served).
 - **Backend cannot start:** an error block with the reason and three actions (use the other
-  backend, open Logs, open Terminal settings) replaces the blank panel.
+  backend, open Logs, open Terminal settings) replaces the blank panel. As built it offers Retry,
+  Terminal settings and Show in Logs (see "Dialogs, menus and shared states" below).
 - **Host offline:** the tab stays; the last screen is kept and dimmed under the host design's
   offline card.
 - Tabs: rename in place (double-click), a tab menu with labelled items and a separated "Close
@@ -318,11 +324,9 @@ Mockup: [10-settings](../../design/mockups/ux-revamp/10-settings.html).
   effect (memory, processes, idle disconnect). The override table says which value is in force.
   There is no per-project layer: nothing today varies by project, and the host design moves the
   remaining per-project facts to windows and hosts.
-- **Dangerous settings:** the terminal backend is changed with a button that opens a confirm
-  listing the windows that will end (switching to Cockpit mux also lists the tmux control session of
-  each connected remote project, which main ends at once; the rest of each host's other backend still
-  ends at that host's next connect, after its own confirm). Shut down, "Forget approved directories" and "Reset all
-  preferences" live in a danger zone under Maintenance, each behind a confirm.
+- **Dangerous settings:** Shut down, "Forget approved directories" and "Reset all
+  preferences" live in a danger zone under Maintenance, each behind a confirm. (The terminal
+  backend switch this design had is gone: Cockpit mux is the only backend.)
 - **Approved directories** are a readable list (host chip, directory, harness) with Remove. They
   are still changed only through the main-process consent channel.
 - **Keyboard** is a read-only list of the app's shortcuts.
@@ -330,7 +334,7 @@ Mockup: [10-settings](../../design/mockups/ux-revamp/10-settings.html).
 | Category | Settings |
 | --- | --- |
 | Appearance | Colour scheme, match the system, font, font size, diagram width |
-| Terminal | Panels follow the terminal's directory, Byobu-style keys, scrollback, keep scrollback, backend, renderer; Advanced: pause mode, format subscriptions, predictable session names |
+| Terminal | Panels follow the terminal's directory, Byobu-style keys, scrollback, keep scrollback, renderer |
 | Agents | Notify when an agent needs me, end idle sessions after, default permissions, approved directories |
 | Panels | Show Run panel, show hidden files in Changes, wrap long lines, highlight changes in rendered view, default Content mode, largest file to fold, Workgraph columns |
 | Hosts and limits | Disconnect an idle host after, memory limit, process limit, per-host overrides |
@@ -535,7 +539,7 @@ Enter, Escape). Menus show the shortcuts that already exist next to their items.
 - **Keeping three stacked header rows and only restyling them.** Rejected: the rows are the
   problem; at the default width they clip their own controls.
 - **A title bar on every terminal pane.** Rejected: it takes a row from every pane and adds one
-  more participant to the size calculation between the layout, the terminal and tmux, which is
+  more participant to the size calculation between the layout, the terminal and the backend, which is
   already sensitive to one-cell differences. An overlay label costs nothing.
 - **An icon library dependency.** Rejected: the agent pane's own stroke set covers the need.
 - **Schemes as separate stylesheets.** Rejected: today's two themes already drifted (the light
@@ -625,7 +629,7 @@ stateDiagram-v2
   Invalid --> Editing: keep typing
   Editing --> Saving: Enter or leave, valid
   Shown --> Saving: flip a switch, pick from a select
-  Shown --> Confirming: press a button in the danger zone or Change backend
+  Shown --> Confirming: press a button in the danger zone
   Confirming --> Shown: keep
   Confirming --> Saving: confirm
   Saving --> Saved: written
@@ -794,22 +798,12 @@ What the "Shared states" and "Dialog and menu anatomy" packages built, and where
   error (reason and Retry) and offline (Reconnect). Changes now tells an empty working tree from a
   filter that hides every file.
 - "Show in Logs" is offered only on an error that main wrote to its log: a terminal or run window
-  that main refused to open (a guard that refuses it included), a local tmux control session that
-  ended, and a cockpit mux backend that cannot be read while the project is connected (logged once
+  that main refused to open (a guard that refuses it included) and a cockpit mux backend that cannot be read while the project is connected (logged once
   per distinct reason). An error only the renderer knows about (a terminal that failed before its
   open reached main, a refused mux window close, a Changes, Explorer or Workgraph read, a CSV or
   Markdown render, a failed download) did not offer it; the "Logs, part 1" package changed this (see below).
 - The terminal's "could not start" block offers Retry, "Terminal settings" (opens Preferences)
-  and Show in Logs. "Use the other backend" is not offered: switching backend ends every pane on
-  that host and needs its own confirm, so it stays in Preferences.
-- A local tmux control session that ends now shows that error with Retry instead of connecting
-  for ever. A remote one never does: main does not pass a remote session's end to the panel,
-  because the link reattaches on its own (tmux reports the end before the reattach) and a
-  Disconnect ends it on purpose. The connection status reports the outcome instead: reconnecting,
-  then connected after a reattach; failed (the offline state with Reconnect) when the reattach
-  gives up, also for a channel that keeps opening and dropping; disconnected after a Disconnect.
-  An open that fails while the link is reconnecting shows "Reconnecting" in the terminal and Run
-  panels, not the failure.
+  and Show in Logs. "Use the other backend" is not offered: Cockpit mux is the only backend.
 - A cockpit mux read that fails while the project is not connected is the link, not the mux: the
   terminal keeps its offline state and last screen, nothing is logged, and a disconnect forgets a
   recorded failure.
@@ -829,40 +823,36 @@ category in [settings/pages](../../src/renderer/settings/pages)):
 
 - Every stored setting has one row in one category. The category table above holds with these
   differences: "How terminals start on a host" (the dev-environment mode, systemd scope or
-  plain tmux) is not in the table and sits in Hosts and limits with the two limits; "Disconnect an
+  no cap) is not in the table and sits in Hosts and limits with the two limits; "Disconnect an
   idle host after" is named "Disconnect an idle remote project after", because the timer runs per
   project session today, not per host; "Panels follow the terminal's directory" is "Changes
   follows the terminal's directory" (only Changes and Explorer follow it); "show hidden files in
   Changes" is "Show .git and .beads in Changes"; Maintenance's "log files" is "Logs", which opens
   the Logs window (the "Logs, part 1" package added "Reveal log file" beside it).
 - Tags follow where the code reads each value: "Applies on next connect" on the host limits and
-  mode, tmux pause mode, format subscriptions and predictable session names (their descriptions
-  say exactly when each takes effect); "New sessions only" on the agent idle period and permission
-  defaults; "Rebuilds terminals now" on the renderer, shown only while the backend is tmux control
-  mode (Cockpit mux uses the renderer for terminals opened afterwards, and session per tab always
-  draws with DOM); "Experimental" on the two tmux switches. The Cockpit mux scrollback pair and
-  the idle remote-project timer have no tag: main sends the scrollback pair to the daemon before
-  every topology read (polled for the project on screen), create and reattach, and the daemon
-  applies it at once; the timer is read on every check. The Advanced tmux switches are a section
-  with a heading, not a collapsed group.
+  mode (their descriptions say exactly when each takes effect); "New sessions only" on the agent
+  idle period and permission defaults. The renderer has no tag (terminals opened afterwards use
+  it). The Cockpit mux scrollback pair and the idle remote-project timer have no tag: main sends
+  the scrollback pair to the daemon before every topology read (polled for the project on screen),
+  create and reattach, and the daemon applies it at once; the timer is read on every check.
 - Turning "Keep scrollback across restarts" off asks first with the destructive confirm: the
   daemon erases its stored terminal content as soon as it receives the setting (within a moment
   on the host of the project on screen, on other hosts when a project there next receives it).
   Declining changes nothing; turning it on does not ask. "Reset all" says when it changes the
   Cockpit mux scrollback count of open panes.
-- The changed-from-default dot and Reset are not offered for the terminal backend and renderer:
-  their default depends on when the profile was made (a new profile starts on Cockpit mux and
-  wterm, an older one stayed on tmux control mode and DOM). "Reset all preferences" keeps them,
+- The changed-from-default dot and Reset are not offered for the renderer: its default depends on
+  when the profile was made (a new profile starts on wterm, an older one on DOM). "Reset all
+  preferences" keeps it,
   and keeps approved directories; it resets the agent permission defaults through their own
-  channel.
+  channel. The shipped defaults are Auto on every agent (a profile that stores none asks); a profile that moved off Codex Auto-review is asked
+  before going back to it (the row's Reset shows the confirm in the row; "Reset all" names it in its dialog),
+  and the Agents page says in one line that Pi never asks
+  ([agent-pane-controls.md](agent-pane-controls.md) "Permission modes").
 - A failed save shows the value the main process holds (before, the control kept the unsaved
   value), and the main process keeps a value only once the file is written. Inside Preferences the
   footer says it with Retry until those changes are saved; another setting saving meanwhile does
   not clear it. Elsewhere (a Content toggle) a toast does. "Forget all…" is off while nothing is
   approved.
-- The backend confirm lists every tmux session the app runs on this computer, with counts, and
-  the terminals open in this project; remote hosts end the other backend on their next connect,
-  where the existing per-host confirm still asks first.
 - "Shut down Cockpit mux" says what the shutdown does: a daemon that still holds live sessions
   refuses and keeps running, and a stopped one does not start again until its project
   reconnects.
@@ -881,8 +871,7 @@ the pipeline is in [ARCHITECTURE.md](../ARCHITECTURE.md#logs-pipeline)):
 - Entries carry the planned shape. The sources are the seven planned plus `app`, for entries about
   the process itself (startup, an uncaught exception, a crashed child process, sleep and wake). Old
   calls that name only a free-form context keep working: the source is derived from it. Scope is
-  filled where main knows the project (terminal and control-mode opens and ends, the mux topology
-  read, connect and reconnect failures, connection-state changes); host and window were filled
+  filled where main knows the project (terminal opens, the mux topology read, connect and reconnect failures, connection-state changes); host and window were filled
   later by the "Logs, part 2" package (below); session is in the shape but nothing fills it.
 - The log file stays readable by older builds: the new parts are added JSON keys and the old keys
   keep their meaning. This build reads old lines, giving them a source from their context.
@@ -938,14 +927,13 @@ the behaviour is in [DESIGN.md](../DESIGN.md#content-panel-line-notes) and the R
 there):
 
 - **The state line states what the panel did, not the command's state.** Run types the command
-  into a shell, and no terminal backend (tmux control mode, session per tab, Cockpit mux) tells
-  the renderer when a command ends or its exit code. The line therefore says "Ran `npm test` at
+  into a shell, and the terminal backend (Cockpit mux) does not tell the renderer when a command
+  ends or its exit code. The line therefore says "Ran `npm test` at
   10:42:07" and, after Stop, "Stop (Ctrl-C) sent at 10:43:01". "Running" or "finished", the exit
   code and the duration are not built: each needs either a marker typed into the user's shell
   after the command (shell-specific, and it shows in the terminal and the shell's history) or
-  each backend reporting the run terminal's foreground process to the renderer (main, the remote
-  helper and the mux daemon). That decision is still open. Nothing is recorded when
-  control mode has no run window to type into yet.
+  the backend reporting the run terminal's foreground process to the renderer (main, the remote
+  helper and the mux daemon). That decision is still open.
 - **Recent commands** are the last 10 distinct commands run, per project, in renderer storage
   (`agent-cockpit:run-recent:<projectId>`), offered from a menu beside the field; choosing one
   fills the field and does not run it. The saved run command is unchanged.
@@ -1049,8 +1037,7 @@ What the "Colour schemes" package built, and where it differs from the plan (the
   Contrast sets its minimum contrast ratio. wterm takes the same theme but has no selected-text
   colour. The mux copy overlay draws ANSI 0 to 15 with `--ansi-*` variables; colours 16 to 255 are
   fixed by their definition.
-- **Window background.** Both windows open with the scheme's background, the main window's
-  Windows title-bar overlay uses its panel and text colours, and both repaint after a settings
+- **Window background.** Both windows open with the scheme's background, and both repaint after a settings
   save and a system switch. The scheme in force is passed to each page on its command line, and
   the page applies it before its first render, so neither paints the default first. The argument
   is fixed when the window is created: a page reload after a scheme change paints the scheme the
@@ -1219,24 +1206,26 @@ structure is in [ARCHITECTURE.md](../ARCHITECTURE.md#top-bar-and-first-run); the
 - **One 36px bar.** The title strip is gone; the project row is the bar and the window's drag
   region, and the native title bar height in main is 36 to match (the macOS traffic lights moved
   down 2px to stay centred). macOS reserves 80px on the left, also in full screen, where the lights
-  are hidden; Windows reserves the Window Controls Overlay's width from its CSS values (not seen
-  running); Linux keeps its native frame.
+  are hidden; Linux keeps its native frame (Windows is not supported).
 - **The bar keeps every earlier button and chord**: Add project (still a `+` menu with Local
   folder and Remote (SSH)), Attention (⇧⌘A, now with a bell icon), Hosts (⇧⌘H), Manage projects,
   Logs and Preferences, and ⌘/Ctrl+1..9 for the tabs. The order is tabs, Add project, a divider,
   Layout, Attention, Hosts, then the icon buttons, so Attention sits after the workbench menu as
   the host design asks. The host design later added Go to (an icon button after Add project,
-  ⇧⌘P), "New project…" in the Add project menu, and, last, the All projects area toggle after
+  ⇧⌘P), "New project…" in the Add project menu (the menu is now New project…, New project from
+  folder… and Remote (SSH)…), and, last, the All projects area toggle after
   Preferences.
 - **Project tabs are one tab list**: one Tab stop, arrows, Home and End move, Enter or Space
   switch. Tabs that do not fit leave the row; the active tab and tabs that need the user stay, and
   the rest are listed in "N more" with their chords. Below 1200px the Layout, Attention and Hosts
   buttons show only their icons.
-- **Project tabs and Manage projects name no host.** A project is a named group whose home host is
-  only a default, so a tab shows its position, the project's own connection dot, its name and its
-  attention marks: no host chip, three-letter host code or `user@host` (the tab's tooltip keeps
-  the full `user@host:path`). Manage projects rows look the same for every project; Edit is offered
-  only where there is an SSH connection to edit, and the agent-session listing before Close is
+- **Project tabs and Manage projects name no host.** A project is a named group and the host of its
+  project folder is only a default, so a tab shows its position, a dot for the project's connections together, its
+  name, its attention marks and a `! host` badge while one of its hosts is down
+  ([docs/ARCHITECTURE.md](../ARCHITECTURE.md) "One Status per Presence"): no host chip, three-letter host code or `user@host` (the tab's tooltip keeps
+  the full `user@host:path`). Manage projects rows look the same for every project; the folders a
+  project uses are listed under its row by host, where its project folder is changed (see
+  [ui-host-project-model.md](ui-host-project-model.md)), and the agent-session listing before Close is
   still local-only. A new remote project whose folder name is taken is labelled `name (2)`,
   `name (3)`, … instead of `name (user@host)`; labels already saved are not changed. The host chip
   stays in the status bar and the Hosts dialog.
@@ -1259,10 +1248,10 @@ structure is in [ARCHITECTURE.md](../ARCHITECTURE.md#top-bar-and-first-run); the
   and "Show welcome" in the empty bar removes it. A window with no project after hiding shows the
   empty workbench, not the welcome, so the welcome is not the permanent empty state the plan
   describes. The title is 15px, the largest size on the type scale (the mockup's 22px is off the scale).
-- **Setup check.** Main looks up `git`, `tmux`, `br`, `claude`, `codex` and `pi` on the login-shell
+- **Setup check.** Main looks up `git`, `br`, `claude`, `codex` and `pi` on the login-shell
   PATH the app already imports, and reports each path or "not found"; it runs and installs
-  nothing. A missing tool is marked needed only when the app cannot start terminals without it
-  (`git`, and `tmux` under a tmux backend); everything else, `codex` included (the mockup marked it
+  nothing. Only a missing `git` is marked needed (terminals need no tool: Cockpit mux ships with
+  the app); everything else, `codex` included (the mockup marked it
   as a warning), is optional, and each says what it is used for. `claude` is optional because the
   agent pane runs its own copy; only Claude terminal windows use the one on the PATH. The mockup's
   "How to install" and "What is this?" links are not built (there is no install page to link to);
@@ -1330,7 +1319,7 @@ is [workspace/GroupHeaderActions.tsx](../../src/renderer/workspace/GroupHeaderAc
 [ui/headerActions.tsx](../../src/renderer/ui/headerActions.tsx),
 [workspace/stripActionsSlot.tsx](../../src/renderer/workspace/stripActionsSlot.tsx),
 [workspace/UnifiedTabStrip.tsx](../../src/renderer/workspace/UnifiedTabStrip.tsx) and
-[tmux/ControlTerminalPanel.tsx](../../src/renderer/tmux/ControlTerminalPanel.tsx)):
+[terminal/TerminalPanel.tsx](../../src/renderer/terminal/TerminalPanel.tsx)):
 
 - **Every panel's actions sit at the right end of its group header**, with the same handlers as
   before: each panel host owns a header slot element, the panel renders its actions into it
@@ -1353,18 +1342,11 @@ is [workspace/GroupHeaderActions.tsx](../../src/renderer/workspace/GroupHeaderAc
   guard and `panelReveal` are unchanged.
 - **The terminal's strip is the terminal group's header**, beside Dockview's "Terminal" tab,
   which stays (it is what docks, drags and closes the panel). Its pane actions are at the strip's
-  right end and collapse into "More pane actions" before the tabs are squeezed. Control mode puts
-  Split right, Split down, Zoom, Refresh (with its menu) and Kill pane there; session-per-tab and
-  the mux put their own actions (Reset terminal, Sessions) there. An agent tab shows none.
-- **Refresh** keeps click and shift-click unchanged and adds a "Refresh options" menu with
-  "Redraw this tab" and "Reload from tmux", which call the same function with the same flag. The
-  tiers, the lazy queue and the zoom rules are untouched; Zoom is still `resize-pane -Z` with no
-  client-size push.
-- **Active pane:** a 2px accent line along the top of the active pane and a monospace label in
-  its lower-right corner, "pane 2 of 3 · 80×24" (size from tmux's layout), both overlays that take
-  no rows. They show only in a split; the accent ring a single pane used to get is gone. The
-  label has no program name (no data source gives one) and the status bar does not name the
-  active pane: the status bar belongs to the "Top bar and Layout menu" package.
+  right end and collapse into "More pane actions" before the tabs are squeezed. The mux puts
+  its actions (Reset terminal, Sessions) there; split and zoom are keyboard commands. An agent
+  tab shows none. The Split right, Split down, Zoom, Refresh (with its "Refresh options" menu) and
+  Kill pane actions and the active pane's accent line and "pane 2 of 3 · 80×24" label were built
+  for the backend that has since been removed, and went with it.
 - **Tab menu:** right-click, Shift+F10 or the menu key on a tab opens Rename (F2), Move left,
   Move right, then a separated Close tab (Delete). Disabled items say why. The menu held the
   tab's existing actions only; the host design later added "Move to project…" (agent and Cockpit
@@ -1379,7 +1361,7 @@ is [workspace/GroupHeaderActions.tsx](../../src/renderer/workspace/GroupHeaderAc
 | 1 | Readable text | Tuned default values; new text, on-accent, control-edge and focus tokens; placeholders use the secondary colour; fixed colours replaced by tokens | [styles.css](../../src/renderer/styles.css), [ui/Button.tsx](../../src/renderer/ui/Button.tsx), [ui/Dialog.tsx](../../src/renderer/ui/Dialog.tsx) | S | Before |
 | 2 | Preferences redesign | Two-pane dialog, categories, search, descriptions, tags, reset, validated number fields, save status, danger zone | [settings/SettingsDialog.tsx](../../src/renderer/settings/SettingsDialog.tsx) (split into pages and a settings list), [settings/settingsStore.ts](../../src/renderer/settings/settingsStore.ts) | M to L | Before; per-host overrides with |
 | 3 | Logs, part 1: structure and view | Entry shape, renderer entries forwarded, larger buffer, scheme and font in the window, rename to Logs; columns, levels, search, source and time filters, follow, details, copy and export | [electron/main/logger.ts](../../electron/main/logger.ts), [providerClient/logsStore.ts](../../src/renderer/providerClient/logsStore.ts), [diagnostics/LogViewerBody.tsx](../../src/renderer/diagnostics/LogViewerBody.tsx), [diagnosticsMain.tsx](../../src/renderer/diagnosticsMain.tsx) | M | Before |
-| 4 | Shared states | State block component; terminal backend-failed state; "Show in Logs" on errors; toasts | [ui/feedback.tsx](../../src/renderer/ui/feedback.tsx), [tmux/ControlTerminalPanel.tsx](../../src/renderer/tmux/ControlTerminalPanel.tsx), panel bodies | S | Before |
+| 4 | Shared states | State block component; terminal backend-failed state; "Show in Logs" on errors; toasts | [ui/feedback.tsx](../../src/renderer/ui/feedback.tsx), [terminal/TerminalFailedState.tsx](../../src/renderer/terminal/TerminalFailedState.tsx), panel bodies | S | Before |
 | 5 | Controls and icons | Type scale, control heights, radius, focus ring applied to the shared controls; icon set moved and extended; emoji and glyph buttons replaced | [src/renderer/ui](../../src/renderer/ui), [ui/icons.tsx](../../src/renderer/ui/icons.tsx) (moved from the agent pane), [shell/ProjectTabs.tsx](../../src/renderer/shell/ProjectTabs.tsx) | S to M | Before |
 | 6 | One header row per panel group | Panel actions in the Dockview group header; name-repeating header removed; collapse rule | [workspace/panels.tsx](../../src/renderer/workspace/panels.tsx), [ui/Panel.tsx](../../src/renderer/ui/Panel.tsx), [workspace/dockview-theme.css](../../src/renderer/workspace/dockview-theme.css) | M | With (location chips land in the same headers) |
 | 7 | Colour schemes | Scheme records and apply step; terminal, code, diagram and window-background consumers; five added schemes; Appearance picker; match the system | [shared/settings.ts](../../src/shared/settings.ts), [terminal/xtermThemes.ts](../../src/renderer/terminal/xtermThemes.ts), [content/highlight/themeForApp.ts](../../src/renderer/content/highlight/themeForApp.ts), [content/markdown.tsx](../../src/renderer/content/markdown.tsx), [content/mermaid.tsx](../../src/renderer/content/mermaid.tsx), [content/graphviz.tsx](../../src/renderer/content/graphviz.tsx), [electron/main/window.ts](../../electron/main/window.ts) | M to L | Before; after the "Readable text" package |
@@ -1389,7 +1371,7 @@ is [workspace/GroupHeaderActions.tsx](../../src/renderer/workspace/GroupHeaderAc
 | 11 | Workgraph and task detail | View icons, filter chips, state words, task reading layout | [beads/BeadsPanel.tsx](../../src/renderer/beads/BeadsPanel.tsx), [beads/TaskDetail.tsx](../../src/renderer/beads/TaskDetail.tsx) | M | Before |
 | 12 | Dialog and menu anatomy | Scrolling dialog body, labelled fields, destructive confirm pattern, menu sections and checks | [ui/Dialog.tsx](../../src/renderer/ui/Dialog.tsx), [ui/Menu.tsx](../../src/renderer/ui/Menu.tsx) | S to M | Before |
 | 13 | Changes and Explorer | Labelled selects, chips with counts, name emphasis, change sizes, Explorer filter and marks | [changes/ChangesPanel.tsx](../../src/renderer/changes/ChangesPanel.tsx), [explorer/ExplorerPanel.tsx](../../src/renderer/explorer/ExplorerPanel.tsx) | S to M | Before; location bar with |
-| 14 | Terminal strip | Pane actions in the strip, refresh menu, active-pane line and label, tab menu | [workspace/UnifiedTabStrip.tsx](../../src/renderer/workspace/UnifiedTabStrip.tsx), [tmux/ControlTerminalPanel.tsx](../../src/renderer/tmux/ControlTerminalPanel.tsx) | M | With (the strip gains host chips then) |
+| 14 | Terminal strip | Pane actions in the strip, refresh menu, active-pane line and label (the last two removed since, with their backend), tab menu | [workspace/UnifiedTabStrip.tsx](../../src/renderer/workspace/UnifiedTabStrip.tsx), [terminal/TerminalPanel.tsx](../../src/renderer/terminal/TerminalPanel.tsx) | M | With (the strip gains host chips then) |
 | 15 | Logs, part 2: hosts and windows | Host, project and window on entries; host strip; "Go to window"; opened pre-filtered from the offline card and Hosts; docked panel | Same files as the "Logs, part 1" package, plus the host records | M | With or after |
 | 16 | Run and Notes | State line, recent commands, grouped notes, empty states | [run/RunPanel.tsx](../../src/renderer/run/RunPanel.tsx), [notes/NotesPanel.tsx](../../src/renderer/notes/NotesPanel.tsx) | S | Before |
 | 17 | First run | Welcome and setup check | [shell/AppShell.tsx](../../src/renderer/shell/AppShell.tsx), a main-process tool lookup | M | With (first actions include "Add a host") |
@@ -1432,8 +1414,7 @@ fields).
   [src/shared/settings.ts](../../src/shared/settings.ts),
   [src/renderer/terminal/xtermThemes.ts](../../src/renderer/terminal/xtermThemes.ts),
   [src/renderer/workspace/dockview-theme.css](../../src/renderer/workspace/dockview-theme.css),
-  [src/renderer/content/highlight/themeForApp.ts](../../src/renderer/content/highlight/themeForApp.ts),
-  [src/renderer/terminal/MuxCopyOverlay.tsx](../../src/renderer/terminal/MuxCopyOverlay.tsx)
+  [src/renderer/content/highlight/themeForApp.ts](../../src/renderer/content/highlight/themeForApp.ts)
 - Shared controls today: [src/renderer/ui](../../src/renderer/ui)
 - Shell today: [src/renderer/shell/AppShell.tsx](../../src/renderer/shell/AppShell.tsx),
   [src/renderer/shell/ProjectTabs.tsx](../../src/renderer/shell/ProjectTabs.tsx),

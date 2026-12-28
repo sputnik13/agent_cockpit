@@ -8,33 +8,28 @@ import {
   useWorkspaceTabsStore,
   type TabKey,
 } from './workspaceTabsStore';
+import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
 
-const t = (id: string, epoch = 'e1'): TabKey => ({ kind: 'terminal', backend: 'control', epoch, id });
+const t = (id: string, epoch = 'e1'): TabKey => ({ kind: 'terminal', backend: 'mux', epoch, id });
 const a = (id: string): TabKey => ({ kind: 'agent', id });
 const ids = (ks: TabKey[]): string[] => ks.map(tabKeyId);
 
 // This setup has no usable localStorage, so install a Map-backed fake (as focusMemory.test.ts does).
 beforeEach(() => {
-  const store = new Map<string, string>();
-  (globalThis as unknown as { localStorage: Storage }).localStorage = {
-    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-    setItem: (k: string, v: string) => void store.set(k, String(v)),
-    removeItem: (k: string) => void store.delete(k),
-    clear: () => store.clear(),
-  } as unknown as Storage;
+    installFakeLocalStorage();
   useWorkspaceTabsStore.setState({ byProject: {} });
 });
 
 describe('composeStrip ownership', () => {
   it('prunes a stale id owned by an authoritative source even while another source is not', () => {
     const term = (ids: string[], authoritative: boolean) => ({
-      keys: ids.map((id) => ({ kind: 'terminal' as const, backend: 'control' as const, epoch: 'e', id })),
+      keys: ids.map((id) => ({ kind: 'terminal' as const, backend: 'mux' as const, epoch: 'e', id })),
       authoritative,
       owns: (id: string) => id.startsWith('term:'),
     });
     const agents = { keys: [], authoritative: false, owns: (id: string) => id.startsWith('agent:') };
-    const r = composeStrip(['term:control:old:@1', 'agent:a1', 'term:control:e:@1'], [term(['@1'], true), agents]);
-    expect(r.order).toEqual(['agent:a1', 'term:control:e:@1']);
+    const r = composeStrip(['term:mux:old:@1', 'agent:a1', 'term:mux:e:@1'], [term(['@1'], true), agents]);
+    expect(r.order).toEqual(['agent:a1', 'term:mux:e:@1']);
   });
 });
 
@@ -111,16 +106,16 @@ describe('useWorkspaceTabsStore', () => {
   });
 });
 
-describe('control-mode relaunch: saved order survives keys appearing under the real session id', () => {
+describe('a relaunch: the saved order survives keys appearing first under an unknown epoch', () => {
   it('keeps the saved order when the epoch-less keys of the cold start give way to the `$0` ones', () => {
     const saved = [ids([t('@2', '$0')])[0]!, ids([t('@1', '$0')])[0]!];
     const owns = (id: string): boolean => id.startsWith('term:');
-    // Cold start: attach not read yet (session id unknown -> empty epoch), not authoritative.
+    // Cold start: the epoch is not known yet (empty), not authoritative.
     const cold = composeStrip(saved, [{ keys: [t('@1', ''), t('@2', '')], authoritative: false, owns }]);
     expect(cold.order.slice(0, 2)).toEqual(saved); // nothing pruned while not authoritative
     // Persisted by the strip as it stands (another source may already be authoritative).
     const persisted = cold.order;
-    // The control session initialized: the real session id, authoritative.
+    // The source settled: the real epoch, authoritative.
     const warm = composeStrip(persisted, [{ keys: [t('@1', '$0'), t('@2', '$0')], authoritative: true, owns }]);
     expect(warm.order).toEqual(saved);
     expect(ids(warm.strip)).toEqual(saved);
@@ -130,11 +125,11 @@ describe('control-mode relaunch: saved order survives keys appearing under the r
 describe('replaceKey (a pending agent tab took over by its host)', () => {
   it('swaps the key in the order and the active tab, and persists it', () => {
     const st = useWorkspaceTabsStore.getState();
-    st.setOrder('p', ['term:control:e1:@1', 'agent:pending-1', 'agent:a1']);
+    st.setOrder('p', ['term:mux:e1:@1', 'agent:pending-1', 'agent:a1']);
     st.setActive('p', 'agent:pending-1');
     st.replaceKey('p', 'agent:pending-1', 'agent:a9');
     const slice = useWorkspaceTabsStore.getState().byProject.p!;
-    expect(slice.order).toEqual(['term:control:e1:@1', 'agent:a9', 'agent:a1']);
+    expect(slice.order).toEqual(['term:mux:e1:@1', 'agent:a9', 'agent:a1']);
     expect(slice.active).toBe('agent:a9');
     expect(JSON.parse(localStorage.getItem(tabsStorageKey('p'))!)).toEqual(slice);
   });
@@ -155,10 +150,10 @@ describe('pending agent keys are never persisted', () => {
   it('prunes a stale persisted pending key (and a pending active) on load', () => {
     localStorage.setItem(
       tabsStorageKey('p'),
-      JSON.stringify({ order: ['term:control:e1:@1', 'agent:pending-1', 'agent:a1'], active: 'agent:pending-1' }),
+      JSON.stringify({ order: ['term:mux:e1:@1', 'agent:pending-1', 'agent:a1'], active: 'agent:pending-1' }),
     );
     const slice = loadTabsSlice('p');
-    expect(slice.order).toEqual(['term:control:e1:@1', 'agent:a1']);
+    expect(slice.order).toEqual(['term:mux:e1:@1', 'agent:a1']);
     expect(slice.active).toBeNull();
   });
 });

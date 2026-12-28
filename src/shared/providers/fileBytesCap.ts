@@ -25,7 +25,7 @@
  *   - Remote helper text read: 2 MiB (`remote-helper/commands.go`).
  *
  * Precedent for a single shared constant module: `TERMINAL_SCROLLBACK` in
- * `src/shared/tmux/scrollback.ts`.
+ * `src/shared/terminal/scrollback.ts`.
  *
  * Cross-language mirror: the remote helper's `readFileBytes` RPC (Go, serves
  * this primitive's git-`ref` branch — local_repo_explorer-bn8a) cannot import

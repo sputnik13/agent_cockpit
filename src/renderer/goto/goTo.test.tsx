@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * Go to (⇧⌘P; step 4, P4.6): the chord, the rows (windows of every project, then projects), typing to filter, the
+ * Go to (⇧⌘P): the chord, the rows (windows of every project, then projects), typing to filter, the
  * keyboard (↑/↓, Enter, Esc), and the jump: a window through the strip's own select (the keyboard goes to its body,
  * never back to where it was), a project after the dialog gave the keyboard back (so the switch's automatic restore
  * keeps it in the All projects area when it was there).

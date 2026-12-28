@@ -11,7 +11,7 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('remote callback environment (from the project bind on its host helper)', () => {
-  it('describes the three tmux variables with the helper-reported host paths', () => {
+  it('describes the three variables with the helper-reported host paths', () => {
     const source = remoteCallbackEnvironmentSource('p', {
       boundValues: () => ({ callbackSock: SOCK, cliPath: CLI }),
     });
@@ -61,7 +61,7 @@ describe('remote callback environment (from the project bind on its host helper)
     expect(warn.mock.calls[0]![0]).toContain('reason=not-injectable');
   });
 
-  it('accepts spaces and shell metacharacters (they travel as argv or quoted tmux arguments)', () => {
+  it('accepts spaces and shell metacharacters (they travel as argv)', () => {
     const source = remoteCallbackEnvironmentSource('p', {
       boundValues: () => ({
         callbackSock: "/home/it's me/$x;y/a b.sock",

@@ -200,6 +200,7 @@ export async function readFileBytesOverTransport(
   const st = await transport.stat(absPath);
   if (!st.exists) return { bytesBase64: null, sizeBytes: 0, exists: false, reason: 'missing' };
   if (st.isDir) return { bytesBase64: null, sizeBytes: st.size, exists: true, reason: 'is-dir' };
+  if (st.isFile === false) return { bytesBase64: null, sizeBytes: 0, exists: true, reason: 'not-regular' };
   if (st.size > FILE_BYTES_CAP) {
     return { bytesBase64: null, sizeBytes: st.size, exists: true, reason: 'too-large' };
   }
@@ -293,11 +294,13 @@ export function toFileReadResult(res: ReadFileResult): FileReadResult {
     typeof res.sizeBytes === 'number'
       ? res.sizeBytes
       : Buffer.byteLength(res.content ?? '', 'utf8');
+  const notRegular = res.notRegular === true;
   return {
-    content: isBinary || truncated ? null : res.content,
+    content: isBinary || truncated || notRegular ? null : res.content,
     truncated,
     isBinary,
     sizeBytes,
+    ...(notRegular ? { notRegular: true } : {}),
   };
 }
 
@@ -503,7 +506,10 @@ export class RemoteLocationReads implements LocationReads {
     opts?: { worktreePath?: string },
   ): Promise<void> {
     const base = opts?.worktreePath || this.root;
-    const source = await this.sftp().createReadStream(this.resolveIn(base, path));
+    const abs = this.resolveIn(base, path);
+    const st = await this.sftp().stat(abs);
+    if (st.exists && st.isFile === false) throw new Error(`not a regular file: ${abs}`);
+    const source = await this.sftp().createReadStream(abs);
     await writeStreamToDest(source, destAbsPath);
   }
 

@@ -3,8 +3,7 @@
  * `RemoteTransport` with no network, whose channels are counted so a test can
  * read which connection carries what, refuse opens past a server session limit
  * (the OpenSSH `MaxSessions` refusal), hold a handshake, leave channel opens
- * unanswered (a link that died silently), or drop the whole connection. Its PTY channels answer every tmux control command with an empty
- * reply block, enough for `RemoteTmuxControlManager` to attach.
+ * unanswered (a link that died silently), or drop the whole connection.
  */
 import { PassThrough, Readable } from 'node:stream';
 import type { ConnectionState, RemoteConnectionSpec, StatResult } from '../types';
@@ -15,68 +14,17 @@ import {
   type ExecOptions,
   type ExecResult,
   type ProvisionSession,
-  type PtyChannel,
   type RemoteConnectOptions,
   type RemoteTransport,
 } from './transportTypes';
-
-/** A tmux control stream that answers every command line with an empty reply block. */
-export class FakeControlPty implements PtyChannel {
-  private dataCb: ((chunk: Uint8Array) => void) | null = null;
-  private readonly closeCbs: Array<() => void> = [];
-  private seq = 1;
-  closed = false;
-
-  constructor(private readonly onEnd: () => void) {}
-
-  write(): void {
-    if (this.closed) return;
-    this.seq += 1;
-    this.dataCb?.(Buffer.from(`%begin 1700000000 ${this.seq} 1\r\n%end 1700000000 ${this.seq} 1\r\n`, 'latin1'));
-  }
-
-  onData(cb: (chunk: Uint8Array) => void): void {
-    this.dataCb = cb;
-    cb(Buffer.from('%begin 1699999999 1 0\r\n%end 1699999999 1 0\r\n', 'latin1'));
-  }
-
-  onClose(cb: () => void): void {
-    this.closeCbs.push(cb);
-  }
-
-  close(): void {
-    this.drop();
-  }
-
-  /** The channel ends (server side or a dead connection). */
-  drop(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.onEnd();
-    for (const cb of this.closeCbs) cb();
-  }
-
-  resize(): void {}
-}
-
-export interface FakeWireStats {
-  /** Handshakes started on this connection. */
-  connects: number;
-  /** Long-lived channels open now. */
-  streams: number;
-  ptys: number;
-  /** Every channel open now, long and short. */
-  open: number;
-}
 
 export class FakeHostWire implements RemoteTransport {
   private stateValue: ConnectionState = 'disconnected';
   private readonly handlers = new Set<(s: ConnectionState) => void>();
   readonly connectCalls: Array<{ spec: RemoteConnectionSpec; opts: RemoteConnectOptions | undefined }> = [];
   readonly duplexes: DuplexChannel[] = [];
-  readonly ptys: FakeControlPty[] = [];
-  /** The command of each `openPty` (a tmux control opener names its session). */
-  readonly ptyCommands: string[] = [];
+  /** The command of each `execStream`, in order (`duplexes[i]` ran `streamCommands[i]`). */
+  readonly streamCommands: string[] = [];
   readonly execs: string[] = [];
   /** Channels open now (all kinds). */
   openChannels = 0;
@@ -157,7 +105,6 @@ export class FakeHostWire implements RemoteTransport {
       const stdout = d.stdout as PassThrough;
       if (!stdout.writableEnded) stdout.end();
     }
-    for (const p of this.ptys) p.drop();
   }
 
   /** A promise that settles only by failing when the connection closes. */
@@ -205,8 +152,9 @@ export class FakeHostWire implements RemoteTransport {
     return { stdout: `ran on ${this.id}`, stderr: '', code: 0 };
   }
 
-  async execStream(): Promise<DuplexChannel> {
+  async execStream(command = ''): Promise<DuplexChannel> {
     await this.admit();
+    this.streamCommands.push(command);
     const stdin = new PassThrough();
     const stdout = new PassThrough();
     const stderr = new PassThrough();
@@ -223,18 +171,6 @@ export class FakeHostWire implements RemoteTransport {
     const channel: DuplexChannel = { stdin, stdout, stderr, close: () => void stdout.destroy() };
     this.duplexes.push(channel);
     return channel;
-  }
-
-  async openPty(command = '<shell>'): Promise<PtyChannel> {
-    await this.admit();
-    this.ptyCommands.push(command);
-    const pty = new FakeControlPty(() => this.settle());
-    this.ptys.push(pty);
-    return pty;
-  }
-
-  async openShell(): Promise<PtyChannel> {
-    return this.openPty();
   }
 
   async beginProvision(): Promise<ProvisionSession> {
@@ -267,12 +203,9 @@ export class FakeHostWire implements RemoteTransport {
     return stream;
   }
 
-  /** Long-lived channels open now (streams and PTYs). */
+  /** Long-lived channels open now (streams). */
   longLivedOpen(): number {
-    return (
-      this.duplexes.filter((d) => !d.stdout.destroyed && !d.stdout.readableEnded).length +
-      this.ptys.filter((p) => !p.closed).length
-    );
+    return this.duplexes.filter((d) => !d.stdout.destroyed && !d.stdout.readableEnded).length;
   }
 }
 

@@ -1,5 +1,5 @@
 /**
- * What the tab says when the helper refuses a Pi start (docs/proposals/pi-harness.md "Launch"). The helper writes
+ * What the tab says when the helper refuses a Pi start (docs/design/agent-pane-controls.md "Launch"). The helper writes
  * fixed words on stderr, never a path (`remote-helper/agent_cmds.go` `checkPi`); an older helper refuses the harness
  * or its fields by name. Anything else is returned unchanged.
  */

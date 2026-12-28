@@ -172,7 +172,7 @@ func TestLongHomeFallsBackToTheShortTmpDirectoryAndReportsIt(t *testing.T) {
 func TestRequestIsForwardedToMainAndTheReplyRelayedToTheCLI(t *testing.T) {
 	p, sock := openCallback(t, testCallbackConfig(t))
 	sent := callbackRequest{
-		V: 1, ID: 7, Op: "open", Pane: &callbackPane{Kind: "tmux", ID: "%3"},
+		V: 1, ID: 7, Op: "open", Pane: &callbackPane{Kind: "mux", ID: "%3"},
 		Args: openArgs{Path: "/Users/me/repo/a b.md", CanonicalPath: "/Users/me/repo/a b.md"},
 	}
 	cli := pendingCLI(t, sock, mustFrame(t, sent), 5*time.Second)
@@ -560,14 +560,14 @@ func TestForwardedRequestIsRebuiltFromValidatedFieldsOnly(t *testing.T) {
 	p, sock := openCallback(t, testCallbackConfig(t))
 	cli := pendingCLI(t, sock, rawFrame(t, `{
 		"v": 1, "id": 7, "op": "open",
-		"pane": {"kind": "tmux", "id": "%3", "extra": "x"},
+		"pane": {"kind": "mux", "id": "%3", "extra": "x"},
 		"projectId": "other-project", "junk": {"a": [1, 2, 3], "b": "`+strings.Repeat("z", 2000)+`"},
 		"args": {"path": "/srv/a b.md", "canonicalPath": "/srv/a b.md", "line": 12, "evil": {"deep": true}}
 	}`), 5*time.Second)
 
 	data := eventData(t, p.nextEvent(3*time.Second))
 	forwarded, _ := json.Marshal(data["request"])
-	want := `{"v":1,"id":7,"op":"open","pane":{"kind":"tmux","id":"%3"},` +
+	want := `{"v":1,"id":7,"op":"open","pane":{"kind":"mux","id":"%3"},` +
 		`"args":{"path":"/srv/a b.md","canonicalPath":"/srv/a b.md"}}`
 	assertSameJSON(t, forwarded, json.RawMessage(want))
 	for _, forbidden := range []string{"projectId", "junk", "line", "evil", "extra", "zzzz"} {

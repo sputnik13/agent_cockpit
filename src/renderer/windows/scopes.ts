@@ -1,5 +1,5 @@
 /**
- * Renderer helpers for terminal scopes (step 4, P4.5; `@shared/hostProject/scope`). A scope id addresses ONLY terminal
+ * Renderer helpers for terminal scopes (step 4; `@shared/hostProject/scope`). A scope id addresses ONLY terminal
  * and mux calls and the renderer's terminal stores (`terminalsStore`, `muxTopologyStore`, `terminalRegistry`,
  * `terminalEpochStore`, the mux tab-action registry). Everything that means a project (a `projectsStore` lookup, a
  * log scope, the unified strip's registries, a `localStorage` key) takes {@link projectOfScope} of it first.

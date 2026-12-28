@@ -7,6 +7,7 @@ const electronState = vi.hoisted(() => ({ userDataPath: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => electronState.userDataPath }, shell: {} }));
 
 import { normalizeConfigSettings } from './config';
+import type { AppSettings } from '@shared/settings';
 
 let profilePath: string | null = null;
 
@@ -17,52 +18,46 @@ afterEach(() => {
   vi.resetModules();
 });
 
-describe('normalizeConfigSettings — Cockpit-mux default promotion', () => {
-  it('selects cockpit-mux only for fresh macOS/Linux configurations', () => {
-    for (const platform of ['darwin', 'linux'] as NodeJS.Platform[]) {
-      const settings = normalizeConfigSettings({}, 'fresh', platform);
-      expect(settings.terminalBackend).toBe('cockpit-mux');
-      expect(settings.terminalRenderer).toBe('wterm');
-    }
+describe('normalizeConfigSettings: Cockpit mux is the only terminal backend', () => {
+  it('a fresh profile runs Cockpit mux and defaults an omitted renderer to wterm', () => {
+    const settings = normalizeConfigSettings({}, 'fresh');
+    expect(settings.terminalBackend).toBe('cockpit-mux');
+    expect(settings.terminalRenderer).toBe('wterm');
   });
 
-  it('keeps an explicit fresh renderer choice while defaulting an omitted one to wterm', () => {
-    const settings = normalizeConfigSettings({ terminalRenderer: 'dom' }, 'fresh', 'darwin');
+  it('keeps an explicit fresh renderer choice', () => {
+    const settings = normalizeConfigSettings({ terminalRenderer: 'dom' }, 'fresh');
     expect(settings.terminalBackend).toBe('cockpit-mux');
     expect(settings.terminalRenderer).toBe('dom');
   });
 
-  it('silently preserves an existing backend despite a legacy pending migration flag', () => {
-    const settings = normalizeConfigSettings(
-      { terminalBackend: 'session-per-tab', terminalBackendMigration: 'pending' },
-      'existing',
-      'darwin',
-    );
-    expect(settings.terminalBackend).toBe('session-per-tab');
-    expect(settings).not.toHaveProperty('terminalBackendMigration');
+  it('resolves every stored backend value, and none, to Cockpit mux on either kind of profile', () => {
+    for (const source of ['fresh', 'existing'] as const) {
+      for (const terminalBackend of ['control-mode', 'session-per-tab', 'cockpit-mux', 'x', 42, null, undefined]) {
+        const settings = normalizeConfigSettings(
+          terminalBackend === undefined ? {} : { terminalBackend, terminalBackendMigration: 'pending' },
+          source,
+        );
+        expect(settings.terminalBackend, `${source} ${String(terminalBackend)}`).toBe('cockpit-mux');
+        expect(settings).not.toHaveProperty('terminalBackendMigration');
+      }
+    }
+    expect(normalizeConfigSettings('not an object', 'existing').terminalBackend).toBe('cockpit-mux');
   });
 
-  it('keeps an existing implicit legacy default on control-mode without prompting', () => {
-    const settings = normalizeConfigSettings(
-      { terminalBackendMigration: 'pending' },
-      'existing',
-      'linux',
-    );
-    expect(settings.terminalBackend).toBe('control-mode');
-    expect(settings).not.toHaveProperty('terminalBackendMigration');
-  });
-
-  it('keeps an established profile on control-mode when its legacy config file is absent', async () => {
+  it('an established profile with no settings file runs Cockpit mux, keeps the DOM renderer and writes nothing', async () => {
     profilePath = mkdtempSync(join(tmpdir(), 'cockpit-existing-profile-'));
     writeFileSync(join(profilePath, 'store.db'), 'legacy profile marker');
     electronState.userDataPath = profilePath;
     vi.resetModules();
 
     const { loadSettings } = await import('./config');
-    expect(loadSettings().terminalBackend).toBe('control-mode');
+    expect(loadSettings().terminalBackend).toBe('cockpit-mux');
+    expect(loadSettings().terminalRenderer).toBe('dom');
+    expect(existsSync(join(profilePath, 'config.json'))).toBe(false);
   });
 
-  it('preserves stored settings in a populated profile when a later build loads it', async () => {
+  it('loading a profile an older build saved puts Cockpit mux in force and leaves the file as it was', async () => {
     profilePath = mkdtempSync(join(tmpdir(), 'cockpit-populated-profile-'));
     const config = {
       terminalBackend: 'control-mode',
@@ -78,14 +73,15 @@ describe('normalizeConfigSettings — Cockpit-mux default promotion', () => {
     const { loadSettings } = await import('./config');
     const settings = loadSettings();
 
-    expect(settings.terminalBackend).toBe('control-mode');
+    expect(settings.terminalBackend).toBe('cockpit-mux');
     expect(settings.terminalRenderer).toBe('dom');
     expect(settings.fontSize).toBe(17);
+    // No startup write: an older build opening the profile before the next save reads its own value.
     expect(readFileSync(join(profilePath, 'config.json'), 'utf8')).toBe(configContents);
     expect(readFileSync(join(profilePath, 'store.db'), 'utf8')).toBe('populated profile fixture');
   });
 
-  it('persists fresh defaults so a second launch keeps Cockpit mux after store.db exists', async () => {
+  it('persists fresh defaults so a second launch keeps them after store.db exists', async () => {
     profilePath = mkdtempSync(join(tmpdir(), 'cockpit-fresh-profile-'));
     electronState.userDataPath = profilePath;
     vi.resetModules();
@@ -93,28 +89,15 @@ describe('normalizeConfigSettings — Cockpit-mux default promotion', () => {
     const { loadSettings } = await import('./config');
     expect(loadSettings().terminalBackend).toBe('cockpit-mux');
     expect(existsSync(join(profilePath, 'config.json'))).toBe(true);
-    expect(JSON.parse(readFileSync(join(profilePath, 'config.json'), 'utf8')).terminalBackend).toBe(
-      'cockpit-mux',
-    );
+    const written = JSON.parse(readFileSync(join(profilePath, 'config.json'), 'utf8')) as Record<string, unknown>;
+    expect(written).toMatchObject({ terminalBackend: 'cockpit-mux', terminalRenderer: 'wterm' });
 
     // The database is created after first-run settings resolution. On the next
-    // launch, the persisted selection remains authoritative.
+    // launch, the persisted renderer remains authoritative.
     writeFileSync(join(profilePath, 'store.db'), 'initialized after first-run settings');
     vi.resetModules();
     const secondLaunch = await import('./config');
-    expect(secondLaunch.loadSettings().terminalBackend).toBe('cockpit-mux');
-  });
-
-  it('never selects cockpit-mux on Windows', () => {
-    expect(normalizeConfigSettings({}, 'fresh', 'win32').terminalBackend).toBe('control-mode');
-    expect(
-      normalizeConfigSettings({ terminalBackend: 'cockpit-mux' }, 'existing', 'win32')
-        .terminalBackend,
-    ).toBe('control-mode');
-    expect(
-      normalizeConfigSettings({ terminalBackend: 'session-per-tab' }, 'existing', 'win32')
-        .terminalBackend,
-    ).toBe('session-per-tab');
+    expect(secondLaunch.loadSettings()).toMatchObject({ terminalBackend: 'cockpit-mux', terminalRenderer: 'wterm' });
   });
 });
 
@@ -161,10 +144,20 @@ describe('settings file round trip across the Preferences redesign', () => {
     darkScheme: 'solarized-dark',
   };
 
-  // The agy keys an old file lacks: read as no agy approval and the Ask default (nothing is written for them).
+  // The agy keys an old file lacks: read as no agy approval and, with no agy level stored, Ask (a value that is not
+  // stored never reads as the shipped Auto); nothing is written for them at load.
   const AGY_KEYS = {
     agentConsent: { ...OLD_FILE.agentConsent, agy: [] },
     agentPermissions: { ...OLD_FILE.agentPermissions, agy: { agyLevel: 'default' } },
+  };
+
+  // The settings of the removed backends: this build does not know them, so they have no effect and are not in force.
+  const { tmuxPauseMode: _p, tmuxFormatSubscriptions: _f, deterministicSessionNames: _d, ...KNOWN } = OLD_FILE;
+
+  // What this build puts in force over the old file's values.
+  const NOW_IN_FORCE = {
+    terminalBackend: 'cockpit-mux',
+    devEnv: { mode: 'none', memoryMaxMb: 8192, tasksMax: 512 },
   };
 
   it('loads an old file unchanged, and what the new dialog writes loads the same in the old build', async () => {
@@ -177,21 +170,24 @@ describe('settings file round trip across the Preferences redesign', () => {
 
     const { loadSettings, saveSettings } = await import('./config');
     // Every stored value comes back as written, the out-of-range font size included, and the old light theme is
-    // the Solarized Light scheme; loading writes nothing.
-    expect(loadSettings()).toEqual({ ...OLD_FILE, ...SCHEME_KEYS, ...AGY_KEYS });
+    // the Solarized Light scheme; except that Cockpit mux is the backend in force, the old uncapped dev environment
+    // reads as no cap, and the settings of the removed backends have no effect. Loading writes nothing.
+    expect(loadSettings()).toEqual({ ...KNOWN, ...SCHEME_KEYS, ...AGY_KEYS, ...NOW_IN_FORCE });
     expect(readFileSync(join(profilePath, 'config.json'), 'utf8')).toBe(contents);
 
     // The patches the new dialog sends: a font step from the stored size, one limit reset with its siblings kept.
     saveSettings({ fontSize: 29 });
-    saveSettings({ devEnv: { mode: 'tmux', memoryMaxMb: 32768, tasksMax: 512 } });
+    saveSettings({ devEnv: { mode: 'none', memoryMaxMb: 32768, tasksMax: 512 } });
     const written = JSON.parse(readFileSync(join(profilePath, 'config.json'), 'utf8')) as Record<string, unknown>;
-    // Every old key keeps its meaning and its value (theme included); the scheme keys are added beside them.
+    // Every other old key keeps its meaning and its value (theme included); the scheme keys are added beside them;
+    // the backend is the constant and the settings of the removed backends are gone.
     expect(written).toEqual({
-      ...OLD_FILE,
+      ...KNOWN,
       ...SCHEME_KEYS,
       ...AGY_KEYS,
+      terminalBackend: 'cockpit-mux',
       fontSize: 29,
-      devEnv: { mode: 'tmux', memoryMaxMb: 32768, tasksMax: 512 },
+      devEnv: { mode: 'none', memoryMaxMb: 32768, tasksMax: 512 },
     });
     // The old build drops the keys it does not know; what is left reads the same here.
     const oldBuildView = Object.fromEntries(Object.keys(OLD_FILE).map((k) => [k, written[k]]));
@@ -217,10 +213,154 @@ describe('settings file round trip across the Preferences redesign', () => {
   });
 });
 
+describe('agent permission defaults: a stored value is kept exactly; one that is not stored is Ask; Auto is in force only where it was written', () => {
+  const ASK = {
+    claude: { permissionMode: 'default' },
+    codex: { approvalPolicy: 'on-request', sandbox: 'workspace-write' },
+    agy: { agyLevel: 'default' },
+  };
+  const AUTO = {
+    claude: { permissionMode: 'auto' },
+    codex: { approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'auto_review' },
+    agy: { agyLevel: 'auto' },
+  };
+  const launch = async (files: Record<string, string>) => {
+    profilePath = mkdtempSync(join(tmpdir(), 'cockpit-permissions-profile-'));
+    for (const [name, contents] of Object.entries(files)) writeFileSync(join(profilePath, name), contents);
+    electronState.userDataPath = profilePath;
+    vi.resetModules();
+    return import('./config');
+  };
+  const onDisk = (): Record<string, unknown> => JSON.parse(readFileSync(join(profilePath!, 'config.json'), 'utf8')) as Record<string, unknown>;
+
+  it('a fresh profile starts new sessions at Auto on every harness, and records it', async () => {
+    const { loadSettings } = await launch({});
+    expect(loadSettings().agentPermissions).toEqual(AUTO);
+    expect(onDisk().agentPermissions).toEqual(AUTO);
+  });
+
+  it("a profile whose file holds an older build's Ask keeps Ask: at load, after an unrelated save, and at the next launch", async () => {
+    // What every older build wrote on any save: its own defaults, whether or not the user chose them.
+    const contents = `${JSON.stringify({ fontSize: 15, agentPermissions: ASK }, null, 2)}\n`;
+    const { loadSettings, saveSettings } = await launch({ 'config.json': contents, 'store.db': 'profile' });
+    expect(loadSettings().agentPermissions).toEqual(ASK);
+    // Loading writes nothing.
+    expect(readFileSync(join(profilePath!, 'config.json'), 'utf8')).toBe(contents);
+    saveSettings({ fontSize: 16 });
+    expect(onDisk().agentPermissions).toEqual(ASK);
+    expect(loadSettings().agentPermissions).toEqual(ASK);
+    vi.resetModules();
+    const next = await import('./config');
+    expect(next.loadSettings().agentPermissions).toEqual(ASK);
+  });
+
+  it('a stored non-default choice (Plan, Read Only, Skip permissions) is kept exactly too', async () => {
+    const chosen = {
+      claude: { permissionMode: 'plan' },
+      codex: { approvalPolicy: 'on-request', sandbox: 'read-only' },
+      agy: { agyLevel: 'skip-permissions' },
+    };
+    const { loadSettings, saveSettings } = await launch({ 'config.json': JSON.stringify({ agentPermissions: chosen }), 'store.db': 'profile' });
+    expect(loadSettings().agentPermissions).toEqual(chosen);
+    saveSettings({ wrapLines: true });
+    expect(onDisk().agentPermissions).toEqual(chosen);
+  });
+
+  it('an established profile with no settings file, or a file with no permission defaults, reads Ask, and nothing is written at load', async () => {
+    const none = await launch({ 'store.db': 'profile' });
+    expect(none.loadSettings().agentPermissions).toEqual(ASK);
+    expect(existsSync(join(profilePath!, 'config.json'))).toBe(false);
+    rmSync(profilePath!, { recursive: true, force: true });
+    const contents = `${JSON.stringify({ fontSize: 15 })}\n`;
+    const noKey = await launch({ 'config.json': contents, 'store.db': 'profile' });
+    expect(noKey.loadSettings().agentPermissions).toEqual(ASK);
+    expect(readFileSync(join(profilePath!, 'config.json'), 'utf8')).toBe(contents);
+  });
+
+  it("an older build's save that drops the key, or a harness it does not know, leaves Ask in force: never Auto, at the next launch and under a running app", async () => {
+    // A profile at Auto (this build wrote it).
+    const stored = `${JSON.stringify({ fontSize: 15, agentPermissions: AUTO }, null, 2)}\n`;
+    const { loadSettings } = await launch({ 'config.json': stored, 'store.db': 'profile' });
+    expect(loadSettings().agentPermissions).toEqual(AUTO);
+    // A build from before the key existed saves a preference: its whole object, without the key.
+    const file = join(profilePath!, 'config.json');
+    writeFileSync(file, `${JSON.stringify({ fontSize: 16, theme: 'solarized-dark' }, null, 2)}\n`);
+    // The running app re-reads the changed file: Ask, not the shipped default.
+    expect(loadSettings().agentPermissions).toEqual(ASK);
+    // A build from before agy had a default keeps Claude and Codex and drops agy: agy is Ask, the others as stored.
+    const { agy: _agy, ...withoutAgy } = AUTO;
+    writeFileSync(file, `${JSON.stringify({ fontSize: 17, agentPermissions: withoutAgy }, null, 2)}\n`);
+    expect(loadSettings().agentPermissions).toEqual({ ...withoutAgy, agy: { agyLevel: 'default' } });
+    // The same at the next launch.
+    vi.resetModules();
+    const next = await import('./config');
+    expect(next.loadSettings().agentPermissions).toEqual({ ...withoutAgy, agy: { agyLevel: 'default' } });
+    writeFileSync(file, `${JSON.stringify({ fontSize: 18 })}\n`);
+    vi.resetModules();
+    expect((await import('./config')).loadSettings().agentPermissions).toEqual(ASK);
+  });
+
+  it('a save of an unrelated key on a file with no permission defaults, or with a harness missing, writes Ask for what was missing: never Auto, in the file and in force', async () => {
+    // No key at all (an older build's save dropped it): this build's next save of anything else records Ask.
+    const none = await launch({ 'config.json': `${JSON.stringify({ fontSize: 15 })}\n`, 'store.db': 'profile' });
+    none.saveSettings({ fontSize: 16 });
+    expect(onDisk().agentPermissions).toEqual(ASK);
+    expect(none.loadSettings().agentPermissions).toEqual(ASK);
+    vi.resetModules();
+    expect((await import('./config')).loadSettings().agentPermissions).toEqual(ASK);
+    rmSync(profilePath!, { recursive: true, force: true });
+    // A harness missing (an older build's save dropped agy): the stored ones stay exactly, the missing one is Ask.
+    const partial = { claude: { permissionMode: 'plan' }, codex: { approvalPolicy: 'untrusted', sandbox: 'read-only' } };
+    const some = await launch({ 'config.json': JSON.stringify({ fontSize: 15, agentPermissions: partial }), 'store.db': 'profile' });
+    some.saveSettings({ wrapLines: true });
+    expect(onDisk().agentPermissions).toEqual({ ...partial, agy: ASK.agy });
+    expect(some.loadSettings().agentPermissions).toEqual({ ...partial, agy: ASK.agy });
+    rmSync(profilePath!, { recursive: true, force: true });
+    // The same when another writer drops the key under a running app and this process then saves.
+    const running = await launch({ 'config.json': JSON.stringify({ fontSize: 15, agentPermissions: AUTO }), 'store.db': 'profile' });
+    expect(running.loadSettings().agentPermissions).toEqual(AUTO);
+    writeFileSync(join(profilePath!, 'config.json'), `${JSON.stringify({ fontSize: 17 })}\n`);
+    running.saveSettings({ wrapLines: true });
+    expect(onDisk().agentPermissions).toEqual(ASK);
+    expect(running.loadSettings().agentPermissions).toEqual(ASK);
+  });
+
+  it('a stored value of a shape this build cannot read is Ask', async () => {
+    for (const agentPermissions of ['auto', null, 7, [], { claude: 'auto', codex: null, agy: 'auto' }]) {
+      const { loadSettings } = await launch({ 'config.json': JSON.stringify({ agentPermissions }), 'store.db': 'profile' });
+      expect(loadSettings().agentPermissions).toEqual(ASK);
+      rmSync(profilePath!, { recursive: true, force: true });
+    }
+  });
+
+  it('a file that cannot be read is Ask, never the shipped default: what it stored is not known', async () => {
+    const { loadSettings, saveSettings } = await launch({ 'config.json': '{ not json', 'store.db': 'profile' });
+    expect(loadSettings().agentPermissions).toEqual(ASK);
+    // The next save keeps a copy of the damaged file and writes Ask, not Auto.
+    saveSettings({ fontSize: 16 });
+    expect(onDisk().agentPermissions).toEqual(ASK);
+    expect(readdirSync(profilePath!).some((f) => f.startsWith('config.json.unreadable-'))).toBe(true);
+  });
+
+  it("a fresh profile's Auto is a stored value like any other: it survives this build's own save and the next launch", async () => {
+    const { loadSettings, saveSettings } = await launch({});
+    saveSettings({ fontSize: 16 });
+    expect(onDisk().agentPermissions).toEqual(AUTO);
+    expect(loadSettings().agentPermissions).toEqual(AUTO);
+    vi.resetModules();
+    expect((await import('./config')).loadSettings().agentPermissions).toEqual(AUTO);
+    // Only the fresh kind writes it: the same empty input on an established profile is Ask.
+    expect(normalizeConfigSettings({}, 'fresh').agentPermissions).toEqual(AUTO);
+    expect(normalizeConfigSettings({}, 'existing').agentPermissions).toEqual(ASK);
+    // A fresh profile's explicit value wins over the shipped one.
+    expect(normalizeConfigSettings({ agentPermissions: ASK }, 'fresh').agentPermissions).toEqual(ASK);
+  });
+});
+
 describe('saveSettings and the settings file', () => {
   it('keeps the settings in force when the file cannot be written', async () => {
     profilePath = mkdtempSync(join(tmpdir(), 'cockpit-unwritable-profile-'));
-    const before = `${JSON.stringify({ fontSize: 14, terminalBackend: 'control-mode' }, null, 2)}\n`;
+    const before = `${JSON.stringify({ fontSize: 14, terminalBackend: 'cockpit-mux' }, null, 2)}\n`;
     writeFileSync(join(profilePath, 'config.json'), before);
     writeFileSync(join(profilePath, 'store.db'), 'profile');
     electronState.userDataPath = profilePath;
@@ -265,8 +405,8 @@ describe('saveSettings and the settings file', () => {
 
 /**
  * Two app processes on one profile, as two ConfigStores over one file. The bug this pins: a process that read the
- * file before another one switched the backend wrote its whole stale copy back on its next unrelated save, so the
- * user's backend "kept switching back to tmux".
+ * file before another one changed a setting wrote its whole stale copy back on its next unrelated save, so the
+ * other process's change was reverted.
  */
 describe('ConfigStore: the file is the shared truth (two processes, one profile)', () => {
   const twoStores = async (
@@ -280,8 +420,7 @@ describe('ConfigStore: the file is the shared truth (two processes, one profile)
     }
     const { ConfigStore } = await import('./config');
     const dir = profilePath;
-    const make = (): import('./config').ConfigStore =>
-      new ConfigStore({ path: () => file, profileDir: () => dir, platform: 'darwin' });
+    const make = (): import('./config').ConfigStore => new ConfigStore({ path: () => file, profileDir: () => dir });
     return {
       file,
       a: make(),
@@ -290,19 +429,18 @@ describe('ConfigStore: the file is the shared truth (two processes, one profile)
     };
   };
 
-  it("a stale process saving an unrelated key does not revert the other's backend", async () => {
-    const { a, b, read } = await twoStores({ terminalBackend: 'control-mode', fontSize: 13 });
-    expect(a.load().terminalBackend).toBe('control-mode');
-    expect(b.load().terminalBackend).toBe('control-mode'); // B now holds a copy that will go stale
+  it("a stale process saving an unrelated key does not revert the other's change", async () => {
+    const { a, b, read } = await twoStores({ fontSize: 13, diagramWidth: 'natural' });
+    expect(a.load().diagramWidth).toBe('natural');
+    expect(b.load().diagramWidth).toBe('natural'); // B now holds a copy that will go stale
 
-    a.save({ terminalBackend: 'cockpit-mux' });
+    a.save({ diagramWidth: 'fit' });
     b.save({ wrapLines: true });
 
-    expect(read()).toMatchObject({ terminalBackend: 'cockpit-mux', wrapLines: true, fontSize: 13 });
-    expect(a.load().terminalBackend).toBe('cockpit-mux');
-    // A sees B's change to the file; B keeps the backend it runs until it switches or restarts.
+    expect(read()).toMatchObject({ diagramWidth: 'fit', wrapLines: true, fontSize: 13 });
+    // Each sees the other's change to the file.
     expect(a.load().wrapLines).toBe(true);
-    expect(b.load().terminalBackend).toBe('control-mode');
+    expect(b.load().diagramWidth).toBe('fit');
   });
 
   it('interleaved saves of different keys keep every one', async () => {
@@ -322,39 +460,34 @@ describe('ConfigStore: the file is the shared truth (two processes, one profile)
     });
   });
 
-  it('tells listeners about a change another writer made, and adopts every key but the backend', async () => {
+  it('tells listeners about a change another writer made and adopts it', async () => {
     const { a, b } = await twoStores({ terminalBackend: 'cockpit-mux' });
     a.load();
     const seen: { fontSize: number; origin: string }[] = [];
     a.onChange((s, change) => seen.push({ fontSize: s.fontSize, origin: change.origin }));
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-    b.save({ fontSize: 18, terminalBackend: 'control-mode' });
+    b.save({ fontSize: 18 });
     const after = a.load();
     expect(after.fontSize).toBe(18);
-    expect(after.terminalBackend).toBe('cockpit-mux');
     expect(seen).toEqual([{ fontSize: 18, origin: 'external' }]);
     // Unchanged on disk: no second notification.
     a.load();
     expect(seen).toHaveLength(1);
-    // A's own later save leaves the backend another writer chose in the file alone.
-    a.save({ fontSize: 19 });
-    expect(new (await import('./config')).ConfigStore({ path: () => join(profilePath!, 'config.json'), profileDir: () => profilePath!, platform: 'darwin' }).load().terminalBackend).toBe('control-mode');
   });
 
   it('never overwrites an unparseable file silently: the next save keeps a copy', async () => {
-    const broken = '{ "terminalBackend": "cockpit-mux", ';
+    const broken = '{ "terminalBackend": "control-mode", ';
     const { a, file, read } = await twoStores(broken);
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    // Treated as an established profile (legacy default), and loading leaves the file alone.
-    expect(a.load().terminalBackend).toBe('control-mode');
+    // Cockpit mux in force on an established profile, and loading leaves the file alone.
+    expect(a.load()).toMatchObject({ terminalBackend: 'cockpit-mux', terminalRenderer: 'dom' });
     expect(readFileSync(file, 'utf8')).toBe(broken);
 
     a.save({ fontSize: 16 });
     const backups = readdirSync(profilePath!).filter((f) => f.startsWith('config.json.unreadable-'));
     expect(backups).toHaveLength(1);
     expect(readFileSync(join(profilePath!, backups[0]!), 'utf8')).toBe(broken);
-    expect(read()).toMatchObject({ fontSize: 16 });
+    expect(read()).toMatchObject({ fontSize: 16, terminalBackend: 'cockpit-mux' });
   });
 
   it('keeps the settings in force when the file turns unparseable while the app runs', async () => {
@@ -380,46 +513,147 @@ describe('ConfigStore: the file is the shared truth (two processes, one profile)
 });
 
 /**
- * The terminal backend persisted-data rule (docs/DESIGN.md "Terminal backend default"), through the real load path
- * from a populated file: every explicit value survives, the implicit default is Cockpit mux on a fresh profile and
- * the legacy control mode on an established one, and Windows never runs the mux.
+ * The terminal backend persisted-data rule (docs/DESIGN.md "Terminal backend default"), through the real load and
+ * save path with two processes on one file: whatever the file holds, Cockpit mux is in force, a save writes the
+ * constant, and nothing is said about a backend another writer put in the file.
  */
-describe('terminal backend: explicit choices kept, implicit default resolved once', () => {
-  const loadFrom = async (
-    file: Record<string, unknown> | null,
-    opts: { established: boolean; platform?: NodeJS.Platform },
-  ): Promise<string> => {
-    profilePath = mkdtempSync(join(tmpdir(), 'cockpit-backend-rule-'));
-    if (opts.established) writeFileSync(join(profilePath, 'store.db'), 'profile');
-    if (file) writeFileSync(join(profilePath, 'config.json'), `${JSON.stringify(file)}\n`);
+describe('terminal backend: every stored value resolves to Cockpit mux; a save writes the constant', () => {
+  const VALUES: Array<[string, unknown]> = [
+    ['control-mode', 'control-mode'],
+    ['session-per-tab', 'session-per-tab'],
+    ['cockpit-mux', 'cockpit-mux'],
+    ['"x"', 'x'],
+    ['42', 42],
+    ['absent', undefined],
+  ];
+
+  for (const [label, value] of VALUES) {
+    it(`${label}: Cockpit mux in force in both processes; the next save writes cockpit-mux; no backend warning`, async () => {
+      profilePath = mkdtempSync(join(tmpdir(), 'cockpit-backend-rule-'));
+      writeFileSync(join(profilePath, 'store.db'), 'profile');
+      const file = join(profilePath, 'config.json');
+      const initial: Record<string, unknown> = { fontSize: 13 };
+      if (value !== undefined) initial['terminalBackend'] = value;
+      const contents = `${JSON.stringify(initial)}\n`;
+      writeFileSync(file, contents);
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const { ConfigStore } = await import('./config');
+      const dir = profilePath;
+      const a = new ConfigStore({ path: () => file, profileDir: () => dir });
+      const b = new ConfigStore({ path: () => file, profileDir: () => dir });
+
+      expect(a.load().terminalBackend).toBe('cockpit-mux');
+      expect(b.load().terminalBackend).toBe('cockpit-mux');
+      expect(readFileSync(file, 'utf8')).toBe(contents); // no startup write
+
+      // Another writer puts an older backend in the file: still Cockpit mux in force, and no warning about it.
+      writeFileSync(file, `${JSON.stringify({ ...initial, terminalBackend: 'control-mode', fontSize: 14 })}\n`);
+      expect(a.load()).toMatchObject({ terminalBackend: 'cockpit-mux', fontSize: 14 });
+
+      b.save({ wrapLines: true });
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ terminalBackend: 'cockpit-mux', wrapLines: true });
+      expect(a.load().terminalBackend).toBe('cockpit-mux');
+      expect(warn.mock.calls.some((c) => /backend/i.test(String(c[0])))).toBe(false);
+      warn.mockRestore();
+    });
+  }
+});
+
+describe('the settings of the removed backends: no effect, gone after the next save', () => {
+  it('ignores each, writes nothing at load, drops them at the next save and keeps every other key', async () => {
+    profilePath = mkdtempSync(join(tmpdir(), 'cockpit-retired-keys-'));
+    writeFileSync(join(profilePath, 'store.db'), 'profile');
+    const file = join(profilePath, 'config.json');
+    const initial = {
+      terminalBackend: 'control-mode',
+      tmuxPauseMode: true,
+      tmuxFormatSubscriptions: true,
+      deterministicSessionNames: true,
+      fontSize: 15,
+      followTerminalCwd: true,
+      agentConsent: { claude: ['/work/app'], codex: ['/work/b'], pi: [], agy: [] },
+    };
+    const contents = `${JSON.stringify(initial, null, 2)}\n`;
+    writeFileSync(file, contents);
     const { ConfigStore } = await import('./config');
     const dir = profilePath;
-    return new ConfigStore({
-      path: () => join(dir, 'config.json'),
-      profileDir: () => dir,
-      platform: opts.platform ?? 'darwin',
-    }).load().terminalBackend;
-  };
+    const store = new ConfigStore({ path: () => file, profileDir: () => dir });
 
-  it('keeps an explicit control-mode', async () => {
-    expect(await loadFrom({ terminalBackend: 'control-mode' }, { established: true })).toBe('control-mode');
+    const RETIRED = ['tmuxPauseMode', 'tmuxFormatSubscriptions', 'deterministicSessionNames'];
+    const loaded = store.load();
+    for (const key of RETIRED) expect(loaded, key).not.toHaveProperty(key);
+    expect(loaded).toMatchObject({
+      terminalBackend: 'cockpit-mux',
+      fontSize: 15,
+      followTerminalCwd: true,
+      agentConsent: initial.agentConsent,
+    });
+    expect(readFileSync(file, 'utf8')).toBe(contents);
+
+    store.save({ wrapLines: true });
+    const written = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    for (const key of RETIRED) expect(written, key).not.toHaveProperty(key);
+    expect(written).toMatchObject({
+      terminalBackend: 'cockpit-mux',
+      fontSize: 15,
+      followTerminalCwd: true,
+      wrapLines: true,
+      agentConsent: initial.agentConsent,
+    });
+    // A patch naming one cannot write it either, nor a patch naming another backend.
+    store.save({ tmuxPauseMode: true, terminalBackend: 'control-mode' } as unknown as Partial<AppSettings>);
+    expect(store.load()).not.toHaveProperty('tmuxPauseMode');
+    expect(JSON.parse(readFileSync(file, 'utf8'))).not.toHaveProperty('tmuxPauseMode');
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ terminalBackend: 'cockpit-mux' });
   });
-  it('keeps an explicit session-per-tab', async () => {
-    expect(await loadFrom({ terminalBackend: 'session-per-tab' }, { established: true })).toBe('session-per-tab');
-  });
-  it('keeps an explicit cockpit-mux', async () => {
-    expect(await loadFrom({ terminalBackend: 'cockpit-mux' }, { established: true })).toBe('cockpit-mux');
-  });
-  it('resolves a missing key to cockpit-mux on a fresh profile (no file, no store.db)', async () => {
-    expect(await loadFrom(null, { established: false })).toBe('cockpit-mux');
-  });
-  it('resolves a missing key in an established profile to the legacy control-mode (its tmux sessions stay theirs)', async () => {
-    expect(await loadFrom({ fontSize: 13 }, { established: true })).toBe('control-mode');
-    expect(await loadFrom(null, { established: true })).toBe('control-mode');
-  });
-  it('keeps the Windows override: never cockpit-mux, other explicit choices kept', async () => {
-    expect(await loadFrom({ terminalBackend: 'cockpit-mux' }, { established: true, platform: 'win32' })).toBe('control-mode');
-    expect(await loadFrom({ terminalBackend: 'session-per-tab' }, { established: true, platform: 'win32' })).toBe('session-per-tab');
-    expect(await loadFrom(null, { established: false, platform: 'win32' })).toBe('control-mode');
+});
+
+describe('devEnv.mode: systemd-scope or no string is the cap; any other string means no cap, written as none', () => {
+  const CASES: Array<[string, unknown, 'systemd-scope' | 'none']> = [
+    ['systemd-scope', 'systemd-scope', 'systemd-scope'],
+    ['absent', undefined, 'systemd-scope'],
+    ["an older build's uncapped value", 'tmux', 'none'],
+    ['none', 'none', 'none'],
+    ['garbage', 'garbage', 'none'],
+    ['not a string', 42, 'systemd-scope'],
+  ];
+  for (const [label, mode, expected] of CASES) {
+    it(`${label} reads as ${expected} and is written so`, async () => {
+      profilePath = mkdtempSync(join(tmpdir(), 'cockpit-devenv-mode-'));
+      writeFileSync(join(profilePath, 'store.db'), 'profile');
+      const file = join(profilePath, 'config.json');
+      const devEnv: Record<string, unknown> = { memoryMaxMb: 8192, tasksMax: 512 };
+      if (mode !== undefined) devEnv['mode'] = mode;
+      writeFileSync(file, `${JSON.stringify({ devEnv })}\n`);
+      const { ConfigStore } = await import('./config');
+      const dir = profilePath;
+      const store = new ConfigStore({ path: () => file, profileDir: () => dir });
+      expect(store.load().devEnv).toEqual({ mode: expected, memoryMaxMb: 8192, tasksMax: 512 });
+      store.save({ fontSize: 14 });
+      expect((JSON.parse(readFileSync(file, 'utf8')) as { devEnv: unknown }).devEnv).toEqual({
+        mode: expected,
+        memoryMaxMb: 8192,
+        tasksMax: 512,
+      });
+    });
+  }
+});
+
+describe('ConfigStore: the file bytes are the shared format an older build also reads', () => {
+  it('a save writes two-space-indented JSON of the whole settings ending in exactly one newline', async () => {
+    profilePath = mkdtempSync(join(tmpdir(), 'cockpit-bytes-profile-'));
+    const file = join(profilePath, 'config.json');
+    writeFileSync(file, `${JSON.stringify({ fontSize: 15 }, null, 2)}\n`);
+    const { ConfigStore } = await import('./config');
+    const dir = profilePath;
+    const store = new ConfigStore({ path: () => file, profileDir: () => dir });
+    store.load();
+    store.save({ wrapLines: true });
+    const text = readFileSync(file, 'utf8');
+    const parsed = JSON.parse(text) as unknown;
+    expect(text).toBe(`${JSON.stringify(parsed, null, 2)}\n`);
+    expect(text.endsWith('\n')).toBe(true);
+    expect(text.endsWith('\n\n')).toBe(false);
+    expect(text).toContain('\n  "fontSize": 15,\n');
   });
 });

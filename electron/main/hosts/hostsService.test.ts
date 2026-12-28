@@ -723,7 +723,7 @@ describe('Remove host (a host added by mistake)', () => {
   });
 });
 
-describe('windows on hosts other than their home (P4.5)', () => {
+describe('windows on hosts other than their home', () => {
   function setup() {
     const projects: Array<{ id: string; connection: ConnectionSpec }> = [
       { id: 'a', connection: remote('box', '/srv/a') },

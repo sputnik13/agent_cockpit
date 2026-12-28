@@ -11,7 +11,7 @@ import {
   terminalScopeId,
 } from './scope';
 
-describe('terminal scope ids (P4.5)', () => {
+describe('terminal scope ids', () => {
   it('a home scope id IS the project id, so every existing project-keyed cache and channel is unchanged', () => {
     expect(homeScopeId('p1')).toBe('p1');
     expect(terminalScopeId('p1', 'h-home', 'h-home')).toBe('p1');

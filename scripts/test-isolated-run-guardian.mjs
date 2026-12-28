@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { processTable, waitFor } from './lib/process-table.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const testRoot = mkdtempSync(join(tmpdir(), 'agent-cockpit-isolated-guardian-test-'));
@@ -11,17 +12,15 @@ const profileRoot = join(testRoot, 'agent-cockpit-isolated-test-profile');
 const buildRoot = join(testRoot, 'isolated-current-test-build');
 mkdirSync(profileRoot);
 mkdirSync(buildRoot);
-const socket = `ac-isolated-test-${process.pid}`;
 const readyFile = join(testRoot, 'child.pid');
 const controller = spawn(
   process.execPath,
   [
     '-e',
-    "const {spawn,execFileSync}=require('node:child_process');const fs=require('node:fs');const owner=execFileSync('ps',['-o','lstart=','-p',String(process.pid)],{encoding:'utf8'}).trim();spawn(process.execPath,[process.argv[1],process.argv[2],process.argv[3],process.argv[4],String(process.pid),owner],{stdio:'ignore'});const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)','--',process.argv[2]],{stdio:'ignore'});fs.writeFileSync(process.argv[5],String(child.pid));setInterval(()=>{},1000)",
+    "const {spawn,execFileSync}=require('node:child_process');const fs=require('node:fs');const owner=execFileSync('ps',['-o','lstart=','-p',String(process.pid)],{encoding:'utf8',env:{...process.env,LC_ALL:'C',LANG:'C'}}).replace(/\\n$/,'');spawn(process.execPath,[process.argv[1],process.argv[2],process.argv[3],String(process.pid),owner],{stdio:'ignore'});const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)','--',process.argv[2]],{stdio:'ignore'});fs.writeFileSync(process.argv[4],String(child.pid));setInterval(()=>{},1000)",
     join(root, 'scripts/start-isolated-run-guardian.mjs'),
     profileRoot,
     buildRoot,
-    socket,
     readyFile,
   ],
   { cwd: root, detached: true, stdio: 'ignore' },
@@ -31,57 +30,55 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitFor(predicate, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return true;
-    await delay(25);
+const idle = (...argv) => {
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)', '--', ...argv], { detached: true, stdio: 'ignore' });
+  child.unref();
+  return child;
+};
+const alive = (pid) => processTable().some((entry) => entry.pid === pid && !entry.state.startsWith('Z'));
+// Signal only a process this script spawned, through its own handle: once Node has seen it exit the handle sends
+// nothing, so a pid the system reused for something else is never signalled.
+const killOwned = (child) => {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    // Already gone.
   }
-  return predicate();
-}
-
-function processTable() {
-  return execFileSync('ps', ['-axo', 'pid=,stat=,command='], { encoding: 'utf8' })
-    .split('\n')
-    .map((line) => {
-      const match = line.trim().match(/^(\d+)\s+(\S+)\s+(.*)$/);
-      return match ? { pid: Number(match[1]), state: match[2], command: match[3] } : null;
-    })
-    .filter(Boolean);
-}
+};
+// A daemon of the run: not a descendant of the owner, tied to the run only by the profile path in its
+// command line (as the run's mux daemon is, by its home).
+const daemon = idle('--home', join(profileRoot, 'mux-home'));
+// A process outside the run: nothing of the run in its command line, and not a descendant of the owner.
+const bystander = idle('--home', join(testRoot, 'another-home'));
 
 try {
   if (!(await waitFor(() => existsSync(readyFile), 5_000)))
     throw new Error('isolated-run guardian fixture did not start its child');
   const childPid = Number(readFileSync(readyFile, 'utf8'));
-  execFileSync('tmux', ['-L', socket, 'new-session', '-d', '-s', 'guardian-test', 'sleep 600']);
-  process.kill(controller.pid, 'SIGKILL');
+  // The owner is alive: the guardian must see it (its start value is passed as
+  // ps prints it, padding included) and leave the child and the roots alone.
+  await delay(1_500);
+  if (
+    !existsSync(profileRoot) ||
+    !existsSync(buildRoot) ||
+    !alive(childPid) ||
+    !alive(daemon.pid)
+  )
+    throw new Error('isolated-run guardian cleaned up while its owner was still alive');
+  if (!controller.kill('SIGKILL')) throw new Error('could not signal the fixture controller');
 
   const cleaned = await waitFor(() => {
-    const child = processTable().find(
-      (entry) => entry.pid === childPid && !entry.state.startsWith('Z'),
-    );
-    return !child && !existsSync(profileRoot) && !existsSync(buildRoot);
+    return !alive(childPid) && !existsSync(profileRoot) && !existsSync(buildRoot);
   }, 8_000);
   if (!cleaned) throw new Error('isolated-run guardian did not reap the child and temporary roots');
-  try {
-    execFileSync('tmux', ['-L', socket, 'display-message', '-p', '#{socket_path}'], {
-      stdio: 'ignore',
-    });
-    throw new Error(`isolated tmux server ${socket} survived guardian cleanup`);
-  } catch (error) {
-    if (error.message.includes('survived guardian')) throw error;
-  }
+  if (alive(daemon.pid)) throw new Error(`the run's daemon ${daemon.pid} survived guardian cleanup`);
+  if (!alive(bystander.pid)) throw new Error('isolated-run guardian signalled a process outside its run');
   console.log(
-    'Isolated-run guardian regression passed: SIGKILL reaped the child, temporary roots, and unique tmux server.',
+    'Isolated-run guardian regression passed: SIGKILL reaped the child, the daemon of the run and the temporary roots, and left a process outside the run alone.',
   );
 } finally {
-  try {
-    process.kill(controller.pid, 'SIGKILL');
-  } catch {}
-  try {
-    execFileSync('tmux', ['-L', socket, 'kill-server'], { stdio: 'ignore' });
-  } catch {}
+  for (const child of [controller, daemon, bystander]) killOwned(child);
   if (!existsSync(profileRoot) && !existsSync(buildRoot))
     rmSync(testRoot, { recursive: true, force: true });
 }

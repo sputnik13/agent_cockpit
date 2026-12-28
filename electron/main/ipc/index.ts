@@ -3,11 +3,13 @@
  * the WorkspaceProvider of the project, scope or location each call names (via
  * SessionManager and the LocationService) and the SQLite project store, and
  * forwards provider push events (terminal/watch/status) to the renderer. Every
- * call is explicitly addressed (`./addressing.ts`); the one ambient resolution
- * is `activeProvider()`, for an on-screen tmux command. Inputs are validated at
- * this boundary; errors surface as rejected invocations.
+ * call is explicitly addressed (`./addressing.ts`): nothing here resolves
+ * through the project active in main. Inputs are validated at this boundary;
+ * errors surface as rejected invocations.
  */
+import { requireNoteId } from './noteId';
 import { homedir } from 'node:os';
+import { dirname } from 'node:path';
 import { BrowserWindow, dialog, ipcMain, Notification } from 'electron';
 import { Channels } from '@shared/ipc/channels';
 import type { BeadsCreateInput, ProjectInfo } from '@shared/ipc/channels';
@@ -17,8 +19,8 @@ import type {
   TerminalWriteKind,
   WorkspaceProvider,
 } from '../providers/types';
-import { callbackBroker, localCallbackEnvironment, sessionManager } from '../providers';
-import { ScopeNotAProjectError } from '../providers/sessionManager';
+import { callbackBroker, sessionManager } from '../providers';
+import { CONNECTION_EDITED_DETAIL, ScopeNotAProjectError } from '../providers/sessionManager';
 import type { TerminalRecorder } from '../windows/terminalRecords';
 import { describeScopeId, isHomeScopeId, parseTerminalScopeId } from '@shared/hostProject/scope';
 import { forwardCallbackOpens } from '../callback/rendererForward';
@@ -29,6 +31,7 @@ import { LocationReadUnsupportedError } from '../locations/errors';
 import {
   adoptPanelLocations,
   markNewProjectFollows,
+  pinnedElsewhereOf,
   setProjectPanelLocation,
   withPanelInfo,
   type PanelLocationDeps,
@@ -52,23 +55,16 @@ import {
   updateProject,
 } from '../store/projects';
 import type { NoteRecord, ReviewTargetKind } from '@shared/ipc/channels';
+import { sameConnectionSpec } from '../store/connectionSpec';
+import { noteRecentFolderOn } from '../store/folders';
+import { getDb } from '../store/sqlite';
 import { createNote, deleteNote, exportNotesMarkdown, listNotes, setNoteResolved, updateNote } from '../store/notes';
 import type { AppSettings } from '@shared/settings';
 import { configPath, loadSettings, onSettingsSaved, revealSettingsFile, saveSettings } from '../config';
-import { applyTerminalBackendChange } from '../providers/terminalBackendChange';
 import { activeOrRestore } from '../providers/activeRestore';
+import { attachRecordedHosts } from '../providers/recordedHosts';
 import { listSystemFonts } from '../fonts';
-import { killCockpitSession, killDetachedCockpitSessions, listCockpitSessions } from '../sessions';
-import type { LocalTmuxControlManager } from '../providers/local/tmuxControl';
-import { createLocalControlManager } from '../providers/local/controlManager';
-import { RemoteProvider } from '../providers/remote';
 import { shutdownMuxDaemons } from '../providers/remote/muxConnection';
-import {
-  refreshClientPauseAfter,
-  tmuxAtLeast,
-  tmuxVersionQuery,
-  toWireNotification,
-} from '@shared/tmux';
 import { logger, getBuffer, record, subscribe } from '../logger';
 import { createRendererLogIntake } from '../rendererLog';
 import { activeLogFilePath, readEarlierEntries } from '../logFiles';
@@ -84,16 +80,24 @@ import {
   agentTerminalSessions,
   attentionLedger,
   consentScopeOf,
+  agentAwayHost,
+  agentPresenceConnected,
+  agentPresenceEnded,
+  agentPresenceProvider,
+  agentWindows,
   setAgentPanesPublisher,
   setAttentionWindowFocus,
   listHarnessSessions,
   localSessionAction,
   probeHarnesses,
   piLevelFor,
+  claudeSdkIpc,
 } from '../agent';
 import { registerAttentionIpc } from '../agent/attentionIpc';
 import { destroyMuxSessionChecked, destroyMuxWindowChecked } from '../agent/muxPanes';
 import { registerAgentIpc } from '../agent/ipc';
+import { createPermissionDefaultsNotice } from '../agent/permissionDefaultsNotice';
+import { MODEL_META_KEYS, getModelMetaOn, setModelMetaOn } from '../store/modelMeta';
 import { createNeedNotifier, forgetOnEnd } from '../agent/notify';
 import { withoutConsent } from '../agent/consent';
 import { guardHarnessSpec, resumeHarnessGuarded } from './harnessTerminal';
@@ -104,18 +108,6 @@ type WinGetter = () => BrowserWindow | null;
 export interface LogsWindowPort {
   open(filter?: unknown): void;
   take(): LogsFilter | null;
-}
-
-/**
- * The project active in main RIGHT NOW. The ONE ambient resolution left (step 4, P4.7): it is called only by
- * `onScreenControl`, for a tmux control command the renderer sends with `onScreen: true` (a single-shot user action
- * on the terminal on screen: a chord, a tab or pane click, a separator drag). Every other call names its project,
- * scope or location (`./addressing.ts`). An ESLint rule bans the name outside this file.
- */
-function activeProvider(): WorkspaceProvider {
-  const p = sessionManager.getActive();
-  if (!p) throw new Error('no active project');
-  return p;
 }
 
 /**
@@ -141,8 +133,8 @@ export class SessionGoneError extends Error {
  * it is gone). There is no ambient form; a request without a project is refused before this (`requireAddress`).
  */
 function providerFor(projectId: string): WorkspaceProvider {
-  // A terminal scope of another host (P4.5) is not a project: only the terminal and mux channels take one
-  // (`terminalProviderFor`), so no read, tmux control call or agent call can reach an attachment by it.
+  // A terminal scope of another host is not a project: only the terminal and mux channels take one
+  // (`terminalProviderFor`), so no read or agent call can reach an attachment by it.
   if (!isHomeScopeId(projectId)) throw new ScopeNotAProjectError(projectId);
   const p = sessionManager.get(projectId);
   if (!p) throw new SessionGoneError(projectId);
@@ -150,9 +142,9 @@ function providerFor(projectId: string): WorkspaceProvider {
 }
 
 /**
- * Resolve the provider of a TERMINAL or MUX call (step 4, P4.5): `scopeId` is a terminal scope id, i.e. a project id
+ * Resolve the provider of a TERMINAL or MUX call: `scopeId` is a terminal scope id, i.e. a project id
  * (its home session, exactly as `providerFor`) or `projectId NUL hostId` (the project's attachment to another host).
- * There is no ambient form (P4.7).
+ * There is no ambient form.
  */
 function terminalProviderFor(scopeId: string): WorkspaceProvider {
   const p = sessionManager.get(scopeId);
@@ -173,14 +165,38 @@ function scopeKeyOf(provider: WorkspaceProvider): string {
 }
 
 /**
- * A harness (agent) terminal runs only at a project's home (P4.5): its consent, permission record and remembered
- * session are the home's. An attachment to another host refuses one before anything spawns.
+ * A presence's connection ended: its agent sessions are detached and forgotten for a restore (`agentPresenceEnded`),
+ * and the OS notifications of exactly those agents are closed when `notifier` is given (an eviction; a plain status
+ * edge leaves them, as before).
  */
-function refuseHarnessOffHome(provider: WorkspaceProvider, harness: unknown): void {
-  if (harness === undefined || harness === null) return;
+function agentPresenceEndedHere(
+  projectId: string,
+  hostId: string | undefined,
+  notifier: { forgetProject(projectId: string, only?: (agentId: string) => boolean): void } | null,
+): void {
+  const onIt = agentPresenceEnded(projectId, hostId);
+  notifier?.forgetProject(projectId, onIt);
+}
+
+/** The project's agent windows as main records them; none when they cannot be read now (a navigation never fails for it). */
+function recordedAgentWindows(projectId: string): Array<{ hostId: string; directory: string }> {
+  try {
+    return agentWindows.list(projectId);
+  } catch (err) {
+    logger.warn(`agent window records not read: ${err instanceof Error ? err.message : String(err)}`, 'ipc');
+    return [];
+  }
+}
+
+/**
+ * The host of a live provider when it is the project's presence on another host than its folder's; undefined for the
+ * project's own session. A harness terminal there answers to the same gate as anywhere (`guardHarnessSpec`: only a
+ * backend that can run one, the directory approved on the computer the window runs on); the Pi level it starts with
+ * is read from the project's agent tabs on that host.
+ */
+function presenceHostOf(provider: WorkspaceProvider): string | undefined {
   const scope = scopeOfProvider(provider);
-  if (scope !== undefined && !isHomeScopeId(scope))
-    throw new Error('agent-other-host: an agent runs only on its project\'s own host');
+  return (scope === undefined ? null : parseTerminalScopeId(scope)?.hostId) ?? undefined;
 }
 
 /**
@@ -199,13 +215,12 @@ function projectOfScope(id: string): string {
 }
 
 /**
- * Wait for a LOCAL session's pending callback-socket bind. Every terminal and
- * control-mode attach injects the socket path as it stands when it is created,
- * and this IPC layer addresses the provider directly (`providerFor`), not through
- * `SessionManager.open()`; `connected` reaches the renderer before the bind
- * completes. Without the wait an attach could carry no socket, and the
- * server-wide `update-environment` entries would then strip the values its session
- * already held. A remote session has nothing to wait for. Delays no status event.
+ * Wait for a LOCAL session's pending callback-socket bind. A terminal is given the
+ * socket path as it stands when it is created, and this IPC layer addresses the
+ * provider directly (`terminalProviderFor`), not through `SessionManager.open()`;
+ * `connected` reaches the renderer before the bind completes. Without the wait a
+ * terminal created on that edge would carry no socket for its whole life. A remote
+ * session has nothing to wait for. Delays no status event.
  */
 function callbackReadyFor(provider: WorkspaceProvider): Promise<void> {
   return provider.kind === 'local'
@@ -214,15 +229,15 @@ function callbackReadyFor(provider: WorkspaceProvider): Promise<void> {
 }
 
 /**
- * The location service (step 4, P4.2): which `{hostId, root}` main serves and how.
+ * The location service: which `{hostId, root}` main serves and how.
  * Wired by `registerIpc`; until then (and in suites that do not wire one) every
  * location-addressed call is refused.
  */
 let locationService: LocationService = NO_LOCATIONS;
-/** Panel locations (step 4, P4.3); null (tests that do not wire the store) leaves projects without panel info. */
+/** Panel locations; null (tests that do not wire the store) leaves projects without panel info. */
 let panelDeps: PanelLocationDeps | null = null;
 
-/** A project's home location (P4.3), or null (no record, no panel deps, or a spec main cannot key). */
+/** A project's home location, or null (no record, no panel deps, or a spec main cannot key). */
 function homeOfProject(projectId: string): ReturnType<PanelLocationDeps['homeOf']> | null {
   const spec = getProject(projectId)?.connection;
   if (!spec || !panelDeps) return null;
@@ -238,7 +253,7 @@ function homeOfProject(projectId: string): ReturnType<PanelLocationDeps['homeOf'
  * refused unless a record main owns names it on that host, and one of
  * `projectId`'s when both are given) or else its project's home provider. A
  * request naming neither is refused (`AddressRequiredError`): no read resolves
- * through the active project (P4.7).
+ * through the active project.
  */
 function readsFor(req: { projectId?: string; location?: unknown } | undefined, channel: string): LocationReads {
   if (req?.location !== undefined && req.location !== null) {
@@ -265,38 +280,6 @@ function optionalTerminalWriteKind(v: unknown): TerminalWriteKind | undefined {
   throw new Error('invalid terminal write kind');
 }
 
-/**
- * Opt-in tmux flow control: query the server version and, on tmux >= 3.2, enable
- * pause-mode (`refresh-client -fpause-after`). Works on both transports via the
- * control stream. Best-effort and version-gated so it is a safe no-op on older
- * tmux and never blocks/breaks open(). Gated by the `tmuxPauseMode` setting at
- * the call site. NOTE: the resume-on-focus + re-seed loop for a paused pane is
- * not yet wired in the renderer — enabling this is experimental until verified.
- */
-async function maybeEnablePauseMode(
-  mgr: { command(args: string): Promise<{ error: boolean; lines: string[] }> },
-  projectId: string,
-): Promise<void> {
-  try {
-    const reply = await mgr.command(tmuxVersionQuery());
-    const version = reply.lines[0]?.trim() ?? null;
-    if (!tmuxAtLeast(version, '3.2')) {
-      logger.info(
-        `tmux pause-mode skipped for ${projectId}: version ${version ?? 'unknown'} < 3.2`,
-        'tmux-control',
-      );
-      return;
-    }
-    await mgr.command(refreshClientPauseAfter());
-    logger.info(`tmux pause-mode enabled for ${projectId} (tmux ${version})`, 'tmux-control');
-  } catch (e) {
-    logger.error(
-      `tmux pause-mode enable failed for ${projectId}: ${e instanceof Error ? e.message : String(e)}`,
-      'tmux-control',
-    );
-  }
-}
-
 /** Closes the OS notifications still showing (the app is quitting). Idempotent; a no-op before `registerIpc`. */
 let disposeNeedNotifier: (() => void) | null = null;
 let disposeSettingsFeed: (() => void) | null = null;
@@ -316,7 +299,7 @@ export function registerIpc(
 ): void {
   locationService = locations;
   panelDeps = panels;
-  // Adopt every project with no stored panel location once, at start (P4.3): pinned to its home unless "Follow
+  // Adopt every project with no stored panel location once, at start: pinned to its home unless "Follow
   // terminal cwd" is on. A project an older build adds later is adopted on the next listing (`withPanelInfo`).
   if (panelDeps) {
     try {
@@ -380,21 +363,23 @@ export function registerIpc(
   // 'disconnected' fallback. The manager owns subscription lifecycle (replace
   // on reconnect, dispose on close/failed connect) so there are no leaks.
   sessionManager.setStatusListener((projectId, status) => {
-    // An attachment of a project to another host (P4.5) has its own channel: `evt:status` stays the project's own
-    // status (its home session), so the renderer's session store and panel data never see a scope id. An
-    // attachment holds no agent session, attention or panel data, so nothing below applies to it.
+    // An attachment of a project to another host has its own channel: `evt:status` stays the project's own
+    // status (its home session), so the renderer's session store and panel data never see a scope id. Its agent
+    // sessions (the project's agents that run on that host) follow ITS edges and no other presence's: they are
+    // detached when it goes and restored on its own next connect. It holds no agent pane and no panel data.
     const scope = parseTerminalScopeId(projectId);
     if (scope && scope.hostId !== null) {
+      if (status.state === 'disconnected' || status.state === 'failed') agentPresenceEndedHere(scope.projectId, scope.hostId, null);
       send(Channels.evtScopeStatus, { scopeId: projectId, projectId: scope.projectId, hostId: scope.hostId, status });
+      // Covered or not follows the presence's status.
+      attentionLedger.refresh();
       return;
     }
-    // Harness panels (experimental): a disconnect only detaches; the session hosts keep running.
+    // Harness panels (experimental): a disconnect only detaches; the session hosts keep running. Only the agents on
+    // the project folder's host: the project's agents on another host follow that presence's own edges.
     if (status.state === 'disconnected' || status.state === 'failed') {
-      agentManager.detachProject(projectId);
       agentPanes.forgetProject(projectId);
-      agentRestorer.forgetProject(projectId);
-      // What its sessions need is no longer known; the inbox names the project as not covered instead.
-      attentionLedger.dropNeeds(projectId);
+      agentPresenceEndedHere(projectId, undefined, null);
     }
     send(Channels.evtStatus, { projectId, status });
     // Covered or not follows the project's status.
@@ -409,7 +394,7 @@ export function registerIpc(
   // `worktreePath` is present only for a batch from the EXTRA active-external-
   // worktree watch (SessionManager.setActiveWorktree, local_repo_explorer-g1je)
   // — absent for the primary watch's events, exactly as before this tag existed.
-  // `hostId`/`root` name the location the batch was watched at (step 4, P4.2):
+  // `hostId`/`root` name the location the batch was watched at:
   // one location held by several projects sends one tagged event per project.
   sessionManager.setWatchListener((projectId, event, worktreePath, location) => {
     // Precise diff-bundle invalidation: drop changed paths (or clear the project
@@ -458,14 +443,11 @@ export function registerIpc(
 
   // IPC cache cleanup on provider eviction (D2/FR5).
   // When a provider is evicted (disconnect/reconnect/close/failed-connect), the
-  // stale tmuxControl, tmuxDisposers, and termDisposers entries for that project
-  // are disposed and removed. This ensures a reconnected provider always wires
-  // fresh notification subscriptions in activeControl() — the old has(pid) guard
-  // was the root cause of D2: after reconnect the stale disposer prevented the
-  // new manager from ever being wired to the renderer.
+  // stale termDisposers entries for that project are disposed and removed, so a
+  // reconnected provider's terminals are always bound to fresh subscriptions.
   sessionManager.onEviction((projectId) => {
-    // An attachment to another host (P4.5): only its terminal subscriptions and topology state go; it has no tmux
-    // control session, diff cache, agent session or attention of its own (they are the home session's).
+    // An attachment to another host: only its terminal subscriptions and topology state go; it has no
+    // diff cache, agent session or attention of its own (they are the home session's).
     if (!isHomeScopeId(projectId)) {
       for (const [key, disposers] of [...termDisposers.entries()]) {
         if (key.startsWith(`${projectId} `)) {
@@ -474,23 +456,12 @@ export function registerIpc(
         }
       }
       muxTopologyFailure.delete(projectId);
+      // The project's agents on that host: the same teardown as its status edge.
+      const gone = parseTerminalScopeId(projectId);
+      if (gone && gone.hostId !== null) agentPresenceEndedHere(gone.projectId, gone.hostId, needNotifier);
       logger.info(`IPC cache evicted for ${projectId.replace('\0', ' on host ')}`, 'ipc-eviction');
       return;
     }
-    // Dispose and remove the tmux notification forwarder for this project.
-    const offTmux = tmuxDisposers.get(projectId);
-    if (offTmux) {
-      offTmux();
-      tmuxDisposers.delete(projectId);
-    }
-    // Drop the control manager reference (local or remote).
-    if (tmuxControl.has(projectId)) {
-      tmuxControl.get(projectId)!.close();
-      tmuxControl.delete(projectId);
-    }
-    // Drop the remote wired-instance marker so a reconnect's fresh manager
-    // instance is never compared against a now-defunct one.
-    remoteControlWired.delete(projectId);
     // Dispose and remove all terminal data/exit subscriptions for this project.
     for (const [key, disposers] of [...termDisposers.entries()]) {
       if (key.startsWith(`${projectId} `)) {
@@ -501,11 +472,8 @@ export function registerIpc(
     // Drop this project's cached diff bundles (a reconnect re-reads fresh).
     diffCache.evictProject(projectId);
     // Harness panels (experimental): same symmetric teardown as the status edge above.
-    agentManager.detachProject(projectId);
     agentPanes.forgetProject(projectId);
-    agentRestorer.forgetProject(projectId);
-    needNotifier.forgetProject(projectId);
-    attentionLedger.dropNeeds(projectId);
+    agentPresenceEndedHere(projectId, undefined, needNotifier);
     logger.info(`IPC cache evicted for project ${projectId}`, 'ipc-eviction');
   });
 
@@ -523,20 +491,47 @@ export function registerIpc(
       send(Channels.evtAgentStatus, push);
     }),
     probe: probeHarnesses,
+    claudeSdk: claudeSdkIpc,
     consentStore,
     listSessions: listHarnessSessions,
     sessionAction: localSessionAction,
-    assertLiveProject: (projectId) => {
-      providerFor(projectId);
+    assertLiveProject: (projectId, hostId) => {
+      if (hostId === undefined) providerFor(projectId);
+      else agentPresenceProvider(projectId, hostId);
     },
-    isRemote: (projectId) => providerFor(projectId).kind === 'remote',
+    isRemote: (projectId, hostId) =>
+      (hostId === undefined ? providerFor(projectId) : agentPresenceProvider(projectId, hostId)).kind === 'remote',
     consentScope: consentScopeOf,
-    isConnected: (projectId) => sessionManager.statusOf(projectId)?.state === 'connected',
+    isConnected: agentPresenceConnected,
+    namedHost: (projectId, hostId) => {
+      const home = sessionManager.homeLocationOf(projectId);
+      if (home && home.hostId === hostId) return undefined;
+      // Another host: only one a live presence of the project reaches now (so it is one main lists and connected).
+      const scopeId = sessionManager.scopeIdOf(projectId, hostId);
+      return scopeId !== null && sessionManager.get(scopeId) ? hostId : null;
+    },
+    agentHost: agentAwayHost,
     notifier: needNotifier,
     restorer: agentRestorer,
     heldSessions: agentHeldSessions,
     terminalSessions: agentTerminalSessions,
     terminalCaveats: agentTerminalCaveats,
+    permissionDefaults: () => loadSettings().agentPermissions,
+    // Read on the window's first request, never at startup; both markers are in the store.
+    defaultsNotice: createPermissionDefaultsNotice({
+      conversion: () => getModelMetaOn(getDb(), MODEL_META_KEYS.agentPermissionsAutoDefault),
+      shown: {
+        get: () => getModelMetaOn(getDb(), MODEL_META_KEYS.agentPermissionsAutoDefaultNotice),
+        set: (value) => setModelMetaOn(getDb(), MODEL_META_KEYS.agentPermissionsAutoDefaultNotice, value),
+      },
+      folder: () => dirname(configPath()),
+      log: (level, message) => logger[level](message, 'settings'),
+    }),
+    homeHostOf: (projectId) => sessionManager.homeLocationOf(projectId)?.hostId ?? null,
+    folderUsed: (projectId, root, away) => {
+      const hostId = away ?? sessionManager.homeLocationOf(projectId)?.hostId ?? null;
+      if (hostId !== null) noteRecentFolderOn(getDb(), hostId, root);
+    },
   });
 
   // ---- Attention inbox ----
@@ -612,7 +607,7 @@ export function registerIpc(
   });
 
   ipcMain.handle(Channels.appPing, () => ({ ok: true as const, at: new Date().toISOString() }));
-  // This machine's home directory: the renderer's half of the directory floor for local projects.
+  // This machine's home directory, for display in the renderer (Maintenance, the log viewer).
   ipcMain.handle(Channels.appHomeDir, () => ({ home: homedir() }));
 
   // ---- Projects ----
@@ -620,12 +615,21 @@ export function registerIpc(
     const projects = listProjects() as ProjectInfo[];
     return { projects: panelDeps ? withPanelInfo(projects, panelDeps) : projects };
   });
+  // A remote project's directory is an absolute path on its host: every window record and location keyed from it needs
+  // one, so a relative path (`~/repo`, `repo`) is refused here, before anything is stored or closed.
+  const requireAbsoluteRemotePath = (connection: unknown): void => {
+    const c = connection as { kind?: unknown; remotePath?: unknown } | null | undefined;
+    if (c?.kind === 'remote' && !(typeof c.remotePath === 'string' && c.remotePath.startsWith('/'))) {
+      throw new Error('the repository path must be an absolute path on the host (it starts with /)');
+    }
+  };
   ipcMain.handle(Channels.projectsAdd, (_e, req: { label: string; connection: never }) => {
+    requireAbsoluteRemotePath(req?.connection);
     const project = addProject({
       label: requireString(req?.label, 'label'),
       connection: req.connection,
     });
-    // A project this build adds follows the active window (P4.3, plan Q6).
+    // A project this build adds follows the active window (plan Q6).
     if (panelDeps) {
       try {
         markNewProjectFollows(panelDeps.db(), project.id);
@@ -639,7 +643,7 @@ export function registerIpc(
   ipcMain.handle(Channels.projectsRemove, async (_e, req: { id: string }) => {
     const id = requireProjectId(req?.id, 'id');
     if (sessionManager.get(id)) await sessionManager.close(id);
-    // Its attachments to other hosts go with it (P4.5); its window records stay, as every removed project's do.
+    // Its attachments to other hosts go with it; its window records stay, as every removed project's do.
     await sessionManager.closeAttachments(id);
     removeProject(id);
     attentionLedger.removeProject(id);
@@ -650,12 +654,21 @@ export function registerIpc(
     Channels.projectsUpdate,
     async (_e, req: { id: string; patch: { label?: string; connection?: never } }) => {
       const id = requireProjectId(req?.id, 'id');
-      // Drop the cached provider so reactivation creates a fresh one with the
-      // new connection spec — do not silently reconnect to a changed host.
-      if (sessionManager.get(id)) await sessionManager.close(id);
-      // A new address can move the home onto a host an attachment holds: rebuild them from the records.
-      if (req?.patch?.connection !== undefined) await sessionManager.closeAttachments(id);
+      requireAbsoluteRemotePath(req?.patch?.connection);
+      // The edit dialog sends the connection with every save: only a connection that differs from the stored one is
+      // a change (a null one, like an absent one, patches nothing: the store keeps the stored connection). A save that changes nothing else (a rename) closes nothing.
+      const before = getProject(id)?.connection;
+      const changed = req?.patch?.connection != null && !sameConnectionSpec(before, req.patch.connection);
+      // Stored first: a patch the store refuses (another kind, an unknown project) closes nothing either.
       const project = updateProject(id, req?.patch ?? {});
+      if (changed) {
+        // Drop the cached provider so reactivation creates a fresh one with the new connection spec (never a silent
+        // reconnect to a changed host), and the attachments, since a new address can move the home onto a host one of
+        // them holds (they are rebuilt from the records). Each close sends a final `disconnected`: the renderer tears
+        // a session down only on its own status edge, and without one a closed attachment's window looks connected.
+        if (sessionManager.get(id)) await sessionManager.close(id, CONNECTION_EDITED_DETAIL);
+        await sessionManager.closeAttachments(id, CONNECTION_EDITED_DETAIL);
+      }
       notifyProjects();
       return { project: project as ProjectInfo };
     },
@@ -667,6 +680,34 @@ export function registerIpc(
       : await dialog.showOpenDialog({ properties: ['openDirectory'] });
     return { path: res.canceled || res.filePaths.length === 0 ? null : res.filePaths[0]! };
   });
+  // The hosts a project's windows are recorded on besides its folder's (terminal windows, a pin, agent windows),
+  // attached in the background for the project being shown. ONE derivation, called by exactly three routes: a
+  // user switch (`nav:set`), `projects:activate` and the startup restore (`projects:get-active`); a reconnect of
+  // the shown project (`projects:reconnect`) attaches nothing. Nothing waits for a host:
+  // one that does not connect is that presence's own status, with Reconnect. Throws only when a record cannot be
+  // read.
+  const attachWindowHosts = (id: string, route: 'nav' | 'activate' | 'restore'): void =>
+    attachRecordedHosts(
+      {
+        home: (projectId) => sessionManager.homeLocationOf(projectId),
+        terminalRecords: (projectId) => terminalRecorder?.records(projectId) ?? [],
+        pin: (projectId, home) => (panelDeps ? pinnedElsewhereOf(panelDeps.db, projectId, home) : null),
+        agentWindows: recordedAgentWindows,
+        attach: (projectId, hostId, directory) => sessionManager.attach(projectId, hostId, directory),
+        warn: (projectId, hostId, err) =>
+          logger.warn(
+            `${route}: ${projectId} on host ${hostId} did not connect: ${err instanceof Error ? err.message : String(err)}`,
+            { context: 'ipc', event: 'connection.connect.failed', scope: projectLogScope(projectId) },
+          ),
+      },
+      id,
+    );
+  /** The records could not be read on a route that must not fail for it (the project is already the active one). */
+  const windowHostsNotRead = (id: string, route: 'activate' | 'restore', err: unknown): void =>
+    logger.warn(
+      `${route}: the hosts of ${id}'s windows were not attached: ${err instanceof Error ? err.message : String(err)}`,
+      { context: 'ipc', scope: projectLogScope(id) },
+    );
   ipcMain.handle(Channels.projectsActivate, async (_e, req: { id: string }) => {
     const id = requireProjectId(req?.id, 'id');
     try {
@@ -687,12 +728,18 @@ export function registerIpc(
     touchProject(id);
     // Refresh the runtime idle clock so focusing a session resets aging-out.
     sessionManager.touch(id);
+    // The project is the active one now: its recorded windows' hosts connect in the background, as on `nav:set`.
+    try {
+      attachWindowHosts(id, 'activate');
+    } catch (err) {
+      windowHostsNotRead(id, 'activate', err);
+    }
     notifyProjects();
     return { ok: true as const };
   });
-  // Navigation (step 4, P4.5): the project is the active one at once and its home and its recorded windows' hosts
-  // connect in the background. Nothing here waits for a host: a host that is down is that host's status, and a
-  // switch never fails for it.
+  // Navigation: the project is the active one at once and its home and its recorded windows' hosts
+  // connect in the background (and the host of a pin on another host). Nothing here waits for a host: a host that
+  // is down is that host's status, and a switch never fails for it.
   ipcMain.handle(Channels.navSet, (_e, req: { projectId?: unknown; windowId?: unknown } | undefined) => {
     const id = requireProjectId(req?.projectId, 'projectId');
     if (!getProject(id)) throw new Error(`unknown project: ${id}`);
@@ -711,24 +758,7 @@ export function registerIpc(
           scope: projectLogScope(id),
         }),
     );
-    if (terminalRecorder && loadSettings().terminalBackend === 'cockpit-mux') {
-      const home = sessionManager.homeLocationOf(id);
-      const byHost = new Map<string, string>();
-      for (const r of terminalRecorder.records(id)) {
-        // A record the user closed (`closed_at`) is no tab: it never makes a host connect.
-        if (r.closedAt !== null) continue;
-        if (r.hostId !== home?.hostId && !byHost.has(r.hostId)) byHost.set(r.hostId, r.directory);
-      }
-      for (const [hostId, directory] of byHost) {
-        void sessionManager.attach(id, hostId, directory).catch((err: unknown) =>
-          logger.warn(`nav: ${id} on host ${hostId} did not connect: ${err instanceof Error ? err.message : String(err)}`, {
-            context: 'ipc',
-            event: 'connection.connect.failed',
-            scope: projectLogScope(id),
-          }),
-        );
-      }
-    }
+    attachWindowHosts(id, 'nav');
     return { ok: true as const };
   });
   // The live attachments to other hosts and their status (the renderer's first read; `evt:scope-status` follows).
@@ -740,7 +770,7 @@ export function registerIpc(
       return [{ scopeId, projectId: scope.projectId, hostId: scope.hostId, status }];
     }),
   }));
-  // Where a project's panels show (step 4, P4.3). A pin must be one of the project's own locations.
+  // Where a project's panels show. A pin must be one of the project's own locations, on whichever host it is.
   ipcMain.handle(Channels.projectsSetPanelLocation, (_e, req: { id?: unknown; panel?: unknown }) => {
     const id = requireString(req?.id as string, 'id');
     if (!panelDeps) throw new Error('panel locations are not available');
@@ -816,6 +846,10 @@ export function registerIpc(
       sessions: sessionManager,
       persisted: getActiveProjectId,
       exists: (projectId) => Boolean(getProject(projectId)),
+      // A project restored as the active one gets its recorded windows' hosts as a switch to it would (no
+      // `nav:set` comes for it): in the background, never awaited.
+      attachWindowHosts: (projectId) => attachWindowHosts(projectId, 'restore'),
+      warn: (projectId, err) => windowHostsNotRead(projectId, 'restore', err),
     }),
   }));
 
@@ -1118,8 +1152,12 @@ export function registerIpc(
       termDisposers.get(dkey)?.forEach((off) => off());
       termDisposers.delete(dkey);
     }
-    refuseHarnessOffHome(provider, (req.opts as { harness?: unknown } | undefined)?.harness);
-    const harness = await guardHarnessSpec(provider, (req.opts as { harness?: unknown } | undefined)?.harness, consentStore, piLevelFor(provider.projectId));
+    const harness = await guardHarnessSpec(
+      provider,
+      (req.opts as { harness?: unknown } | undefined)?.harness,
+      consentStore,
+      piLevelFor(provider.projectId, presenceHostOf(provider)),
+    );
     const { id } = await provider.openTerminal(harness ? { ...(req.opts as object), harness } as never : req.opts);
     const cwd = (req.opts as { cwd?: unknown } | undefined)?.cwd;
     if (typeof cwd === 'string') terminalRecorder?.created(scopeKeyOf(provider), id, cwd);
@@ -1142,6 +1180,8 @@ export function registerIpc(
         requireString(req?.terminalId, 'terminalId'),
         direction,
       );
+      // A split starts in its source pane's folder: it takes that pane's stored folder.
+      terminalRecorder?.split(scopeKeyOf(provider), req.sourceId, id);
       bindTerminal(provider, id);
       return { terminalId: id };
     },
@@ -1154,8 +1194,7 @@ export function registerIpc(
     ) => {
       const provider = terminalProviderFor(requireAddress(req?.projectId, Channels.terminalNewWindow));
       await callbackReadyFor(provider);
-      refuseHarnessOffHome(provider, req?.harness);
-      const harness = await guardHarnessSpec(provider, req?.harness, consentStore, piLevelFor(provider.projectId));
+      const harness = await guardHarnessSpec(provider, req?.harness, consentStore, piLevelFor(provider.projectId, presenceHostOf(provider)));
       const { id } = await provider.newMuxWindow(
         requireString(req?.sourceId, 'sourceId'),
         requireString(req?.terminalId, 'terminalId'),
@@ -1175,9 +1214,13 @@ export function registerIpc(
   }));
   ipcMain.handle(Channels.terminalHarnessResume, async (_e, req: { terminalId: string; projectId?: string }) => {
     const provider = terminalProviderFor(requireAddress(req?.projectId, Channels.terminalHarnessResume));
-    refuseHarnessOffHome(provider, true);
     // The recorded directory must still be approved: a removed approval means asked again, here as for a restart.
-    await resumeHarnessGuarded(provider, requireString(req?.terminalId, 'terminalId'), consentStore, piLevelFor(provider.projectId));
+    await resumeHarnessGuarded(
+      provider,
+      requireString(req?.terminalId, 'terminalId'),
+      consentStore,
+      piLevelFor(provider.projectId, presenceHostOf(provider)),
+    );
     return { ok: true as const };
   });
   ipcMain.handle(
@@ -1201,12 +1244,6 @@ export function registerIpc(
       );
       return { ok: true as const };
     },
-  );
-  ipcMain.handle(
-    Channels.terminalPaneState,
-    async (_e, req: { terminalId: string; projectId?: string }) => ({
-      state: await terminalProviderFor(requireAddress(req?.projectId, Channels.terminalPaneState)).terminalPaneState(requireString(req?.terminalId, 'terminalId')),
-    }),
   );
   ipcMain.handle(
     Channels.terminalBroadcast,
@@ -1257,296 +1294,6 @@ export function registerIpc(
     keys: await terminalProviderFor(requireAddress(req?.projectId, Channels.terminalList)).listTerminals(),
   }));
 
-  // ---- tmux control-mode (-CC) — local and remote projects ----
-  // Per-project control-session managers, kept alongside (not replacing) the
-  // existing terminal path. Local projects use LocalTmuxControlManager; remote
-  // projects use RemoteTmuxControlManager (via RemoteProvider.tmuxControl()).
-  const tmuxControl = new Map<string, LocalTmuxControlManager>();
-  const tmuxDisposers = new Map<string, () => void>();
-  /** Tracks, per pid, the exact remote manager INSTANCE last wired in
-   *  activeControl() below — remote's analogue of `tmuxControl` above serving
-   *  as local's "already created for this pid" signal. RemoteProvider owns and
-   *  caches its own RemoteTmuxControlManager instance (`provider.tmuxControl()`
-   *  returns the SAME instance across calls until a reconnect rebuilds the
-   *  provider), so comparing against the instance actually returned — not just
-   *  disposer-map presence — is what lets activeControl() wire onNotification
-   *  once per instance instead of on every IPC call. */
-  const remoteControlWired = new Map<
-    string,
-    import('../providers/remote/tmuxControl').RemoteTmuxControlManager
-  >();
-
-  /** Unified control-mode accessor. Returns a manager that exposes at least
-   *  command/input/capturePane/resizeClient/close methods plus onNotification. */
-  interface AnyControlManager {
-    command(args: string): Promise<{ num: number; error: boolean; lines: string[] }>;
-    input(paneId: string, data: string | Uint8Array): Promise<unknown>;
-    capturePane(paneId: string, opts?: { startLine?: number }): Promise<string[]>;
-    resizeClient(cols: number, rows: number): Promise<unknown>;
-    onNotification(handler: (n: import('@shared/tmux').TmuxNotification) => void): () => void;
-    close(): void;
-    sessionName?(): string;
-    tmuxControlSessionName?(): string;
-  }
-
-  /**
-   * The control-mode manager of `targetProjectId`: that specific live session
-   * (active or backgrounded — via `providerFor`, which throws `SessionGoneError`
-   * if it no longer exists), never "whichever project is active on main right
-   * now" (local_repo_explorer-0255). The one on-screen form is
-   * {@link onScreenControl}.
-   */
-  function activeControl(targetProjectId: string): {
-    mgr: AnyControlManager;
-    sessionName: string;
-    projectId: string;
-  } {
-    return controlOf(providerFor(targetProjectId));
-  }
-
-  /**
-   * The control-mode manager of the project active in main right now, for a tmux
-   * command the renderer marked `onScreen` (a single-shot user action on the
-   * terminal on screen). The only caller of `activeProvider()`.
-   */
-  function onScreenControl(): { mgr: AnyControlManager; sessionName: string; projectId: string } {
-    return controlOf(activeProvider());
-  }
-
-  function controlOf(provider: WorkspaceProvider): {
-    mgr: AnyControlManager;
-    sessionName: string;
-    projectId: string;
-  } {
-    const pid = provider.projectId;
-
-    if (provider.kind === 'local') {
-      let mgr = tmuxControl.get(pid);
-      if (!mgr) {
-        const project = getProject(pid);
-        const rootPath =
-          project && project.connection.kind === 'local'
-            ? project.connection.rootPath
-            : process.cwd();
-        // ONE settings read names this manager's session AND decides whether
-        // callback injection may write to it; it is captured here and never
-        // re-read (a rebuilt manager reads again, and names a different session).
-        mgr = createLocalControlManager({
-          projectId: pid,
-          rootPath,
-          deterministicSessionNames: loadSettings().deterministicSessionNames,
-          callbackEnvironment: localCallbackEnvironment(pid),
-        });
-        // Background %output counts as session activity (idle aging-out).
-        mgr.onOutputActivity = () => sessionManager.touch(pid);
-        // Surface a wedged control link to diagnostics (the FAIL threshold drops
-        // the transport on its own — see the watchdog in the manager).
-        mgr.onUnresponsive = (info) =>
-          logger.error(
-            `tmux control unresponsive for ${pid}: oldest command ${Math.round(info.oldestAgeMs)}ms, ${info.pendingCount} pending`,
-            { context: 'tmux-control', event: 'tmux.control.unresponsive', scope: projectLogScope(pid) },
-          );
-        tmuxControl.set(pid, mgr);
-        const off = mgr.onNotification((notification) => {
-          // The renderer shows an ended session as an error with "Show in Logs" (the remote manager logs its own).
-          if (notification.type === 'exit')
-            logger.warn(
-              `tmux control session for ${pid} ended${notification.reason ? `: ${notification.reason}` : ''}`,
-              { context: 'tmux-control', event: 'tmux.control.ended', scope: projectLogScope(pid) },
-            );
-          send(Channels.evtTmux, {
-            projectId: pid,
-            notification: toWireNotification(notification),
-          });
-        });
-        tmuxDisposers.set(pid, off);
-      }
-      return { mgr, sessionName: mgr.sessionName(), projectId: pid };
-    }
-
-    if (provider instanceof RemoteProvider) {
-      const remoteCtrl = provider.tmuxControl();
-      // Wire onNotification once per manager INSTANCE (mirrors local's `if
-      // (!mgr)` pattern above), not on every activeControl() call — this used
-      // to unconditionally unwire+rewire on every single tmux IPC call
-      // (open/command/input/resize/capturePane/...).
-      //
-      // History: an EARLIER version gated this on a bare `!tmuxDisposers.has(pid)`
-      // check, which was the root cause of D2 — after a reconnect built a new
-      // RemoteTmuxControlManager instance, a stale disposer entry that had
-      // somehow survived incorrectly suppressed rewiring the new instance, so
-      // its notifications never reached the renderer. That was fixed by making
-      // eviction (SessionManager.onEviction, wired above) reliably clear
-      // tmuxDisposers/tmuxControl/remoteControlWired BEFORE `reconnect()`
-      // constructs the replacement provider (and thus its new manager
-      // instance) — verified via sessionManager.ts's `reconnect()`/`close()`/
-      // failed-`open()` all calling `notifyEviction()` ahead of any new
-      // instance ever existing. Comparing the actual instance here (rather
-      // than re-adding that same has(pid) shape) keeps this correct by
-      // construction — independent of that eviction-ordering guarantee —
-      // instead of silently depending on it again.
-      if (remoteControlWired.get(pid) !== remoteCtrl) {
-        const priorOff = tmuxDisposers.get(pid);
-        if (priorOff) priorOff();
-        // Background %output counts as session activity (idle aging-out).
-        remoteCtrl.onOutputActivity = () => sessionManager.touch(pid);
-        remoteCtrl.onUnresponsive = (info) =>
-          logger.error(
-            `tmux control unresponsive for ${pid}: oldest command ${Math.round(info.oldestAgeMs)}ms, ${info.pendingCount} pending`,
-            { context: 'tmux-control', event: 'tmux.control.unresponsive', scope: projectLogScope(pid) },
-          );
-        const off = remoteCtrl.onNotification((notification) => {
-          // A remote `exit` is not forwarded: tmux's %exit arrives before the manager reattaches, and a Disconnect
-          // closes the manager before the status changes, so the renderer would show "could not start" for a
-          // link that is reconnecting or was closed on purpose. The connection status carries the outcome
-          // instead: the manager's hooks move it to reconnecting, back to connected on a reattach, and to failed
-          // when it gives up (RemoteProvider.tmuxControl, also from a flapping channel's `connected`); a user
-          // Disconnect is `disconnected`. The manager logs tmux's %exit reason.
-          if (notification.type === 'exit') return;
-          send(Channels.evtTmux, {
-            projectId: pid,
-            notification: toWireNotification(notification),
-          });
-        });
-        tmuxDisposers.set(pid, off);
-        remoteControlWired.set(pid, remoteCtrl);
-      }
-      return { mgr: remoteCtrl, sessionName: provider.tmuxControlSessionName(), projectId: pid };
-    }
-
-    throw new Error('tmux control-mode is not available for this provider kind');
-  }
-
-  /**
-   * Close a project's control manager in this layer and drop its notification forwarder (a backend switch away
-   * from tmux control mode). The remote provider drops its own manager in `closeTmuxControl`.
-   */
-  function evictControl(projectId: string): void {
-    // Forget first, so a dispose or close that throws still leaves nothing cached.
-    const dispose = tmuxDisposers.get(projectId);
-    const mgr = tmuxControl.get(projectId);
-    tmuxDisposers.delete(projectId);
-    tmuxControl.delete(projectId);
-    remoteControlWired.delete(projectId);
-    try {
-      dispose?.();
-    } finally {
-      mgr?.close();
-    }
-  }
-
-  ipcMain.handle(Channels.tmuxControlOpen, (_e, req: { cols?: number; rows?: number; projectId?: string }) =>
-    loggedOpen('tmux control open', 'tmux-control', req?.projectId, () => openControlRequest(req)),
-  );
-  function refuseControlUnderMux(): void {
-    if (loadSettings().terminalBackend === 'cockpit-mux') {
-      throw new Error('tmux control mode is not available while the terminal backend is Cockpit mux');
-    }
-  }
-  async function openControlRequest(req: {
-    cols?: number;
-    rows?: number;
-    projectId?: string;
-  }): Promise<{ sessionName: string }> {
-    // Cockpit mux never runs tmux control mode: opening it would start a tmux server
-    // and session (locally, or on the host) beside the mux. Checked again after the
-    // wait below: a backend switch can land while this open waits.
-    refuseControlUnderMux();
-    // `req.projectId`, when supplied, EXPLICITLY addresses this open at that
-    // live session, matching tmuxControlCommand (local_repo_explorer-0255).
-    // This call fires on EVERY acquireControlSession (every project switch,
-    // not just first-visit) — an earlier version resolved ambiently here
-    // even after the command-routing fix, so a project switch racing main's
-    // own activeId update could open/attach the WRONG project's control
-    // manager under the guise of "opening" the intended one.
-    //
-    // Resolve the addressed session ONCE (an ambient request must not drift to
-    // another project across the wait), then wait for a local session's pending
-    // callback-socket bind BEFORE the manager is built or opened, so the attach
-    // carries the socket. The wait delays no status event.
-    const target = providerFor(requireAddress(req?.projectId, Channels.tmuxControlOpen));
-    await callbackReadyFor(target);
-    refuseControlUnderMux();
-    const { mgr, sessionName, projectId: pid } = activeControl(target.projectId);
-    const provider = providerFor(pid);
-    if (provider.kind === 'local') {
-      // LocalTmuxControlManager.open() is synchronous; cast for unified call.
-      (mgr as LocalTmuxControlManager).open({ cols: req?.cols, rows: req?.rows });
-    } else {
-      // RemoteTmuxControlManager.open() is async.
-      await (mgr as import('../providers/remote/tmuxControl').RemoteTmuxControlManager).open();
-    }
-    // Opt-in tmux flow control (pause-mode). Off by default; version-gated to
-    // tmux >= 3.2. Best-effort and non-blocking — failure never breaks open.
-    if (loadSettings().tmuxPauseMode) void maybeEnablePauseMode(mgr, pid);
-    return { sessionName };
-  }
-  ipcMain.handle(
-    Channels.tmuxControlClose,
-    async (_e, req: { kill?: boolean; projectId?: string }) => {
-      const { mgr, projectId } = activeControl(requireAddress(req?.projectId, Channels.tmuxControlClose));
-      const provider = providerFor(requireAddress(req?.projectId, Channels.tmuxControlClose));
-      if (req?.kill && provider.kind === 'local') {
-        // Local: killSession() detaches and kills the tmux session in one call.
-        (mgr as LocalTmuxControlManager).killSession();
-      } else if (req?.kill && provider instanceof RemoteProvider) {
-        // Remote: detach the control channel, then kill the host session (a
-        // one-shot kill-session over the SSH transport). Mirrors local's kill so
-        // remote honors `kill` exactly like local.
-        mgr.close();
-        await provider.killControlSession();
-      } else {
-        mgr.close();
-      }
-      tmuxDisposers.get(projectId)?.();
-      tmuxDisposers.delete(projectId);
-      tmuxControl.delete(projectId);
-      return { ok: true as const };
-    },
-  );
-  ipcMain.handle(
-    Channels.tmuxControlCommand,
-    async (_e, req: { args: string; projectId?: string; onScreen?: true }) => {
-      // `req.projectId` addresses this command at that live session (any live
-      // session, active or backgrounded) — see the request type's doc comment in
-      // channels.ts (local_repo_explorer-0255). The one ambient form is
-      // `onScreen: true` with no project (a single-shot user action on the
-      // terminal on screen); a request with neither is refused. `pid` (the
-      // project the command ACTUALLY ran against) is echoed on the reply.
-      const { mgr, projectId: pid } =
-        req?.projectId === undefined && (req as { onScreen?: unknown } | undefined)?.onScreen === true
-          ? onScreenControl()
-          : activeControl(requireAddress(req?.projectId, Channels.tmuxControlCommand));
-      const reply = await mgr.command(requireString(req?.args, 'args'));
-      return { reply: { ...reply, projectId: pid } };
-    },
-  );
-  ipcMain.handle(
-    Channels.tmuxControlInput,
-    async (_e, req: { paneId: string; hex: string; projectId?: string }) => {
-      const { mgr } = activeControl(requireAddress(req?.projectId, Channels.tmuxControlInput));
-      await mgr.input(requireString(req?.paneId, 'paneId'), req?.hex ?? '');
-      return { ok: true as const };
-    },
-  );
-  ipcMain.handle(
-    Channels.tmuxControlResize,
-    async (_e, req: { cols: number; rows: number; projectId?: string }) => {
-      const { mgr } = activeControl(requireAddress(req?.projectId, Channels.tmuxControlResize));
-      await mgr.resizeClient(req.cols, req.rows);
-      return { ok: true as const };
-    },
-  );
-  ipcMain.handle(
-    Channels.tmuxControlCapturePane,
-    async (_e, req: { paneId: string; startLine?: number; projectId?: string }) => {
-      const { mgr } = activeControl(requireAddress(req?.projectId, Channels.tmuxControlCapturePane));
-      const opts = req?.startLine != null ? { startLine: req.startLine } : undefined;
-      const lines = await mgr.capturePane(requireString(req?.paneId, 'paneId'), opts);
-      return { lines };
-    },
-  );
-
   // ---- Watch ----
   // No renderer-facing watch SUBSCRIPTION IPC: main owns one watch per live
   // session over its lifecycle (SessionManager) and forwards events via
@@ -1559,7 +1306,7 @@ export function registerIpc(
   ipcMain.handle(
     Channels.watchSetActiveWorktree,
     async (_e, req: { projectId?: string; location?: unknown; worktreePath: string | null }) => {
-      // By location (step 4, P4.2): the selection of that location, which must be
+      // By location: the selection of that location, which must be
       // one a record main owns (and the project's, when both are named).
       if (req?.location !== undefined && req.location !== null) {
         const location = locationService.resolve(req.location, req.projectId);
@@ -1574,17 +1321,19 @@ export function registerIpc(
     },
   );
 
-  // The location a project's panels show (step 4, P4.3): held for the project while it is connected, so a location
-  // other than its home is watched. Only one of the project's own locations is accepted; null releases.
+  // The location a project's panels show: held for the project while it is connected, so a location
+  // other than its home is watched (unless it is too broad to watch: held read-only, and the answer says so).
+  // Only one of the project's own locations is accepted; null releases.
   ipcMain.handle(Channels.watchHoldPanelLocation, async (_e, req: { projectId?: unknown; location?: unknown }) => {
     const projectId = requireString(req?.projectId as string, 'projectId');
     const location =
       req?.location === undefined || req.location === null ? null : locationService.resolve(req.location, projectId);
     await sessionManager.holdPanelLocation(projectId, location);
-    return { ok: true as const };
+    // Held read-only (too broad to watch): the renderer says so where the panels would otherwise look live.
+    return { ok: true as const, unwatched: sessionManager.panelLocationUnwatched(projectId) };
   });
 
-  // ---- Notes (app-local, by project; from P4.3 also by location) ----
+  // ---- Notes (app-local, by project; also by location) ----
   /** Each note with the location it was taken at when that is not its project's home (absent: the home). */
   const withNoteLocations = (notes: NoteRecord[]): NoteRecord[] => {
     if (!panelDeps || notes.length === 0) return notes;
@@ -1633,13 +1382,13 @@ export function registerIpc(
     },
   );
   ipcMain.handle(Channels.notesUpdate, (_e, req: { id: number; body: string }) => ({
-    note: updateNote(req.id, req.body ?? ''),
+    note: updateNote(requireNoteId(req?.id), req.body ?? ''),
   }));
   ipcMain.handle(Channels.notesSetResolved, (_e, req: { id: number; resolved: boolean }) => ({
-    note: setNoteResolved(req.id, req.resolved === true),
+    note: setNoteResolved(requireNoteId(req?.id), req.resolved === true),
   }));
   ipcMain.handle(Channels.notesDelete, (_e, req: { id: number }) => {
-    deleteNote(req.id);
+    deleteNote(requireNoteId(req?.id));
     return { ok: true as const };
   });
   ipcMain.handle(
@@ -1671,25 +1420,10 @@ export function registerIpc(
 
   // ---- Settings (persisted config file) ----
   ipcMain.handle(Channels.settingsGet, () => ({ settings: loadSettings() }));
-  ipcMain.handle(Channels.settingsSet, async (_e, req: { patch: Partial<AppSettings> }) => {
-    const previousBackend = loadSettings().terminalBackend;
+  ipcMain.handle(Channels.settingsSet, (_e, req: { patch: Partial<AppSettings> }) => {
     // Consent records are owned by the agent consent IPC (main resolves real paths); a
     // patch from the renderer can never write them, so a stale copy cannot revert one.
     const settings = saveSettings(withoutConsent(req?.patch ?? {}));
-    // The app's own backend switch: no tmux control may stay attached (or reattach)
-    // under the new backend. Done before the reply, so the terminal panel the reply
-    // remounts never meets a manager of the old backend.
-    if (settings.terminalBackend !== previousBackend) {
-      await applyTerminalBackendChange(previousBackend, settings.terminalBackend, {
-        liveProjects: () => sessionManager.listOpen(),
-        remoteOf: (pid) => {
-          const provider = sessionManager.get(pid);
-          return provider instanceof RemoteProvider ? provider : null;
-        },
-        evictControl,
-        log: (level, message) => logger[level](message, 'terminal'),
-      });
-    }
     // evtSettingsChanged carries the bare AppSettings (matching the api.ts
     // handler type). Wrapping it in `{ settings }` made the renderer write the
     // wrapper into the store and every Select.value read undefined for one
@@ -1711,29 +1445,37 @@ export function registerIpc(
     return { ok: true as const };
   });
 
-  // ---- Terminal sessions (cockpit tmux socket) ----
-  ipcMain.handle(Channels.sessionsList, () => ({ sessions: listCockpitSessions() }));
-  ipcMain.handle(Channels.sessionsKill, (_e, req: { name: string }) => {
-    killCockpitSession(requireString(req?.name, 'name'));
-    return { ok: true as const };
-  });
-  ipcMain.handle(Channels.sessionsKillDetached, () => ({ killed: killDetachedCockpitSessions() }));
-  ipcMain.handle(Channels.muxSessionsList, async () => {
+  // ---- Terminal sessions (the mux daemon's inventory) ----
+  ipcMain.handle(Channels.muxSessionsList, async (_e, req: { presences?: unknown } | undefined) => {
+    // A project whose inventory could not be read is named in `unreadProjectIds`: its rows are absent, and absence is
+    // not "no broadcast" (the terminal hand-off refuses such a project, fail closed).
+    const unreadProjectIds: string[] = [];
+    // The Sessions dialog asks for EVERY presence (`presences: true`): a project's sessions on hosts other than its
+    // own folder's are listed too, each row naming its host and the scope its destroy and pin are addressed by.
+    // Without the flag only project folder presences are listed, exactly as before: the hand-off's inventory is
+    // keyed by project, and pane ids repeat across daemons, so another host's rows must never be mixed into it.
+    const scopes: string[] = req?.presences === true ? sessionManager.listScopes() : sessionManager.listOpen();
     const sessions = await Promise.all(
-      sessionManager.listOpen().map(async (projectId) => {
-        const provider = sessionManager.get(projectId);
-        if (!provider) return [];
-        // Mux inventory is supplementary to the legacy tmux inventory. A
-        // provider without a started mux daemon must not make the complete
+      scopes.map(async (scopeId) => {
+        const scope = parseTerminalScopeId(scopeId);
+        const projectId = scope?.projectId ?? scopeId;
+        const other = scope && scope.hostId !== null ? { hostId: scope.hostId, scopeId } : null;
+        const provider = sessionManager.get(scopeId);
+        if (!provider) {
+          if (!other) unreadProjectIds.push(projectId);
+          return [];
+        }
+        // A provider without a started mux daemon must not make the whole
         // Sessions dialog unavailable.
         try {
-          return (await provider.listMuxSessions()).map((session) => ({ ...session, projectId }));
+          return (await provider.listMuxSessions()).map((session) => ({ ...session, projectId, ...(other ?? {}) }));
         } catch {
+          if (!other) unreadProjectIds.push(projectId);
           return [];
         }
       }),
     );
-    return { sessions: sessions.flat() };
+    return { sessions: sessions.flat(), unreadProjectIds };
   });
   ipcMain.handle(
     Channels.muxSessionsDestroy,
@@ -1755,7 +1497,7 @@ export function registerIpc(
       return { ok: true as const };
     },
   );
-  // Every live session takes part, attachments to other hosts included (P4.5): an attachment shares its host's one
+  // Every live session takes part, attachments to other hosts included: an attachment shares its host's one
   // daemon (remote) or this computer's (local) with the home sessions there, and is held and latched like them, so
   // its bridge cannot start the stopped daemon again. Results name projects, never scope ids.
   ipcMain.handle(Channels.muxSessionsShutdown, async () => {
@@ -1775,7 +1517,11 @@ export function registerIpc(
           : [];
       }),
     );
-    return { ...result, failedProjectIds: [...new Set(result.failedProjectIds)] };
+    return {
+      ...result,
+      failedProjectIds: [...new Set(result.failedProjectIds)],
+      refusedProjectIds: [...new Set(result.refusedProjectIds)],
+    };
   });
   ipcMain.handle(Channels.muxTopologyList, async (_e, req: { projectId?: string }) => {
     const provider = terminalProviderFor(requireAddress(req?.projectId, Channels.muxTopologyList));
@@ -1783,7 +1529,7 @@ export function registerIpc(
     try {
       const snapshot = await provider.listMuxTopology();
       muxTopologyFailure.delete(scopeId);
-      // A mux terminal window of an attachment to another host is recorded on its first listing (P4.5).
+      // A mux terminal window of an attachment to another host is recorded on its first listing.
       terminalRecorder?.listed(scopeId, snapshot);
       return snapshot;
     } catch (err) {
@@ -1803,7 +1549,7 @@ export function registerIpc(
   ipcMain.handle(
     Channels.muxTopologySelectWindow,
     async (_e, req: { projectId: string; sessionId: string; windowId: string }) =>
-      terminalProviderFor(requireString(req?.projectId, 'projectId')).selectMuxWindow(
+      terminalProviderFor(requireAddress(req?.projectId, Channels.muxTopologySelectWindow)).selectMuxWindow(
         requireString(req?.sessionId, 'sessionId'),
         requireString(req?.windowId, 'windowId'),
       ),
@@ -1814,7 +1560,7 @@ export function registerIpc(
       _e,
       req: { projectId: string; sessionId: string; windowId: string; paneId: string },
     ) =>
-      terminalProviderFor(requireString(req?.projectId, 'projectId')).selectMuxPane(
+      terminalProviderFor(requireAddress(req?.projectId, Channels.muxTopologySelectPane)).selectMuxPane(
         requireString(req?.sessionId, 'sessionId'),
         requireString(req?.windowId, 'windowId'),
         requireString(req?.paneId, 'paneId'),
@@ -1828,7 +1574,7 @@ export function registerIpc(
     ) => {
       if (req?.paneId !== null && typeof req?.paneId !== 'string')
         throw new Error('invalid paneId');
-      return terminalProviderFor(requireString(req?.projectId, 'projectId')).zoomMuxPane(
+      return terminalProviderFor(requireAddress(req?.projectId, Channels.muxTopologyZoomPane)).zoomMuxPane(
           requireString(req?.sessionId, 'sessionId'),
           requireString(req?.windowId, 'windowId'),
           req.paneId,
@@ -1849,7 +1595,7 @@ export function registerIpc(
     ) => {
       if (typeof req?.ratio !== 'number' || !Number.isFinite(req.ratio))
         throw new Error('invalid ratio');
-      return terminalProviderFor(requireString(req?.projectId, 'projectId')).resizeMuxSplit(
+      return terminalProviderFor(requireAddress(req?.projectId, Channels.muxTopologyResizeSplit)).resizeMuxSplit(
           requireString(req?.sessionId, 'sessionId'),
           requireString(req?.windowId, 'windowId'),
           requireString(req?.paneId, 'paneId'),
@@ -1860,7 +1606,7 @@ export function registerIpc(
   ipcMain.handle(
     Channels.muxTopologyDestroyWindow,
     async (_e, req: { projectId: string; sessionId: string; windowId: string }) => {
-      const projectId = requireString(req?.projectId, 'projectId');
+      const projectId = requireAddress(req?.projectId, Channels.muxTopologyDestroyWindow);
       // Every pane of the window goes: an agent pane of this profile in it must be removable (as in the Sessions
       // dialog's destroy), whatever the renderer's view of the window says.
       const snapshot = await destroyMuxWindowChecked(
@@ -1869,7 +1615,7 @@ export function registerIpc(
         projectOfScope(projectId),
         requireString(req?.sessionId, 'sessionId'),
         requireString(req?.windowId, 'windowId'),
-        // The daemon destroyed it: the record of a terminal window on another host leaves with it (P4.5).
+        // The daemon destroyed it: the record of a terminal window on another host leaves with it.
         (window) => terminalRecorder?.closed(projectId, window.panes.map((p) => p.key)),
       );
       return snapshot;

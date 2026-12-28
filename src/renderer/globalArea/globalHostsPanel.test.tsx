@@ -32,7 +32,7 @@ const bridge = vi.hoisted(() => {
   return fake;
 });
 
-import { useProjectsStore } from '../providerClient';
+import { usePresenceStore, useProjectsStore } from '../providerClient';
 import { resetInboxForTest } from '../agent/inboxStore';
 import { installFakeLocalStorage, installResizeObserverStub, removeFakeLocalStorage } from '../testing/dockviewHarness';
 import { TooltipProvider } from '../ui';
@@ -44,7 +44,7 @@ import { useWorkspaceControlsStore } from '../workspace/workspaceControlsStore';
 import { __resetPanelFocusForTest, focusPanelForce } from '../workspace/panelFocus';
 import { GlobalPanelIds } from '../workspace/panelIds';
 import { resetUnifiedSelectForTest } from '../workspace/unifiedTabNav';
-import { useScopeStatusStore } from '../windows/scopeStatusStore';
+import { applyScopeStatus } from '../windows/scopeStatusStore';
 import { WindowBody } from './WindowBody';
 import { resetAreaFocusForTest } from './areaFocus';
 import { globalAreaApiForTest } from './GlobalArea';
@@ -119,7 +119,7 @@ beforeEach(() => {
   resetUnifiedSelectForTest();
   resetGlobalAreaForTest();
   useHostsStore.setState({ hosts: [], load: 'idle', error: null, dialogOpen: false });
-  useScopeStatusStore.setState({ byScope: {} });
+  usePresenceStore.setState({ statuses: {} });
   useProjectsStore.setState({
     projects: [
       project('p1', 'api', { kind: 'remote', host: 'build', user: 'dev', port: 22, remotePath: '/srv/api' }),
@@ -254,7 +254,7 @@ describe('rows', () => {
     await startWithHosts();
     const before = panel().innerHTML;
     act(() =>
-      useScopeStatusStore.getState().apply({
+      applyScopeStatus({
         scopeId: 'p3\0h1',
         projectId: 'p3',
         hostId: 'h1',

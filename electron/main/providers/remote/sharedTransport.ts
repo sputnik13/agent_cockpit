@@ -3,8 +3,8 @@
  * connections (`HostLink`, docs/ARCHITECTURE.md "Shared SSH Connection per Host").
  *
  * It implements the same interface as `Ssh2Transport`, so nothing above the
- * transport changes: each project keeps its own `ConnectionMachine`, helper, control
- * manager and mux bridge, and its status is still driven only by this object's
+ * transport changes: each consumer (a project, a host connection) keeps its own
+ * `ConnectionMachine`, and its status is still driven only by this object's
  * `onStateChange`.
  *
  * - `connect()` acquires the host's link (one handshake for every project that
@@ -25,6 +25,7 @@
  *   give their slot back, so a hung command never keeps a connection from closing.
  */
 import type { Readable } from 'node:stream';
+import { logger } from '../../logger';
 import type { ConnectionState, RemoteConnectionSpec, StatResult } from '../types';
 import type { ChannelKind, ChannelSlot, HostLink, HostLinkPool, LinkConsumer } from './hostLink';
 import {
@@ -32,10 +33,7 @@ import {
   type DuplexChannel,
   type ExecOptions,
   type ExecResult,
-  type OpenPtyOptions,
-  type OpenShellOptions,
   type ProvisionSession,
-  type PtyChannel,
   type RemoteConnectOptions,
   type RemoteTransport,
 } from './transportTypes';
@@ -90,18 +88,6 @@ function closeDuplex(channel: DuplexChannel): Promise<void> {
   });
 }
 
-/**
- * Close a terminal channel; a channel whose connection already died may throw on
- * close, and that must not skip releasing its slot (or reject a teardown).
- */
-function closePtyQuietly(channel: PtyChannel): void {
-  try {
-    channel.close();
-  } catch {
-    // the channel is gone with its connection
-  }
-}
-
 export class SharedHostTransport implements RemoteTransport, LinkConsumer {
   private stateValue: ConnectionState = 'disconnected';
   private readonly stateHandlers = new Set<(s: ConnectionState) => void>();
@@ -123,9 +109,23 @@ export class SharedHostTransport implements RemoteTransport, LinkConsumer {
     return () => this.stateHandlers.delete(cb);
   }
 
+  /**
+   * Each handler runs on its own: one that throws is logged and never keeps the
+   * state from the handlers after it, nor from what this transport does next (on a
+   * loss: closing its channels and releasing the link).
+   */
   private setState(state: ConnectionState): void {
     this.stateValue = state;
-    for (const cb of this.stateHandlers) cb(state);
+    for (const cb of [...this.stateHandlers]) {
+      try {
+        cb(state);
+      } catch (err) {
+        logger.error(
+          `a transport state handler failed on ${state}: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
+          'remote-connect',
+        );
+      }
+    }
   }
 
   async connect(spec: RemoteConnectionSpec, opts?: RemoteConnectOptions): Promise<void> {
@@ -166,7 +166,7 @@ export class SharedHostTransport implements RemoteTransport, LinkConsumer {
     const link = this.link;
     this.link = null;
     // State first, as ssh2 orders a dead connection (the client's 'close', then its
-    // channels): a channel manager whose channel closes below reports
+    // channels): a channel owner (the mux bridge) whose channel closes below reports
     // `reconnecting` to a machine that is already `disconnected` (an illegal edge,
     // so a no-op). The other order strands the machine in `reconnecting`, which has
     // no edge to `disconnected`.
@@ -174,7 +174,8 @@ export class SharedHostTransport implements RemoteTransport, LinkConsumer {
     this.abandonInflight();
     // Channels on the dropped connection are already gone; the rest are closed so
     // nothing of this consumer outlives its status (a helper on another connection
-    // gets EOF and exits).
+    // gets EOF and exits). An operation on a channel of the dropped connection can
+    // throw; nothing here depends on one that does.
     void this.closeOwned();
     link?.release(this);
   }
@@ -185,10 +186,22 @@ export class SharedHostTransport implements RemoteTransport, LinkConsumer {
     for (const controller of pending) controller.abort(notConnected());
   }
 
+  /** Tear down everything this consumer opened. Never rejects: each teardown is on its own. */
   private async closeOwned(): Promise<void> {
     const items = [...this.owned];
     this.owned.clear();
-    await Promise.all(items.map(async (item) => item.teardown()));
+    await Promise.all(
+      items.map(async (item) => {
+        try {
+          await item.teardown();
+        } catch (err) {
+          logger.debug(
+            `closing a channel failed (connection already gone): ${err instanceof Error ? err.message : String(err)}`,
+            'remote-connect',
+          );
+        }
+      }),
+    );
   }
 
   /**
@@ -261,41 +274,6 @@ export class SharedHostTransport implements RemoteTransport, LinkConsumer {
     channel.stdout.once('close', ended);
     channel.stdout.once('error', ended);
     return channel;
-  }
-
-  openPty(command: string, opts: OpenPtyOptions): Promise<PtyChannel> {
-    return this.openTerminalChannel((t) => t.openPty(command, opts));
-  }
-
-  openShell(opts: OpenShellOptions): Promise<PtyChannel> {
-    return this.openTerminalChannel((t) => t.openShell(opts));
-  }
-
-  private async openTerminalChannel(
-    opener: (transport: RemoteTransport) => Promise<PtyChannel>,
-  ): Promise<PtyChannel> {
-    const { value: channel, slot } = await this.open('long', opener, closePtyQuietly);
-    let ended = false;
-    const end = (): void => {
-      if (ended) return;
-      ended = true;
-      slot.release();
-      this.owned.delete(owned);
-    };
-    const close = (): void => {
-      closePtyQuietly(channel);
-      end();
-    };
-    const owned: Owned = { teardown: close };
-    this.owned.add(owned);
-    channel.onClose(end);
-    return {
-      write: (data) => channel.write(data),
-      onData: (cb) => channel.onData(cb),
-      onClose: (cb) => channel.onClose(cb),
-      close,
-      resize: (cols, rows) => channel.resize(cols, rows),
-    };
   }
 
   async beginProvision(): Promise<ProvisionSession> {

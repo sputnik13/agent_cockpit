@@ -1,6 +1,12 @@
 /**
  * IPC for harness panels (experimental). Every request names its project and
  * agent id explicitly; nothing resolves through "the active project".
+ *
+ * The host of a request (docs/ARCHITECTURE.md "Agents on any host"): a request on an existing agent never names one;
+ * main reads it from its own window record of that agent id (`agentHost`), so a renderer cannot point a call at
+ * another host. A request that names no agent (a start, a consent check or record, a listing, the status feed) may
+ * name a host explicitly; absent means the project folder's host, and a named one must be a host the project has a
+ * live presence on (`namedHost`), checked here before consent is read and before anything spawns.
  */
 import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { Channels } from '@shared/ipc/channels';
@@ -16,7 +22,14 @@ import {
 } from '@shared/agent/types';
 import type { AgentStatusPush } from '@shared/agent/attention';
 import type { AgentPanePlace } from '@shared/agent/panes';
-import { isDangerousPermissionChoice, newlyDangerous, parseAgentPermissions, PERMISSION_SETTING } from '@shared/agent/permissions';
+import {
+  ASK_PERMISSIONS,
+  isDangerousPermissionChoice,
+  newlyDangerous,
+  parseAgentPermissions,
+  PERMISSION_SETTING,
+  type AgentPermissions,
+} from '@shared/agent/permissions';
 import { logger } from '../logger';
 import { projectLogScope } from '../logScope';
 import {
@@ -34,6 +47,7 @@ import { prepareImages, registerAgentImageIpc } from './images';
 import type { MuxAgentPanes } from './muxPanes';
 import type { NeedNotifier } from './notify';
 import type { SessionRestorer } from './restore';
+import type { DefaultsNotice } from './permissionDefaultsNotice';
 import { ForkFailed, forkTitle } from './fork';
 import { listEarlierSessions, runSessionAction } from './sessionActions';
 import type { TerminalCaveats } from './terminalHolds';
@@ -41,7 +55,10 @@ import { runRewind, type RewindConfirm } from './rewind';
 import { isRewindPoint } from '@shared/agent/types';
 import type { AgentSessionAction } from '@shared/agent/sessionActions';
 import { checkShellCommand } from '@shared/agent/shell';
+import { cdTarget, realCdPath } from './changeDirectory';
 import { checkMentionFiles, MENTION_QUERY_LIMIT } from '@shared/agent/mention';
+import { checkStartApproval, startChoiceRefusal } from '@shared/agent/startOptions';
+import { claudeSdkReason, type ClaudeSdkState } from '@shared/agent/claudeSdk';
 
 export interface AgentIpcDeps {
   manager: BrokerAgentManager;
@@ -52,20 +69,36 @@ export interface AgentIpcDeps {
   /** The per-host attention feed (`evt:agent-status`). */
   sendStatus: (push: AgentStatusPush) => void;
   probe: () => Promise<AgentAvailability>;
+  /**
+   * Anthropic's Claude Agent SDK in the app's profile: its state (a session on another host runs on it too, in this
+   * app) and the Install / Retry action, which asks in main's own dialog. Absent: always installed (development).
+   */
+  claudeSdk?: { state(): ClaudeSdkState; install(): Promise<ClaudeSdkState> };
   /** Prior sessions of a harness for a directory on this machine (reads only); `archived`: only the archived ones. */
   listSessions: (harness: HarnessId, cwd: string, opts?: { archived?: boolean }) => Promise<AgentSessionInfo[]>;
   /** Archive, unarchive or delete a prior session on this machine (sessionActions.ts checked it first). */
   sessionAction: (harness: HarnessId, cwd: string, id: string, action: AgentSessionAction, archived: boolean) => Promise<void>;
-  /** Throws unless `projectId` is a live session (local or remote). */
-  assertLiveProject: (projectId: string) => void;
-  /** Whether the project runs on another host. */
-  isRemote: (projectId: string) => boolean;
-  /** Where the project's directories live, for the consent record. */
-  consentScope: (projectId: string) => ConsentScope;
+  /** Throws unless the project's presence on the host (absent: its folder's host) is a live session. */
+  assertLiveProject: (projectId: string, hostId?: string) => void;
+  /** Whether that presence is on another computer than this one. */
+  isRemote: (projectId: string, hostId?: string) => boolean;
+  /** Where that presence's directories live, for the consent record. */
+  consentScope: (projectId: string, hostId?: string) => ConsentScope;
   /** The app's own settings file: where per-directory consent is kept. */
   consentStore: ConsentStore;
-  /** Whether the project is a live, connected session right now (not merely known). */
-  isConnected: (projectId: string) => boolean;
+  /** Whether that presence is a live, connected session right now (not merely known). */
+  isConnected: (projectId: string, hostId?: string) => boolean;
+  /**
+   * How a host a request names is addressed: undefined for the project folder's own host, the host id for another
+   * host the project has a live presence on, null for any other (unlisted, or not connected for this project: the
+   * request is refused). Absent: no host but the project folder's can be named.
+   */
+  namedHost?: (projectId: string, hostId: string) => string | undefined | null;
+  /**
+   * The host an agent runs on when it is not the project folder's: the host main's own window record of that agent
+   * id names; undefined on the project folder's host. Absent: every agent is on the project folder's host.
+   */
+  agentHost?: (ref: PaneRef) => string | undefined;
   /** Raises the OS notification of a new need. */
   notifier: NeedNotifier;
   /** The project's remembered agent tabs: started again once per connection, and listed with the helper's. */
@@ -80,6 +113,17 @@ export interface AgentIpcDeps {
   confirmSessionDelete?: (harness: HarnessId, session: AgentSessionInfo, cwd: string) => Promise<boolean>;
   /** Main's confirm of a rewind (default: `confirmRewindDialog`, a native dialog saying what changes). */
   confirmRewind?: (text: RewindConfirm) => Promise<boolean>;
+  /** The per-harness Preferences default a start's approval is compared with (Ask when absent). */
+  permissionDefaults?: () => AgentPermissions;
+  /** The one-time notice of the converted permission defaults (none when absent). */
+  defaultsNotice?: DefaultsNotice;
+  /** The host of the project's own folder (`local` or a host id), or null when it has none. */
+  homeHostOf?: (projectId: string) => string | null;
+  /**
+   * A session was started in `root` (its real path) for the project: it becomes a recent folder of its host
+   * (`hostId`: the host it started on when that is not the project folder's).
+   */
+  folderUsed?: (projectId: string, root: string, hostId?: string) => void;
 }
 
 /**
@@ -95,31 +139,20 @@ const dialogText = (v: string, max = 200): string =>
     .slice(0, max);
 
 /**
- * The line every delete and rewind dialog carries: what no terminal backend lets main see. A cockpit-mux window is counted by
- * the session it was started with only.
+ * The line every delete and rewind dialog carries: what main cannot see of a terminal tab. A cockpit-mux window is
+ * counted by the session it was started with only.
  */
 export const TERMINAL_STANDING_CAVEAT =
   'The cockpit cannot see a session a terminal tab reached on its own: one started at a shell prompt, a new Codex window, or one switched to inside the harness (such as /resume or /clear). If it is open in one, close that tab first.';
-
-/**
- * The caveat a delete or rewind dialog carries while a session-per-tab terminal tab may run a harness: main reads the harness
- * windows of the cockpit-mux backend only.
- */
-export const TERMINAL_TAB_CAVEAT =
-  'The cockpit does not detect a session open in a session-per-tab terminal tab (of any project). If it is open in one, close that tab first.';
 
 /** The caveat while no cockpit-mux daemon answers but its store is kept: a harness in one of its windows may run. */
 export const MUX_STOPPED_CAVEAT =
   'The cockpit-mux daemon is not running, so its terminal tabs were not checked: a session started in one may still be running, and the tab may offer to resume it.';
 
-/** The dialog's terminal caveats: the standing one, and each backend one that applies or cannot be decided. */
+/** The dialog's terminal caveats: the standing one, and the stopped-daemon one when it applies or cannot be decided. */
 async function caveatLines(caveats: () => Promise<TerminalCaveats>): Promise<string[]> {
-  const found = await caveats().catch(() => ({ sessionPerTab: true, muxStopped: true }));
-  return [
-    TERMINAL_STANDING_CAVEAT,
-    ...(found.sessionPerTab ? [TERMINAL_TAB_CAVEAT] : []),
-    ...(found.muxStopped ? [MUX_STOPPED_CAVEAT] : []),
-  ];
+  const found = await caveats().catch(() => ({ muxStopped: true }));
+  return [TERMINAL_STANDING_CAVEAT, ...(found.muxStopped ? [MUX_STOPPED_CAVEAT] : [])];
 }
 
 /**
@@ -215,15 +248,46 @@ function placeOf(v: unknown): AgentPanePlace | undefined {
   return { paneId, ...(direction ? { direction } : {}) };
 }
 
-function paneRef(req: Partial<PaneRef> | undefined): PaneRef {
-  return {
-    projectId: str(req?.projectId, 'projectId'),
-    agentId: str(req?.agentId, 'agentId'),
-  };
-}
+/**
+ * One call for either place: `home` when no host is named (made exactly as it was before agents ran on other
+ * hosts), `away` with the host otherwise.
+ */
+const onHost = <R>(host: string | undefined, home: () => R, away: (host: string) => R): R => (host === undefined ? home() : away(host));
+
+/** What a refused host answers with: the typed prefix the renderer and the tests match. */
+export const AGENT_HOST_REFUSED = 'agent-host-not-available';
 
 export function registerAgentIpc(deps: AgentIpcDeps): void {
   const { manager } = deps;
+  /**
+   * The agent a request names. Only the project and the agent id are read from the request: the host is the one
+   * main's own window record of that agent names (never a value the renderer sent), carried from here on so every
+   * step of the call (liveness, consent, the helper) is that host's.
+   */
+  const paneRef = (req: Partial<PaneRef> | undefined): PaneRef => {
+    const ref = { projectId: str(req?.projectId, 'projectId'), agentId: str(req?.agentId, 'agentId') };
+    const hostId = deps.agentHost?.(ref);
+    // A request that names a host anyway is only ever checked against main's own answer, never followed: one that
+    // differs is refused before anything is read or changed.
+    const named: unknown = (req as { hostId?: unknown } | undefined)?.hostId;
+    if (named !== undefined && named !== null && named !== (hostId ?? deps.homeHostOf?.(ref.projectId) ?? null)) {
+      throw new Error(`${AGENT_HOST_REFUSED}: that agent does not run on that host`);
+    }
+    return hostId === undefined ? ref : { ...ref, hostId };
+  };
+  /**
+   * The host a request with no agent names (`hostId`): undefined for none or for the project folder's own. Any
+   * other must be a host the project has a live presence on; an unlisted host, or one not connected for this
+   * project, is refused here with nothing read or changed.
+   */
+  const hostOf = (projectId: string, raw: unknown): string | undefined => {
+    if (raw === undefined || raw === null) return undefined;
+    // eslint-disable-next-line no-control-regex -- control characters are exactly what is refused
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > 200 || /[\u0000-\u001f\u007f]/.test(raw)) throw new Error('invalid hostId');
+    const at = deps.namedHost ? deps.namedHost(projectId, raw) : null;
+    if (at === null) throw new Error(`${AGENT_HOST_REFUSED}: the project is not connected to that host`);
+    return at;
+  };
   manager.setListener(deps.send);
   manager.setStatusListener(deps.sendStatus);
   // A session's harness session id is kept for its resume path (Codex reports it only later).
@@ -234,7 +298,8 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
    * are `restoring` from this call on, and each one's tab turns running or not running through the status push when
    * its start settles. A pass that fails is logged by the restorer and tried again by the next call.
    */
-  const restoreInBackground = (projectId: string): void => void deps.restorer.restore(projectId).catch(() => undefined);
+  const restoreInBackground = (projectId: string, hostId?: string): void =>
+    void (hostId === undefined ? deps.restorer.restore(projectId) : deps.restorer.restore(projectId, hostId)).catch(() => undefined);
   registerAgentImageIpc(deps.getWindow);
 
   ipcMain.handle(Channels.agentChooseDir, async (_e, req: { defaultPath?: string }) => {
@@ -248,74 +313,102 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
     return { path: res.canceled || res.filePaths.length === 0 ? null : res.filePaths[0]! };
   });
 
-  /** The scope of a request: a project's host when one is named, this machine otherwise. */
-  const scopeOf = (projectId: unknown): ConsentScope => {
-    if (projectId === undefined) return LOCAL_SCOPE;
+  /**
+   * The scope of a request: this machine when no project is named; else the project's presence on the host it names
+   * (absent: the project folder's host). An approval is checked and recorded under THAT host's prefix only.
+   */
+  const scopeOf = (projectId: unknown, hostId: unknown): ConsentScope => {
+    if (projectId === undefined) {
+      if (hostId !== undefined && hostId !== null) throw new Error('a host is named only with its project');
+      return LOCAL_SCOPE;
+    }
     const id = str(projectId, 'projectId');
-    deps.assertLiveProject(id);
-    return deps.consentScope(id);
+    const host = hostOf(id, hostId);
+    deps.assertLiveProject(id, host);
+    return deps.consentScope(id, host);
   };
-  ipcMain.handle(Channels.agentConsentCheck, (_e, req: { harness?: string; dir?: string; projectId?: string }) =>
-    checkConsent(deps.consentStore, harnessId(req?.harness), str(req?.dir, 'dir'), scopeOf(req?.projectId)),
+  ipcMain.handle(Channels.agentConsentCheck, (_e, req: { harness?: string; dir?: string; projectId?: string; hostId?: unknown }) =>
+    checkConsent(deps.consentStore, harnessId(req?.harness), str(req?.dir, 'dir'), scopeOf(req?.projectId, req?.hostId)),
   );
-  ipcMain.handle(Channels.agentConsentRecord, async (_e, req: { harness?: string; dir?: string; projectId?: string }) => ({
-    path: await recordConsent(deps.consentStore, harnessId(req?.harness), str(req?.dir, 'dir'), scopeOf(req?.projectId)),
-  }));
+  ipcMain.handle(
+    Channels.agentConsentRecord,
+    async (_e, req: { harness?: string; dir?: string; projectId?: string; hostId?: unknown }) => ({
+      path: await recordConsent(deps.consentStore, harnessId(req?.harness), str(req?.dir, 'dir'), scopeOf(req?.projectId, req?.hostId)),
+    }),
+  );
   ipcMain.handle(Channels.agentConsentList, async () => ({ entries: await listConsent(deps.consentStore) }));
   ipcMain.handle(Channels.agentConsentRemove, async (_e, req: { harness?: string; path?: string }) => {
     removeConsent(deps.consentStore, harnessId(req?.harness), str(req?.path, 'path'));
     return { entries: await listConsent(deps.consentStore) };
   });
 
-  ipcMain.handle(Channels.agentAvailability, async (_e, req: { projectId?: string }) => {
+  ipcMain.handle(Channels.agentAvailability, async (_e, req: { projectId?: string; hostId?: unknown }) => {
     const projectId = str(req?.projectId, 'projectId');
-    deps.assertLiveProject(projectId);
-    // The host's own CLIs are not probed from here: a start reports one that is missing.
-    if (deps.isRemote(projectId)) {
-      return { availability: Object.fromEntries(HARNESS_IDS.map((h) => [h, { available: true }])) as AgentAvailability };
+    const host = hostOf(projectId, req?.hostId);
+    deps.assertLiveProject(projectId, host);
+    // The host's own CLIs are not probed from here: a start reports one that is missing. The Claude view runs in this
+    // app whatever the host, so the SDK's state is this computer's (`probe` says it for a local presence).
+    if (deps.isRemote(projectId, host)) {
+      const availability = Object.fromEntries(HARNESS_IDS.map((h) => [h, { available: true }])) as AgentAvailability;
+      const sdk = deps.claudeSdk?.state();
+      if (sdk && sdk.status !== 'installed') availability.claude = { available: false, reason: claudeSdkReason(sdk), sdk };
+      return { availability };
     }
     return { availability: await deps.probe() };
   });
 
+  // The Install / Retry action: main asks itself (the renderer has no "confirmed" to send) and answers the state.
+  ipcMain.handle(Channels.agentClaudeSdkInstall, async () => ({
+    state: deps.claudeSdk ? await deps.claudeSdk.install() : ({ status: 'installed' } as const),
+  }));
+
   // Notices about the config file (an unknown item, a rejected file) are logged once per project and text.
   const seenStatusNotices = new Set<string>();
-  ipcMain.handle(Channels.agentHarnessStatus, async (_e, req: { projectId?: string }) => {
+  ipcMain.handle(Channels.agentHarnessStatus, async (_e, req: { projectId?: string; hostId?: unknown }) => {
     const projectId = str(req?.projectId, 'projectId');
-    deps.assertLiveProject(projectId);
-    const parsed = await manager.harnessStatus(projectId);
+    const host = hostOf(projectId, req?.hostId);
+    deps.assertLiveProject(projectId, host);
+    const parsed = await onHost(host, () => manager.harnessStatus(projectId), (h) => manager.harnessStatus(projectId, h));
     for (const notice of parsed.notices) {
-      if (seenStatusNotices.has(`${projectId} ${notice}`)) continue;
-      seenStatusNotices.add(`${projectId} ${notice}`);
+      const seen = `${projectId} ${host ?? ''} ${notice}`;
+      if (seenStatusNotices.has(seen)) continue;
+      seenStatusNotices.add(seen);
       console.warn(`[agent] harness status config: ${notice}`);
     }
     return parsed;
   });
 
   // The earlier sessions and what each offers: sessionActions.ts (main gates the actions, never the renderer).
-  const hold = {
-    brokers: (projectId: string) => manager.brokerSessions(projectId),
+  // Every read below goes to the helper of the presence the request names (`host`): a session held on host-b is
+  // found by asking host-b's helper, never the project folder's.
+  const holdOn = (host: string | undefined) => ({
+    brokers: (projectId: string) => onHost(host, () => manager.brokerSessions(projectId), (h) => manager.brokerSessions(projectId, h)),
     remembered: () => deps.heldSessions(),
     terminals: () => deps.terminalSessions(),
     starting: (harness: HarnessId, sessionId: string) => manager.resumeStarting(harness, sessionId),
-  };
+  });
   const listLocal = (h: HarnessId, dir: string, opts: { archived: boolean }) => deps.listSessions(h, dir, opts);
-  const listHost = (id: string, h: HarnessId, dir: string, opts: { archived: boolean }) => manager.hostSessions(id, h, dir, opts);
+  const listHostOn =
+    (host: string | undefined) =>
+    (id: string, h: HarnessId, dir: string, opts: { archived: boolean }) =>
+      onHost(host, () => manager.hostSessions(id, h, dir, opts), (at) => manager.hostSessions(id, h, dir, opts, at));
   ipcMain.handle(
     Channels.agentListSessions,
-    async (_e, req: { projectId?: string; harness?: string; cwd?: string; archived?: boolean }) => {
+    async (_e, req: { projectId?: string; hostId?: unknown; harness?: string; cwd?: string; archived?: boolean }) => {
       const projectId = str(req?.projectId, 'projectId');
       const harness = harnessId(req?.harness);
       const cwd = str(req?.cwd, 'cwd');
-      deps.assertLiveProject(projectId);
+      const host = hostOf(projectId, req?.hostId);
+      deps.assertLiveProject(projectId, host);
       const sessions = await listEarlierSessions(
         {
-          isRemote: deps.isRemote,
+          isRemote: (id) => deps.isRemote(id, host),
           listLocal,
-          listHost,
-          markCockpit: (id, h, found) => manager.markCockpit(id, h, found),
-          ...hold,
+          listHost: listHostOn(host),
+          markCockpit: (id, h, found) => onHost(host, () => manager.markCockpit(id, h, found), (at) => manager.markCockpit(id, h, found, at)),
+          ...holdOn(host),
           consentStore: deps.consentStore,
-          consentScope: deps.consentScope,
+          consentScope: (id) => deps.consentScope(id, host),
         },
         { projectId, harness, cwd, archived: req?.archived === true },
       );
@@ -327,25 +420,34 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
     Channels.agentSessionAction,
     async (
       e,
-      req: { projectId?: string; harness?: string; cwd?: string; sessionId?: unknown; action?: unknown; archived?: unknown },
+      req: {
+        projectId?: string;
+        hostId?: unknown;
+        harness?: string;
+        cwd?: string;
+        sessionId?: unknown;
+        action?: unknown;
+        archived?: unknown;
+      },
     ) => {
       const projectId = str(req?.projectId, 'projectId');
       const harness = harnessId(req?.harness);
       const cwd = str(req?.cwd, 'cwd');
-      deps.assertLiveProject(projectId);
+      const host = hostOf(projectId, req?.hostId);
+      deps.assertLiveProject(projectId, host);
       const outcome = await runSessionAction(
         {
-          isRemote: deps.isRemote,
+          isRemote: (id) => deps.isRemote(id, host),
           listLocal,
-          listHost,
-          ...hold,
+          listHost: listHostOn(host),
+          ...holdOn(host),
           // On the window that asked (else the app's window).
           confirmDelete:
             deps.confirmSessionDelete ??
             (async (h, session, dir) =>
               confirmDeleteDialog(senderWindow(e) ?? deps.getWindow(), h, session, dir, await caveatLines(deps.terminalCaveats))),
           actLocal: deps.sessionAction,
-          actHost: (id, r) => manager.hostSessionAction(id, r),
+          actHost: (id, r) => onHost(host, () => manager.hostSessionAction(id, r), (at) => manager.hostSessionAction(id, r, at)),
         },
         { projectId, harness, cwd, sessionId: req?.sessionId, action: req?.action, archived: req?.archived },
       );
@@ -353,32 +455,107 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
     },
   );
 
+  /** A start option's value as sent: absent, or a short plain string (anything else refuses the start). */
+  const startOption = (v: unknown, name: string): string | undefined => {
+    if (v === undefined || v === null) return undefined;
+    // eslint-disable-next-line no-control-regex -- control characters are exactly what is refused
+    if (typeof v !== 'string' || v.length === 0 || v.length > 200 || /[\u0000-\u001f\u007f]/.test(v)) throw new Error(`invalid ${name}`);
+    return v;
+  };
+
+  // What a start may name beside "Default": the models and efforts the harness reported on the project's host in
+  // this run (the New agent dialog offers exactly these, and `agent:start` accepts exactly these).
+  ipcMain.handle(Channels.agentStartChoices, (_e, req: { projectId?: string; hostId?: unknown; harness?: string }) => {
+    const projectId = str(req?.projectId, 'projectId');
+    const host = hostOf(projectId, req?.hostId);
+    deps.assertLiveProject(projectId, host);
+    const harness = harnessId(req?.harness);
+    return { choices: onHost(host, () => manager.startChoices(projectId, harness), (h) => manager.startChoices(projectId, harness, h)) };
+  });
+
   ipcMain.handle(
     Channels.agentStart,
-    async (_e, req: { projectId?: string; cwd?: string; harness?: string; resume?: string; title?: string; place?: unknown }) => {
+    async (
+      _e,
+      req: {
+        projectId?: string;
+        hostId?: unknown;
+        cwd?: string;
+        harness?: string;
+        resume?: string;
+        title?: string;
+        place?: unknown;
+        approval?: unknown;
+        approvalConfirmed?: unknown;
+        model?: unknown;
+        effort?: unknown;
+      },
+    ) => {
       const projectId = str(req?.projectId, 'projectId');
       const harness = harnessId(req?.harness);
       const cwd = str(req?.cwd, 'cwd');
-      deps.assertLiveProject(projectId);
-      // Consent is enforced here, not in the renderer: a refused start spawns nothing.
-      const root = await consentedRoot(deps.consentStore, harness, cwd, deps.consentScope(projectId));
-      // The session may have gone while the directory was checked.
-      deps.assertLiveProject(projectId);
+      // A start may name its host: the project folder's, or another the project has a live presence on. Any other
+      // (unlisted, or not connected for this project) is refused here, before consent is read and before anything
+      // spawns (never resolved from what is on screen). Everything below is that presence's: its liveness, the
+      // choices its harness reported, its consent record and its helper.
+      const host = hostOf(projectId, req?.hostId);
+      deps.assertLiveProject(projectId, host);
       const resume = req?.resume === undefined ? undefined : str(req.resume, 'resume');
       if (resume !== undefined && !/^[A-Za-z0-9_-]{8,128}$/.test(resume)) throw new Error('invalid resume id');
+      // The start options are checked before consent and before anything spawns: an approval the harness does not
+      // offer (any for Pi), a dangerous one that is not the Preferences default and was not confirmed, and a model
+      // or effort the harness has not reported on this host are refused. A Claude or Codex resume that names no
+      // approval starts at the level MAIN recorded for that harness session (the manager reads it; nothing about
+      // that level comes from the renderer), and a dangerous recorded level is not restored by it.
+      const approval = startOption(req?.approval, 'approval');
+      const model = startOption(req?.model, 'model');
+      const effort = startOption(req?.effort, 'effort');
+      const approved = checkStartApproval(
+        harness,
+        { ...(approval !== undefined ? { approval } : {}), approvalConfirmed: req?.approvalConfirmed === true },
+        deps.permissionDefaults?.() ?? ASK_PERMISSIONS,
+        resume !== undefined,
+      );
+      if (!approved.ok) throw new Error(approved.message);
+      const choices = onHost(host, () => manager.startChoices(projectId, harness), (h) => manager.startChoices(projectId, harness, h));
+      const refusal = startChoiceRefusal(choices, {
+        ...(model !== undefined ? { model } : {}),
+        ...(effort !== undefined ? { effort } : {}),
+      });
+      if (refusal) throw new Error(refusal);
+      // Consent is enforced here, not in the renderer: a refused start spawns nothing.
+      const root = await consentedRoot(deps.consentStore, harness, cwd, deps.consentScope(projectId, host));
+      // The session may have gone while the directory was checked.
+      deps.assertLiveProject(projectId, host);
       const title = (typeof req?.title === 'string' ? req.title : '').replace(/\s+/g, ' ').trim().slice(0, 200);
       const place = placeOf(req?.place);
-      const agentId = await manager.start({
+      const { agentId, unapplied, attached } = await manager.startWith({
         projectId,
+        ...(host !== undefined ? { hostId: host } : {}),
         harness,
         root,
         title: title || HARNESS_LABELS[harness],
         ...(resume ? { resume } : {}),
+        ...(approved.permissions ? { permissions: approved.permissions } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(effort !== undefined ? { effort } : {}),
       });
+      // A folder something was started in is a recent folder of its host (never fails the start).
+      try {
+        if (host === undefined) deps.folderUsed?.(projectId, root);
+        else deps.folderUsed?.(projectId, root, host);
+      } catch (err) {
+        logger.warn(`recent folder not saved: ${err instanceof Error ? err.message : String(err)}`, 'agent');
+      }
       // The host exists now; a pane is placed for it (a no-op off the local mux; a failure never fails the start).
       // Whether it has a conversation is not claimed here: a resume id alone does not prove one, so the pane layer
       // carries `conversed` over only from the resumed session's own facts.
-      await deps.panes.bind({ projectId, agentId }, place, { harness, cwd: root, sessionId: resume ?? null });
+      // An agent on another host than the project folder's is a tab only: nothing is placed for it.
+      await deps.panes.bind(host === undefined ? { projectId, agentId } : { projectId, agentId, hostId: host }, place, {
+        harness,
+        cwd: root,
+        sessionId: resume ?? null,
+      });
       const scope = projectLogScope(projectId);
       logger.info(`${HARNESS_LABELS[harness]} agent session started`, {
         context: 'agent',
@@ -386,7 +563,7 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
         // The tab the session is: "Go to window" in the Logs view selects it.
         ...(scope ? { scope: { ...scope, window: agentId, windowKind: 'agent' as const, windowName: title || HARNESS_LABELS[harness] } } : {}),
       });
-      return { agentId };
+      return { agentId, ...(unapplied.length > 0 ? { unapplied } : {}), ...(attached ? { attached: true as const } : {}) };
     },
   );
 
@@ -395,17 +572,20 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
    * started again shown restoring (`restore.ts`, which this starts in the background) and the rest not running (the
    * tab says why and offers a restart). A helper that cannot be asked rejects: the tab list is then not known.
    */
-  ipcMain.handle(Channels.agentList, async (_e, req: { projectId?: string }) => {
+  ipcMain.handle(Channels.agentList, async (_e, req: { projectId?: string; hostId?: unknown }) => {
     const projectId = str(req?.projectId, 'projectId');
-    deps.assertLiveProject(projectId);
-    restoreInBackground(projectId);
-    return { hosts: deps.restorer.tabs(projectId, await manager.listed(projectId)) };
+    const host = hostOf(projectId, req?.hostId);
+    deps.assertLiveProject(projectId, host);
+    restoreInBackground(projectId, host);
+    // One presence's tabs: the sessions ITS helper lists and the tabs remembered on that host.
+    if (host === undefined) return { hosts: deps.restorer.tabs(projectId, await manager.listed(projectId)) };
+    return { hosts: deps.restorer.tabs(projectId, await manager.listed(projectId, undefined, host), host) };
   });
 
   ipcMain.handle(Channels.agentAttach, (_e, req: Partial<PaneRef>) => {
     const ref = paneRef(req);
-    deps.assertLiveProject(ref.projectId);
-    if (!deps.isConnected(ref.projectId)) throw new Error(`project is not connected: ${ref.projectId}`);
+    deps.assertLiveProject(ref.projectId, ref.hostId);
+    if (!deps.isConnected(ref.projectId, ref.hostId)) throw new Error(`project is not connected: ${ref.projectId}`);
     manager.attach(ref);
     return { ok: true as const };
   });
@@ -413,8 +593,10 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
   /** Main stops a host that still listens and starts the new one itself. */
   ipcMain.handle(Channels.agentRestart, async (_e, req: Partial<PaneRef>) => {
     const ref = paneRef(req);
-    deps.assertLiveProject(ref.projectId);
-    await manager.restart(ref, (harness, root) => consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId)));
+    deps.assertLiveProject(ref.projectId, ref.hostId);
+    await manager.restart(ref, (harness, root) =>
+      consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId, ref.hostId)),
+    );
     return { ok: true as const };
   });
 
@@ -511,23 +693,27 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
         if (req?.confirmed !== true) throw new Error('this permission mode needs an explicit confirmation');
         const snap = manager.snapshot(ref);
         if (!snap?.harness || !snap.cwd) throw new Error('this agent session is not attached');
-        deps.assertLiveProject(ref.projectId);
-        await consentedRoot(deps.consentStore, snap.harness, snap.cwd, deps.consentScope(ref.projectId));
+        deps.assertLiveProject(ref.projectId, ref.hostId);
+        await consentedRoot(deps.consentStore, snap.harness, snap.cwd, deps.consentScope(ref.projectId, ref.hostId));
       }
       // Pi's tools are launch arguments: the level is changed by restarting Pi on the same session, with the
       // directory checked again before it starts.
       if (setting === PERMISSION_SETTING.pi && manager.snapshot(ref)?.harness === 'pi') {
-        deps.assertLiveProject(ref.projectId);
+        deps.assertLiveProject(ref.projectId, ref.hostId);
         return replied(
-          manager.setToolAccess(ref, value, (harness, root) => consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId))),
+          manager.setToolAccess(ref, value, (harness, root) =>
+            consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId, ref.hostId)),
+          ),
         );
       }
       // agy: Skip permissions is a launch flag, so entering or leaving it restarts agy on the same session (the manager
       // routes a plain mode to the adapter), with the directory checked again before it starts.
       if (setting === PERMISSION_SETTING.agy && manager.snapshot(ref)?.harness === 'agy') {
-        deps.assertLiveProject(ref.projectId);
+        deps.assertLiveProject(ref.projectId, ref.hostId);
         return replied(
-          manager.setAgyLevel(ref, value, (harness, root) => consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId))),
+          manager.setAgyLevel(ref, value, (harness, root) =>
+            consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId, ref.hostId)),
+          ),
         );
       }
       return replied(manager.setSetting(ref, setting, value));
@@ -543,6 +729,13 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
       throw new Error('this permission default needs an explicit confirmation');
     }
     return { settings: deps.consentStore.save({ agentPermissions: next }) };
+  });
+
+  // The one-time notice that the stored permission defaults were converted to Auto (app-wide: it names no project).
+  ipcMain.handle(Channels.agentPermissionDefaultsNotice, () => ({ notice: deps.defaultsNotice?.take() ?? null }));
+  ipcMain.handle(Channels.agentPermissionDefaultsNoticeDismiss, () => {
+    deps.defaultsNotice?.dismiss();
+    return { ok: true as const };
   });
 
   ipcMain.handle(Channels.agentMcp, (_e, req: Partial<PaneRef> & { server?: string; action?: string }) => {
@@ -582,13 +775,17 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
    * The project's attention feed: attach to every host the registry lists and return what
    * each is doing now (a remote project's are the host's).
    */
-  ipcMain.handle(Channels.agentStatusWatch, async (_e, req: { projectId?: string }) => {
+  ipcMain.handle(Channels.agentStatusWatch, async (_e, req: { projectId?: string; hostId?: unknown }) => {
     const projectId = str(req?.projectId, 'projectId');
-    deps.assertLiveProject(projectId);
+    const host = hostOf(projectId, req?.hostId);
+    deps.assertLiveProject(projectId, host);
     // A late call after the project detached (disconnect) must not re-attach every host.
-    if (!deps.isConnected(projectId)) throw new Error(`project is not connected: ${projectId}`);
+    if (!deps.isConnected(projectId, host)) throw new Error(`project is not connected: ${projectId}`);
     // The sessions being started again are attached by the restore and reach the feed as restoring.
-    restoreInBackground(projectId);
+    restoreInBackground(projectId, host);
+    // The project's agents on another host: that presence's sessions only, and no pane (panes are of the project
+    // folder's host).
+    if (host !== undefined) return { statuses: await manager.watchProject(projectId, host) };
     const statuses = await manager.watchProject(projectId);
     // A connect or a reconnect: line the project's agent panes up with the sessions just found (publishes the result).
     // A failure is logged there and leaves the renderer's last report standing.
@@ -610,7 +807,7 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
   /** The renderer decided this is a new need; main re-checks the setting and shows the text it was given. */
   ipcMain.handle(Channels.agentNotifyNeed, (_e, req: Partial<PaneRef> & { title?: string; body?: string }) => {
     const ref = paneRef(req);
-    deps.assertLiveProject(ref.projectId);
+    deps.assertLiveProject(ref.projectId, ref.hostId);
     const text = { title: str(req?.title, 'title'), body: typeof req?.body === 'string' ? req.body : '' };
     return { shown: deps.notifier.show(ref, text) };
   });
@@ -648,9 +845,42 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
     if (exclude !== undefined && typeof exclude !== 'boolean') throw new Error('invalid excludeFromContext');
     const snap = manager.snapshot(ref);
     if (!snap?.harness || !snap.cwd) throw new Error('this agent session is not attached');
-    deps.assertLiveProject(ref.projectId);
-    await consentedRoot(deps.consentStore, snap.harness, snap.cwd, deps.consentScope(ref.projectId));
+    deps.assertLiveProject(ref.projectId, ref.hostId);
+    await consentedRoot(deps.consentStore, snap.harness, snap.cwd, deps.consentScope(ref.projectId, ref.hostId));
     return replied(manager.shell(ref, checked.command, exclude === true));
+  });
+
+  /**
+   * `/cd <directory>` (docs/design/agent-pane-controls.md "Change directory"): the directory is resolved here, from the
+   * session's own directory and on the session's host, and its consent for the harness is checked here, never in the
+   * renderer. A directory not approved for the harness answers `consent` (its real path, for the pane's approval) and
+   * changes nothing; the manager checks consent again before anything moves. The text is never logged.
+   */
+  ipcMain.handle(Channels.agentChangeDirectory, async (_e, req: Partial<PaneRef> & { path?: unknown }) => {
+    const ref = paneRef(req);
+    deps.assertLiveProject(ref.projectId, ref.hostId);
+    const snap = manager.snapshot(ref);
+    if (!snap?.harness || !snap.cwd) throw new Error('this agent session is not attached');
+    const harness = snap.harness;
+    const target = cdTarget(snap.cwd, req?.path, deps.isRemote(ref.projectId, ref.hostId));
+    const scope = deps.consentScope(ref.projectId, ref.hostId);
+    const { consented, path } = await checkConsent(deps.consentStore, harness, target, scope);
+    if (path === null) throw new Error(`not a directory: ${target}`);
+    // The REAL path is what the host's `cd` carries: checked here, before any approval is asked for or recorded (a
+    // link to a name the host refuses would otherwise fail only after the approval).
+    realCdPath(path);
+    if (!consented) return { consent: path };
+    deps.assertLiveProject(ref.projectId, ref.hostId);
+    const moved = await manager.changeDirectory(ref, path, async (h, root) => realCdPath(await consentedRoot(deps.consentStore, h, root, scope)));
+    if (moved.changed) {
+      const logScope = projectLogScope(ref.projectId);
+      logger.info(`${HARNESS_LABELS[harness]} agent session moved to another directory`, {
+        context: 'agent',
+        event: 'agent.session.moved',
+        ...(logScope ? { scope: { ...logScope, window: ref.agentId, windowKind: 'agent' as const } } : {}),
+      });
+    }
+    return { cwd: moved.root, changed: moved.changed };
   });
 
   /**
@@ -660,29 +890,30 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
    */
   ipcMain.handle(Channels.agentFork, async (_e, req: Partial<PaneRef> & { title?: unknown }) => {
     const ref = paneRef(req);
-    deps.assertLiveProject(ref.projectId);
+    deps.assertLiveProject(ref.projectId, ref.hostId);
     const named = (typeof req?.title === 'string' ? req.title : '').replace(/\s+/g, ' ').trim().slice(0, 180);
     const snap = manager.snapshot(ref);
     const title = forkTitle(named, snap?.harness ? HARNESS_LABELS[snap.harness] : 'Agent');
     // A fork whose new session never ran leaves no tab: the manager stopped it; its resume facts go here.
     const dropFork = async (agentId: string): Promise<void> => {
-      await deps.panes.close({ projectId: ref.projectId, agentId }).catch((err: unknown) =>
+      // The fork runs where its source does: its entry is that host's.
+      await deps.panes.close({ ...ref, agentId }).catch((err: unknown) =>
         logger.warn(`a failed fork was not closed: ${err instanceof Error ? err.message : String(err)}`, { context: 'agent' }),
       );
     };
     let forked: Awaited<ReturnType<typeof manager.fork>>;
     try {
       forked = await manager.fork(ref, title, (harness, root) =>
-        consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId)),
+        consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId, ref.hostId)),
       );
     } catch (err) {
       if (err instanceof ForkFailed) await dropFork(err.agentId);
       throw err;
     }
-    const next = { projectId: ref.projectId, agentId: forked.agentId };
+    const next = { ...ref, agentId: forked.agentId };
     try {
       // The project may have gone while the fork started: its tab is not opened then.
-      deps.assertLiveProject(ref.projectId);
+      deps.assertLiveProject(ref.projectId, ref.hostId);
     } catch (err) {
       await dropFork(forked.agentId);
       throw err;
@@ -703,18 +934,18 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
    */
   ipcMain.handle(Channels.agentRewind, async (e, req: Partial<PaneRef> & { point?: unknown }) => {
     const ref = paneRef(req);
-    deps.assertLiveProject(ref.projectId);
+    deps.assertLiveProject(ref.projectId, ref.hostId);
     if (!isRewindPoint(req?.point)) throw new Error('invalid point');
     return runRewind(ref, req.point, {
       snapshot: (r) => manager.snapshot(r),
       command: (r, point, mode, expect) => manager.rewind(r, point, mode, expect),
-      authorize: (harness, root) => consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId)),
+      authorize: (harness, root) => consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId, ref.hostId)),
       otherHolders: (r, harness, sessionId) => manager.otherHolders(r, harness, sessionId),
       remembered: () => deps.heldSessions(),
       starting: (harness, sessionId) => manager.resumeStarting(harness, sessionId),
       terminals: () => deps.terminalSessions(),
       caveats: () => caveatLines(deps.terminalCaveats),
-      remote: deps.isRemote(ref.projectId),
+      remote: deps.isRemote(ref.projectId, ref.hostId),
       confirm: deps.confirmRewind ?? ((text) => confirmRewindDialog(senderWindow(e) ?? deps.getWindow(), text)),
     });
   });

@@ -34,7 +34,7 @@ export interface AttentionLedgerDeps {
   /** Whether the app window has keyboard focus right now. */
   isWindowFocused: () => boolean;
   /** What main remembers of a session: its harness and its tab's name. */
-  describe?: (ref: LedgerRef) => { harness: HarnessId | null; name: string | null } | null;
+  describe?: (ref: LedgerRef) => { harness: HarnessId | null; name: string | null; host?: string | null } | null;
   /** The projects with remembered agent tabs that are not connected (their agents are not covered). */
   coverage?: () => InboxUncovered[];
   /** Told every change (the IPC layer forwards it as `evt:attention`). */
@@ -207,14 +207,17 @@ export class AttentionLedger {
 
   /**
    * The project disconnected (or its session was evicted): what its sessions need is no longer known, so its needs
-   * leave (the coverage line names it instead). Its problems and finished items stay: they happened.
+   * leave (the coverage line names it instead). Its problems and finished items stay: they happened. `only`: just
+   * the agents it accepts (the project's agents on the one host whose presence went; its others are still known).
    */
-  dropNeeds(projectId: string): void {
-    for (const k of [...this.holds.keys()]) if (k.startsWith(`${projectId} `)) this.release(k);
-    for (const k of [...this.last.keys()]) if (k.startsWith(`${projectId} `)) this.last.delete(k);
-    for (const k of [...this.upSeen]) if (k.startsWith(`${projectId} `)) this.upSeen.delete(k);
-    for (const k of [...this.lastPushed.keys()]) if (k.startsWith(`${projectId} `)) this.lastPushed.delete(k);
-    const changed = this.removeWhere((i) => i.kind === 'need' && i.projectId === projectId);
+  dropNeeds(projectId: string, only?: (agentId: string) => boolean): void {
+    const prefix = `${projectId} `;
+    const mine = (k: string): boolean => k.startsWith(prefix) && (!only || only(k.slice(prefix.length)));
+    for (const k of [...this.holds.keys()]) if (mine(k)) this.release(k);
+    for (const k of [...this.last.keys()]) if (mine(k)) this.last.delete(k);
+    for (const k of [...this.upSeen]) if (mine(k)) this.upSeen.delete(k);
+    for (const k of [...this.lastPushed.keys()]) if (mine(k)) this.lastPushed.delete(k);
+    const changed = this.removeWhere((i) => i.kind === 'need' && i.projectId === projectId && (!only || only(i.agentId)));
     this.refresh(changed);
   }
 
@@ -289,7 +292,7 @@ export class AttentionLedger {
     if (this.removeWhere((i) => i.kind !== 'need' && keyOf(i) === k)) this.emit();
   }
 
-  private describe(ref: LedgerRef): { harness: HarnessId | null; name: string | null } {
+  private describe(ref: LedgerRef): { harness: HarnessId | null; name: string | null; host?: string | null } {
     try {
       return this.deps.describe?.(ref) ?? { harness: null, name: null };
     } catch {
@@ -302,7 +305,7 @@ export class AttentionLedger {
     const cur = this.items.get(id);
     const reason: InboxReason = a.waiting ?? cur?.reason ?? 'approval';
     if (cur && cur.title === a.title && cur.pending === a.pending && cur.reason === reason) return false;
-    const who = cur ? { harness: cur.harness, name: cur.name } : this.describe(ref);
+    const who = cur ? { harness: cur.harness, name: cur.name, host: cur.host ?? null } : this.describe(ref);
     this.items.set(id, {
       id,
       kind: 'need',
@@ -311,6 +314,7 @@ export class AttentionLedger {
       agentId: ref.agentId,
       harness: who.harness,
       name: who.name,
+      host: who.host ?? null,
       title: a.title,
       pending: a.pending,
       since: cur?.since ?? this.now(),

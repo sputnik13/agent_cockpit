@@ -1,12 +1,9 @@
 // @vitest-environment jsdom
 /**
- * Step 4, P4.5 small pieces: non-blocking navigation (`nav:set`), the New window request the dialog builds, and the
- * ⇧⌘O chord.
+ * Non-blocking navigation (`nav:set`).
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { useProjectsStore } from '@renderer/providerClient/projectsStore';
-import { newWindowRequest } from './NewWindowDialog';
-import { matchNewWindowShortcut, matchTabShortcut, newWindowShortcutLabel } from '../workspace/tabShortcuts';
 
 function mockApi(nav?: { set: ReturnType<typeof vi.fn> }, mainActive: string | null = 'b') {
   const projects = {
@@ -53,28 +50,5 @@ describe('projectsStore.navigate', () => {
     const projects = mockApi();
     await useProjectsStore.getState().navigate('b');
     expect(projects.activate).toHaveBeenCalledWith('b');
-  });
-});
-
-describe('newWindowRequest', () => {
-  it('builds a terminal or agent request, or says what is wrong with the directory', () => {
-    expect(newWindowRequest('p1', 'terminal', 'h2', ' /srv ')).toEqual({ projectId: 'p1', hostId: 'h2', kind: 'terminal', directory: '/srv' });
-    expect(newWindowRequest('p1', 'codex', 'local', '/r')).toEqual({ projectId: 'p1', hostId: 'local', kind: 'agent', harness: 'codex', directory: '/r' });
-    expect(newWindowRequest('p1', 'terminal', 'h2', '  ')).toBe('Enter a directory on that host.');
-    expect(newWindowRequest('p1', 'terminal', 'h2', 'srv')).toMatch(/absolute path/);
-  });
-});
-
-describe('⇧⌘O', () => {
-  const ev = (o: Partial<KeyboardEvent>) => ({ key: 'O', metaKey: false, ctrlKey: false, shiftKey: true, altKey: false, ...o }) as KeyboardEvent;
-  it('matches primary+Shift+O only, never a repeat, and clashes with no tab chord', () => {
-    expect(matchNewWindowShortcut(ev({ metaKey: true }), true)).toBe(true);
-    expect(matchNewWindowShortcut(ev({ ctrlKey: true }), false)).toBe(true);
-    expect(matchNewWindowShortcut(ev({ ctrlKey: true }), true)).toBe(false);
-    expect(matchNewWindowShortcut(ev({ metaKey: true, shiftKey: false }), true)).toBe(false);
-    expect(matchNewWindowShortcut(ev({ metaKey: true, repeat: true }), true)).toBe(false);
-    expect(matchNewWindowShortcut(ev({ metaKey: true, altKey: true }), true)).toBe(false);
-    expect(matchTabShortcut(ev({ metaKey: true }), true)).toBeNull();
-    expect(newWindowShortcutLabel(true)).toBe('⇧⌘O');
   });
 });

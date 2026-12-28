@@ -1,5 +1,5 @@
 /**
- * The JSONL client of `pi --mode rpc` over the helper's broker (docs/proposals/pi-harness.md "Adapter: commands and
+ * The JSONL client of `pi --mode rpc` over the helper's broker (docs/design/agent-pane-controls.md "Adapter: commands and
  * events"). Hand-written: one JSON object per line, split on LF only (the broker splits Pi's stdout on LF and sends
  * each line as one frame).
  *

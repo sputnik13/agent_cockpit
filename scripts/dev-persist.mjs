@@ -1,10 +1,9 @@
 /**
- * The persistent isolated dev mode: a temporary profile, a dedicated tmux socket
- * and mux home, all under one directory and KEPT across app quit and relaunch.
+ * The persistent isolated dev mode: a temporary profile and a dedicated mux home,
+ * both under one directory and KEPT across app quit and relaunch.
  * `--cleanup` ends what runs in them and removes the directory.
  */
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -18,7 +17,6 @@ export function persistResources(dir) {
     root,
     profile: join(root, 'profile'),
     muxHome: join(root, 'mux-home'),
-    tmuxSocket: `ac-persist-${createHash('sha256').update(root).digest('hex').slice(0, 10)}`,
   };
 }
 
@@ -51,14 +49,9 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export async function cleanupPersist(dir) {
   if (!existsSync(join(dir, MARKER))) throw new Error(`${dir} was not made by --persist; nothing was removed`);
-  const { root, profile, muxHome, tmuxSocket } = persistResources(dir);
+  const { root, profile, muxHome } = persistResources(dir);
   if (commandLines().some((p) => p.command.includes(`--user-data-dir=${profile}`))) {
     throw new Error('the app of this directory is still running; quit it first');
-  }
-  try {
-    execFileSync('tmux', ['-L', tmuxSocket, 'kill-server'], { stdio: 'ignore' });
-  } catch {
-    // No server was running.
   }
   // Agent hosts end on the hangup; the mux daemon of this home is ended by name.
   const owned = () =>

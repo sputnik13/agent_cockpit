@@ -10,9 +10,8 @@
  * callback fixtures under `src/shared/callback/fixtures` pin the cases a Go
  * mirror must agree on.
  *
- * Pure functions over `Uint8Array`: no Node `Buffer` dependency (like
- * `src/shared/tmux/codec.ts`), because `src/shared` is type-checked by the
- * renderer project too. Node `Buffer` values are `Uint8Array`s, so Node callers
+ * Pure functions over `Uint8Array`: no Node `Buffer` dependency, because
+ * `src/shared` is type-checked by the renderer project too. Node `Buffer` values are `Uint8Array`s, so Node callers
  * pass and receive them unchanged.
  */
 

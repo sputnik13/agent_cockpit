@@ -23,6 +23,7 @@ import { useNotesStore } from './notesStore';
 import { useProjectsStore } from '../providerClient';
 import { useWorkspaceControlsStore } from '../workspace/workspaceControlsStore';
 import { useToastStore } from '../ui';
+import { __resetPanelFocusForTest, registerPanelFocus } from '../workspace/panelFocus';
 
 const P = 'proj-notes';
 let nextId = 1;
@@ -51,6 +52,7 @@ async function renderWith(notes: NoteRecord[]): Promise<void> {
 }
 
 beforeEach(() => {
+  __resetPanelFocusForTest();
   useProjectsStore.setState({ activeId: P });
   useNotesStore.setState({ notes: [], loading: false, error: null });
   for (const f of Object.values(api.notes)) f.mockClear();
@@ -98,6 +100,36 @@ describe('NotesPanel', () => {
     });
     expect(api.notes.setResolved).toHaveBeenCalledWith(n.id, true);
     expect(api.notes.list).toHaveBeenCalledWith(P);
+  });
+
+  it('says so when resolving or deleting fails, and moves no focus', async () => {
+    const n = note({ body: 'Off by one' });
+    await renderWith([n]);
+    const focus = vi.fn();
+    const off = registerPanelFocus('notes', focus);
+    api.notes.setResolved.mockRejectedValueOnce(new Error('db locked'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Resolve note' }));
+    });
+    expect(useToastStore.getState().toasts[0]).toMatchObject({ tone: 'error', message: 'Could not resolve the note' });
+    api.notes.remove.mockRejectedValueOnce(new Error('db locked'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Delete note' }));
+    });
+    expect(useToastStore.getState().toasts.map((t) => t.message)).toContain('Could not delete the note');
+    expect(focus).not.toHaveBeenCalled();
+    off();
+  });
+
+  it('returns the keyboard to the panel after a note leaves the list', async () => {
+    await renderWith([note({ body: 'Off by one' })]);
+    const focus = vi.fn();
+    const off = registerPanelFocus('notes', focus);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Resolve note' }));
+    });
+    expect(focus).toHaveBeenCalledTimes(1);
+    off();
   });
 
   it('filters by text and says when the filter hides every note, with Clear filters', async () => {

@@ -4,10 +4,9 @@
  * profile's remembered sessions from `agentHeldSessions` (the real tab memory) and its cockpit-mux harness windows
  * from `agentTerminalSessions` (the real reader, over a real Unix socket: a fake daemon at a throwaway
  * `COCKPIT_MUX_HOME`), so a session another project's tab or terminal tab holds is never archived or deleted from
- * this one; and the delete dialog's terminal caveats from the real `agentTerminalCaveats` (the backend setting, a
- * tmux listing on a throwaway `AC_TMUX_SOCKET` that runs no server, the same mux home). Driven through the real
- * `registerIpc`, with only the agent module's helper-facing parts replaced (no helper is started, nothing is listed
- * from this machine's files, the real tmux socket is never asked).
+ * this one; and the delete dialog's terminal caveats from the real `agentTerminalCaveats` (the same mux home).
+ * Driven through the real `registerIpc`, with only the agent module's helper-facing parts replaced (no helper is
+ * started, nothing is listed from this machine's files).
  */
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,12 +14,12 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Channels } from '@shared/ipc/channels';
 import { SESSION_HELD_MESSAGE } from '@shared/agent/sessionActions';
-import { MUX_STOPPED_CAVEAT, TERMINAL_STANDING_CAVEAT, TERMINAL_TAB_CAVEAT } from '../agent/ipc';
+import { MUX_STOPPED_CAVEAT, TERMINAL_STANDING_CAVEAT } from '../agent/ipc';
 
 const h = vi.hoisted(() => {
   const state = {
     handlers: new Map<string, (e: unknown, req?: unknown) => Promise<unknown>>(),
-    settings: { deterministicSessionNames: false, tmuxPauseMode: false, terminalBackend: 'cockpit-mux' },
+    settings: {},
     saved: [] as unknown[],
     sessions: new Map<string, unknown>([['p1', { kind: 'local' }]]),
     /** What the real tab memory would answer: p3's remembered agent holds sess-0001. */
@@ -47,7 +46,6 @@ vi.mock('../providers', () => ({
     setWatchListener: () => undefined,
     onEviction: () => () => undefined,
     get: (id: string) => h.sessions.get(id),
-    getActive: () => undefined,
     callbackReady: () => Promise.resolve(),
     touch: () => undefined,
   },
@@ -57,7 +55,6 @@ vi.mock('../providers', () => ({
   // A distinct source per call, tagged with the project it was built for.
   localCallbackEnvironment: (projectId: string) => Object.assign(() => undefined, { projectId }),
 }));
-vi.mock('../providers/local/controlManager', () => ({ createLocalControlManager: () => ({}) }));
 vi.mock('../providers/remote', () => ({ RemoteProvider: h.RemoteProvider }));
 vi.mock('../store/projects', () => ({
   addProject: () => undefined,
@@ -88,11 +85,6 @@ vi.mock('../config', () => ({
   },
 }));
 vi.mock('../fonts', () => ({ listSystemFonts: async () => [] }));
-vi.mock('../sessions', () => ({
-  killCockpitSession: () => undefined,
-  killDetachedCockpitSessions: () => undefined,
-  listCockpitSessions: () => [],
-}));
 
 vi.mock('../agent', async (importOriginal) => {
   const real = await importOriginal<typeof import('../agent')>();
@@ -132,15 +124,11 @@ let cwd: string;
 let muxHome: string;
 let daemon: ReturnType<typeof fakeMuxSocketDaemon>;
 const priorMuxHome = process.env['COCKPIT_MUX_HOME'];
-const priorTmuxSocket = process.env['AC_TMUX_SOCKET'];
 beforeEach(async () => {
   cwd = realpathSync(mkdtempSync(join(tmpdir(), 'agent-hold-wiring-')));
   // Short: the daemon's socket lives in it.
   muxHome = mkdtempSync(join(tmpdir(), 'ahw-'));
   process.env['COCKPIT_MUX_HOME'] = muxHome;
-  // A socket name no server uses: the caveats' tmux listing never reaches the cockpit's own server.
-  process.env['AC_TMUX_SOCKET'] = `ahw-test-${process.pid}`;
-  h.settings.terminalBackend = 'cockpit-mux';
   h.showMessageBox.mockClear();
   daemon = fakeMuxSocketDaemon();
   await daemon.listen(muxHome);
@@ -162,8 +150,6 @@ afterEach(async () => {
   await daemon.close();
   if (priorMuxHome === undefined) delete process.env['COCKPIT_MUX_HOME'];
   else process.env['COCKPIT_MUX_HOME'] = priorMuxHome;
-  if (priorTmuxSocket === undefined) delete process.env['AC_TMUX_SOCKET'];
-  else process.env['AC_TMUX_SOCKET'] = priorTmuxSocket;
   rmSync(muxHome, { recursive: true, force: true });
   rmSync(cwd, { recursive: true, force: true });
 });
@@ -211,7 +197,7 @@ describe('earlier-session actions are gated on the real remembered sessions of t
     expect(h.localAction).not.toHaveBeenCalled();
   });
 
-  it("the delete dialog carries the real caveats: none for a running daemon, each when its condition holds", async () => {
+  it("the delete dialog carries the real caveats: none for a running daemon, the stopped-daemon one when it holds", async () => {
     const del = { ...req('sess-00000002'), action: 'delete' };
     const detail = async (): Promise<string> => {
       await expect(call(Channels.agentSessionAction, del)).resolves.toEqual({ ok: true, cancelled: true });
@@ -220,17 +206,12 @@ describe('earlier-session actions are gated on the real remembered sessions of t
     };
     const running = await detail();
     expect(running).toContain(TERMINAL_STANDING_CAVEAT);
-    expect(running).not.toContain(TERMINAL_TAB_CAVEAT);
     expect(running).not.toContain(MUX_STOPPED_CAVEAT);
-    h.settings.terminalBackend = 'session-per-tab';
-    expect(await detail()).toContain(TERMINAL_TAB_CAVEAT);
-    h.settings.terminalBackend = 'cockpit-mux';
     // The daemon stopped, its store kept: its windows were not checked.
     await daemon.close();
     writeFileSync(join(muxHome, 'state.db'), '');
     const stopped = await detail();
     expect(stopped).toContain(MUX_STOPPED_CAVEAT);
-    expect(stopped).not.toContain(TERMINAL_TAB_CAVEAT);
     expect(h.localAction).not.toHaveBeenCalled();
   });
 

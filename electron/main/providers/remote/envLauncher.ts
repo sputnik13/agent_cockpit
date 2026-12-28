@@ -1,32 +1,22 @@
 /**
  * Dev-environment launcher seam. Selected per the global `devEnv.mode` setting,
- * it decides HOW the control-mode tmux server is started on the host so a runaway
- * dev workload can be bounded. The provider depends on the {@link EnvLauncher}
- * interface, not the mode — new modes (devcontainer) are additive launchers
- * behind {@link createEnvLauncher}.
+ * it decides HOW a remote host's Cockpit mux daemon (and so every pane it starts)
+ * is started, so a runaway dev workload can be bounded. The provider depends on
+ * the {@link EnvLauncher} interface, not the mode.
  *
- * NOTE on granularity: the cockpit tmux server runs on the shared `-L
- * agent-cockpit` socket — one server per HOST, with one session per project. So
- * the systemd-scope cap bounds the host's whole cockpit dev workload (a global
- * limit), not a single project. True per-project isolation would need a
- * per-project socket and is a deferred follow-up.
+ * NOTE on granularity: one daemon serves every project on a host, so the
+ * systemd-scope cap bounds the host's whole cockpit dev workload (a global
+ * limit), not a single project. True per-project isolation is a deferred
+ * follow-up.
  */
 import type { RemoteTransport } from './transportTypes';
 import { DEFAULT_DEV_ENV_MEMORY_MB, DEFAULT_DEV_ENV_TASKS_MAX, type DevEnvConfig } from '@shared/settings';
+import { shellQuote } from '@shared/shell/quote';
 import { logger } from '../../logger';
-import {
-  backendProbeCommand,
-  killBackendCommand,
-  parseBackendProbe,
-  planBackendSwitch,
-  type BackendSwitchInfo,
-  type HostBackend,
-} from './hostBackend';
+import { MUX_DAEMON_PGREP } from './mux';
 
-/** Stable systemd scope unit for the per-host active backend (the shared cockpit
- *  tmux server OR the cockpit-mux daemon — only one backend runs at a time). */
+/** Stable systemd scope unit of the host's capped Cockpit mux daemon. */
 export const DEV_ENV_SCOPE_UNIT = 'cockpit-devenv';
-
 
 /** Host-RAM fallback when /proc/meminfo can't be read: the previous fixed default. */
 const UNKNOWN_HOST_MEMORY_MB = 16384;
@@ -46,71 +36,42 @@ export function parseHostMemKb(probeStdout: string): number | null {
 }
 
 export interface EnvLauncher {
-  /** Provision prerequisites before the control session is opened. */
+  /** Provision prerequisites before the project's terminals start. */
   ensure(): Promise<void>;
-  /** Wrap a per-invocation host command (identity for the shipped modes; the
-   *  reserved devcontainer mode would inject `docker exec …`). */
+  /** Wrap a per-invocation host command (identity for the shipped modes). */
   wrapExec(command: string): string;
   /** Wrap the bare cockpit-mux DAEMON start command so it runs inside the cap
    *  scope (identity when uncapped). Called at every daemon launch. */
   wrapDaemonStart(command: string): string;
 }
 
-export class EnvLauncherError extends Error {
-  readonly phase: 'not-implemented' | 'unsupported-host' | 'backend-switch-declined';
-  constructor(message: string, phase: 'not-implemented' | 'unsupported-host' | 'backend-switch-declined') {
-    super(message);
-    this.name = 'EnvLauncherError';
-    this.phase = phase;
-  }
-}
-
 export interface EnvLauncherContext {
   transport: Pick<RemoteTransport, 'exec'>;
-  /** systemd scope unit (per host/socket, stable). */
+  /** systemd scope unit (per host, stable). */
   scopeUnit: string;
   /** Host label for log messages. */
   hostLabel: string;
-  /** The bare `tmux -L <socket> start-server \; set …` command (NO shell env
-   *  prefix — systemd-run execs it directly; env is passed via --setenv). */
-  serverStartCmd: string;
-  /** Which payload the selected terminal backend runs on the host. */
-  backend: HostBackend;
-  /** tmux socket of the cockpit server (for probing / kill-server). */
-  tmuxSocket: string;
-  /** Asked before the OTHER backend is killed (ends every pane on the host).
-   *  Absent or false ⇒ ensure() throws `backend-switch-declined`, nothing killed. */
-  confirmBackendSwitch?: (info: BackendSwitchInfo) => Promise<boolean>;
 }
 
-/** Pure builder for the systemd-run scope wrapper around the server-start cmd.
+/** Pure builder for the systemd-run scope wrapper around the daemon start command.
  *  Unit-testable without a host. */
 export function systemdScopeWrap(
-  opts: { scopeUnit: string; memoryMaxMb: number; tasksMax?: number; denyBus?: boolean },
-  serverStartCmd: string,
+  opts: { scopeUnit: string; memoryMaxMb: number; tasksMax?: number },
+  command: string,
 ): string {
-  const denyBus = opts.denyBus ?? true;
   const tasks = opts.tasksMax ?? DEFAULT_DEV_ENV_TASKS_MAX;
   return (
     `systemd-run --user --scope --unit=${opts.scopeUnit} ` +
     `-p MemoryMax=${opts.memoryMaxMb}M -p MemorySwapMax=0 -p TasksMax=${tasks} ` +
     // OOMPolicy=continue: when the cap is hit, let the kernel OOM-kill only the
     // offending process(es) (MemoryOOMGroup defaults to no → per-process, not a
-    // cgroup-wide group kill) and KEEP the scope + tmux server running. Without
-    // it, systemd's default scope OOMPolicy marks the scope `failed` and tears
-    // the whole server down — every session/pane on the host dies, not just the
-    // runaway. Validated on a systemd-enabled Linux host (oom_kill>0, oom_group_kill=0, scope active).
-    `-p OOMPolicy=continue ` +
-    // denyBus=false is the cockpit-mux DAEMON payload: it spawns panes itself
-    // (never via systemd), so there is no scope-escape to gate, and denying the bus
-    // would only strip DBUS_SESSION_BUS_ADDRESS/XDG_RUNTIME_DIR from every user
-    // pane's environment for no benefit.
-    // `env -u …` denies the tmux SERVER the systemd user bus so a systemd-enabled
-    // tmux cannot move each new pane into its own uncapped `tmux-spawn-*.scope`
-    // (which escapes this cap, leaving only the idle server inside it). Panes then
-    // inherit the server's cgroup = the cap. BYOBU_DISABLE stays. The `-CC`
-    // opener client may keep its bus — only the server gates scope creation.
-    `${denyBus ? 'env -u DBUS_SESSION_BUS_ADDRESS -u XDG_RUNTIME_DIR BYOBU_DISABLE=1 ' : ''}${serverStartCmd}`
+    // cgroup-wide group kill) and KEEP the scope + daemon running. Without it,
+    // systemd's default scope OOMPolicy marks the scope `failed` and tears the
+    // whole daemon down — every pane on the host dies, not just the runaway.
+    // Validated on a systemd-enabled Linux host (oom_kill>0, oom_group_kill=0, scope active).
+    // The daemon spawns its panes itself (never via systemd), so they stay in the
+    // scope with no bus denial; the user bus stays in every pane's environment.
+    `-p OOMPolicy=continue ${command}`
   );
 }
 
@@ -132,37 +93,81 @@ const PREFLIGHT_PROBE =
   'printf "memkb=%s\\n" "$(awk \'/^MemTotal:/{print $2}\' /proc/meminfo 2>/dev/null)"';
 
 /**
- * Under Cockpit mux, say so (WARN) when the host still runs the cockpit tmux server
- * and this connect does not remove it: only the systemd-scope launcher ends the
- * other backend, after the per-host confirm, so with straight tmux or a host that
- * cannot run the scope a leftover server (and every pane in it) keeps running
- * outside the app. Nothing is killed here: a kill without the confirm is not
- * allowed. Best-effort: a failed probe says nothing.
+ * Where the host's Cockpit mux daemon runs relative to the scope unit. `daemon=1` alone only says that a mux daemon
+ * of this user and home runs SOMEWHERE (`MUX_DAEMON_PGREP`); whether it runs IN the unit is read by comparing each
+ * daemon pid's cgroup (`/proc/<pid>/cgroup`, the cgroup v2 `0::` line) with the unit's `ControlGroup`. A failed
+ * `pgrep` prints `daemon=?` (quoted: an unquoted `?` is a glob, and zsh refuses an unmatched one).
  */
-export async function warnTmuxLeftUnderMux(ctx: EnvLauncherContext, why: string): Promise<void> {
-  if (ctx.backend !== 'mux') return;
-  const probe = await ctx.transport
-    .exec(backendProbeCommand({ tmuxSocket: ctx.tmuxSocket, scopeUnit: ctx.scopeUnit }), { timeoutMs: 5_000 })
-    .catch(() => null);
-  const state = probe ? parseBackendProbe(probe.stdout) : null;
-  if (!state?.tmux) return;
-  logger.warn(
-    `dev-env: the cockpit tmux server is still running on ${ctx.hostLabel} although the terminal backend is ` +
-      `cockpit-mux; it was not stopped (${why}), so its panes keep running outside the app. ` +
-      `To end it: tmux -L ${ctx.tmuxSocket} kill-server on that host, or use the systemd-scope dev environment ` +
-      'and reconnect (it asks before it ends the other backend)',
-    'dev-env',
-  );
+const SCOPE_STATE_PROBE =
+  'if systemctl --user is-active -q ${UNIT}; then echo scope=1; else echo scope=0; fi; ' +
+  'printf "unitcg=%s\\n" "$(systemctl --user show -p ControlGroup --value ${UNIT} 2>/dev/null)"; ' +
+  `pids=$(${MUX_DAEMON_PGREP} 2>/dev/null </dev/null); rc=$?; ` +
+  'case $rc in ' +
+  '0) echo daemon=1; printf "%s\\n" "$pids" | while read -r p; do ' +
+  'test -n "$p" && printf "dcg=%s\\n" "$(sed -n "s/^0:://p" "${PROC}/$p/cgroup" 2>/dev/null)"; done ;; ' +
+  "1) echo daemon=0 ;; *) echo 'daemon=?' ;; esac";
+
+/**
+ * Where the mux daemon runs: `inside` the unit's cgroup, `outside` it (running, but not in the unit), `none` (no
+ * daemon of this user and home), or `unknown` (pgrep failed, or the cgroups could not be compared).
+ */
+export type DaemonPlacement = 'inside' | 'outside' | 'none' | 'unknown';
+
+export interface ScopeState {
+  /** The scope unit is active. */
+  held: boolean;
+  daemon: DaemonPlacement;
 }
 
-/** Straight tmux — no cap. The shipped default fallback and an explicit choice. */
-class TmuxLauncher implements EnvLauncher {
-  constructor(private readonly ctx: EnvLauncherContext) {}
+/** The command that prints {@link parseScopeState}'s input for `scopeUnit`. `procRoot` exists for tests only. */
+export function scopeStateCommand(scopeUnit: string, procRoot = '/proc'): string {
+  return SCOPE_STATE_PROBE.split('${UNIT}').join(`${scopeUnit}.scope`).split('${PROC}').join(procRoot);
+}
 
-  async ensure(): Promise<void> {
-    // The opener starts an uncapped server itself; this mode never ends the other backend.
-    await warnTmuxLeftUnderMux(this.ctx, 'the straight-tmux dev environment does not switch backends');
+/** `cgroup` is the unit's cgroup or a cgroup below it. */
+function withinCgroup(cgroup: string, unitCgroup: string): boolean {
+  return cgroup === unitCgroup || cgroup.startsWith(`${unitCgroup}/`);
+}
+
+/** Parse the scope probe; null when its scope line is missing. Pure. */
+export function parseScopeState(stdout: string): ScopeState | null {
+  const scope = /^scope=([01])$/m.exec(stdout)?.[1];
+  if (scope === undefined) return null;
+  const held = scope === '1';
+  const daemon = /^daemon=([01?])$/m.exec(stdout)?.[1];
+  if (daemon === '0') return { held, daemon: 'none' };
+  if (daemon !== '1') return { held, daemon: 'unknown' };
+  // A daemon runs. With the unit inactive it cannot be in it.
+  if (!held) return { held, daemon: 'outside' };
+  const unitCgroup = /^unitcg=(.*)$/m.exec(stdout)?.[1]?.trim() ?? '';
+  const cgroups = [...stdout.matchAll(/^dcg=(.*)$/gm)].map((m) => (m[1] ?? '').trim());
+  if (unitCgroup !== '' && cgroups.some((cg) => cg !== '' && withinCgroup(cg, unitCgroup))) {
+    return { held, daemon: 'inside' };
   }
+  // Every daemon's cgroup was read and none is in the unit: it runs outside. Anything less is unknown.
+  if (unitCgroup !== '' && cgroups.length > 0 && cgroups.every((cg) => cg !== '')) return { held, daemon: 'outside' };
+  return { held, daemon: 'unknown' };
+}
+
+/**
+ * The daemon start command with the scope decided AT START TIME: when the unit is already active (held by an older
+ * payload, a foreign process, or leftover panes) `systemd-run --unit` would fail and the host would get no daemon,
+ * so the daemon starts plainly (uncapped; the next connect's `ensure()` warns); otherwise it starts in the scope.
+ * One `sh -c` that `exec`s the daemon, so the started process is the daemon itself. Pure.
+ */
+export function scopedDaemonStart(
+  opts: { scopeUnit: string; memoryMaxMb: number; tasksMax?: number },
+  command: string,
+): string {
+  const script =
+    `if systemctl --user is-active -q ${opts.scopeUnit}.scope; then exec ${command}; fi; ` +
+    `exec ${systemdScopeWrap(opts, command)}`;
+  return `sh -c ${shellQuote(script)}`;
+}
+
+/** No cap: the daemon starts as a plain process. An explicit choice. */
+class NoCapLauncher implements EnvLauncher {
+  async ensure(): Promise<void> {}
   wrapExec(command: string): string {
     return command;
   }
@@ -172,13 +177,13 @@ class TmuxLauncher implements EnvLauncher {
 }
 
 /**
- * Start the shared cockpit tmux server inside a memory-capped systemd transient
- * scope. Preflight first; on ANY failure fall back to uncapped tmux with a
+ * Start the host's Cockpit mux daemon inside a memory-capped systemd transient
+ * scope. Preflight first; on ANY failure the daemon starts uncapped with a
  * surfaced WARN (never a hard block, never silent). `wrapExec` is identity: the
- * cap is on the server, so every `-CC` attach and pane inherits it.
+ * cap is on the daemon, so every pane it starts inherits it.
  */
 class SystemdScopeLauncher implements EnvLauncher {
-  /** Set by ensure() once preflight passed: the daemon start may enter the scope. */
+  /** Set by ensure() once preflight passed: a daemon start may enter the scope (decided when it starts). */
   private capActive = false;
 
   constructor(
@@ -196,65 +201,15 @@ class SystemdScopeLauncher implements EnvLauncher {
     return command;
   }
 
-  /** The scope holds the daemon only when preflight passed. No `is-active` guard:
-   *  the daemon is only started when its socket is absent (no live daemon), and a
-   *  scope with no processes is garbage-collected by systemd. */
+  /** Once preflight passed every daemon start decides the scope itself, when it runs ({@link scopedDaemonStart}):
+   *  a free unit is entered, an active one (whoever holds it) is left alone and the daemon starts uncapped rather
+   *  than not at all. The daemon is only started when no daemon runs (its socket is absent or stale). */
   wrapDaemonStart(command: string): string {
     if (!this.capActive) return command;
-    return systemdScopeWrap(
-      { scopeUnit: this.ctx.scopeUnit, memoryMaxMb: this.memoryMaxMb, tasksMax: this.tasksMax, denyBus: false },
+    return scopedDaemonStart(
+      { scopeUnit: this.ctx.scopeUnit, memoryMaxMb: this.memoryMaxMb, tasksMax: this.tasksMax },
       command,
     );
-  }
-
-  /**
-   * One scope, payload = the selected backend. If the OTHER backend's process is
-   * running on the host (capped or a pre-cap leftover), stop it first (after the
-   * user confirms: it ends every pane on the host) so the new backend starts
-   * inside the scope. An uncapped process of the SAME backend is left alone.
-   */
-  private async reconcileBackend(): Promise<void> {
-    const { transport, scopeUnit, hostLabel, backend, tmuxSocket } = this.ctx;
-    const probe = await transport
-      .exec(backendProbeCommand({ tmuxSocket, scopeUnit }), { timeoutMs: 5_000 })
-      .catch(() => null);
-    const state = probe ? parseBackendProbe(probe.stdout) : null;
-    if (!state) {
-      logger.warn(`dev-env: could not probe running backend on ${hostLabel}; not switching`, 'dev-env');
-      return;
-    }
-    const plan = planBackendSwitch(state, backend);
-    if (plan.kill) {
-      const ok = this.ctx.confirmBackendSwitch
-        ? await this.ctx.confirmBackendSwitch({ host: hostLabel, from: plan.kill, to: backend })
-        : false;
-      if (!ok) {
-        throw new EnvLauncherError(
-          `backend switch on ${hostLabel} declined: ${plan.kill} left running`,
-          'backend-switch-declined',
-        );
-      }
-      logger.warn(`dev-env: stopping ${plan.kill} on ${hostLabel} to switch to ${backend}`, 'dev-env');
-      const killed = await transport
-        .exec(killBackendCommand(plan.kill, tmuxSocket), { timeoutMs: 10_000 })
-        .catch(() => null);
-      if (!killed || (killed.code !== 0 && killed.code !== null)) {
-        logger.warn(`dev-env: stopping ${plan.kill} on ${hostLabel} failed; continuing`, 'dev-env');
-      }
-      // The scope held the old payload (the wanted one was absent): release it so
-      // the new payload can claim the unit name.
-      if (state.scope && !state[backend]) {
-        await transport
-          .exec(`systemctl --user stop ${scopeUnit}.scope 2>/dev/null; true`, { timeoutMs: 10_000 })
-          .catch(() => null);
-      }
-    } else if (plan.sameBackendUncapped) {
-      logger.warn(
-        `dev-env: ${backend} already running on ${hostLabel} outside ${scopeUnit}.scope ` +
-          `(started before the cap); it stays uncapped until it is restarted`,
-        'dev-env',
-      );
-    }
   }
 
   /** A scope that is already running keeps the limits it was created with, so push the
@@ -272,81 +227,82 @@ class SystemdScopeLauncher implements EnvLauncher {
     if (out === 'applied') {
       logger.info(`dev-env limits applied to running ${unit} on ${hostLabel}: MemoryMax=${this.memoryMaxMb}M TasksMax=${this.tasksMax}`, 'dev-env');
     } else if (out !== 'inactive') {
-      logger.warn(`dev-env: could not update limits of running ${unit} on ${hostLabel}; they apply after the server is restarted`, 'dev-env');
+      logger.warn(`dev-env: could not update limits of running ${unit} on ${hostLabel}; they apply after the daemon is restarted`, 'dev-env');
     }
   }
 
   async ensure(): Promise<void> {
-    const { transport, scopeUnit, hostLabel, serverStartCmd, backend } = this.ctx;
+    const { transport, scopeUnit, hostLabel } = this.ctx;
     const probe = await transport.exec(PREFLIGHT_PROBE, { timeoutMs: 5_000 }).catch(() => null);
     const reason = probe ? preflightReason(probe.stdout) : 'preflight probe failed';
     if (reason) {
       logger.warn(`dev-env uncapped on ${hostLabel}: ${reason}`, 'dev-env');
-      // The backend switch below needs the scope, so it is skipped too.
-      await warnTmuxLeftUnderMux(this.ctx, `the host cannot run the capped dev environment: ${reason}`);
-      return; // graceful fallback — the opener / daemon launcher starts uncapped.
+      return; // graceful fallback — the daemon launcher starts uncapped.
     }
     this.memoryMaxMb = effectiveMemoryMaxMb(this.configuredMemoryMaxMb, parseHostMemKb(probe?.stdout ?? ''));
-    await this.reconcileBackend();
-    await this.applyToRunningScope();
-    if (backend === 'mux') {
-      // The daemon is started lazily by RemoteMuxLauncher (through
-      // wrapDaemonStart); NO tmux server is started under the mux backend.
-      this.capActive = true;
-      logger.info(
-        `dev-env capped on ${hostLabel}: cockpit-mux daemon will start in ${scopeUnit}.scope MemoryMax=${this.memoryMaxMb}M`,
+    const unit = `${scopeUnit}.scope`;
+    // From here every daemon start goes through scopedDaemonStart, which enters the unit only when it is free.
+    this.capActive = true;
+    const read = await transport.exec(scopeStateCommand(scopeUnit), { timeoutMs: 5_000 }).catch(() => null);
+    const state = read ? parseScopeState(read.stdout) : null;
+    const nothingStopped = 'nothing was stopped';
+    if (!state) {
+      logger.warn(
+        `dev-env: could not read the state of ${unit} on ${hostLabel}; no limit was pushed onto it, and a daemon ` +
+          'started from now enters it only if it is free',
         'dev-env',
       );
       return;
     }
-    // Idempotent: only create the capped server if the scope isn't already up.
-    // (If a server is already running OUTSIDE a scope — e.g. started uncapped by
-    // a prior connect — this no-ops the start and leaves it uncapped until the
-    // server is restarted; logged below when the scope didn't come up.)
-    const cmd =
-      `systemctl --user is-active ${scopeUnit}.scope >/dev/null 2>&1 || ` +
-      systemdScopeWrap({ scopeUnit, memoryMaxMb: this.memoryMaxMb, tasksMax: this.tasksMax }, serverStartCmd);
-    const res = await transport.exec(cmd, { timeoutMs: 10_000 }).catch((e: unknown) => {
-      logger.warn(`dev-env uncapped on ${hostLabel}: scope start failed (${String(e)})`, 'dev-env');
-      return null;
-    });
-    if (res && res.code !== 0 && res.code !== null) {
-      logger.warn(
-        `dev-env uncapped on ${hostLabel}: scope start exited ${res.code}: ` +
-          `${res.stderr.trim() || res.stdout.trim()}`,
-        'dev-env',
-      );
-    } else if (res) {
-      logger.info(`dev-env capped on ${hostLabel}: ${scopeUnit}.scope MemoryMax=${this.memoryMaxMb}M`, 'dev-env');
+    switch (state.daemon) {
+      case 'inside':
+        // Our daemon runs in the unit: the limits it was created with are pushed up to date.
+        await this.applyToRunningScope();
+        logger.info(`dev-env capped on ${hostLabel}: the cockpit-mux daemon runs in ${unit} MemoryMax=${this.memoryMaxMb}M`, 'dev-env');
+        return;
+      case 'outside':
+        // Started before the cap, or while the unit was held by something else. Warned on every connect until the
+        // daemon is restarted; the unit (if active) is not ours, so nothing is pushed onto it.
+        logger.warn(
+          `dev-env uncapped on ${hostLabel}: the cockpit-mux daemon already runs outside ${unit}` +
+            `${state.held ? `, and ${unit} is active without it` : ''}; it stays uncapped until it is restarted and ` +
+            `${nothingStopped}. To cap it, stop the daemon ` +
+            `${state.held ? `and end what holds the scope ('systemctl --user status ${unit}' on that host) ` : ''}` +
+            'and reconnect',
+          'dev-env',
+        );
+        return;
+      case 'unknown':
+        logger.warn(
+          `dev-env: could not tell on ${hostLabel} whether the cockpit-mux daemon runs in ${unit}; no limit was ` +
+            `pushed onto it, ${nothingStopped}, and a daemon started from now enters it only if it is free`,
+          'dev-env',
+        );
+        return;
+      case 'none':
+        if (state.held) {
+          // The unit name is taken and no daemon of ours runs: something else holds it. The daemon starts without the
+          // cap (scopedDaemonStart) and whatever holds the scope is not ours to stop.
+          logger.warn(
+            `dev-env uncapped on ${hostLabel}: ${unit} is already active and no Cockpit mux daemon runs in it; the ` +
+              `daemon starts without the memory cap and ${nothingStopped}. To cap it again, end what holds the scope ` +
+              `('systemctl --user status ${unit}' on that host) and reconnect`,
+            'dev-env',
+          );
+          return;
+        }
+        // The daemon is started lazily by RemoteMuxLauncher (through wrapDaemonStart).
+        logger.info(
+          `dev-env capped on ${hostLabel}: cockpit-mux daemon will start in ${unit} MemoryMax=${this.memoryMaxMb}M`,
+          'dev-env',
+        );
+        return;
     }
   }
 }
 
-/** Reserved: a future Docker/devcontainer mode. Not runtime-supported yet. */
-class DevcontainerLauncher implements EnvLauncher {
-  private fail(): never {
-    throw new EnvLauncherError('devcontainer mode is not yet supported', 'not-implemented');
-  }
-  async ensure(): Promise<void> {
-    this.fail();
-  }
-  wrapExec(): string {
-    return this.fail();
-  }
-  wrapDaemonStart(): string {
-    return this.fail();
-  }
-}
-
-/** Select the launcher for the (global) dev-env config. */
+/** Select the launcher for the (global) dev-env config: the cap, or none. */
 export function createEnvLauncher(devEnv: DevEnvConfig, ctx: EnvLauncherContext): EnvLauncher {
-  switch (devEnv.mode) {
-    case 'tmux':
-      return new TmuxLauncher(ctx);
-    case 'systemd-scope':
-      return new SystemdScopeLauncher(ctx, devEnv.memoryMaxMb, devEnv.tasksMax);
-    default:
-      // 'devcontainer' (reserved) or any unexpected value.
-      return new DevcontainerLauncher();
-  }
+  if (devEnv.mode === 'systemd-scope') return new SystemdScopeLauncher(ctx, devEnv.memoryMaxMb, devEnv.tasksMax);
+  return new NoCapLauncher();
 }

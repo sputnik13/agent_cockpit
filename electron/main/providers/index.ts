@@ -3,40 +3,24 @@
  * factories and a SessionManager backed by the SQLite project store. main
  * imports `sessionManager` to drive project activation and IPC routing.
  */
-import { app, BrowserWindow, dialog } from 'electron';
+import { app } from 'electron';
 import type { CallbackEnvironmentSource } from '@shared/callback/env';
-import { getProject, setActiveProjectId } from '../store/projects';
+import { getProject, listProjects, setActiveProjectId } from '../store/projects';
 import { CallbackBroker } from '../callback/broker';
 import { createLocalCliLinker } from '../callback/cliLink';
 import { localCallbackEnvironmentSource } from '../callback/localEnvironment';
 import { LocalProvider } from './local';
 import { RemoteProvider } from './remote';
 import { helperDistDir } from './remote/helper';
-import { backendSwitchPrompt, type BackendSwitchInfo } from './remote/hostBackend';
 import { HostConnectionManager } from './remote/hostConnection';
 import { callbackHooksFor, ProviderRegistry } from './registry';
 import { SessionManager } from './sessionManager';
 import type { ConnectionSpec } from './types';
 import { LocationManager } from '../locations/locationManager';
 import { homeLocationOfSpec } from '../locations/hostIds';
+import { projectRootsOnHost } from '../locations/service';
 import { diffCache, locationCacheId } from './diffCache';
 import { defaultHomeLocation } from './sessionManager';
-
-/** Native confirmation before a connect ends the other backend's panes on a host. */
-async function confirmBackendSwitch(info: BackendSwitchInfo): Promise<boolean> {
-  const { message, detail } = backendSwitchPrompt(info);
-  const options = {
-    type: 'warning' as const,
-    buttons: ['Cancel', 'Stop and switch'],
-    defaultId: 0,
-    cancelId: 0,
-    message,
-    detail,
-  };
-  const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
-  const res = win ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
-  return res.response === 1;
-}
 
 /**
  * The connection owner of every remote host: N remote projects on one host share
@@ -47,7 +31,7 @@ export const hostConnections = new HostConnectionManager();
 
 function buildRegistry(): ProviderRegistry {
   const registry = new ProviderRegistry();
-  // An attachment to another host (P4.5) gets no callback hooks at all (`callbackHooksFor`): nothing is bound,
+  // An attachment to another host gets no callback hooks at all (`callbackHooksFor`): nothing is bound,
   // injected or handled for it, local or remote.
   registry.register('local', (input) => {
     const { projectId, spec } = input;
@@ -64,7 +48,6 @@ function buildRegistry(): ProviderRegistry {
       // request here; the SAME decision function as the local listener, bound to
       // THIS project (never the ambiently active one).
       ...callbackHooksFor(input, { handleCallback: (request: unknown) => callbackBroker.handle(projectId, request) }),
-      confirmBackendSwitch: confirmBackendSwitch,
       hosts: hostConnections,
     });
   });
@@ -91,6 +74,8 @@ export const sessionManager: SessionManager = new SessionManager(providerRegistr
       return defaultHomeLocation(projectId, spec); // never lose the watch to a store failure
     }
   },
+  // Every project's folder on a host: a panel location that contains one is held read-only, never watched.
+  projectRootsOn: (hostId) => projectRootsOnHost(listProjects(), homeLocationOfSpec, hostId),
   // One primary watch per live location; a released location's location-addressed diff bundles go with it.
   locations: new LocationManager({ onReleased: (location) => diffCache.evictProject(locationCacheId(location)) }),
   // A local session serves its terminal callback socket for exactly as long as

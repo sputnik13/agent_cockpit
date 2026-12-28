@@ -52,7 +52,7 @@ describe('agent panes report', () => {
     ]);
   });
 
-  it('MAP7 (renderer half): supported:false (unknown-operation daemon, tmux backend) changes nothing: no tab, no placement', async () => {
+  it('MAP7 (renderer half): supported:false (unknown-operation daemon) changes nothing: no tab, no placement', async () => {
     h.reconcilePanes.mockResolvedValue({ projectId: 'p1', supported: false, canCreate: false, panes: [], created: [] });
     await syncAgentPanes('p1');
     expect(useAgentPanesStore.getState().byProject['p1']?.supported).toBe(false);

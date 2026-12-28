@@ -221,11 +221,10 @@ Introduced by [ui-ux-revamp.md](ui-ux-revamp.md) ("Preferences redesign"), in
   a refusal message under the description in the removed colour (an `alert`).
   Rows are separated by a hairline. In search results the description starts
   with the row's category and the matched words are marked.
-- **Tag chip** (shown only where it holds; the renderer's "Rebuilds terminals
-  now" only under tmux control mode): a fully rounded 16px-high 10px label in a
+- **Tag chip** (shown only where it holds): a fully rounded 16px-high 10px label in a
   `--color-edge-strong` outline in the secondary colour: "Applies on next
-  connect", "New sessions only", "Rebuilds terminals now"; "Experimental" is
-  in the warn colour with a warn outline.
+  connect", "New sessions only"; "Experimental" is in the warn colour with a warn
+  outline.
 - **Switch:** a 28 by 16px track with its state in words beside it ("On",
   "Off"); the role is `switch`, named by the row.
 - **Number field:** right-aligned digits in a 28px field with its unit after
@@ -451,7 +450,7 @@ Introduced by [ui-ux-revamp.md](ui-ux-revamp.md) ("One header row per panel grou
 [workspace/GroupHeaderActions.tsx](../../src/renderer/workspace/GroupHeaderActions.tsx),
 [workspace/dockview-theme.css](../../src/renderer/workspace/dockview-theme.css),
 [workspace/UnifiedTabStrip.tsx](../../src/renderer/workspace/UnifiedTabStrip.tsx) and
-[tmux/PaneXterm.tsx](../../src/renderer/tmux/PaneXterm.tsx).
+[terminal/TerminalPanel.tsx](../../src/renderer/terminal/TerminalPanel.tsx).
 
 - **Group header actions:** one header row per Dockview group, with an `--color-edge` bottom
   line. Dockview's tabs are on the left; the active panel's actions are a labelled group ("Changes
@@ -466,15 +465,10 @@ Introduced by [ui-ux-revamp.md](ui-ux-revamp.md) ("One header row per panel grou
   button; a click outside it or focus moving out of it (Tab past its last control) closes it.
   Nothing in a header is clipped.
 - **Terminal strip in the header:** the terminal group's header is its tab strip: it takes the
-  room after Dockview's tab, scrolls its tabs, and ends in the pane actions (split right, split
-  down, zoom, refresh with a chevron menu, kill), then All tabs and New. The pane actions collapse
-  into "More pane actions" before the tabs are squeezed.
-- **Refresh menu:** a chevron icon button beside Refresh opens a menu of the two refreshes, each
-  with one line on what it does ("Redraw this tab", "Reload from tmux").
-- **Active-pane mark:** in a split, a 2px `--color-accent` line along the top of the active pane
-  and the pane label in its lower-right corner: 10px monospace `--color-dim` text, `--color-panel`
-  fill, `--color-edge-strong` border, 3px radius ("pane 2 of 3 · 80×24"). Both are overlays that
-  take no rows and ignore the pointer. A single pane has no mark.
+  room after Dockview's tab, scrolls its tabs, and ends in the pane actions ("Reset terminal
+  (reattach session)", an icon button, and Sessions), then All tabs and New tab. Split and zoom
+  are keyboard commands (Preferences, Keyboard). The pane actions collapse into "More pane
+  actions" before the tabs are squeezed.
 - **Tab menu:** opened from a tab by right-click, Shift+F10 or the menu key: Rename (F2), Move
   left, Move right, a separator, then Close tab (Delete) in the danger tone. A disabled item says
   why on its second line.
@@ -806,10 +800,15 @@ As built:
   `--color-elev` wash and `--color-fg-strong` text when pinned, so the mode is
   carried by fill and word, never by colour alone. Named "Panels show
   <directory> on <host>, following the active window" (or ", pinned"); its
-  native tooltip gives the full directory and host. Enter or a click opens the
+  native tooltip gives the full directory and host. A shown location that
+  nothing watches adds the words "not live" in `--color-warn` after the mode
+  word (never colour alone: the words carry it), ", not updated live" to the
+  name, and a note line at the top of the menu and in the tooltip saying why
+  and what updates the panels. Enter or a click opens the
   shared Menu: the two modes as checked items, then a separator, a "Pin to"
-  label and the project's other locations on its own host (a description says
-  "The project directory" or "A window of this project"). The focus ring is the
+  label and the project's other locations on every host (a description says
+  "The project directory" or "A window of this project", followed by "on <host>"
+  when the location is on another host than the shown one). The focus ring is the
   standard one. One `aria-live="polite"` region (no status role), placed outside
   every panel, announces "Panels now show <directory> on <host>" when the
   location changes within a project.

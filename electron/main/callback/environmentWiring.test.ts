@@ -85,7 +85,7 @@ describe('production wiring: provider-side callback environment', () => {
     expect(source()).toBeUndefined();
   });
 
-  it('exposes the same source to the lazily created control-mode managers', async () => {
+  it('answers a later reader of the same project with the same bound socket', async () => {
     await callbackBroker.startLocalListener('w3');
     const socket = join(fakes.userData, 'callback', `${projectHash('w3')}.sock`);
     expect(localCallbackEnvironment('w3')()?.vars.COCKPIT_CALLBACK_SOCK).toBe(socket);

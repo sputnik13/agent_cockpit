@@ -54,6 +54,8 @@ export interface AgentWindowSink {
   /** The agent has a tab: record it (an existing record is left as is, except a closed mark is lifted). */
   opened(w: AgentWindowOpen): void;
   renamed(agentId: string, title: string | null): void;
+  /** Its session moved to another directory (a `/cd`). Optional: a sink that keeps no directory ignores it. */
+  moved?(agentId: string, directory: string): void;
   /** The user closed it while its pane could not be destroyed. */
   closed(agentId: string): void;
   /** Its tab memory left (a user close, or nothing can resume it). */
@@ -120,6 +122,23 @@ export class WindowRegistry implements AgentWindowSink {
     }
   }
 
+  /**
+   * Whether an agent session has its record on ANOTHER host than `hostId`: a broker a helper on `hostId` lists under
+   * that id is then that other host's session, reached through a second host record of the same account, and not
+   * `hostId`'s. The tab memory is reconciled first (a record whose address moved to a new host id follows it before
+   * this answers). A failed read is false: nothing is known, as for no record.
+   */
+  elsewhere(hostId: string, agentId: string): boolean {
+    try {
+      this.deps.ready?.();
+      const r = this.get(agentId);
+      return r !== null && r.hostId !== hostId;
+    } catch (err) {
+      this.deps.warn?.(`agent window record not read: ${errorText(err)}`);
+      return false;
+    }
+  }
+
   opened(w: AgentWindowOpen): void {
     this.write(w.projectId, () => {
       const db = this.deps.db();
@@ -166,6 +185,15 @@ export class WindowRegistry implements AgentWindowSink {
     });
   }
 
+  moved(agentId: string, directory: string): void {
+    const cur = this.read(agentId);
+    if (!cur || cur.directory === directory) return;
+    this.write(cur.projectId, () => {
+      updateWindowOn(this.deps.db(), cur.id, { directory });
+      return true;
+    });
+  }
+
   closed(agentId: string): void {
     const cur = this.read(agentId);
     if (!cur || cur.closedAt !== null) return;
@@ -196,7 +224,7 @@ export class WindowRegistry implements AgentWindowSink {
   }
 
   /**
-   * Move the agent's record to another project (step 4, P4.6; the only way its project changes). Unlike the sink's
+   * Move the agent's record to another project (step 4; the only way its project changes). Unlike the sink's
    * writes this throws, so a move that could not be recorded is refused; both projects are announced.
    */
   move(agentId: string, toProjectId: string): void {

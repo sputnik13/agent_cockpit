@@ -28,16 +28,15 @@ import {
 } from '@shared/agent/terminalCommand';
 import { resolveCallbackEnvironment } from '../../callback/resolveEnvironment';
 import type { MuxClient } from './muxClient';
-import type { RemoteMuxConnectionManager } from './muxConnection';
 
 const OUTPUT_POLL_MS = 20;
 const EXIT_FINALIZE_RETRY_MS = 50;
 const HYDRATED_SCROLLBACK_ROWS = 1_000;
-// Match the legacy remote tmux path: Cockpit terminals use the remote account's
-// default interactive shell with Byobu explicitly disabled. The tiny /bin/sh
-// trampoline expands the daemon's $SHELL then execs it, so it is never the
-// pane's lasting process. A login shell sourced host profile hooks and could
-// start a nested Byobu/tmux inside the daemon-owned mux pane.
+// Cockpit terminals use the remote account's default interactive shell with
+// Byobu explicitly disabled. The tiny /bin/sh trampoline expands the daemon's
+// $SHELL then execs it, so it is never the pane's lasting process. A login shell
+// sourced host profile hooks and could start a nested Byobu session inside the
+// daemon-owned mux pane.
 //
 // The trampoline is where the callback variables enter a mux pane: the daemon
 // spawns the pane itself and sets no pane identity, so the project's variables
@@ -79,7 +78,7 @@ export class AgentPanesUnsupportedError extends Error {
 }
 
 /**
- * The daemon of this connection does not know `window.move` (step 4, P4.6): it predates it. A reconnect of the project
+ * The daemon of this connection does not know `window.move`: it predates it. A reconnect of the project
  * updates it (the app's live upgrade); nothing was moved.
  */
 /** The Run panel's private tty key (its own one-pane logical session; never a workspace tab). */
@@ -282,6 +281,33 @@ interface MuxTerminal {
   opening: Promise<boolean>;
 }
 
+type FreshMuxTerminalInit = Pick<
+  MuxTerminal,
+  'id' | 'sessionId' | 'paneId' | 'cwd' | 'cols' | 'rows' | 'cellWidth' | 'cellHeight' | 'opening'
+> & { rendererFeatures: readonly string[] };
+
+/** A just-published terminal: no output yet, sequence 1, nothing closed or stolen. */
+export function freshMuxTerminal(init: FreshMuxTerminalInit): MuxTerminal {
+  return {
+    ...init,
+    resizeChain: Promise.resolve(),
+    resizeGeneration: 0,
+    nextSequence: 1,
+    dataHandlers: new Set(),
+    exitHandlers: new Set(),
+    buffered: [],
+    pollTimer: null,
+    finalizingExit: false,
+    finalizeTimer: null,
+    pollGeneration: 0,
+    closed: false,
+    recovered: false,
+    waitingForReconnect: false,
+    stolen: false,
+    rendererFeatures: [...init.rendererFeatures],
+  };
+}
+
 /**
  * Adapts the cockpit-mux request protocol to Cockpit's established terminal
  * contract. It keeps one daemon-owned session per terminal key and re-attaches
@@ -299,19 +325,33 @@ export class RemoteMuxTerminalManager {
   /** Stable keys deliberately destroyed in this manager lifetime. */
   private readonly retired = new Set<string>();
   /**
-   * Keys whose window moved to another project (step 4, P4.6): never created again here (a remount would otherwise
+   * Keys whose window moved to another project: never created again here (a remount would otherwise
    * start a second shell under the same key in this project); attached again whenever this project lists them (the
    * window moved back: the inventory is read before this set).
    */
   private readonly movedAway = new Set<string>();
+  /** The directory of each window {@link createWindow} made, until its key is attached (its splits start there). */
+  private readonly createdCwd = new Map<string, string>();
+  /**
+   * The tail of main's own window creates ({@link createWindow}). They run one at a time, so a create decides "is
+   * there a terminal session to put this window in?" on a topology read made AFTER the create before it settled.
+   * Two creates on a project with no terminal would otherwise both read "none" and make a session each, and the
+   * strip shows the windows of one session only.
+   */
+  private windowCreates: Promise<void> = Promise.resolve();
+  /**
+   * The terminal opens ({@link open}, never Run's) that have not yet found their pane or created their session.
+   * A {@link createWindow} waits for them before it reads the topology, so it opens its window in the session such
+   * an open is creating instead of beside it.
+   */
+  private readonly openCreates = new Set<Promise<void>>();
 
   /**
    * `callbackEnvironment` is the PER-PROVIDER environment of this manager's
    * project (the local mux uses this same manager with local values): evaluated at
    * every spawn, so a rebound listener or reconnected helper reaches the next pane.
-   * `undefined` from the source means nothing is injected. Mux injection is NOT
-   * gated by `deterministicSessionNames`: mux sessions are namespaced by the raw
-   * project id, not by that setting.
+   * `undefined` from the source means nothing is injected. Injection is gated by
+   * no setting: mux sessions are namespaced by the raw project id.
    */
   constructor(
     private readonly connection: MuxConnection,
@@ -345,8 +385,8 @@ export class RemoteMuxTerminalManager {
    * app-chosen terminal key the daemon is also given as `key`. With a callback
    * environment: `BYOBU_DISABLE=1 <project vars> COCKPIT_CALLBACK_MUX_KEY=<key>
    * /bin/sh -c …`; without one, exactly the argv this manager always sent. The key
-   * is known before the pane exists and wins over a stale `TMUX_PANE` in pane
-   * identity. Used by ALL THREE creation call sites (`session.create`,
+   * is known before the pane exists and is what identifies the pane to the
+   * callback socket. Used by ALL THREE creation call sites (`session.create`,
    * `pane.split`, `window.new`).
    */
   /**
@@ -383,13 +423,19 @@ export class RemoteMuxTerminalManager {
       }
     }
     if (!known) return null;
+    const pane = await this.topologyPane((candidate) => candidate.pane_id === known.paneId);
+    if (!pane) return null;
+    const spec = parseResumeSpec(pane.resume_spec);
+    return spec ? { ...spec, recovered: known.recovered || pane.exited } : null;
+  }
+
+  /** The first pane of the daemon's current topology that `match` accepts (the connection is open); null if none. */
+  private async topologyPane(match: (pane: TopologyPane) => boolean): Promise<TopologyPane | null> {
     const topology = await this.connection.current().request<TopologyResponse>('session.topology', {});
     for (const session of topology.sessions ?? []) {
       for (const window of session.windows ?? []) {
-        const pane = window.panes.find((candidate) => candidate.pane_id === known.paneId);
-        if (!pane) continue;
-        const spec = parseResumeSpec(pane.resume_spec);
-        return spec ? { ...spec, recovered: known.recovered || pane.exited } : null;
+        const pane = window.panes.find(match);
+        if (pane) return pane;
       }
     }
     return null;
@@ -477,8 +523,14 @@ export class RemoteMuxTerminalManager {
     const listed = await this.connection
       .current()
       .request<{ sessions: ListedSession[] }>('session.list', {});
-    for (const session of listed.sessions ?? []) {
-      // An agent pane has no terminal: it is never a terminal key to attach to.
+    this.rememberListed(listed.sessions);
+  }
+
+  /** Record each listed terminal pane's daemon identity under its key. An agent
+   *  pane has no terminal: it is never a key to attach to, and the renderer must
+   *  never open (and so attach) one for it. */
+  private rememberListed(sessions: ListedSession[] | undefined): void {
+    for (const session of sessions ?? []) {
       if (!session.key || session.kind === 'agent') continue;
       this.detached.set(session.key, {
         sessionId: session.session_id,
@@ -581,33 +633,29 @@ export class RemoteMuxTerminalManager {
     const opening = new Promise<boolean>((resolve) => {
       settleOpening = resolve;
     });
-    const term: MuxTerminal = {
+    const term = freshMuxTerminal({
       id,
       sessionId: '',
       paneId: '',
-      cwd: opts.cwd ?? this.defaultCwd,
+      cwd: opts.cwd ?? this.createdCwd.get(id) ?? this.defaultCwd,
       cols: opts.cols,
       rows: opts.rows,
       cellWidth: opts.cellWidth ?? 0,
       cellHeight: opts.cellHeight ?? 0,
-      resizeChain: Promise.resolve(),
-      resizeGeneration: 0,
-      nextSequence: 1,
-      dataHandlers: new Set(),
-      exitHandlers: new Set(),
-      buffered: [],
-      pollTimer: null,
-      finalizingExit: false,
-      finalizeTimer: null,
-      pollGeneration: 0,
-      closed: false,
-      recovered: false,
-      waitingForReconnect: false,
-      stolen: false,
-      rendererFeatures: [...(opts.rendererFeatures ?? [])],
+      rendererFeatures: opts.rendererFeatures ?? [],
       opening,
-    };
+    });
     this.terminals.set(id, term);
+    // Until this open knows its pane (found, or its session created), a `createWindow` waits for it. Run's private
+    // session is no part of the terminal workspace.
+    let sessionKnown: () => void = () => undefined;
+    if (opts.kind !== 'run') {
+      const pending = new Promise<void>((resolve) => {
+        sessionKnown = resolve;
+      });
+      this.openCreates.add(pending);
+      void pending.then(() => this.openCreates.delete(pending));
+    }
     try {
       await this.connection.open();
       this.requireOpening(term);
@@ -662,12 +710,15 @@ export class RemoteMuxTerminalManager {
           });
         }
       }
+      sessionKnown();
       this.requireOpening(term);
       await this.attach(term, opts.hydrateScrollback === true);
       this.requireOpening(term);
       settleOpening(true);
+      this.createdCwd.delete(id);
       return { id };
     } catch (error) {
+      sessionKnown();
       settleOpening(false);
       // Do not remove a successor that reused the same stable renderer key.
       if (this.terminals.get(id) === term) this.terminals.delete(id);
@@ -716,7 +767,63 @@ export class RemoteMuxTerminalManager {
       key: id,
       ...this.resumeField(harness),
     });
-    return this.attachCreated(id, created, source);
+    // The window's own directory is what a later split of it starts in, not the source window's.
+    return this.attachCreated(id, created, harness || cwd === undefined ? source : { ...source, cwd });
+  }
+
+  /**
+   * A new terminal window made by main for a create request that names its directory (`windows:create`): no
+   * renderer view exists for it yet, so nothing is attached. The window goes into the project's interactive
+   * session (the one holding the daemon's selected terminal pane, else any terminal pane but Run's); with none it
+   * is that session's first pane. The pane is remembered as detached, exactly as a pane listed after an app
+   * restart, and the view that mounts for `id` attaches it through {@link open} (which never creates it again).
+   */
+  async createWindow(id: string, cwd: string): Promise<TerminalHandle> {
+    if (agentIdOfPaneKey(id) !== null || id === MUX_RUN_KEY) throw new Error(`mux key ${id} cannot name a terminal window`);
+    // One at a time (a failed create does not stop the next): the topology is read only after the create before
+    // this one settled.
+    const result = this.windowCreates.then(() => this.createWindowNow(id, cwd));
+    this.windowCreates = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  private async createWindowNow(id: string, cwd: string): Promise<TerminalHandle> {
+    // A terminal open that is about to create its session: wait until it has, so this window joins that session.
+    await Promise.all([...this.openCreates]);
+    await this.connection.open();
+    await this.configurePersistence();
+    const client = this.connection.current();
+    const topology = await client.request<TopologyResponse>('session.topology', {});
+    const sessions = topology.sessions ?? [];
+    const taken = sessions.some((s) => s.windows.some((w) => w.panes.some((p) => p.key === id)));
+    if (taken || this.terminals.has(id) || this.detached.has(id) || this.retired.has(id) || this.movedAway.has(id))
+      throw new Error(`mux terminal ${id} already exists`);
+    const usable = (pane: TopologyPane): boolean => pane.kind !== 'agent' && pane.key !== MUX_RUN_KEY;
+    const activeSession = sessions.find((s) => s.session_id === topology.active_session_id);
+    const activeWindow = activeSession?.windows.find((w) => w.window_id === activeSession.active_window_id);
+    const panes = sessions.flatMap((s) => s.windows.flatMap((w) => w.panes)).filter(usable);
+    const source =
+      activeWindow?.panes.find((p) => p.pane_id === activeWindow.active_pane_id && usable(p) && !p.exited) ??
+      activeWindow?.panes.find((p) => usable(p) && !p.exited) ??
+      panes.find((p) => !p.exited) ??
+      panes[0];
+    const shell = { command: COCKPIT_SHELL, args: this.shellArgs(id), cwd, key: id };
+    const created = source
+      ? await client.request<CreateSessionResponse>('window.new', { session_id: source.session_id, ...shell })
+      : await client
+          .request<CreateSessionResponse>('session.create', {
+            ...shell,
+            ...(this.broadcastGroup ? { broadcast_group: this.broadcastGroup } : {}),
+          })
+          .catch((error: unknown) => {
+            throw explainRecoveryConflict(error);
+          });
+    this.detached.set(id, { sessionId: created.session_id, paneId: created.pane_id, nextSequence: 1, recovered: false });
+    this.createdCwd.set(id, cwd);
+    return { id };
   }
 
   /** Whether agent panes are known to be unsupported on this connection (null: not asked yet). */
@@ -951,16 +1058,7 @@ export class RemoteMuxTerminalManager {
     const listed = await this.connection
       .current()
       .request<{ sessions: ListedSession[] }>('session.list', {});
-    for (const session of listed.sessions ?? []) {
-      // An agent pane has no terminal: the renderer must never open (and so attach) one for it.
-      if (!session.key || session.kind === 'agent') continue;
-      this.detached.set(session.key, {
-        sessionId: session.session_id,
-        paneId: session.pane_id,
-        nextSequence: 1,
-        recovered: session.exited,
-      });
-    }
+    this.rememberListed(listed.sessions);
     // Run has a retained mux tty for process output, but it is never an
     // interactive Terminal workspace tab. Keep its detached identity so a
     // Run panel can reattach after reload, while withholding it from the
@@ -1133,7 +1231,7 @@ export class RemoteMuxTerminalManager {
   }
 
   /**
-   * Move one window of this project to `targetProjectId` on the same daemon (`window.move`, step 4 P4.6). The daemon
+   * Move one window of this project to `targetProjectId` on the same daemon (`window.move`). The daemon
    * does it in one transaction and answers both projects' topologies. Its terminal panes leave this manager without an
    * exit (their shells live on in the other project, whose manager attaches them by key) and are never created again
    * here. Every live poll is paused around the request, as for `window.destroy`. A daemon that predates the operation
@@ -1291,7 +1389,7 @@ export class RemoteMuxTerminalManager {
     created: CreateSessionResponse,
     source: Pick<MuxTerminal, 'cwd' | 'cols' | 'rows' | 'cellWidth' | 'cellHeight' | 'rendererFeatures'>,
   ): Promise<TerminalHandle> {
-    const term: MuxTerminal = {
+    const term = freshMuxTerminal({
       id,
       sessionId: created.session_id,
       paneId: created.pane_id,
@@ -1300,23 +1398,9 @@ export class RemoteMuxTerminalManager {
       rows: source.rows,
       cellWidth: source.cellWidth,
       cellHeight: source.cellHeight,
-      resizeChain: Promise.resolve(),
-      resizeGeneration: 0,
-      nextSequence: 1,
-      dataHandlers: new Set(),
-      exitHandlers: new Set(),
-      buffered: [],
-      pollTimer: null,
-      finalizingExit: false,
-      finalizeTimer: null,
-      pollGeneration: 0,
-      closed: false,
-      recovered: false,
-      waitingForReconnect: false,
-      stolen: false,
-      rendererFeatures: [...source.rendererFeatures],
+      rendererFeatures: source.rendererFeatures,
       opening: Promise.resolve(true),
-    };
+    });
     this.terminals.set(id, term);
     try {
       await this.attach(term);
@@ -1606,8 +1690,3 @@ function topologyLayout(node: RawTopologyLayoutNode | undefined): MuxTopologyLay
     second: topologyLayout(node.second),
   };
 }
-
-export type RemoteMuxConnection = Pick<
-  RemoteMuxConnectionManager,
-  'open' | 'current' | 'onAttached'
->;

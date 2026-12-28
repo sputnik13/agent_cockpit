@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach } from 'vitest';
 import type { ConnectionStatus } from '@shared/providers/types';
-import { useSessionStore, isConnected, isDisconnected, selectStatus, initSessionSync } from './sessionStore';
+import { useSessionStore, usePresenceStore, isConnected, isDisconnected, selectStatus, initSessionSync } from './sessionStore';
 
 beforeEach(() => {
   // Reset the store between tests.
@@ -128,5 +128,42 @@ describe('initSessionSync hydration (renderer reload)', () => {
     // The pushed (newer) status wins; the snapshot must not overwrite it.
     expect(selectStatus('a')(useSessionStore.getState())?.state).toBe('disconnected');
     off();
+  });
+});
+
+describe('one presence store for both of main’s feeds', () => {
+  const OTHER = 'a\u0000h2';
+  const up: ConnectionStatus = { state: 'connected', since: 'x' };
+
+  it('the session store is the presence store (the older name of the same object)', () => {
+    expect(useSessionStore).toBe(usePresenceStore);
+  });
+
+  it('a project’s own status event changes that presence only: its presence on another host and another project keep theirs', () => {
+    let push: ((e: { projectId: string; status: ConnectionStatus }) => void) | undefined;
+    (window as unknown as { api: unknown }).api = {
+      events: {
+        onStatus: (h: typeof push) => {
+          push = h;
+          return () => undefined;
+        },
+      },
+      provider: { getStatuses: () => Promise.resolve({}) },
+    };
+    usePresenceStore.setState({ statuses: { a: up, [OTHER]: up, b: up } });
+    const off = initSessionSync();
+    push!({ projectId: 'a', status: { state: 'disconnected', since: 'y' } });
+    const { statuses } = usePresenceStore.getState();
+    expect(statuses.a?.state).toBe('disconnected');
+    expect(statuses[OTHER]).toBe(up);
+    expect(statuses.b).toBe(up);
+    off();
+  });
+
+  it('the same status sent again changes nothing (no reader re-renders)', () => {
+    usePresenceStore.getState().setStatus('a', up);
+    const before = usePresenceStore.getState().statuses;
+    usePresenceStore.getState().setStatus('a', { ...up });
+    expect(usePresenceStore.getState().statuses).toBe(before);
   });
 });

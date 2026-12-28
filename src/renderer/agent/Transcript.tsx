@@ -5,11 +5,10 @@
  * externally only when the user clicks it). A local-file link (absolute,
  * relative to the session directory, or `file://`, with an optional `:12` or
  * `#L12` suffix) opens in the Content viewer only on a click, through the shared
- * `openLinkTarget` in `confine` mode: only a file inside the project root, a
- * listed worktree, or the session's own directory (unless that directory is `/`,
- * the home directory or an ancestor of the project root) opens; anything else,
- * another scheme, or a missing file leaves a short notice under the message
- * instead. Nothing is read until the click.
+ * `openLinkTarget` in `confine` mode: any existing file opens (a file outside the
+ * project and its worktrees as an external file); another scheme or a missing
+ * file leaves a short notice under the message instead. Nothing is read until
+ * the click.
  *
  * Layout: a user turn is a right-aligned bubble; an assistant message is plain
  * prose; everything the agent did between messages (tool calls, commands, file
@@ -21,8 +20,14 @@
  * are not in the transcript. A run that started any leaves one marker line under
  * its card, which opens the Subagents area; the steps are drawn there, by the same
  * flow, while that subagent's detail is open (docs/design/ui-subagents-area.md).
+ *
+ * Rendering: the transcript and its rows are memoized, so a render of the pane for anything else (each key typed in
+ * the composer, the caret moving) renders none of them, and an event re-renders only the rows whose entry it replaced
+ * (the fold keeps every other entry object as it was). The pane keeps every prop it passes here stable; a fresh object
+ * or callback per render (`links`, `rewind`, `onEarlier`) would render the whole transcript on every keystroke
+ * (docs/ARCHITECTURE.md "Unified Terminal and Agent Tabs", "Agent pane rendering").
  */
-import { createContext, useContext, useId, useMemo, useState, type ReactNode } from 'react';
+import { createContext, memo, useContext, useId, useMemo, useState, type ReactNode } from 'react';
 import type { AgentEntry, AgentView } from '@shared/agent/fold';
 import type { UsageShown } from '@shared/agent/limitItems';
 import type { Subagent, Subagents } from '@shared/agent/subagents';
@@ -52,6 +57,7 @@ import {
   ThinkIcon,
   ToolIcon,
 } from '../ui/icons';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 export const CODE =
   'max-h-60 overflow-auto whitespace-pre-wrap break-words rounded border border-edge bg-bg px-2 py-1.5 font-mono text-[length:calc(var(--mono-size)*0.92)] text-fg';
@@ -117,14 +123,13 @@ interface TranscriptLinks {
 
 const LinksContext = createContext<TranscriptLinks | null>(null);
 
-function linkNotice(outcome: LinkOutcome): string | null {
+/** The notice under a message for a link click that opened nothing (exported for its test). */
+export function linkNotice(outcome: LinkOutcome): string | null {
   switch (outcome.kind) {
     case 'missing':
       return `Not found: ${outcome.target}`;
     case 'refused':
-      return outcome.reason === 'scheme'
-        ? `Not opened: ${outcome.target} is not a web or file link`
-        : `Not opened: ${outcome.target} is outside the project`;
+      return `Not opened: ${outcome.target} is not a web or file link`;
     case 'unavailable':
       return 'Not opened: the project is not connected';
     default:
@@ -132,7 +137,16 @@ function linkNotice(outcome: LinkOutcome): string | null {
   }
 }
 
-function Message({ item }: { item: AgentItem }): JSX.Element {
+/** The same child items, by identity, under `id` and under each of them (what an activity row draws below it). */
+function sameSubtree(id: string, a: Map<string, AgentItem[]>, b: Map<string, AgentItem[]>): boolean {
+  const x = a.get(id);
+  const y = b.get(id);
+  if (x === y) return true;
+  if (!x || !y || x.length !== y.length) return false;
+  return x.every((child, i) => child === y[i] && sameSubtree(child.id, a, b));
+}
+
+const Message = memo(function Message({ item }: { item: AgentItem }): JSX.Element {
   const links = useContext(LinksContext);
   const [notice, setNotice] = useState<string | null>(null);
   const linkContext = useMemo<LinkContext | undefined>(
@@ -140,7 +154,7 @@ function Message({ item }: { item: AgentItem }): JSX.Element {
       links
         ? {
             projectId: links.projectId,
-            ...(links.cwd ? { base: links.cwd, sessionDir: links.cwd } : {}),
+            ...(links.cwd ? { base: links.cwd } : {}),
             confine: true,
             onOutcome: (outcome) => {
               setNotice(linkNotice(outcome));
@@ -166,10 +180,18 @@ function Message({ item }: { item: AgentItem }): JSX.Element {
       ) : null}
     </div>
   );
+});
+
+interface ActivityRowProps {
+  item: AgentItem;
+  nested: Map<string, AgentItem[]>;
 }
 
-/** One collapsible activity row: status, kind, title; input/output/files/children below. */
-function ActivityRow({ item, nested }: { item: AgentItem; nested: Map<string, AgentItem[]> }): JSX.Element {
+/**
+ * One collapsible activity row: status, kind, title; input/output/files/children below. `nested` is rebuilt on every
+ * transcript render, so the row compares only its own item and the items under it.
+ */
+const ActivityRow = memo(function ActivityRow({ item, nested }: ActivityRowProps): JSX.Element {
   const kind = KIND[item.kind as Exclude<AgentItemKind, 'message'>] ?? KIND.tool;
   const children = nested.get(item.id) ?? [];
   const reasoning = item.kind === 'reasoning';
@@ -271,7 +293,8 @@ function ActivityRow({ item, nested }: { item: AgentItem; nested: Map<string, Ag
       ) : null}
     </div>
   );
-}
+},
+(prev: ActivityRowProps, next: ActivityRowProps) => prev.item === next.item && sameSubtree(next.item.id, prev.nested, next.nested));
 
 function summarize(items: AgentItem[]): string {
   const counts = new Map<string, number>();
@@ -290,7 +313,12 @@ function summarize(items: AgentItem[]): string {
  * A run of consecutive activity items: one card; a long run folds under a summary row, closed by default
  * (while it runs, its latest step shows under the summary; the toggle opens every step).
  */
-function ActivityGroup({ items, nested }: { items: AgentItem[]; nested: Map<string, AgentItem[]> }): JSX.Element {
+interface ActivityGroupProps {
+  items: AgentItem[];
+  nested: Map<string, AgentItem[]>;
+}
+
+const ActivityGroup = memo(function ActivityGroup({ items, nested }: ActivityGroupProps): JSX.Element {
   const running = items.some((i) => i.status === 'running');
   const [override, setOverride] = useState<boolean | null>(null);
   const regionId = useId();
@@ -336,7 +364,11 @@ function ActivityGroup({ items, nested }: { items: AgentItem[]; nested: Map<stri
       </div>
     </div>
   );
-}
+},
+// `items` is a new array on every transcript render: the card is the same when its items are.
+(prev: ActivityGroupProps, next: ActivityGroupProps) =>
+  prev.items.length === next.items.length &&
+  prev.items.every((item, i) => item === next.items[i] && sameSubtree(item.id, prev.nested, next.nested)));
 
 /**
  * Rewind from a user message (docs/design/agent-pane-controls.md "Rewind"): main dry-runs it, asks with its own
@@ -356,7 +388,7 @@ const REWIND_TIP: Record<TranscriptRewind['kind'], string> = {
   history: 'Remove this message and everything after it from Codex\'s history',
 };
 
-function UserTurn({
+const UserTurn = memo(function UserTurn({
   text,
   images,
   point,
@@ -394,7 +426,7 @@ function UserTurn({
       ) : null}
     </div>
   );
-}
+});
 
 function Notice({ level, text }: { level: 'info' | 'warn'; text: string }): JSX.Element {
   if (level === 'warn')
@@ -427,7 +459,7 @@ function EarlierNotice({ text, onEarlier }: { text: string; onEarlier: () => Pro
       () => setLoading(false),
       (err: unknown) => {
         setLoading(false);
-        setError(err instanceof Error ? err.message : String(err));
+        setError(ipcErrorText(err));
       },
     );
   };
@@ -486,7 +518,7 @@ export interface SubagentLinks {
  * A subagent does not break a run of steps, and an item whose subagent is no longer in the view is a
  * step of the main thread.
  */
-export function Transcript({
+export const Transcript = memo(function Transcript({
   entries,
   omitted,
   links,
@@ -575,7 +607,7 @@ export function Transcript({
       })}
     </LinksContext.Provider>
   );
-}
+});
 
 type PlanSteps = AgentView['plans'][string];
 

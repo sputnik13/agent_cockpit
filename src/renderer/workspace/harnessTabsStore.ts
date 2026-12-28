@@ -4,11 +4,11 @@
  * strip: it is never shown as a native agent tab and never has a host. This store only remembers, per project and
  * tab id, WHICH session it holds and what to carry back when the user switches to the native view (the native
  * tab's title and its unsent composer draft). It is renderer memory: a reload forgets it, and the cockpit-mux
- * re-learns it from the daemon's stored spec (`terminal.harnessInfo`). Session-per-tab keeps the tmux session and
- * the tab's name across a restart but not this link, so the switch-back affordance is not offered there after one.
+ * re-learns it from the daemon's stored spec (`terminal.harnessInfo`).
  */
 import { create } from 'zustand';
 import type { HarnessId } from '@shared/agent/types';
+import { withoutKey } from '../lib/recordOps';
 
 export interface HarnessTabLink {
   harness: HarnessId;
@@ -45,8 +45,7 @@ export const useHarnessTabsStore = create<HarnessTabsState>((set) => ({
     set((s) => {
       const cur = s.byProject[projectId];
       if (!cur || !(tabId in cur)) return s;
-      const next = { ...cur };
-      delete next[tabId];
+      const next = withoutKey(cur, tabId);
       return { byProject: { ...s.byProject, [projectId]: next } };
     }),
   retain: (projectId, liveTabIds) =>
@@ -61,8 +60,7 @@ export const useHarnessTabsStore = create<HarnessTabsState>((set) => ({
     set((s) => {
       evicted.add(projectId);
       if (!(projectId in s.byProject)) return s;
-      const next = { ...s.byProject };
-      delete next[projectId];
+      const next = withoutKey(s.byProject, projectId);
       return { byProject: next };
     }),
 }));

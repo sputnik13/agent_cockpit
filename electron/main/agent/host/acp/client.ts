@@ -1,6 +1,6 @@
 /**
  * The cockpit's ACP client: JSON-RPC 2.0, one message per line, over the broker's view of `agy acp`
- * (docs/proposals/_active_agy-harness.md "Adapter: methods and events"). Hand-written; no dependency.
+ * (docs/design/agent-pane-controls.md "Adapter: methods and events"). Hand-written; no dependency.
  *
  * - One write site ({@link AcpClient.write}). A request or notification outside {@link ACP_CLIENT_REQUESTS} and
  *   {@link ACP_CLIENT_NOTIFICATIONS} is refused there; an answer is written only to a request agy made of this view and

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Opt-in design probe for docs/proposals/agy-harness.md: what `agy acp` (Antigravity CLI's Agent Client
+// Opt-in design probe for docs/design/agent-pane-controls.md: what `agy acp` (Antigravity CLI's Agent Client
 // Protocol server) does on the wire, compared with what the proposal recorded for agy 1.5.30.
 //
 // It cannot call a model, sign in or spend quota:

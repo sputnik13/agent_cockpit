@@ -134,7 +134,7 @@ export function isLogSource(v: unknown): v is LogSource {
 const CONTEXT_SOURCES: Array<[RegExp, LogSource]> = [
   [/^(remote-connect|remote-disconnect|session-reaper|dev-env|ipc-eviction|power|ipc|ssh|connection)$/, 'connection'],
   [/^conn-machine\[/, 'connection'],
-  [/^(tmux-control|remote-tmux-control|mux|terminal|run|callback|control-terminal|tmux)$/, 'terminal'],
+  [/^(mux|terminal|run|callback)$/, 'terminal'],
   [/^(remote-helper|helper)$/, 'helper'],
   [/^agent$/, 'agent'],
   [/^watch$/, 'watch'],

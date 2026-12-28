@@ -3,13 +3,13 @@ import { Channels } from '@shared/ipc/channels';
 import type { ParsedHarnessStatus } from '@shared/agent/harnessStatus';
 import type { RendererApi } from '@shared/ipc/api';
 import type { AppSettings } from '@shared/settings';
+import type { PermissionDefaultsNotice } from '@shared/agent/permissions';
 import type { WindowForgetResult } from '@shared/windows';
 import { initialSchemeFromArgv } from '@shared/schemes';
 import type {
   FileBytesResult,
   MuxSessionInfo,
   MuxTopologySnapshot,
-  TerminalPaneState,
   HarnessTerminalInfo,
   HarnessTerminalSupport,
   TerminalScrollbackLine,
@@ -171,10 +171,12 @@ const api: RendererApi = {
     setActiveWorktreeAt: (location, worktreePath) =>
       invoke<{ ok: true }>(Channels.watchSetActiveWorktree, { location, worktreePath }).then(() => undefined),
     holdPanelLocation: (projectId, location) =>
-      invoke<{ ok: true }>(Channels.watchHoldPanelLocation, { projectId, location }).then(() => undefined),
+      invoke<{ ok: true; unwatched?: boolean }>(Channels.watchHoldPanelLocation, { projectId, location }).then((r) => ({
+        unwatched: r.unwatched === true,
+      })),
   },
 
-  // Location-addressed reads (step 4, P4.2): the provider channels with `location` instead of `projectId`.
+  // Location-addressed reads: the provider channels with `location` instead of `projectId`.
   location: {
     listWorktrees: (location) =>
       invoke<{ worktrees: never }>(Channels.providerListWorktrees, { location }).then((r) => r.worktrees),
@@ -270,10 +272,6 @@ const api: RendererApi = {
       invoke<{ ok: true }>(Channels.terminalResize, { terminalId, cols, rows, projectId }).then(
         () => undefined,
       ),
-    paneState: (terminalId, projectId) =>
-      invoke<{ state: TerminalPaneState | null }>(Channels.terminalPaneState, { terminalId, projectId }).then(
-        (r) => r.state,
-      ),
     setBroadcast: (terminalId, enabled, projectId) =>
       invoke<{ ok: true }>(Channels.terminalBroadcast, { terminalId, enabled, projectId }).then(
         () => undefined,
@@ -299,9 +297,14 @@ const api: RendererApi = {
 
   muxSessions: {
     list: () =>
-      invoke<{ sessions: Array<MuxSessionInfo & { projectId: string }> }>(
+      invoke<{ sessions: Array<MuxSessionInfo & { projectId: string; hostId?: string; scopeId?: string }> }>(
         Channels.muxSessionsList,
+        { presences: true },
       ).then((r) => r.sessions),
+    inventory: () =>
+      invoke<{ sessions: Array<MuxSessionInfo & { projectId: string }>; unreadProjectIds: string[] }>(
+        Channels.muxSessionsList,
+      ),
     destroy: (projectId, sessionId) =>
       invoke<{ ok: true }>(Channels.muxSessionsDestroy, { projectId, sessionId }).then(
         () => undefined,
@@ -311,7 +314,7 @@ const api: RendererApi = {
         () => undefined,
       ),
     shutdown: () =>
-      invoke<{ failedProjectIds: string[]; stopped: boolean; unreached: boolean }>(
+      invoke<{ failedProjectIds: string[]; refusedProjectIds: string[]; stopped: boolean; unreached: boolean }>(
         Channels.muxSessionsShutdown,
       ),
     topology: (projectId) =>
@@ -352,38 +355,6 @@ const api: RendererApi = {
       }),
   },
 
-  tmuxControl: {
-    open: (opts, projectId) =>
-      invoke<{ sessionName: string }>(Channels.tmuxControlOpen, {
-        ...(opts ?? {}),
-        projectId,
-      }).then((r) => r.sessionName),
-    close: (kill, projectId) =>
-      invoke<{ ok: true }>(Channels.tmuxControlClose, { kill, projectId }).then(() => undefined),
-    command: (args, projectId) =>
-      invoke<{ reply: never }>(Channels.tmuxControlCommand, { args, projectId }).then(
-        (r) => r.reply,
-      ),
-    // The one tmux call main resolves against the project on screen (a single-shot user action): it names no
-    // project and says so, so a missing projectId on `command` is refused rather than read as "on screen".
-    commandOnScreen: (args) =>
-      invoke<{ reply: never }>(Channels.tmuxControlCommand, { args, onScreen: true }).then((r) => r.reply),
-    input: (paneId, hex, projectId) =>
-      invoke<{ ok: true }>(Channels.tmuxControlInput, { paneId, hex, projectId }).then(
-        () => undefined,
-      ),
-    resize: (cols, rows, projectId) =>
-      invoke<{ ok: true }>(Channels.tmuxControlResize, { cols, rows, projectId }).then(
-        () => undefined,
-      ),
-    capturePane: (paneId, startLine, projectId) =>
-      invoke<{ lines: string[] }>(Channels.tmuxControlCapturePane, {
-        paneId,
-        startLine,
-        projectId,
-      }).then((r) => r.lines),
-  },
-
   notes: {
     create: (input) => invoke<{ note: never }>(Channels.notesCreate, input).then((r) => r.note),
     update: (id, body) =>
@@ -407,37 +378,43 @@ const api: RendererApi = {
     ...(initialScheme ? { initialScheme } : {}),
   },
 
-  sessions: {
-    list: () => invoke<{ sessions: never }>(Channels.sessionsList).then((r) => r.sessions),
-    kill: (name) => invoke<{ ok: true }>(Channels.sessionsKill, { name }).then(() => undefined),
-    killDetached: () =>
-      invoke<{ killed: string[] }>(Channels.sessionsKillDetached).then((r) => r.killed),
-  },
-
   agent: {
     chooseDir: (defaultPath) =>
       invoke<{ path: string | null }>(Channels.agentChooseDir, { defaultPath }).then((r) => r.path),
-    availability: (projectId) =>
-      invoke<{ availability: never }>(Channels.agentAvailability, { projectId }).then((r) => r.availability),
-    harnessStatus: (projectId) => invoke<ParsedHarnessStatus>(Channels.agentHarnessStatus, { projectId }),
+    // A host is sent only when one is named: a call for the project folder's host is sent exactly as before.
+    availability: (projectId, hostId) =>
+      invoke<{ availability: never }>(Channels.agentAvailability, { projectId, ...(hostId ? { hostId } : {}) }).then((r) => r.availability),
+    installClaudeSdk: () => invoke<{ state: never }>(Channels.agentClaudeSdkInstall, {}).then((r) => r.state),
+    harnessStatus: (projectId, hostId) =>
+      invoke<ParsedHarnessStatus>(Channels.agentHarnessStatus, { projectId, ...(hostId ? { hostId } : {}) }),
     listSessions: (projectId, harness, cwd, opts) =>
       invoke<{ sessions: never }>(Channels.agentListSessions, {
         projectId,
         harness,
         cwd,
         ...(opts?.archived ? { archived: true } : {}),
+        ...(opts?.hostId ? { hostId: opts.hostId } : {}),
       }).then((r) => r.sessions),
     sessionAction: (req) =>
       invoke<{ ok: true; cancelled?: true }>(Channels.agentSessionAction, req).then((r) => ({ cancelled: r.cancelled === true })),
     start: (req) => invoke<{ agentId: string }>(Channels.agentStart, req).then((r) => r.agentId),
-    consentCheck: (harness, dir, projectId) =>
-      invoke<{ consented: boolean; path: string | null }>(Channels.agentConsentCheck, { harness, dir, projectId }),
-    consentRecord: (harness, dir, projectId) =>
-      invoke<{ path: string }>(Channels.agentConsentRecord, { harness, dir, projectId }).then((r) => r.path),
+    startSession: (req) => invoke<never>(Channels.agentStart, req),
+    startChoices: (projectId, harness, hostId) =>
+      invoke<{ choices: never }>(Channels.agentStartChoices, { projectId, harness, ...(hostId ? { hostId } : {}) }).then((r) => r.choices),
+    consentCheck: (harness, dir, projectId, hostId) =>
+      invoke<{ consented: boolean; path: string | null }>(Channels.agentConsentCheck, {
+        harness,
+        dir,
+        projectId,
+        ...(hostId ? { hostId } : {}),
+      }),
+    consentRecord: (harness, dir, projectId, hostId) =>
+      invoke<{ path: string }>(Channels.agentConsentRecord, { harness, dir, projectId, ...(hostId ? { hostId } : {}) }).then((r) => r.path),
     consentList: () => invoke<{ entries: never }>(Channels.agentConsentList).then((r) => r.entries),
     consentRemove: (harness, path) =>
       invoke<{ entries: never }>(Channels.agentConsentRemove, { harness, path }).then((r) => r.entries),
-    list: (projectId) => invoke<{ hosts: never }>(Channels.agentList, { projectId }).then((r) => r.hosts),
+    list: (projectId, hostId) =>
+      invoke<{ hosts: never }>(Channels.agentList, { projectId, ...(hostId ? { hostId } : {}) }).then((r) => r.hosts),
     attach: (ref) => invoke<{ ok: true }>(Channels.agentAttach, ref).then(() => undefined),
     restart: (ref) => invoke<{ ok: true }>(Channels.agentRestart, ref).then(() => undefined),
     close: (ref) => invoke<{ ok: true }>(Channels.agentClose, ref).then(() => undefined),
@@ -450,6 +427,9 @@ const api: RendererApi = {
       invoke<{ settings: AppSettings }>(Channels.agentSetPermissionDefaults, { permissions, ...(confirmed === true ? { confirmed: true } : {}) }).then(
         (r) => r.settings,
       ),
+    permissionDefaultsNotice: () =>
+      invoke<{ notice: PermissionDefaultsNotice | null }>(Channels.agentPermissionDefaultsNotice, {}).then((r) => r.notice),
+    dismissPermissionDefaultsNotice: () => invoke<{ ok: true }>(Channels.agentPermissionDefaultsNoticeDismiss, {}).then(() => undefined),
     cancelQueued: (ref, queueId) => invoke<{ text: string }>(Channels.agentQueueCancel, { ...ref, queueId }).then((r) => r.text),
     mcpAction: (ref, server, action) => invoke<{ note?: string }>(Channels.agentMcp, { ...ref, server, action }).then(() => undefined),
     rename: (ref, name) => invoke<{ note?: string }>(Channels.agentRename, { ...ref, name }).then(() => undefined),
@@ -469,8 +449,8 @@ const api: RendererApi = {
     decline: (ref, requestId) =>
       invoke<{ note?: string }>(Channels.agentDecline, { ...ref, requestId }).then(() => undefined),
     snapshot: (ref) => invoke<{ snapshot: never }>(Channels.agentSnapshot, ref).then((r) => r.snapshot),
-    statusWatch: (projectId) =>
-      invoke<{ statuses: never }>(Channels.agentStatusWatch, { projectId }).then((r) => r.statuses),
+    statusWatch: (projectId, hostId) =>
+      invoke<{ statuses: never }>(Channels.agentStatusWatch, { projectId, ...(hostId ? { hostId } : {}) }).then((r) => r.statuses),
     reconcilePanes: (projectId) => invoke<never>(Channels.agentPanesReconcile, { projectId }),
     notifyNeed: (ref, text) =>
       invoke<{ shown: boolean }>(Channels.agentNotifyNeed, { ...ref, ...text }).then((r) => r.shown),
@@ -486,6 +466,7 @@ const api: RendererApi = {
         ...(opts.excludeFromContext === true ? { excludeFromContext: true } : {}),
         ...(opts.confirmed === true ? { confirmed: true } : {}),
       }).then(() => undefined),
+    changeDirectory: (ref, path) => invoke<never>(Channels.agentChangeDirectory, { ...ref, path }),
     searchFiles: (ref, query) => invoke<never>(Channels.agentFiles, { ...ref, query }),
     rewind: (ref, point) => invoke<never>(Channels.agentRewind, { ...ref, point }),
   },
@@ -528,7 +509,6 @@ const api: RendererApi = {
     onSettingsChanged: (h) => on(Channels.evtSettingsChanged, h),
     onTerminalData: (h) => on(Channels.evtTerminalData, h),
     onTerminalExit: (h) => on(Channels.evtTerminalExit, h),
-    onTmux: (h) => on(Channels.evtTmux, h),
     onWatch: (h) => on(Channels.evtWatch, h),
     onStatus: (h) => on(Channels.evtStatus, h),
     onProjectsChanged: (h) => on(Channels.evtProjectsChanged, h),
@@ -549,6 +529,8 @@ const api: RendererApi = {
     list: (projectId) => invoke<{ windows: never }>(Channels.windowsList, { projectId }).then((r) => r.windows),
     onChanged: (h) => on(Channels.evtWindowsChanged, h),
     create: (req) => invoke<{ result: never }>(Channels.windowsCreate, req).then((r) => r.result),
+    terminalFolders: (projectId) =>
+      invoke<{ folders: never }>(Channels.windowsTerminalFolders, { projectId }).then((r) => r.folders),
     listTerminals: (projectId) =>
       invoke<{ windows: never }>(Channels.windowsListTerminals, { projectId }).then((r) => r.windows),
     forgetTerminal: (projectId, windowId) =>
@@ -558,6 +540,8 @@ const api: RendererApi = {
     acknowledgeOrphans: (ids) => invoke<never>(Channels.windowsAcknowledgeOrphans, { ids }),
     forgetOrphan: (windowId) => invoke<never>(Channels.windowsForgetOrphan, { windowId }),
     createProject: (label) => invoke<{ result: never }>(Channels.projectsCreate, { label }).then((r) => r.result),
+    renameProject: (projectId, label) =>
+      invoke<{ result: never }>(Channels.projectsRename, { projectId, label }).then((r) => r.result),
     listNameOnlyProjects: () =>
       invoke<{ projects: never }>(Channels.projectsListNameOnly).then((r) => r.projects),
     deleteProject: (projectId, disposition) =>
@@ -565,6 +549,11 @@ const api: RendererApi = {
     mergeProjects: (from, into) => invoke<{ result: never }>(Channels.projectsMerge, { from, into }).then((r) => r.result),
   },
 
+  folders: {
+    check: (req) => invoke<{ result: never }>(Channels.foldersCheck, req).then((r) => r.result),
+    list: (req) => invoke<{ result: never }>(Channels.foldersList, req).then((r) => r.result),
+    recent: (hostId) => invoke<{ folders: string[] }>(Channels.foldersRecent, { hostId }).then((r) => r.folders),
+  },
   nav: {
     set: (req) => invoke<{ ok: true }>(Channels.navSet, req).then(() => undefined),
   },

@@ -9,7 +9,8 @@ Content tab of the pane's own project. The transport is a per-project unix socke
 length-prefixed JSON request/reply envelope with a default-deny operation allowlist) served by
 main for a local project and by the project's own remote helper for a remote one; both end in
 one decision function and one renderer event. The socket's path reaches the pane through the
-pane's environment, applied by the mechanism that actually reaches a pane on each backend.
+pane's environment, as `NAME=value` operands of the command the Cockpit mux daemon runs for the
+new pane (the only terminal backend).
 
 This breakout is the implementation-level design. The requirements it realizes are in
 [docs/requirements/terminal-callback-socket.md](../requirements/terminal-callback-socket.md)
@@ -42,70 +43,50 @@ sequenceDiagram
   R->>R: select(projectId, selection); reveal Content without focus
 ```
 
-How the variables reach a pane on each backend (a tmux pane inherits its SESSION environment,
-never its attaching client's):
+How the variables reach a pane (the daemon runs each new pane's command through an `env`
+trampoline whose operands carry the values):
 
 ```mermaid
 flowchart LR
   subgraph Main["Electron main"]
-    SRC["CallbackEnvironmentSource\n(evaluated at every spawn or attach)"]
+    SRC["CallbackEnvironmentSource\n(evaluated at every pane creation)"]
     SCRUB["startup scrub of inherited\nCOCKPIT_CALLBACK_* / COCKPIT_CLI"]
   end
-  subgraph LocalTmux["Local tmux (control-mode and session-per-tab)"]
-    START["start-server ; set ...\n(variable-free, update-environment[100..102] last)"]
-    CLIENT["attaching client (node-pty)\ncarries THIS project's values"]
-    SESS["tmux SESSION environment"]
-  end
-  subgraph RemoteTmux["Remote control-mode"]
-    SETENV["set-environment -t '=session'\nover the control channel"]
-  end
-  subgraph Mux["cockpit-mux (local and remote)"]
+  subgraph Mux["cockpit-mux daemon (local and remote)"]
     OPS["NAME=value operands on the\n/usr/bin/env trampoline"]
+    DAEMON["local daemon start:\nno callback variable"]
   end
   PANE["pane process"]
-  SCRUB --> START
-  SRC --> CLIENT
-  START -->|update-environment copies from| CLIENT
-  CLIENT --> SESS
-  SRC --> SETENV --> SESS
-  SRC --> OPS
-  SESS --> PANE
-  OPS --> PANE
+  SCRUB --> DAEMON
+  SRC --> OPS --> PANE
 ```
 
 Sources (as built): the decision function
-[electron/main/callback/broker.ts:108](../../electron/main/callback/broker.ts#L108), the listener
+[electron/main/callback/broker.ts:137](../../electron/main/callback/broker.ts#L137), the listener
 [electron/main/callback/listener.ts:46](../../electron/main/callback/listener.ts#L46), path
 classification [electron/main/callback/classify.ts:81](../../electron/main/callback/classify.ts#L81),
 the renderer push
 [electron/main/callback/rendererForward.ts:30](../../electron/main/callback/rendererForward.ts#L30),
 the renderer handler
-[src/renderer/workspace/callbackOpen.ts:126](../../src/renderer/workspace/callbackOpen.ts#L126),
+[src/renderer/workspace/callbackOpen.ts:77](../../src/renderer/workspace/callbackOpen.ts#L77),
 the CLI [remote-helper/cockpit_cli.go:106](../../remote-helper/cockpit_cli.go#L106), the startup
 scrub [electron/main/callback/envScrub.ts:22](../../electron/main/callback/envScrub.ts#L22), the
-variable-free server start
-[electron/main/providers/local/tmuxServer.ts:131](../../electron/main/providers/local/tmuxServer.ts#L131),
-the attaching client's environment
-[electron/main/providers/local/tmuxServer.ts:190](../../electron/main/providers/local/tmuxServer.ts#L190),
-the mux operands [src/shared/callback/env.ts:106](../../src/shared/callback/env.ts#L106) used at
-[electron/main/providers/remote/muxTerminal.ts:243](../../electron/main/providers/remote/muxTerminal.ts#L243),
-and the remote session environment
-[electron/main/providers/remote/tmuxControl.ts:464](../../electron/main/providers/remote/tmuxControl.ts#L464).
+variable-free local daemon start
+[electron/main/providers/local/mux.ts:269](../../electron/main/providers/local/mux.ts#L269), and
+the mux operands [src/shared/callback/env.ts:91](../../src/shared/callback/env.ts#L91) used at
+[electron/main/providers/remote/muxTerminal.ts:370](../../electron/main/providers/remote/muxTerminal.ts#L370).
 
 ## Key Design Rationale
 
 - **An identity, not a secret.** Earlier designs treated the per-pane value as an access secret
   (HMAC, an install secret, rotation, "never reaches the renderer"). It is an identity — which
   project and which pane a request comes from — and access control is the socket's filesystem
-  permissions alone. That removes the secret machinery and makes per-pane identity free: tmux
-  already puts `TMUX_PANE` in every pane, and the mux gets an app-chosen key.
-- **Environment placed on a tmux client does not reach panes.** A pane inherits the **session**
-  environment, merged from the server's global environment, and the global environment is copied
-  from whichever process STARTS the server. So variables on the node-pty client, or a typed
-  `NAME=value tmux …`, either do nothing or — for the process that starts the server — stamp one
-  project's values into every project's panes. Only per-**project** values (socket path, protocol
-  version, CLI path) are injected on tmux, so session-level injection suffices; per-pane identity
-  comes from `TMUX_PANE`.
+  permissions alone. That removes the secret machinery and makes per-pane identity free: the mux
+  gets an app-chosen key per pane.
+- **Values go on the pane's own command, never on a shared process.** The local daemon serves every
+  local project of the profile and outlives the app; a value in its environment would reach every
+  project's panes. So the daemon starts with no callback variable, and each pane gets its project's
+  values (and its own key) as operands of its own `env` trampoline, known before the pane exists.
 - **Newest listener wins the path, atomically.** A stale predecessor (a helper left alive by a
   half-open ssh drop) must not hold the path, and a fixed temporary name would let an old
   listener's close unlink a new one. The new owner binds a uniquely named temporary socket and
@@ -130,34 +111,29 @@ and the remote session environment
 Alternatives considered and rejected:
 
 - **Secret per-pane or per-project tokens (HMAC):** the value is an identity, not an access secret.
-- **`tmux new-session -e` / `new-window -e` / `split-window -e`:** an unknown `-e` is a hard usage
-  error on older tmux (it would fail the remote `-CC` connect, the same class as a failing
-  `set -g` in a `&&` chain), `-A` ignores `-e` for an existing session, and renderer-composed
-  commands would have to change.
-- **Variables on the node-pty client or a `NAME=value` shell prefix:** does not reach panes, can
-  leak one project's values into every project's panes through the server's global environment,
-  and typing it echoes into pane output and shell history.
+- **Variables in the daemon's environment or a typed `NAME=value` shell prefix:** the daemon's
+  environment is shared by every project's panes, and typing a prefix echoes into pane output and
+  shell history.
 - **An OSC escape sequence from the terminal:** no reply channel, no authentication (any printed
-  file could trigger opens), and tmux control mode and the mux shadow are not known to forward
-  unknown OSC sequences.
+  file could trigger opens), and the mux shadow is not known to forward unknown OSC sequences.
 - **One endpoint per remote host:** impossible with several projects per host.
 - **A reverse ssh socket forward:** unnecessary, the helper already has an RPC stream to main.
 - **Localhost TCP:** reachable by every local user and, with care, by browsers.
 
 ## Walkthrough
 
-Example: project A (a local control-mode project at `/work/a`, active) and a pane in its tmux
-session.
+Example: project A (a local project at `/work/a`, active) and a pane in its mux session, created
+with the app-chosen key `t1`.
 
 1. Opening the session binds A's socket first: `SessionManager.open()` waits for the broker's
    bind (`callbackReady`), so the first terminal already sees `COCKPIT_CALLBACK_SOCK`. The
    broker links `<userData>/callback/bin/cockpit` to the host's helper binary before binding.
 2. The pane's shell has `COCKPIT_CALLBACK_SOCK=<userData>/callback/<h>.sock`,
-   `COCKPIT_CALLBACK_VERSION=1`, `COCKPIT_CLI=<userData>/callback/bin/cockpit` and tmux's
-   `TMUX_PANE=%3`.
+   `COCKPIT_CALLBACK_VERSION=1`, `COCKPIT_CLI=<userData>/callback/bin/cockpit` and
+   `COCKPIT_CALLBACK_MUX_KEY=t1`.
 3. The user types `"$COCKPIT_CLI" open docs/plan.md` in `/work/a`. The CLI makes the path
    absolute from the logical `$PWD` (`/work/a/docs/plan.md`), resolves the canonical form
-   (`/work/a/docs/plan.md`), and sends `{v:1, id:1, op:'open', pane:{kind:'tmux', id:'%3'},
+   (`/work/a/docs/plan.md`), and sends `{v:1, id:1, op:'open', pane:{kind:'mux', id:'t1'},
 args:{path, canonicalPath}}`.
 4. The listener accepts one frame, hands the request to `handle('A', …)`; the broker finds A
    `connected`, takes a rate-limit token, validates the arguments and replies
@@ -233,67 +209,29 @@ terminal creation or attach and never cached, so a listener that rebinds or a he
 reconnects is picked up by the next terminal. A set that cannot be injected (empty, or a NUL or
 line break) yields no environment and one log line, never a partial set.
 
-**Local tmux (control-mode and session-per-tab).** The shared server options are one source,
-`TMUX_SERVER_OPTIONS` (`src/shared/tmux/terminalConfig.ts`); the three callback elements are a
-**local-only** tail: `tmuxServerOptionArgs` (the local argv opener) includes them,
-`tmuxServerOptionShell` (both remote shell openers) filters them out, so a remote variable-less
-attach never strips. They are applied as one indexed element per variable
-(`update-environment[100..102]`), last in the `start-server ; set …` chain. `startTmuxServer`
-(`providers/local/tmuxServer.ts`) is the one place that starts the server for both local openers:
-a spawn through `withNativeArch` with the callback variables removed from its environment, so the
-server's global environment stays clean. The attaching node-pty client carries the project's
-values (`tmuxClientEnv`); tmux copies them from the client into the **session** on create and on
-`new-session -A` attach (so the first pane of a new session has them and a re-attach refreshes
-them), and strips them when the client lacks them. If the chain fails, each element is retried
-alone and one structured diagnostic is logged per reason and socket: `update-environment-set-failed`
-(tmux rejected the indexed form — an unknown, invalid or ambiguous option, or not an array — with
-the tmux version named) or `tmux-command-failed` (anything else, no claim about the version). Every
-tmux spawn here is bounded to 5 s. A local session's pending listener bind is awaited before any
-terminal or control-mode attach is created — `SessionManager.open()` waits, and
-`callbackReady(projectId)` serves the IPC handlers that address the provider directly
-(`tmuxControlOpen`, `terminalOpen`, `terminalSplit`, `terminalNewWindow`) — because terminals read
-the socket path at creation and a terminal made before the bind would start without the variables
-for the life of its tmux session, while a variable-less `-A` attach would make the server-wide
-entries strip the values its session already held. No status event is delayed and a remote session
-is never held back.
+**cockpit-mux (local and remote).** The shell is spawned by the daemon, and the daemon sets no
+pane identity. The values, plus `COCKPIT_CALLBACK_MUX_KEY=<terminal key>`, are added as
+`NAME=value` operands to the `/usr/bin/env BYOBU_DISABLE=1 … /bin/sh -c …` trampoline
+(`shellArgs` in `providers/remote/muxTerminal.ts`) at all three creation call sites
+(`session.create`, `pane.split`, `window.new`) and on the `pane.respawn` that resumes a recovered
+harness window, through a per-provider environment passed to `RemoteMuxTerminalManager` (the local
+mux uses the same manager with local values). There is no daemon protocol change; operands are
+argv, so spaces are safe; the key is app-chosen, so it is known before the pane exists. A pane
+made with no environment (a project whose listener is not bound) gets exactly the argv it always
+got, and keeps it: a pane's environment is fixed when it is created, so nothing is stripped later.
 
-**Remote control-mode.** The client environment is the ssh shell's, which main does not control, so
-main applies the values with `set-environment -t '=<session>' NAME value` over the control channel
-(commands travel on the control stdin, not remote argv) on every attach and reattach. In
-`remote/tmuxControl.ts` the order is: wire the data handler, send the `set-environment` commands,
-await their replies under a bounded timeout (`SESSION_ENVIRONMENT_TIMEOUT_MS`, 3 s), run the
-first-pane strategy, and only then emit `attached` — so reserved windows (`persistent`, `run-1`,
-`respawn-pane -k`) inherit the values. When the timeout expires main stops waiting but **leaves the
-command's entry in the pending-reply FIFO** (removing it would desync every later reply), and a user
-command issued in that window may create a window without the variables. The commands are issued
-on that manager's own channel, with an explicit project; a late command from a replaced channel
-rejects instead of landing on the new one. Nothing is stripped when the project has no values.
-
-**cockpit-mux (local and remote).** The shell is spawned by the daemon, not tmux, and the daemon
-sets no pane identity. The values — plus `COCKPIT_CALLBACK_MUX_KEY=<terminal key>` — are added as
-`NAME=value` operands to the existing `/usr/bin/env BYOBU_DISABLE=1 /bin/sh -c …` trampoline at all
-three creation call sites (`session.create`, `pane.split`, `window.new`) through a per-provider
-environment passed to `RemoteMuxTerminalManager` (the local mux uses the same manager with local
-values). There is no daemon protocol change; operands are argv, so spaces are safe; the key is
-app-chosen, so it is known before the pane exists.
-
-**Session-per-tab (local)** uses the local tmux mechanism through the node-pty client; no
-`NAME=value` prefix is ever added to a typed `tmux … new-session` command. **Remote session-per-tab**
-gets nothing (limitation in requirements).
-
-**The shared-session gate.** The decision to inject is a constructor argument of each object that
-names a tmux session (`LocalProvider`, `RemoteProvider`, and each `LocalTmuxControlManager`, built by
-`createLocalControlManager` from the one settings read that also names its session), so there is no
-later settings read to diverge. A gated object injects nothing, sets no `update-environment` entry
-of its own and logs a note (`callback injection disabled … reason=deterministic-session-names`);
-it does not make the server stop stripping (requirement 12). The provider logs its session-per-tab
-note whenever the setting is on, including under the mux backend, where that manager is unused and
-mux injection stays on.
+A local session's pending listener bind is awaited before any terminal is created:
+`SessionManager.open()` waits, and `callbackReady(projectId)` serves the IPC handlers that address
+the provider directly (terminal open, mux split, mux new window), because a pane made before the
+bind would start without the variables for its whole life. No status event is delayed and a
+remote session is never held back.
 
 **The startup scrub.** `startupScrub.ts` is the first import of main's entry, so by the time any
 other module is evaluated `process.env` carries no `COCKPIT_CALLBACK_*` / `COCKPIT_CLI`. The scrub
-logs the removed NAMES (never values). `withoutCallbackEnv` additionally filters the server-start
-environment, so it stays variable-free even if something put a value into `process.env` later.
+logs the removed NAMES (never values). `withoutCallbackEnv` additionally filters the local mux
+daemon's start environment (`providers/local/mux.ts`), so it stays variable-free even if something
+put a value into `process.env` later; the isolation overrides `COCKPIT_MUX_HOME`, `COCKPIT_MUX_BIN`
+and `COCKPIT_MUX_EPHEMERAL` are kept.
 
 ### Remote helper
 
@@ -362,8 +300,8 @@ then wait out the helper's 4 s and report `timeout`). An event that names a proj
 that helper (or none) is answered `not-connected` and logged, never routed to another project. An early
 request meets the broker's status gate and is answered `not-connected` while the session is still
 `connecting`; a launch that fails after the hook ran stops the demultiplexer. The project's environment
-is derived from its bind result (`callback/remoteEnvironment.ts`), evaluated at every control-channel
-attach and mux spawn, and is absent while the helper's stream is closed or the project is unbound (a dead
+is derived from its bind result (`callback/remoteEnvironment.ts`), evaluated at every mux pane
+creation, and is absent while the helper's stream is closed or the project is unbound (a dead
 helper serves nothing, so a new terminal is not pointed at it). Teardown has one path:
 `RemoteProvider.disconnect()` (called by `SessionManager` on close, reconnect and shutdown) and the loss of
 the host both unregister the project's handler and send `callback.unbind`; the last project to leave the
@@ -376,8 +314,8 @@ A multi-call mode of the helper's Go binary: invoked as `cockpit` (a symlink) or
 start the RPC server or read stdin. `open <path>` makes the path absolute from the logical working
 directory (Go's `os.Getwd` returns `$PWD` when it names the current directory) plus a lexical clean;
 `canonicalPath` is `EvalSymlinks` of the parent joined with the base name, omitted when the parent
-cannot be resolved. It reads `COCKPIT_CALLBACK_SOCK` and the pane identity (the mux key wins over
-`TMUX_PANE`), sends one request, and prints nothing on success. Exit codes: **0** dispatched; **2**
+cannot be resolved. It reads `COCKPIT_CALLBACK_SOCK` and the pane identity (`COCKPIT_CALLBACK_MUX_KEY`, the only
+variable read for it), sends one request, and prints nothing on success. Exit codes: **0** dispatched; **2**
 usage (also an unknown command, no or extra or empty path, an unknown option; `--` ends options;
 `help` prints usage and exits 0); **3** not connected (no or relative `COCKPIT_CALLBACK_SOCK`, nothing
 listening or no such socket, the connection closed before a reply, or an app `not-connected`); **4**
@@ -447,25 +385,12 @@ keyboard focus"). An open that reaches a renderer which is not subscribed (the w
   state, so surviving panes keep working once their project is re-activated; until then the CLI reports
   not-connected.
 - **Project removed:** listener closed, socket unlinked (inode-checked).
-- **Old tmux:** see the diagnostics above; only the callback variables are lost.
 
 ### Known limitations
 
-A variable-less attach to the shared server (for example the user running `tmux -L agent-cockpit attach` in
-their own terminal) strips the variables from that session; a local control client never re-attaches, so that
-project's new tabs lose the feature until restart; an attach from project B's pane would point the session at
-B's values. Already-running shells never gain new variables, and re-attaching to a surviving pane does not
-retrofit it (a new tab does). Panes made by the in-pane cockpit-mux commands lack the variables (a follow-up
-could have that CLI forward the calling pane's `COCKPIT_CALLBACK_*` in its request). Remote session-per-tab is
-out of scope: that backend types `tmux … new-session -A` into an interactive shell, so every app-created pane is
-either the first pane of a new session or an existing pane, and a post-hoc `set-environment` has no ordering
-point; supporting it would need a detached pre-create (create the session, `set-environment`, `respawn-pane -k`,
-driven over stdin by a `tmux -C` exec client) before the typed attach. The first pane of a brand-new remote control-mode session lacks the variables: the manager
-cannot set the session environment before that pane exists. The shipped behavior is to accept it
-(`acceptFirstPaneLimitation`, one swappable `FirstPaneStrategy` that runs after the variables were applied and
-before `attached`); the alternatives are adopting that initial window as the reserved `persistent` window so the
-first real tab is created after `set-environment`, or a `respawn-pane -k` of the fresh pane (which needs a way to
-tell a brand-new session apart, for example comparing `#{session_created}` with `#{client_created}`). Old helper
+Already-running shells never gain new variables, and re-attaching to a surviving pane does not
+retrofit it (a new tab does). Panes made by the in-pane cockpit-mux commands lack the variables (a
+follow-up could have that CLI forward the calling pane's `COCKPIT_CALLBACK_*` in its request). Old helper
 builds accumulate on remote hosts. A tab-count cap is deferred.
 
 ## References

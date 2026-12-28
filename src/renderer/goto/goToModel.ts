@@ -1,5 +1,5 @@
 /**
- * Go to (⇧⌘P; step 4, P4.6; docs/design/ui-host-project-model.md "Project tabs and switching"): the rows the quick
+ * Go to (⇧⌘P; docs/design/ui-host-project-model.md "Project tabs and switching"): the rows the quick
  * switcher lists, windows first, then projects, and the jump.
  *
  * Read from the stores the app already has, never from main: a project whose strip is mounted gives its tabs as shown
@@ -56,7 +56,7 @@ export type GoToRow = GoToWindowRow | GoToProjectRow;
 const HELD_MS = 10_000;
 
 function hostName(hostId: string): string {
-  return useHostsStore.getState().hosts.find((h) => h.hostId === hostId)?.name ?? (hostId === LOCAL_HOST_ID ? LOCAL_HOST_NAME : 'another host');
+  return useHostsStore.getState().hosts.find((h) => h.hostId === hostId)?.name ?? (hostId === LOCAL_HOST_ID ? LOCAL_HOST_NAME : 'a host');
 }
 
 const isDown = (projectId: string): boolean => {

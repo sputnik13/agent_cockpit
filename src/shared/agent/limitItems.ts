@@ -49,7 +49,7 @@ export function configuredUsage(section: StatusSection | undefined): UsageShown 
 /**
  * The usage-meter parts for a session of `harness`. With a section: what it names ({@link configuredUsage}). Without
  * one, Claude and Codex draw both parts (the bar as without a config), and Pi draws the context but not the cost: Pi's
- * cost shows only when the host's `harness.yaml` asks for it (docs/proposals/pi-harness.md D6). agy draws the context
+ * cost shows only when the host's `harness.yaml` asks for it (docs/design/agent-pane-controls.md D6). agy draws the context
  * only: it reports no cost.
  */
 export function usageShownFor(harness: HarnessId, section: StatusSection | undefined): UsageShown {

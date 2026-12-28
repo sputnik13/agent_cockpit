@@ -1,7 +1,7 @@
 /**
  * The rules of an agy session that do not depend on the wire: the strictness of its modes, which mode a reported one
  * is against the applied one, which tool calls the un-asked-action detection watches, and the one exclusion it has
- * (docs/proposals/_active_agy-harness.md "Permissions, consent and trust", "What 'Ask' guarantees").
+ * (docs/design/agent-pane-controls.md "Permissions, consent and trust", "What 'Ask' guarantees").
  */
 import { posix } from 'node:path';
 import { isAgySessionId, type AgyLevel, type AgyMode } from '@shared/agent/agy';
@@ -32,8 +32,11 @@ export function modeOfLevel(level: AgyLevel): AgyMode {
  * The tool kinds whose run without a permission request proves agy did not ask (AT31): at Plan and Ask, `execute`,
  * `edit`, `delete` and `move` (ACP's kinds for a file change); at Accept edits, `execute`, `delete` and `move` (edits
  * in the workspace go without asking there by design; whether a delete or a move does is not verified, pending AP28,
- * so they count); at Skip permissions nothing (no action is asked by design, and the indicator already says so). Auto
- * is never offered; were it applied, it is watched as Accept edits is.
+ * so they count); at Auto and at Skip permissions nothing. At Auto agy's own reviewer decides which actions run with
+ * no request, so one that ran un-asked proves nothing about agy's settings: it cannot be told from Auto working as
+ * designed. Probed on agy 1.6.4 (2026-12-25): edits, `ls`, `rm` in the working directory and a network command all ran
+ * un-asked at Auto, and the one request seen was for `rm -rf` outside the sandbox. Nothing in the probe shows a
+ * `delete` or `move` call being asked at Auto, so those are not watched either.
  *
  * Outside this: MCP tools, subagent tools and workflows arrive under other kinds and are not seen.
  */
@@ -43,8 +46,8 @@ export function watchedKinds(level: AgyLevel): ReadonlySet<string> {
     case 'default':
       return new Set(['execute', 'edit', 'delete', 'move']);
     case 'accept-edits':
-    case 'auto':
       return new Set(['execute', 'delete', 'move']);
+    case 'auto':
     case 'skip-permissions':
       return new Set();
   }

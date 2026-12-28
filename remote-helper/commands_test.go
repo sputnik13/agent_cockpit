@@ -7,7 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // initRepo creates a temp git repo with one committed file and returns its path.
@@ -1196,5 +1198,66 @@ func TestGetDiffBundlePatchUnchangedByFix(t *testing.T) {
 	// the untouched patch-args branch above.
 	if !r.OldReadable || r.OldContent != "hello\n" {
 		t.Fatalf("expected old content read at HEAD despite staged changes, got OldReadable=%v OldContent=%q", r.OldReadable, r.OldContent)
+	}
+}
+
+// readWithin runs handleReadFile on its own goroutine and fails the test (instead of hanging the suite) when it
+// does not answer in time: a FIFO open or a /dev/zero read would otherwise never return.
+func readWithin(t *testing.T, path string) readFileResult {
+	t.Helper()
+	type out struct {
+		res interface{}
+		err error
+	}
+	ch := make(chan out, 1)
+	go func() {
+		res, err := handleReadFile(json.RawMessage(`{"path":` + jstr(path) + `}`))
+		ch <- out{res, err}
+	}()
+	select {
+	case o := <-ch:
+		if o.err != nil {
+			t.Fatalf("readFile %s: %v", path, o.err)
+		}
+		return o.res.(readFileResult)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("readFile %s did not answer in time (it blocked or never ended)", path)
+		return readFileResult{}
+	}
+}
+
+func TestReadFileRefusesNonRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	regular := filepath.Join(dir, "plain.txt")
+	if err := os.WriteFile(regular, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	devLink := filepath.Join(dir, "zero-link")
+	if err := os.Symlink("/dev/zero", devLink); err != nil {
+		t.Fatal(err)
+	}
+	fileLink := filepath.Join(dir, "plain-link")
+	if err := os.Symlink(regular, fileLink); err != nil {
+		t.Fatal(err)
+	}
+	for name, path := range map[string]string{"fifo": fifo, "device": "/dev/zero", "symlink to a device": devLink, "directory": dir} {
+		r := readWithin(t, path)
+		if !r.NotRegular || r.Content != "" || r.Truncated || r.IsBinary {
+			t.Errorf("%s: want only NotRegular, got %+v", name, r)
+		}
+	}
+	// A regular file, and a link to one, read as before.
+	for _, p := range []string{regular, fileLink} {
+		if r := readWithin(t, p); r.NotRegular || r.Content != "hi" {
+			t.Errorf("%s: want its content, got %+v", p, r)
+		}
+	}
+	// A missing path is still an error, not a refusal.
+	if _, err := handleReadFile(json.RawMessage(`{"path":` + jstr(filepath.Join(dir, "gone")) + `}`)); err == nil {
+		t.Errorf("a missing path must stay an error")
 	}
 }

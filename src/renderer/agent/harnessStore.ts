@@ -1,8 +1,8 @@
 /**
  * The harness tabs: per project, an ordered list of harness
  * sessions (one tab each, keyed by agent id) and the active one. It is its own
- * store, outside `tmuxStore`, so nothing about terminal windows (`syncFromTmux`'s
- * pruning, a backend switch, a terminal teardown) can ever touch a harness tab.
+ * store, outside the terminal stores, so nothing about terminal windows (a mux topology that
+ * drops a window, a terminal teardown) can ever touch a harness tab.
  *
  * Tabs come from three places only: the launcher (a new session), the registry on
  * a project's `connected` edge ({@link restoreHarnessTabs}, one tab per session
@@ -15,15 +15,17 @@
  * Main records each agent tab as a window (`agentWindowsStore`): a record this
  * slice does not have makes it list again (a fourth source, the same listing).
  *
- * See docs/proposals/_active_harness-panels.md "Placement and tabs".
+ * See docs/design/unified-tabs.md "Panel and bodies".
  */
 import { create } from 'zustand';
 import type { AgentHostInfo, HarnessId } from '@shared/agent/types';
 import type { AgentPanePlace } from '@shared/agent/panes';
-import { agentCockpit, useSessionStore } from '../providerClient';
+import { agentCockpit } from '../providerClient';
+import { agentPresenceConnected, recordedAwayHost } from './agentPresence';
 import { useDraftStore } from './draftStore';
 import { useSubagentsAreaStore } from './subagentsAreaStore';
 import { refreshAgentWindows, useAgentWindowsStore, watchAgentWindows } from './agentWindowsStore';
+import { withoutKey } from '../lib/recordOps';
 
 /**
  * A tab opened before any session host exists (docs/design/unified-tabs.md
@@ -34,9 +36,15 @@ import { refreshAgentWindows, useAgentWindowsStore, watchAgentWindows } from './
 export interface PendingAgent {
   /** The directory the session would run in (as chosen; main resolves its real path). */
   cwd: string;
-  /** checking: asking main for the record; asking: waiting for Start; starting: the host is being started. */
-  phase: 'checking' | 'asking' | 'starting' | 'error';
+  /**
+   * waiting: the tab's host is not connected, nothing is asked of main yet (the tab shows that host's offline card);
+   * checking: asking main about the folder and for the record; asking: waiting for Start; starting: the host is
+   * being started; error: it could not start, `error` says why (a folder that is missing on its host ends here).
+   */
+  phase: 'waiting' | 'checking' | 'asking' | 'starting' | 'error';
   error?: string;
+  /** The tab was accepted while its host was not connected: its folder is checked on that host before approval is asked. */
+  waited?: true;
   /** Cockpit mux only: the started session takes a split of this daemon pane instead of a new window. */
   place?: AgentPanePlace;
 }
@@ -55,6 +63,12 @@ export interface HarnessTab {
   harness: HarnessId | null;
   /** The harness's session id when the registry reported one. */
   sessionId: string | null;
+  /**
+   * The host the session runs on when it is NOT the host of the project's own folder (absent there). Set from the
+   * presence the tab was listed for, or the host the user asked for; main resolves the session's calls by its own
+   * record, never by this.
+   */
+  hostId?: string;
 }
 
 export interface HarnessProjectSlice {
@@ -88,11 +102,17 @@ interface HarnessState {
   /**
    * Merge the registry's hosts: one tab per host, existing tabs keep their place
    * and their title, new ones are appended in the registry's order. Never
-   * activates a tab unless the project had none active.
+   * activates a tab unless the project had none active. `hostId` names a presence on another host than the project
+   * folder's: its sessions are added as tabs on that host, and the slice's `loaded` (the project folder's listing)
+   * is left as it was.
    */
-  restore: (projectId: string, hosts: readonly AgentHostInfo[]) => void;
-  /** Disconnect edge: forget the project's tabs; its hosts keep running. */
-  clearForDisconnect: (projectId: string) => void;
+  restore: (projectId: string, hosts: readonly AgentHostInfo[], hostId?: string) => void;
+  /**
+   * Disconnect edge of ONE presence: forget the tabs on it; their hosts keep running. No `hostId`: the presence on
+   * the project folder's host (every tab that names no host, a pending one included). A `hostId`: that host's
+   * sessions; a tab still waiting to start there stays (nothing runs for it, and it starts when the host is back).
+   */
+  clearForDisconnect: (projectId: string, hostId?: string) => void;
   /** The project was removed. */
   evict: (projectId: string) => void;
 }
@@ -100,20 +120,6 @@ interface HarnessState {
 const EMPTY: HarnessProjectSlice = { tabs: [], active: null, loaded: false };
 
 export const emptyHarnessSlice = (): HarnessProjectSlice => EMPTY;
-
-function without(byProject: Record<string, HarnessProjectSlice>, projectId: string): Record<string, HarnessProjectSlice> {
-  if (!(projectId in byProject)) return byProject;
-  const next = { ...byProject };
-  delete next[projectId];
-  return next;
-}
-
-function withoutFlag(flags: Record<string, true>, projectId: string): Record<string, true> {
-  if (!(projectId in flags)) return flags;
-  const next = { ...flags };
-  delete next[projectId];
-  return next;
-}
 
 export const useHarnessStore = create<HarnessState>((set) => ({
   byProject: {},
@@ -165,7 +171,7 @@ export const useHarnessStore = create<HarnessState>((set) => ({
       const active = cur.active === agentId ? (tabs[Math.min(at, tabs.length - 1)]?.agentId ?? null) : cur.active;
       return { byProject: { ...s.byProject, [projectId]: { tabs, active, loaded: cur.loaded } } };
     }),
-  restore: (projectId, hosts) =>
+  restore: (projectId, hosts, hostId) =>
     set((s) => {
       const cur = s.byProject[projectId] ?? EMPTY;
       const known = new Set(cur.tabs.map((t) => t.agentId));
@@ -177,8 +183,15 @@ export const useHarnessStore = create<HarnessState>((set) => ({
           cwd: h.root,
           harness: h.harness,
           sessionId: h.sessionId,
+          ...(hostId ? { hostId } : {}),
         }));
-      const failedRest = withoutFlag(s.listFailed, projectId);
+      if (hostId) {
+        // Another host's listing says nothing about the project folder's: `loaded` and `listFailed` are its own.
+        if (added.length === 0) return s;
+        const tabs = [...cur.tabs, ...added];
+        return { byProject: { ...s.byProject, [projectId]: { tabs, active: cur.active ?? tabs[0]?.agentId ?? null, loaded: cur.loaded } } };
+      }
+      const failedRest = withoutKey(s.listFailed, projectId);
       if (added.length === 0 && cur.loaded && projectId in s.byProject) {
         return failedRest === s.listFailed ? s : { listFailed: failedRest };
       }
@@ -188,52 +201,85 @@ export const useHarnessStore = create<HarnessState>((set) => ({
         byProject: { ...s.byProject, [projectId]: { tabs, active: cur.active ?? tabs[0]?.agentId ?? null, loaded: true } },
       };
     }),
-  clearForDisconnect: (projectId) =>
-    set((s) => ({ byProject: without(s.byProject, projectId), listFailed: withoutFlag(s.listFailed, projectId) })),
+  clearForDisconnect: (projectId, hostId) =>
+    set((s) => {
+      const cur = s.byProject[projectId];
+      if (hostId) {
+        if (!cur) return s;
+        const tabs = cur.tabs.filter((t) => t.hostId !== hostId || t.pending);
+        if (tabs.length === cur.tabs.length) return s;
+        const active = tabs.some((t) => t.agentId === cur.active) ? cur.active : (tabs[0]?.agentId ?? null);
+        return { byProject: { ...s.byProject, [projectId]: { tabs, active, loaded: cur.loaded } } };
+      }
+      const listFailed = withoutKey(s.listFailed, projectId);
+      // The tabs on other hosts are those presences' own: a drop of the project folder's host leaves them.
+      const kept = cur ? cur.tabs.filter((t) => t.hostId !== undefined) : [];
+      if (kept.length === 0) return { byProject: withoutKey(s.byProject, projectId), listFailed };
+      const active = kept.some((t) => t.agentId === cur!.active) ? cur!.active : (kept[0]?.agentId ?? null);
+      return { byProject: { ...s.byProject, [projectId]: { tabs: kept, active, loaded: false } }, listFailed };
+    }),
   evict: (projectId) => {
     useDraftStore.getState().clearProject(projectId);
     useSubagentsAreaStore.getState().clearProject(projectId);
     useAgentWindowsStore.getState().evict(projectId);
-    set((s) => ({ byProject: without(s.byProject, projectId), listFailed: withoutFlag(s.listFailed, projectId) }));
+    set((s) => ({ byProject: withoutKey(s.byProject, projectId), listFailed: withoutKey(s.listFailed, projectId) }));
   },
 }));
 
 /**
- * Reopen one tab per session of the project that main lists, so Restart stays
- * available. Main answers only after it started again the remembered sessions
+ * The host an agent tab's session runs on when that is not the project folder's host; null there. The tab's own
+ * (the presence it was listed for, or the host the user asked for) first, else main's record.
+ */
+export function agentAwayHost(projectId: string, agentId: string): string | null {
+  const own = useHarnessStore.getState().byProject[projectId]?.tabs.find((t) => t.agentId === agentId)?.hostId;
+  return own ?? recordedAwayHost(projectId, agentId);
+}
+
+/**
+ * Reopen one tab per session main lists for ONE presence of the project (no `hostId`: the presence on the project
+ * folder's host), so Restart stays available. Main answers only after it started again the remembered sessions
  * whose host was gone, so they are listed running; one it could not start is
  * listed too (not running, its tab says why). Never activates a tab. A failed listing
  * (a remote project, a race with a disconnect) changes no tab and leaves the
- * slice not `loaded` (it only records `listFailed`, for the empty start state).
+ * slice not `loaded` (it only records `listFailed`, for the empty start state; another host's failed listing
+ * records nothing: the empty start state is the project folder's).
  */
-export async function restoreHarnessTabs(projectId: string): Promise<void> {
+export async function restoreHarnessTabs(projectId: string, hostId?: string): Promise<void> {
   watchAgentWindows(listAgainForNewRecords);
   // Main's records of the project's agent tabs (membership: the strip keeps a recorded tab's slot whatever a listing says).
   void refreshAgentWindows(projectId);
   let hosts: AgentHostInfo[];
   try {
-    hosts = await agentCockpit.agent.list(projectId);
+    hosts = await (hostId ? agentCockpit.agent.list(projectId, hostId) : agentCockpit.agent.list(projectId));
+    // Anything but a list is no listing (the call is not awaited by its callers: it must never reject).
+    if (!Array.isArray(hosts)) throw new Error('the agent listing is not a list');
   } catch {
     // Not authoritative (nothing is pruned), but the empty start state must not stay hidden for good.
-    if (useSessionStore.getState().statuses[projectId]?.state === 'connected') {
-      useHarnessStore.getState().markListFailed(projectId);
-    }
+    if (!hostId && agentPresenceConnected(projectId, null)) useHarnessStore.getState().markListFailed(projectId);
     return;
   }
-  // A disconnect while the listing was in flight cleared the project: keep it cleared.
-  if (useSessionStore.getState().statuses[projectId]?.state !== 'connected') return;
-  useHarnessStore.getState().restore(projectId, hosts);
+  // A disconnect of THAT presence while the listing was in flight cleared its tabs: keep them cleared.
+  if (!agentPresenceConnected(projectId, hostId)) return;
+  useHarnessStore.getState().restore(projectId, hosts, hostId);
 }
 
 /**
  * Main recorded an agent tab the project's slice does not have (a pass that adopted a session the helper runs, or a
- * tab main restored after this slice was listed): list again, so it appears without a reconnect. Only for a connected
- * project whose slice was listed (before that, the first listing brings it).
+ * tab main restored after this slice was listed): list again, so it appears without a reconnect. Each missing tab
+ * asks only the presence its record is on, and only while that presence is connected (on the project folder's host
+ * also only once its slice was listed: before that, the first listing brings it).
  */
 function listAgainForNewRecords(projectId: string, ids: ReadonlySet<string>): void {
-  if (useSessionStore.getState().statuses[projectId]?.state !== 'connected') return;
   const slice = useHarnessStore.getState().byProject[projectId];
-  if (!slice?.loaded) return;
-  const have = new Set(slice.tabs.map((t) => t.agentId));
-  if ([...ids].some((id) => !have.has(id))) void restoreHarnessTabs(projectId);
+  const have = new Set((slice?.tabs ?? []).map((t) => t.agentId));
+  const asked = new Set<string>();
+  for (const id of ids) {
+    if (have.has(id)) continue;
+    const away = recordedAwayHost(projectId, id);
+    const key = away ?? '';
+    if (asked.has(key) || !agentPresenceConnected(projectId, away)) continue;
+    if (!away && !slice?.loaded) continue;
+    asked.add(key);
+    void restoreHarnessTabs(projectId, away ?? undefined);
+  }
 }

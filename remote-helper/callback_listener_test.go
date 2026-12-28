@@ -304,13 +304,7 @@ func TestListenerDefaultsToTheHelperConnectionCap(t *testing.T) {
 
 func waitFor(t *testing.T, what string, condition func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for !condition() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for: %s", what)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	pollUntil(t, 3*time.Second, 10*time.Millisecond, "timed out waiting for: "+what, condition)
 }
 
 func TestListenerTurnsAHandlerPanicIntoInternal(t *testing.T) {

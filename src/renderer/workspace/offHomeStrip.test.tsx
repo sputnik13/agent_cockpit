@@ -1,17 +1,15 @@
 // @vitest-environment jsdom
 /**
- * Windows on other hosts in the unified strip (step 4, P4.5): main's records are tabs of their own source (kept in
+ * Windows on other hosts in the unified strip: main's records are tabs of their own source (kept in
  * place while unread, dropped only once read), a host chip on every tab once the project spans two hosts, struck
  * through while the window's host is not connected, and their close, rename and "here" directory.
  */
 import { act, cleanup, render, renderHook, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { TerminalBackend } from '@shared/settings';
 import type { TerminalWindowInfo } from '@shared/windows';
 import type { MuxTopologySnapshot } from '@shared/providers/types';
 import { terminalScopeId } from '@shared/hostProject/scope';
 import type { TerminalTabsSource, TerminalTab } from './terminalTabsSource';
-import type { TerminalBackendId } from './workspaceTabsStore';
 
 const h = vi.hoisted(() => ({
   ids: ['w1'] as string[],
@@ -36,12 +34,13 @@ vi.mock('../providerClient', async () => {
       muxSessions: { topology: h.topology },
     },
     useSessionStore,
+    usePresenceStore: useSessionStore,
   };
 });
 
 vi.mock('./terminalTabsSource', () => ({
-  terminalTabsSource: (backend: TerminalBackend, projectId: string): TerminalTabsSource => {
-    const be: TerminalBackendId = backend === 'cockpit-mux' ? 'mux' : backend === 'control-mode' ? 'control' : 'session';
+  terminalTabsSource: (projectId: string): TerminalTabsSource => {
+    const be = 'mux' as const;
     return {
       backend: be,
       projectId,
@@ -59,7 +58,6 @@ vi.mock('./terminalTabsSource', () => ({
       create: h.create,
       rename: vi.fn().mockResolvedValue(undefined),
       close: vi.fn().mockResolvedValue(undefined),
-      currentDirectory: vi.fn().mockResolvedValue(null),
       tabIdFor: (keyId: string) => `term:${be}:e:${keyId}`,
       health: () => ({ state: 'running' as const }),
       subscribe: (l) => {
@@ -70,7 +68,6 @@ vi.mock('./terminalTabsSource', () => ({
   },
 }));
 
-import { useSettingsStore } from '../settings';
 import { useSessionStore } from '../providerClient';
 import { useHarnessStore } from '../agent/harnessStore';
 import { useAgentWindowsStore } from '../agent/agentWindowsStore';
@@ -82,8 +79,11 @@ import { useWorkspaceTabsStore } from './workspaceTabsStore';
 import { useUnifiedStrip } from './useUnifiedStrip';
 import { UnifiedTabStrip } from './UnifiedTabStrip';
 import { useTerminalWindowsStore } from '../windows/terminalWindowsStore';
-import { useScopeStatusStore } from '../windows/scopeStatusStore';
+import { applyScopeStatus } from '../windows/scopeStatusStore';
+import { useWaitingTabsStore } from '../windows/waitingTabsStore';
 import { useHostsStore } from '../hosts/hostsStore';
+import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
+import { muxPane, muxSession, muxSnapshot, muxWindow } from '../testing/muxFixtures';
 
 const S2 = terminalScopeId('p1', 'h2', 'local') as string;
 const HOST_TAB = 'term:host:h2:r1';
@@ -98,25 +98,17 @@ const rec = (id = 'r1', over: Partial<TerminalWindowInfo> = {}): TerminalWindowI
   scopeId: S2,
   ...over,
 });
-const setBackend = (b: TerminalBackend): void =>
-  useSettingsStore.setState((s) => ({ settings: { ...s.settings, terminalBackend: b } }));
 const scopeState = (state: 'connected' | 'disconnected' | 'connecting' | 'reconnecting' | 'failed'): void =>
-  useScopeStatusStore.getState().apply({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state, since: state } as never });
+  applyScopeStatus({ scopeId: S2, projectId: 'p1', hostId: 'h2', status: { state, since: state } as never });
 
 beforeEach(() => {
   cleanup();
-  const store = new Map<string, string>();
-  (globalThis as unknown as { localStorage: Storage }).localStorage = {
-    getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-    setItem: (k: string, v: string) => void store.set(k, String(v)),
-    removeItem: (k: string) => void store.delete(k),
-    clear: () => store.clear(),
-  } as unknown as Storage;
+  installFakeLocalStorage();
   useWorkspaceTabsStore.setState({ byProject: {} });
   useHarnessStore.setState({ byProject: {} });
   useAgentWindowsStore.setState({ byProject: {} });
   useTerminalWindowsStore.setState({ byProject: {}, opened: {} });
-  useScopeStatusStore.setState({ byScope: {} });
+  useWaitingTabsStore.setState({ byProject: {} });
   useMuxTopologyStore.getState().resetAll();
   useHostsStore.setState({ hosts: [] });
   h.ids = ['w1'];
@@ -128,7 +120,6 @@ beforeEach(() => {
   useSessionStore.setState({ statuses: { p1: { state: 'connected' } } });
   (window as unknown as { api: unknown }).api = { windows: { listTerminals: h.listTerminals.mockResolvedValue([]) } };
   seedProjects([localProject('p1', '/p1')]);
-  setBackend('cockpit-mux');
 });
 
 describe('off-home windows in the strip', () => {
@@ -144,7 +135,7 @@ describe('off-home windows in the strip', () => {
     const { result } = renderHook(() => useUnifiedStrip('p1'));
     const [home, away] = result.current.tabs;
     expect(away!.id).toBe(HOST_TAB);
-    expect(away!.label).toBe('app');
+    expect(away!.label).toBe('shell');
     expect(away!.scopeId).toBe(S2);
     expect(away!.host).toEqual({ hostId: 'h2', state: null });
     expect(away!.offline).toBe(true);
@@ -158,20 +149,13 @@ describe('off-home windows in the strip', () => {
     expect(result.current.tabs[1]!.offline).toBe(true);
   });
 
-  it('keeps a saved slot until the records are read, and under another backend; drops it only once read', () => {
+  it('keeps a saved slot until the records are read; drops it only once read', () => {
     useWorkspaceTabsStore.getState().setOrder('p1', [HOST_TAB, 'term:mux:e:w1']);
-    const { result, rerender } = renderHook(() => useUnifiedStrip('p1'));
+    const { result } = renderHook(() => useUnifiedStrip('p1'));
     // Unread: the tab is not shown, but its slot is kept.
     expect(result.current.tabs.map((t) => t.id)).toEqual(['term:mux:e:w1']);
     expect(useWorkspaceTabsStore.getState().byProject.p1!.order).toContain(HOST_TAB);
-    act(() => setBackend('session-per-tab'));
-    act(() => useTerminalWindowsStore.getState().set('p1', []));
-    rerender();
-    expect(useWorkspaceTabsStore.getState().byProject.p1!.order).toContain(HOST_TAB);
-    act(() => {
-      useTerminalWindowsStore.getState().set('p1', [rec()]);
-      setBackend('cockpit-mux');
-    });
+    act(() => useTerminalWindowsStore.getState().set('p1', [rec()]));
     expect(result.current.tabs.map((t) => t.id)).toEqual([HOST_TAB, 'term:mux:e:w1']);
     act(() => useTerminalWindowsStore.getState().set('p1', []));
     expect(useWorkspaceTabsStore.getState().byProject.p1!.order).not.toContain(HOST_TAB);
@@ -282,18 +266,14 @@ describe('off-home windows in the strip', () => {
   });
 
   const liveTopology = (key = 'key-r1'): MuxTopologySnapshot =>
-    ({
-      epoch: 'e',
-      revision: 1,
+    muxSnapshot({
       sessions: [
-        {
+        muxSession({
           sessionId: 's',
-          windowOrder: ['@4'],
-          activeWindowId: '@4',
-          windows: [{ windowId: '@4', panes: [{ paneId: '%1', key, kind: 'terminal' }], activePaneId: '%1', zoomedPaneId: null, layout: null }],
-        },
+          windows: [muxWindow({ windowId: '@4', panes: [muxPane({ sessionId: 's', paneId: '%1', key })] })],
+        }),
       ],
-    }) as unknown as MuxTopologySnapshot;
+    });
 
   it('close: a live window is ended by its attachment’s body; an offline one is only forgotten', async () => {
     useTerminalWindowsStore.getState().set('p1', [rec()]);
@@ -417,6 +397,56 @@ describe('off-home windows in the strip', () => {
     expect(away!.offline).toBeUndefined();
   });
 
+  it('one host of three down: only the tabs on that host are struck through', () => {
+    const S3 = terminalScopeId('p1', 'h3', 'local') as string;
+    useTerminalWindowsStore.getState().set('p1', [rec(), rec('r2', { backendRef: 'key-r2' }), rec('r3', { hostId: 'h3', backendRef: 'key-r3', scopeId: S3 })]);
+    scopeState('disconnected');
+    applyScopeStatus({ scopeId: S3, projectId: 'p1', hostId: 'h3', status: { state: 'connected', since: 'x' } as never });
+    const { result } = renderHook(() => useUnifiedStrip('p1'));
+    const byId = Object.fromEntries(result.current.tabs.map((t) => [t.id, t]));
+    expect(byId['term:host:h2:r1']!.offline).toBe(true);
+    expect(byId['term:host:h2:r2']!.offline).toBe(true);
+    expect(byId['term:host:h3:r3']!.offline).toBeUndefined();
+    expect(byId['term:mux:e:w1']!.offline).toBeUndefined();
+    // That host comes back: its tabs only change; the third host going down strikes through its own tab only.
+    act(() => scopeState('connected'));
+    act(() => applyScopeStatus({ scopeId: S3, projectId: 'p1', hostId: 'h3', status: { state: 'failed', since: 'y' } as never }));
+    const after = Object.fromEntries(result.current.tabs.map((t) => [t.id, t]));
+    expect(after['term:host:h2:r1']!.offline).toBeUndefined();
+    expect(after['term:host:h3:r3']!.offline).toBe(true);
+    expect(after['term:mux:e:w1']!.offline).toBeUndefined();
+  });
+
+  it('a tab’s strike-through reads its OWN project’s presence: another project’s on the same host changes nothing', () => {
+    useTerminalWindowsStore.getState().set('p1', [rec()]);
+    scopeState('connected');
+    applyScopeStatus({ scopeId: terminalScopeId('p9', 'h2', 'local') as string, projectId: 'p9', hostId: 'h2', status: { state: 'failed', since: 'x' } as never });
+    const { result } = renderHook(() => useUnifiedStrip('p1'));
+    expect(result.current.tabs.find((t) => t.id === HOST_TAB)!.offline).toBeUndefined();
+  });
+
+  it('a tab that waits for its host is in the strip, in the folder asked for, struck through while that host is down', async () => {
+    let waitingId = '';
+    act(() => void (waitingId = useWaitingTabsStore.getState().add('p1', 'h2', '/srv/new').id));
+    const { result } = renderHook(() => useUnifiedStrip('p1'));
+    const tab = result.current.tabs.find((t) => t.id === waitingId)!;
+    expect(tab).toMatchObject({ type: 'terminal', label: 'shell', directory: '/srv/new', offline: true, waiting: { phase: 'waiting' } });
+    expect(tab.host).toMatchObject({ hostId: 'h2' });
+    // It is a host tab id that no window record can have.
+    expect(waitingId).toMatch(/^term:host:h2:wait-\d+$/);
+    // While its terminal is opening it cannot be closed; before that, closing only forgets it.
+    act(() => useWaitingTabsStore.getState().setPhase('p1', waitingId, 'opening'));
+    await expect(result.current.close(waitingId)).rejects.toThrow('Its terminal is opening. Close it once it is shown.');
+    act(() => useWaitingTabsStore.getState().setPhase('p1', waitingId, 'ended', 'There is no folder /srv/new on build-box.'));
+    expect(result.current.tabs.find((t) => t.id === waitingId)!.waiting).toEqual({ phase: 'ended', message: 'There is no folder /srv/new on build-box.' });
+    await act(async () => {
+      await result.current.close(waitingId);
+    });
+    expect(useWaitingTabsStore.getState().byProject.p1).toBeUndefined();
+    expect(h.forget).not.toHaveBeenCalled();
+    expect(result.current.tabs.find((t) => t.id === waitingId)).toBeUndefined();
+  });
+
   it('rename keeps the name app-side by the record’s tab id, and pruning keeps it', async () => {
     useTerminalWindowsStore.getState().set('p1', [rec()]);
     const { result } = renderHook(() => useUnifiedStrip('p1'));
@@ -448,5 +478,79 @@ describe('off-home windows in the strip', () => {
     expect(away!.textContent).toContain('bb');
     expect(away!.querySelector('[role="img"]')!.getAttribute('aria-label')).toMatch(/build-box.*offline/);
     expect(home!.querySelector('[role="img"]')!.getAttribute('aria-label')).toMatch(/This computer.*connected/);
+  });
+});
+
+describe('agent tabs on another host in the strip', () => {
+  const facts = (): void =>
+    useAgentWindowsStore.getState().set('p1', new Set(['a-home', 'a-far']), {}, {
+      'a-home': { hostId: 'local', directory: '/p1', harness: 'codex', title: 'Home work' },
+      'a-far': { hostId: 'h2', directory: '/srv/app', harness: 'claude', title: 'Far work' },
+    });
+  const agentTab = (agentId: string, hostId?: string) => ({ agentId, title: `T ${agentId}`, harness: 'claude' as const, sessionId: null, cwd: hostId ? '/srv/app' : '/p1', ...(hostId ? { hostId } : {}) });
+
+  it('an agent tab on another host names that host and is struck through with ITS presence; the project then spans two hosts', () => {
+    useHarnessStore.setState({ byProject: { p1: { tabs: [agentTab('a-home'), agentTab('a-far', 'h2')], active: null, loaded: true } } } as never);
+    scopeState('connected');
+    const { result } = renderHook(() => useUnifiedStrip('p1'));
+    const far = (): NonNullable<ReturnType<typeof result.current.tabs.find>> => result.current.tabs.find((t) => t.id === 'agent:a-far')!;
+    const home = () => result.current.tabs.find((t) => t.id === 'agent:a-home')!;
+    expect(far()).toMatchObject({ type: 'agent', harness: 'claude', host: { hostId: 'h2', state: 'connected' }, directory: '/srv/app', branch: null });
+    expect(far().offline).toBeUndefined();
+    // Every tab names its host once the project is on two.
+    expect(home().host).toEqual({ hostId: 'local', state: 'connected' });
+    expect(result.current.tabs.find((t) => t.id === 'term:mux:e:w1')!.host).toEqual({ hostId: 'local', state: 'connected' });
+    // The project folder's host going down strikes the home tabs only.
+    act(() => useSessionStore.setState({ statuses: { ...useSessionStore.getState().statuses, p1: { state: 'disconnected' } } }));
+    expect(home().offline).toBe(true);
+    expect(far().offline).toBeUndefined();
+  });
+
+  it('a recorded agent tab on a host that is down stays in its place from main’s record alone: struck through, named and placed by the record', () => {
+    facts();
+    useWorkspaceTabsStore.getState().setOrder('p1', ['agent:a-far', 'term:mux:e:w1', 'agent:a-home']);
+    useHarnessStore.setState({ byProject: { p1: { tabs: [agentTab('a-home')], active: null, loaded: true } } } as never);
+    scopeState('disconnected');
+    const { result } = renderHook(() => useUnifiedStrip('p1'));
+    expect(result.current.tabs.map((t) => t.id)).toEqual(['agent:a-far', 'term:mux:e:w1', 'agent:a-home']);
+    expect(result.current.tabs[0]).toMatchObject({
+      type: 'agent',
+      label: 'Far work',
+      harness: 'claude',
+      directory: '/srv/app',
+      offline: true,
+      host: { hostId: 'h2', state: 'disconnected' },
+    });
+    // Its slot is kept across the authoritative home listing (a listing of the project folder's host says nothing about it).
+    expect(useWorkspaceTabsStore.getState().byProject.p1!.order).toContain('agent:a-far');
+    // A host never asked for yet (no status) is down too.
+    act(() => useSessionStore.setState({ statuses: { p1: { state: 'connected' } } }));
+    expect(result.current.tabs[0]).toMatchObject({ id: 'agent:a-far', offline: true, host: { hostId: 'h2', state: null } });
+    // The user's own name for the tab wins over the record's.
+    act(() => useTerminalTabLabelsStore.getState().rename('p1', 'agent:a-far', 'mine'));
+    expect(result.current.tabs[0]!.label).toBe('mine');
+  });
+
+  it('once its host connects the tab is the listing’s (no record-only stand-in beside it), in the same place', () => {
+    facts();
+    useWorkspaceTabsStore.getState().setOrder('p1', ['agent:a-far', 'term:mux:e:w1']);
+    scopeState('disconnected');
+    const { result } = renderHook(() => useUnifiedStrip('p1'));
+    expect(result.current.tabs.map((t) => t.id)).toEqual(['agent:a-far', 'term:mux:e:w1']);
+    act(() => {
+      scopeState('connected');
+      useHarnessStore.getState().restore('p1', [{ agentId: 'a-far', harness: 'claude', root: '/srv/app', title: 'Far work', startedAt: 1, sessionId: 's' }], 'h2');
+    });
+    expect(result.current.tabs.map((t) => t.id)).toEqual(['agent:a-far', 'term:mux:e:w1']);
+    expect(result.current.tabs[0]).toMatchObject({ host: { hostId: 'h2', state: 'connected' } });
+    expect(result.current.tabs[0]!.offline).toBeUndefined();
+  });
+
+  it('a record on the project folder’s host is never a stand-in tab, and a one-host project shows no host', () => {
+    useAgentWindowsStore.getState().set('p1', new Set(['a-home']), {}, { 'a-home': { hostId: 'local', directory: '/p1', harness: 'codex', title: 'Home work' } });
+    useHarnessStore.setState({ byProject: { p1: { tabs: [], active: null, loaded: false } } } as never);
+    const { result } = renderHook(() => useUnifiedStrip('p1'));
+    expect(result.current.tabs.map((t) => t.id)).toEqual(['term:mux:e:w1']);
+    expect(result.current.tabs[0]!.host).toBeUndefined();
   });
 });

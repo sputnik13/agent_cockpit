@@ -2,8 +2,7 @@
  * Startup environment scrub (requirement 7). The app is routinely launched from
  * inside a cockpit pane, which carries the OUTER app's callback variables. Left
  * in `process.env` they would be inherited by every terminal this app spawns and
- * by its persistent mux daemon, so panes would call back into the outer app,
- * including when `deterministicSessionNames` is on.
+ * by its persistent mux daemon, so panes would call back into the outer app.
  *
  * The scrub is UNCONDITIONAL (no setting or mode gates it) and runs before any
  * spawn. It deliberately keeps `COCKPIT_MUX_HOME`, `COCKPIT_MUX_BIN` and
@@ -26,11 +25,11 @@ export function scrubCallbackEnv(env: NodeJS.ProcessEnv = process.env): string[]
 }
 
 /**
- * A COPY of `env` without any callback variable. Every spawn that must not carry
- * them (the process that starts a shared tmux server, whose environment becomes
- * every project's global environment) builds its environment through this, so it
- * stays variable-free even if something put a value into `process.env` after the
- * startup scrub.
+ * A COPY of `env` without any callback variable. The local mux daemon, shared by
+ * every local project and outliving the app, is spawned with this environment
+ * (`LocalMuxLauncher.ensureDaemon` in `providers/local/mux.ts`), so it stays
+ * variable-free even if something put a value into `process.env` after the
+ * startup scrub. Everything else, `COCKPIT_MUX_*` included, is kept.
  */
 export function withoutCallbackEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(env).filter(([name]) => !isCallbackEnvName(name)));

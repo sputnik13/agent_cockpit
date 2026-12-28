@@ -73,13 +73,6 @@ describe('bootstrapPath', () => {
     Object.defineProperty(process, 'platform', { value: realPlatform });
   });
 
-  it('is a no-op on win32', () => {
-    Object.defineProperty(process, 'platform', { value: 'win32' });
-    const env: NodeJS.ProcessEnv = { PATH: '/orig' };
-    bootstrapPath(env);
-    expect(env.PATH).toBe('/orig');
-  });
-
   it('unions login-shell PATH, static dirs, and prior PATH (deduped)', () => {
     Object.defineProperty(process, 'platform', { value: 'darwin' });
     const env: NodeJS.ProcessEnv = { PATH: '/usr/bin:/bin', SHELL: '/bin/zsh' };
@@ -104,6 +97,6 @@ describe('resolveBin', () => {
   it('finds an executable that exists on PATH', () => {
     // `sh` is present in /bin on every POSIX CI host.
     const found = resolveBin('sh', { PATH: '/bin:/usr/bin' });
-    if (process.platform !== 'win32') expect(found).toBe('/bin/sh');
+    expect(found).toBe('/bin/sh');
   });
 });

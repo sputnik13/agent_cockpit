@@ -19,7 +19,7 @@ export interface AgentWindowInfo {
   harness: HarnessId | null;
   title: string | null;
   /**
-   * The location the window resolves to (step 4, P4.3: `windowLocationOf`), which the panels follow to; absent from
+   * The location the window resolves to (`windowLocationOf`), which the panels follow to; absent from
    * an older main or when the project's home cannot be keyed.
    */
   location?: Location;
@@ -31,7 +31,7 @@ export interface WindowsChangedEvent {
 }
 
 /**
- * A recorded mux terminal window of a project on a host other than its home (step 4, P4.5): recorded on the first
+ * A recorded mux terminal window of a project on a host other than its home: recorded on the first
  * topology listing of the project's attachment to that host, removed only by a confirmed user close.
  */
 export interface TerminalWindowInfo {
@@ -48,6 +48,11 @@ export interface TerminalWindowInfo {
    * project id: use it only for terminal and mux calls.
    */
   scopeId: string;
+  /**
+   * The location the window resolves to (`windowLocationOf`, the same rule as an agent window's), which the panels
+   * follow to; absent from an older main.
+   */
+  location?: Location;
 }
 
 /**
@@ -60,7 +65,11 @@ export type WindowForgetResult =
   | { ok: true }
   | { ok: false; reason: 'host-can-destroy' | 'unknown' | 'not-found' };
 
-/** What a New window (⇧⌘O) request asks main for (`windows:create`). */
+/**
+ * What a create asks main for (`windows:create`): a window of `kind` for `projectId` on `hostId` in `directory`.
+ * A terminal window is created by main, which answers with it. An agent request is only checked here (host,
+ * directory, approval), on any host main knows; the session itself is started with `agent:start`, naming that host.
+ */
 export interface WindowCreateRequest {
   projectId: string;
   /** `local`, or an `agent_cockpit_hosts` id. */
@@ -72,6 +81,11 @@ export interface WindowCreateRequest {
   harness?: HarnessId;
   /** An agent session to resume (an agent window). */
   resume?: string;
+  /**
+   * A terminal request only: connect the project to the host and check the directory, and make NO window (the
+   * offline card's Reconnect). The answer then carries neither `terminalId` nor `window`.
+   */
+  connectOnly?: true;
 }
 
 /** Why main refused a `windows:create` (each has a sentence for the user in `message`). */
@@ -79,14 +93,12 @@ export type WindowCreateRefusal =
   | 'invalid'
   | 'unknown-project'
   | 'unknown-host'
-  /** A terminal window on a host other than the home while the terminal backend is tmux (one tmux host per project). */
-  | 'second-tmux-host'
-  /** An agent window on a host other than the project's home (not in this build yet). */
-  | 'agent-other-host'
   | 'host-not-connected'
   | 'directory-missing'
   /** The harness is not approved for this directory on this host: approve it, then ask again. */
-  | 'agent-consent-required';
+  | 'agent-consent-required'
+  /** A name-only project could not be placed at the window's host and directory (a store failure). */
+  | 'failed';
 
 export type WindowCreateResult =
   | {
@@ -97,6 +109,13 @@ export type WindowCreateResult =
       scopeId: string;
       /** The directory as the host resolved it (its real path). */
       directory: string;
+      /**
+       * A terminal main created on the project folder's host: the pane key of its first pane. The renderer shows
+       * its tab from the daemon's listing of that key; no window record exists for it.
+       */
+      terminalId?: string;
+      /** A terminal main created on another host: its window record, as `windows:list-terminals` lists it. */
+      window?: TerminalWindowInfo;
     }
   | { ok: false; reason: WindowCreateRefusal; message: string };
 
@@ -142,10 +161,6 @@ export type WindowMoveRefusal =
   | 'unknown-project'
   | 'unknown-window'
   | 'same-project'
-  /** A tmux window (control mode or session-per-tab): not movable in this build (T18). */
-  | 'tmux-window'
-  /** The target project's home is on another host than the window: open a new terminal (or agent) there instead. */
-  | 'other-host'
   | 'host-not-connected'
   /** The host's mux daemon predates `window.move`: reconnect the project to update it, then move again. */
   | 'mux-update-required'
@@ -190,6 +205,14 @@ export interface NameOnlyProjectInfo {
 export type ProjectCreateResult =
   | { ok: true; project: NameOnlyProjectInfo }
   | { ok: false; reason: 'invalid'; message: string };
+
+/**
+ * `projects:rename {projectId, label}`: a project's name, listed or name-only. Only the name changes: the project's
+ * sessions stay connected (a connection edit is `projects:update`, which reconnects).
+ */
+export type ProjectRenameResult =
+  | { ok: true; label: string }
+  | { ok: false; reason: 'invalid' | 'unknown-project'; message: string };
 
 /**
  * What happens to a deleted project's windows; there is no default: the renderer must name one.

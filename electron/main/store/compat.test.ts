@@ -1,5 +1,5 @@
 /**
- * The compatibility shadow and model meta (step 4, P4.1): what an older build changed in the shared
+ * The compatibility shadow and model meta: what an older build changed in the shared
  * project table is reported against the shadow; a lost shadow reports nothing and loses nothing.
  */
 import Database from 'better-sqlite3';

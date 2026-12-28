@@ -1,7 +1,6 @@
 /**
  * Harness panels (EXPERIMENTAL; local). See
- * docs/proposals/_active_harness-panels.md and _active_agent-session-panes.md
- * "Common adapter interface".
+ * docs/design/unified-tabs.md and docs/design/agent-pane-controls.md.
  * The cockpit's own harness-agnostic types, shared by the session host, main and
  * the renderer. A harness's raw events never leave the session host.
  */
@@ -46,6 +45,11 @@ export interface HarnessAvailability {
   available: boolean;
   reason?: string;
   version?: string;
+  /**
+   * Claude only, while Anthropic's Claude Agent SDK is not installed in the app's profile: why not, so the launcher
+   * can offer Install (or Retry). Absent once it is installed, and for every other harness.
+   */
+  sdk?: import('./claudeSdk').ClaudeSdkState;
 }
 export type AgentAvailability = Record<HarnessId, HarnessAvailability>;
 
@@ -152,6 +156,15 @@ export interface HarnessCapabilities {
    */
   fileMentions?: boolean;
   /**
+   * A typed `/cd <directory>` moves the session to another working directory (`agent.changeDirectory`;
+   * docs/design/agent-pane-controls.md "Change directory"): main checks the directory's consent, then restarts the
+   * harness there under the same agent id, resuming the same conversation. `relocate`: the harness first moves its own
+   * session record to the directory while it runs (Claude `set_cwd`, op `cd`), which also refuses what it would not
+   * move to; `resume`: a resume in the new directory is all it takes (Codex `thread/resume` with `cwd`). Absent from an
+   * older host and from Pi and agy: the pane refuses `/cd` with why, unless the session lists a `cd` command of its own.
+   */
+  changeDirectory?: 'relocate' | 'resume';
+  /**
    * A user message row that carries a `point` can be rewound to (`op: rewind`; docs/design/agent-pane-controls.md
    * "Rewind"): `files` restores the files the session edited since it (Claude, file checkpointing on), `history`
    * removes it and every later turn from the thread (Codex `thread/revert`). Absent from an older host, from Pi, and
@@ -165,6 +178,13 @@ export interface AgentRewindResult {
   status: 'done' | 'nothing' | 'cancelled';
   note: string;
 }
+
+/**
+ * What a `/cd` came to (`agent.changeDirectory`): `consent` (the directory's real path on the session's host) when it
+ * is not approved for the harness, nothing changed; else the directory the session runs in, `changed` false when it
+ * was already there.
+ */
+export type AgentChangeDirectoryResult = { consent: string } | { cwd: string; changed: boolean };
 
 /** A rewind point as a harness names it: a Claude message uuid or a Codex turn id. */
 export const isRewindPoint = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v);

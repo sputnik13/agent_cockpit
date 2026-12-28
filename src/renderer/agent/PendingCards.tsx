@@ -16,6 +16,7 @@ import { TypeInTerminalChooser } from '../workspace/HandoffChoosers';
 import { checkCommandForTyping, handoffHost } from '../workspace/handoff';
 import { AgentsIcon, QuestionIcon, ShieldIcon } from '../ui/icons';
 import { READING_WIDTH } from './Composer';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 const CARD =
   'rounded border border-l-[3px] border-warn/55 border-l-warn bg-panel px-3 py-2.5 text-[length:calc(var(--mono-size)*0.92)] outline-none focus:outline-solid focus:outline-2 focus:outline-offset-1 focus:outline-focus';
@@ -97,7 +98,7 @@ function OriginLine({ request, origin }: { request: AgentPending; origin: Reques
 /** The host's refusal of a command goes to the view that issued it. */
 type OnError = (error: string) => void;
 const run = (command: Promise<unknown>, onError: OnError): void => {
-  void command.catch((err: unknown) => onError(err instanceof Error ? err.message : String(err)));
+  void command.catch((err: unknown) => onError(ipcErrorText(err)));
 };
 
 /**

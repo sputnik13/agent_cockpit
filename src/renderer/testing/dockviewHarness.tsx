@@ -17,16 +17,9 @@ import { usePanelFocusOverride } from '../workspace/panelFocusContext';
 import { panelOptions } from '../workspace/presets';
 import type { PanelId } from '../workspace/panelIds';
 
-/** dockview observes element sizing via ResizeObserver, which jsdom lacks. */
-export function installResizeObserverStub(): void {
-  if (typeof globalThis.ResizeObserver === 'undefined') {
-    globalThis.ResizeObserver = class {
-      observe(): void {}
-      unobserve(): void {}
-      disconnect(): void {}
-    } as unknown as typeof ResizeObserver;
-  }
-}
+import { installResizeObserverStub } from './resizeObserverStub';
+
+export { installResizeObserverStub };
 
 /**
  * A panel's stand-in contents: one `<input data-testid="in-<id>">` inside
@@ -70,29 +63,7 @@ export const StubHost: FunctionComponent<IDockviewPanelProps<{ panelId: PanelId 
   <PanelStub id={props.params.panelId} />
 );
 
-/**
- * A Map-backed `localStorage` for tests (jsdom under Node 26 has none; see
- * focusMemory.test.ts). Supports `length`/`key()` too, which the Content tab
- * persistence's bulk clear uses. Returns the backing map.
- */
-export function installFakeLocalStorage(): Map<string, string> {
-  const backing = new Map<string, string>();
-  (globalThis as unknown as { localStorage: unknown }).localStorage = {
-    getItem: (k: string) => (backing.has(k) ? backing.get(k)! : null),
-    setItem: (k: string, v: string) => void backing.set(k, String(v)),
-    removeItem: (k: string) => void backing.delete(k),
-    clear: () => backing.clear(),
-    key: (i: number) => [...backing.keys()][i] ?? null,
-    get length() {
-      return backing.size;
-    },
-  };
-  return backing;
-}
-
-export function removeFakeLocalStorage(): void {
-  delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
-}
+export { installFakeLocalStorage, removeFakeLocalStorage } from './fakeLocalStorage';
 
 /** Mount a Dockview, let `build` lay it out in `onReady`, and flush the first render. */
 export async function mountDockview(build: (api: DockviewApi) => void): Promise<DockviewApi> {

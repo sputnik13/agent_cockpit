@@ -1,30 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readFocus, writeFocus } from './focusMemory';
-
-// jsdom in this setup doesn't implement localStorage, so install a Map-backed
-// fake. Methods are reassignable so individual tests can force throws.
-interface FakeStorage {
-  getItem(k: string): string | null;
-  setItem(k: string, v: string): void;
-  removeItem(k: string): void;
-  clear(): void;
-}
+import { installFakeLocalStorage, removeFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 let store: Map<string, string>;
 
 beforeEach(() => {
-  store = new Map<string, string>();
-  const fake: FakeStorage = {
-    getItem: (k) => (store.has(k) ? store.get(k)! : null),
-    setItem: (k, v) => void store.set(k, String(v)),
-    removeItem: (k) => void store.delete(k),
-    clear: () => store.clear(),
-  };
-  (globalThis as unknown as { localStorage: FakeStorage }).localStorage = fake;
+  store = installFakeLocalStorage();
 });
 
 afterEach(() => {
-  delete (globalThis as unknown as { localStorage?: FakeStorage }).localStorage;
+  removeFakeLocalStorage();
 });
 
 describe('focusMemory', () => {

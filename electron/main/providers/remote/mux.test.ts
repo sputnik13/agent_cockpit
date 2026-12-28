@@ -381,7 +381,7 @@ describe('RemoteMuxLauncher', () => {
 /**
  * `ensureDaemonCommand` run by a real `/bin/sh` in a private $HOME. `pgrep` is a
  * PATH stub answering from a queue file (the daemon-match definition itself is
- * hostBackend's, covered there); the mux binary is a stub whose `ls` really
+ * `MUX_DAEMON_REGEX`, covered by muxDaemonMatch.test.ts); the mux binary is a stub whose `ls` really
  * connects to the socket and reports ECONNREFUSED on stderr in the Go client's
  * words (a connected `ls` prints a decoy line with the same words on stdout), and
  * whose daemon mode records the start and binds the socket.
@@ -389,7 +389,7 @@ describe('RemoteMuxLauncher', () => {
 const SHELLS = ['/bin/sh', '/bin/bash', '/bin/zsh'].filter((path) => existsSync(path));
 
 // Real processes: generous per-test time so a loaded full-suite run cannot time them out.
-describe.skipIf(process.platform === 'win32').each(SHELLS)(
+describe.each(SHELLS)(
   'ensureDaemonCommand (real shell: %s)',
   { timeout: 20_000 },
   (shell) => {
@@ -536,7 +536,7 @@ describe.skipIf(process.platform === 'win32').each(SHELLS)(
       // The daemon started exactly once, after the stale socket was gone.
       expect(await h.starts()).toEqual(['socket-absent']);
       expect(await isSocket(h.socket)).toBe(true);
-      // The liveness check is hostBackend's shared daemon match.
+      // The liveness check is the shared daemon match (`MUX_DAEMON_PGREP`).
       expect(await readFile(join(h.home, 'pgrep-args'), 'utf8')).toContain(
         `-f [c]ockpit-mux[^ ]* --home ${h.home}/+\\.agent-cockpit/mux`,
       );
@@ -743,13 +743,13 @@ describe('RemoteMuxLauncher daemon check', () => {
         fake as unknown as RemoteTransport,
         await artifactDir(),
         undefined,
-        'me@aimax1',
+        'me@host-a',
       ).launch();
     } finally {
       unsubscribe();
     }
     const warn = logs.find((e) => e.level === 'warn' && /stale daemon socket/.test(e.message));
-    expect(warn?.message).toContain('me@aimax1');
+    expect(warn?.message).toContain('me@host-a');
   });
 
   it("fails the launch naming the other host when the mux home is not this machine's", async () => {
@@ -765,12 +765,12 @@ describe('RemoteMuxLauncher daemon check', () => {
       fake as unknown as RemoteTransport,
       await artifactDir(),
       undefined,
-      'me@aimax1',
+      'me@host-a',
     ).launch();
     await expect(launch).rejects.toMatchObject({
       name: 'MuxLaunchError',
       phase: 'launch',
-      message: expect.stringMatching(/me@aimax1 belongs to another host \(box-b\)/),
+      message: expect.stringMatching(/me@host-a belongs to another host \(box-b\)/),
     });
     expect(fake.execStream).not.toHaveBeenCalled();
   });
@@ -784,7 +784,7 @@ describe('RemoteMuxLauncher daemon check', () => {
         fake as unknown as RemoteTransport,
         await artifactDir(),
         undefined,
-        'me@aimax1',
+        'me@host-a',
       ).launch();
     } finally {
       unsubscribe();

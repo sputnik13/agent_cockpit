@@ -7,7 +7,7 @@
  * deleted is an orphan: ignored by every read (note ids are AUTOINCREMENT, so it can never attach to a
  * new note); {@link sweepOrphanNoteLocationsOn} removes such rows, but nothing in the app calls it yet.
  *
- * Written when a note is taken in a Content tab away from the project's home (`notes:create` with a location, P4.3);
+ * Written when a note is taken in a Content tab away from the project's home (`notes:create` with a location);
  * read by `notes:list` (by location, and to label every listed note with its location) and the Markdown export, all in
  * `electron/main/ipc/index.ts`.
  */

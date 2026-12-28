@@ -1,18 +1,17 @@
 /**
  * RemoteTransport — the mechanism-agnostic boundary between the RemoteProvider
- * (and its helper launcher, terminal manager, and control-mode path) and the
- * wire that reaches the remote host.
+ * (and its helper launcher and mux bridge) and the wire that reaches the remote
+ * host. Its channels are a one-shot exec, a streaming exec (stdio duplex),
+ * provisioning and SFTP reads; it has no PTY channel.
  *
  * The provider depends ONLY on this interface, never on `ssh2` types or a raw
  * client. `Ssh2Transport` is the default implementation; a future native-`ssh`
  * transport plugs in behind `createRemoteTransport()` without touching any
- * consumer (see docs/proposals — remote-transport-abstraction).
+ * consumer (see docs/ARCHITECTURE.md "Remote Transport Provider Boundary").
  *
- * RAW-BYTE INVARIANT (CLAUDE.md): every channel that carries terminal/RPC data
- * delivers the wire bytes **undecoded**. `PtyChannel.onData` and
- * `DuplexChannel.stdout` emit raw `Buffer`/`Uint8Array`; no layer here UTF-8
- * decodes the control/RPC stream. A `Buffer` is a `Uint8Array`, so ssh2 buffers
- * pass straight through.
+ * RAW-BYTE INVARIANT: every channel that carries terminal/RPC data delivers the
+ * wire bytes **undecoded**. `DuplexChannel.stdout` emits raw `Buffer`s; no layer
+ * here UTF-8 decodes the mux/RPC stream.
  */
 import type { Readable, Writable } from 'node:stream';
 import type { ConnectionState, RemoteConnectionSpec, StatResult } from '../types';
@@ -81,16 +80,25 @@ export interface SshKeepalive {
  * Host-key verification policy passed through `connect`. Part of the interface
  * contract (not ssh2-private) so an alternate transport can satisfy the same
  * policy later.
+ *
+ * What every transport must do: accept a host only when the key it presents is a
+ * key recorded for it, in the user's known_hosts or in the app's own known-hosts
+ * file (hashed names, patterns, `[host]:port` and `@revoked` all evaluated); refuse
+ * with `phase: 'hostkey'` a changed key, a revoked key, and a host it cannot
+ * verify (a `@cert-authority` line, an unreadable line or file). Nothing is
+ * accepted that is not recorded, and the user's known_hosts is never written.
  */
 export interface HostKeyPolicy {
-  /** Override the known_hosts path (defaults to ~/.ssh/known_hosts). */
+  /** Override the user's known_hosts path (defaults to ~/.ssh/known_hosts). Read only. */
   knownHostsPath?: string;
   /**
-   * Trust-on-first-use: accept (and, conceptually, would record) a host whose
-   * key is not yet present in known_hosts. A *mismatch* against an existing
-   * entry is always rejected regardless of this flag. Defaults to `true`
-   * (preserves the prior connect-anywhere behavior for unknown hosts while still
-   * closing the silent-accept gap for known hosts whose key changed).
+   * Trust on first use, by the user: a host that NO line names may be offered to
+   * the user in main's own dialog with the key's SHA256 fingerprint; only their
+   * yes records the key in the app's own file, after which the connection is
+   * opened again and checked like any other. `false` refuses an unknown host
+   * without asking. Defaults to `true`. Never a silent accept, and it changes
+   * nothing for a host that is named: a mismatch, a revocation and an
+   * unverifiable entry are refused whatever this is.
    */
   tofu?: boolean;
 }
@@ -98,7 +106,7 @@ export interface HostKeyPolicy {
 export interface RemoteConnectOptions {
   /** Override the handshake ready timeout (ms). Useful for tests against dead hosts. */
   readyTimeoutMs?: number;
-  /** Host-key verification policy (known_hosts path + TOFU). */
+  /** Host-key verification policy (known_hosts path, and whether an unknown host may be offered to the user). */
   hostKeyPolicy?: HostKeyPolicy;
   /** SSH keepalive. Absent: none (the shared host pool always sets it). */
   keepalive?: SshKeepalive;
@@ -132,21 +140,6 @@ export interface DuplexChannel {
   close?(): void;
 }
 
-/**
- * A PTY channel (control-mode + interactive terminals). `onData` delivers raw
- * bytes (CLAUDE.md raw-byte invariant). `close()` is CHANNEL-level (not a
- * connection teardown). `resize` is required (terminals call it on every
- * resize); control-mode pushes size over `write` instead and may never call it.
- */
-export interface PtyChannel {
-  write(data: string | Uint8Array): void;
-  onData(cb: (chunk: Uint8Array) => void): void;
-  onClose(cb: () => void): void;
-  close(): void;
-  /** Resize the remote PTY. Maps to ssh2 `setWindow(rows, cols, 0, 0)`. */
-  resize(cols: number, rows: number): void;
-}
-
 /** Result of a one-shot command. `code` is `null` on signal death. */
 export interface ExecResult {
   stdout: string;
@@ -165,22 +158,10 @@ export interface ExecOptions {
   onChannelOpen?: () => void;
 }
 
-export interface OpenPtyOptions {
-  cols: number;
-  rows: number;
-}
-
-export interface OpenShellOptions {
-  cols: number;
-  rows: number;
-  /** Terminal type; defaults to `'xterm-256color'`. */
-  term?: string;
-}
-
 /**
  * The mechanism-agnostic remote transport. Implemented by `Ssh2Transport`
- * (default). Consumers (`RemoteProvider`, helper launcher, terminal manager,
- * control-mode path) depend only on this surface.
+ * (default). Consumers (`RemoteProvider`, helper launcher, mux bridge) depend
+ * only on this surface.
  */
 export interface RemoteTransport {
   /** Establish + authenticate. Rejects with `RemoteTransportError` on failure. */
@@ -204,14 +185,8 @@ export interface RemoteTransport {
    */
   exec(command: string, opts?: ExecOptions): Promise<ExecResult>;
 
-  /** Open a long-lived stdio duplex (raw bytes) — the helper RPC transport. */
+  /** Open a long-lived stdio duplex (raw bytes) — the helper RPC and the mux bridge. */
   execStream(command: string): Promise<DuplexChannel>;
-
-  /** Open an exec-with-PTY channel (raw bytes) — control-mode. */
-  openPty(command: string, opts: OpenPtyOptions): Promise<PtyChannel>;
-
-  /** Open a login/interactive shell channel (raw bytes) — terminals. */
-  openShell(opts: OpenShellOptions): Promise<PtyChannel>;
 
   /**
    * Provision files within a SINGLE underlying session (matching today's

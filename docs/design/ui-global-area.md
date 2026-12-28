@@ -592,21 +592,21 @@ All thirteen were agreed as recommended.
   rendered and not rewritten; maximise. In `globalAreaWorkspace.test.tsx` the project's terminal
   panel is a stand-in, so those tests cover only the workbench's own switch-time restore.
 - The area with Attention, the real terminal and agent panels on a switch with the keyboard in the area
-  (`tmux/controlAreaFocus.test.tsx`, `terminal/terminalAreaFocus.test.tsx`,
-  `terminal/terminalOpenFocus.test.tsx`, `agent/agentPanes.test.tsx`,
-  `agent/pendingAgentBodyFocus.test.tsx`): control mode, Cockpit mux and session-per-tab panels and
+  (`terminal/terminalAreaFocus.test.tsx`, `terminal/terminalOpenFocus.test.tsx`,
+  `agent/agentPanes.test.tsx`, `agent/pendingAgentBodyFocus.test.tsx`): Cockpit mux panels and
   views, and an agent pane and a pending agent tab, leave it in the area, still take it otherwise,
   and Ctrl+` still moves it. A first review found the terminals took it back on every switch; the
   guard (`mayTakeFocusAutomatically`) closed that. A second review added the wterm renderer's
-  late focus (`tmux/paneRenderer/wtermAdapter.test.ts`) and, with "This project only" on, the
+  late focus (`terminal/paneRenderer/wtermAdapter.test.ts`) and, with "This project only" on, the
   keyboard staying on the list when a switch removes the focused row (`globalArea.test.tsx`).
 - 49 key rules mutation-checked (each reverted, a test seen failing, restored), plus one sanity
   mutation.
-- The area with Attention, built app with Playwright on temporary profiles and tmux sockets. Without a terminal:
+- The area with Attention, built app with Playwright on temporary profiles, before Cockpit mux became the
+  only terminal backend (not run again since). Without a terminal:
   hidden on first launch with no second dock built; shown at 340px holding Attention, the project
   area narrowing from 1400px to 1057px in one step and the terminal panel resized once; hidden
   again in one step; ⇧⌘G moving the keyboard into the area; the value restored after a restart.
-  With two local projects, each with a working terminal, on control mode and on session-per-tab:
+  With two local projects, each with a working terminal, on each of the two backends since removed:
   Cmd+2 and a project tab click from the area keep the keyboard there (the same run with the guard
   disabled fails both), a switch from the project lands it in the new terminal, Ctrl+` from the
   area reaches the terminal, and a project tab still drags to reorder with the keyboard in the

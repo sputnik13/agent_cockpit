@@ -37,7 +37,6 @@ function fakeWindow(destroyed = false) {
   return {
     isDestroyed: () => destroyed,
     setBackgroundColor: vi.fn(),
-    setTitleBarOverlay: vi.fn(),
   };
 }
 
@@ -49,13 +48,9 @@ beforeEach(() => {
 });
 
 describe('window colours from the scheme', () => {
-  it('are the background, title strip and caption colours of the scheme in force', () => {
+  it('are the background of the scheme in force', () => {
     const nord = SCHEMES.nord.ui;
-    expect(windowColors({ ...DEFAULT_SETTINGS, colorScheme: 'nord' }, false)).toEqual({
-      background: nord.bg,
-      titleBar: nord.panel,
-      titleBarSymbol: nord.fg,
-    });
+    expect(windowColors({ ...DEFAULT_SETTINGS, colorScheme: 'nord' }, false)).toEqual({ background: nord.bg });
   });
 
   it('follow the system with "Match the system" on', () => {
@@ -80,23 +75,15 @@ describe('window colours from the scheme', () => {
 describe('applyWindowColors', () => {
   const colors = windowColors({ ...DEFAULT_SETTINGS, colorScheme: 'graphite' }, true);
 
-  it('sets the background, and the title-bar overlay only when the window has one', () => {
+  it('sets the background', () => {
     const plain = fakeWindow();
-    applyWindowColors(plain, colors, false);
+    applyWindowColors(plain, colors);
     expect(plain.setBackgroundColor).toHaveBeenCalledWith(colors.background);
-    expect(plain.setTitleBarOverlay).not.toHaveBeenCalled();
-
-    const overlaid = fakeWindow();
-    applyWindowColors(overlaid, colors, true);
-    expect(overlaid.setTitleBarOverlay).toHaveBeenCalledWith({
-      color: colors.titleBar,
-      symbolColor: colors.titleBarSymbol,
-    });
   });
 
   it('leaves a destroyed window alone', () => {
     const gone = fakeWindow(true);
-    applyWindowColors(gone, colors, true);
+    applyWindowColors(gone, colors);
     expect(gone.setBackgroundColor).not.toHaveBeenCalled();
   });
 });
@@ -105,17 +92,12 @@ describe('watchWindowScheme', () => {
   it('repaints every window after a settings save and after a system switch, until stopped', () => {
     const main = fakeWindow();
     const logs = fakeWindow();
-    const stop = watchWindowScheme(
-      () => [main, logs],
-      (win) => win === main,
-    );
+    const stop = watchWindowScheme(() => [main, logs]);
 
     for (const listener of state.savedListeners)
       listener({ ...DEFAULT_SETTINGS, colorScheme: 'nord' });
     expect(main.setBackgroundColor).toHaveBeenLastCalledWith(SCHEMES.nord.ui.bg);
     expect(logs.setBackgroundColor).toHaveBeenLastCalledWith(SCHEMES.nord.ui.bg);
-    expect(main.setTitleBarOverlay).toHaveBeenCalledTimes(1);
-    expect(logs.setTitleBarOverlay).not.toHaveBeenCalled();
 
     state.settings = { ...DEFAULT_SETTINGS, matchSystemScheme: true };
     nativeTheme.shouldUseDarkColors = false;

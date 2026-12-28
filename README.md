@@ -23,11 +23,11 @@ seam. The exception is **task detail**, which can also act on the beads issue gr
   (filesystem) and **Remote** (SSH, via an auto-provisioned static Go helper that
   serves a narrow read-only RPC — no bulk transfer or filesystem mount).
 - **First-class terminal** whose sessions persist across app restarts and
-  disconnects. Three selectable backends: **Cockpit mux** (the bundled
-  `cockpit-mux` daemon; the default for a fresh profile on macOS/Linux), and the
-  two tmux backends on a dedicated `agent-cockpit` socket, session-per-tab and
-  tmux control mode (`-CC`), kept for hosts that use them. Native agent tabs
-  (Claude, Codex, Pi, agy) sit in the same tab strip as terminals.
+  disconnects, run by **Cockpit mux** (the bundled `cockpit-mux` daemon, the only
+  terminal backend; nothing to install on the client or a remote host). Native
+  agent tabs (Claude, Codex, Pi, agy) sit in the same tab strip as terminals.
+  Upgrading from a build that offered other terminal backends needs no step
+  (see [docs/BUILD.md](docs/BUILD.md) "Running an isolated instance").
 - **Review surfaces:** workgraph, changes list, a content viewer (unified diff,
   rendered Markdown with changed-block callouts, Mermaid, image compare), and
   notes are read-only; **task detail** can also act on the beads graph
@@ -65,8 +65,8 @@ write surface; everything else is read-only):
 
 ## Installation
 
-**Prerequisites:** Node.js ≥ 20 and a Go toolchain (≥ 1.21) on macOS or Linux.
-The native modules (`better-sqlite3`, `node-pty`, `ssh2`) are rebuilt against
+**Prerequisites:** Node.js ≥ 20 (26, the current LTS, is the tested version) and a Go toolchain (≥ 1.21) on macOS or Linux.
+The native modules (`better-sqlite3`, `ssh2`) are rebuilt against
 Electron's ABI automatically, and the remote-helper binaries are cross-compiled
 from source by the `predev`/`prebuild` npm hooks (they are not checked in). Go is
 a **build-time** requirement only — users of a packaged app do not need it.
@@ -94,7 +94,7 @@ See [docs/BUILD.md](docs/BUILD.md) for details.
 1. Launch the app (`npm run dev`, or a packaged build).
 2. Add a project — a **Local** path or a **Remote** SSH target — from the project
    tab strip.
-3. The center terminal attaches to a persistent session (Cockpit mux or `tmux`);
+3. The center terminal attaches to a persistent Cockpit mux session;
    run your CLI coding agent there, or open a native agent tab. The agent performs all repository writes.
 4. Watch the work through the read-only panels (workgraph, changes, content
    viewer). Switch projects with the tab strip or `Cmd/Ctrl+1..9`; flip between
@@ -119,18 +119,21 @@ npm run typecheck    # tsc
 ## Known Issues
 
 - **Occasional terminal text glitches:** the terminal renderer can intermittently
-  garble glyphs or leave stale cells. Refreshing the panel (the tab's refresh
-  button) or resizing the window repaints it cleanly. An experimental alternative
+  garble glyphs or leave stale cells. Resetting the terminal (the "Reset terminal"
+  pane action, which reattaches the session) or resizing the window repaints it
+  cleanly. An experimental alternative
   renderer (`wterm`, selectable in Preferences) aims to resolve this but is not yet
   stable.
-- **Tight split widths (tmux control mode):** dragging a control-mode split until one pane is roughly
-  prompt-wide can surface zsh's `%` missing-newline marker on the next prompt,
-  because tmux, xterm's fit addon, and the flex layout round cell counts
-  independently. Resizing the panel or window clears it.
-- **Platform support:** macOS and Linux only; Windows is not supported.
+- **Platform support:** macOS and Linux only; Windows is not supported. Terminals
+  need a Cockpit mux build for the machine: macOS arm64, Linux amd64 and Linux
+  arm64 (an Intel Mac, or a host of another kind, has no terminals).
 - **Cross-compiling:** native modules are rebuilt for the host, so build each
   platform's artifacts on that platform.
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE).
+Licensed under the [Apache License 2.0](LICENSE). Third-party components bundled in the packaged
+app keep their own terms: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Anthropic's Claude Agent SDK is not
+bundled: the first time a Claude session needs it, the app asks, then downloads it from the npm registry into its own
+profile, under Anthropic's terms. The app ships no harness CLI: install Claude Code, Codex, Pi or Antigravity on each host you run its sessions on (on
+that host's login PATH).

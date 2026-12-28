@@ -1,47 +1,14 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { basename } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { normalizeStarted, processTable } from './lib/process-table.mjs';
 
-const [profileRoot, buildRoot, tmuxSocket, ownerPidValue, ownerStarted] = process.argv.slice(2);
+const [profileRoot, buildRoot, ownerPidValue, ownerStartedArg] = process.argv.slice(2);
+const ownerStarted = normalizeStarted(ownerStartedArg);
 const ownerPid = Number(ownerPidValue);
-if (
-  !profileRoot ||
-  !buildRoot ||
-  !tmuxSocket ||
-  !Number.isInteger(ownerPid) ||
-  ownerPid <= 0 ||
-  !ownerStarted
-) {
-  throw new Error(
-    'isolated-run guardian requires unique profile/build roots, a tmux socket, and owner identity',
-  );
-}
-
-function processTable() {
-  return execFileSync('ps', ['-axo', 'pid=,ppid=,pgid=,stat=,lstart=,command='], {
-    encoding: 'utf8',
-  })
-    .split('\n')
-    .map((line) => {
-      const match = line
-        .trim()
-        .match(
-          /^([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+(\S+)\s+(\w+\s+\w+\s+[0-9]+\s+[0-9:]+\s+[0-9]+)\s+(.*)$/,
-        );
-      return match
-        ? {
-            pid: Number(match[1]),
-            ppid: Number(match[2]),
-            pgid: Number(match[3]),
-            state: match[4],
-            started: match[5],
-            command: match[6],
-          }
-        : null;
-    })
-    .filter(Boolean);
+if (!profileRoot || !buildRoot || !Number.isInteger(ownerPid) || ownerPid <= 0 || !ownerStarted) {
+  throw new Error('isolated-run guardian requires unique profile/build roots and owner identity');
 }
 
 const identities = new Map();
@@ -53,6 +20,11 @@ function ownerIsAlive(processes) {
   );
 }
 
+// Reaps ANY process whose command line names the run's profile or build
+// directory. Intentional: orphaned agent brokers, the agent-start helper,
+// crashpad and the callback cockpit binary carry the directory only in their
+// executable path. A bystander such as `tail -f <profile>/app.log` is reaped too;
+// keep inspection commands off the run's directory names.
 function scopedProcess(entry) {
   const profileToken = basename(profileRoot);
   const buildToken = basename(buildRoot);
@@ -103,11 +75,6 @@ function liveOwnedProcesses() {
 }
 
 async function cleanOwnedResources() {
-  try {
-    execFileSync('tmux', ['-L', tmuxSocket, 'kill-server'], { stdio: 'ignore' });
-  } catch {
-    // The unique server may not have started.
-  }
   const candidates = () => liveOwnedProcesses();
   for (const entry of candidates()) {
     try {

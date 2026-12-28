@@ -17,7 +17,7 @@ implementation-level realization of the requirements; the durable cross-cutting
 structure (seam, three-tier remote topology, session lifecycle, boundaries)
 lives in [docs/ARCHITECTURE.md](ARCHITECTURE.md).
 
-<!-- AI NOTE: source: src/shared/providers/types.ts:148 (WorkspaceProvider interface) -->
+<!-- AI NOTE: source: src/shared/providers/types.ts:412 (WorkspaceProvider interface) -->
 
 ### Diagram
 
@@ -51,17 +51,19 @@ flowchart LR
   Reg --> LP
   Reg --> RP
   Ipc --> Store
-  LP -->|node-pty, simple-git, chokidar, fs| LocalRepo[("Local repo")]
+  LP -->|simple-git, chokidar, fs| LocalRepo[("Local repo")]
+  LP -. MessagePack over a Unix socket .-> LocalMux["cockpit-mux daemon (this computer)"]
+  LocalMux --> LocalRepo
   RP -->|ssh2| Host
   subgraph Host["Remote host"]
-    Tmux["tmux: agent session"]
+    Mux["cockpit-mux daemon: terminal panes"]
     Helper["Go static helper"]
     RemoteRepo[("Remote repo")]
   end
-  RP -. PTY shell attach .-> Tmux
+  RP -. mux bridge over an exec channel .-> Mux
   RP -. JSON-RPC over exec channel .-> Helper
   Helper --> RemoteRepo
-  Tmux --> RemoteRepo
+  Mux --> RemoteRepo
 ```
 
 ## Use Cases
@@ -85,8 +87,9 @@ surfaces.
    active (no suspend).
 3. `Workspace` applies the project's saved Dockview layout (or the default
    `edit` preset) and `TerminalPanel` calls `terminal:open`. The provider
-   attaches a `node-pty` to the terminal's `tmux` session bound to the repo root
-   and streams `evtTerminalData` to xterm.
+   opens a pane in the project's Cockpit mux session (starting this computer's
+   daemon on first use), with the repo root as its directory, and streams
+   `evtTerminalData` to the pane renderer.
 4. The user runs an agent; it edits files. `LocalWatchManager` (chokidar,
    debounced, pausable) emits `evtWatch`, which the renderer uses to refetch the
    changeset and beads graph for the active worktree.
@@ -114,24 +117,25 @@ panel.
 
 #### References
 
-<!-- AI NOTE: source: electron/main/providers/local/index.ts:43 -->
-<!-- AI NOTE: source: electron/main/providers/sessionManager.ts:41 -->
+<!-- AI NOTE: source: electron/main/providers/local/index.ts:40 ; electron/main/providers/providerBase.ts:51 -->
+<!-- AI NOTE: source: electron/main/providers/sessionManager.ts:158 -->
 <!-- AI NOTE: source: src/renderer/content/ContentViewer.tsx, src/renderer/content/hunkMap.ts -->
 
 ### UC-2 Connect a Remote Project and Survive a Dropped SSH Link
 
 #### Summary
 
-A user adds an SSH target, the cockpit auto-provisions the Go helper and
-attaches a persistent tmux session, and a dropped link reconnects to the same
-agent session with scrollback intact.
+A user adds an SSH target, the cockpit auto-provisions the Go helper and the
+Cockpit mux daemon, opens terminal panes the daemon keeps running, and a dropped
+link reconnects to the same panes with their content intact.
 
 #### Key Design Rationale
 
 Persistence and read access are split across two channels on purpose: the
-interactive agent runs inside `tmux` over a PTY shell channel (so it survives
-disconnect/restart), while the helper RPC runs on a separate exec channel so
-read/diff/watch traffic never pollutes terminal scrollback. The host does the
+terminal panes run under the host's Cockpit mux daemon, reached over its own exec
+channel (so they survive a disconnect and an app restart), while the helper RPC
+runs on a separate exec channel so read/diff/watch traffic never pollutes terminal
+scrollback. The host does the
 watch/diff/read work and streams results — the client never mounts or mirrors
 the tree (VS Code Remote-inspired thin client).
 
@@ -150,9 +154,15 @@ the tree (VS Code Remote-inspired thin client).
    connection for the same resolved user, host, port, identity file and host-key
    policy, or joins the single in-flight handshake, or starts one: an
    `Ssh2Transport` handshake (explicit identity file, else `$SSH_AUTH_SOCK`
-   agent, SSH keepalive on) that verifies the host key against `known_hosts`,
-   mapping failures to a typed `RemoteTransportError` with a phase (incl.
-   `hostkey`). Every waiter of a failed handshake gets that error. For remote,
+   agent, SSH keepalive on) that accepts the host only when its key is recorded
+   for it in the user's `known_hosts` or the app's own `userData/ssh_known_hosts`
+   (hashed names, patterns, `[host]:port` and `@revoked` evaluated; a changed,
+   revoked or unverifiable host is refused), mapping failures to a typed
+   `RemoteTransportError` with a phase (incl. `hostkey`). A host no line names is
+   offered to the user in main's native dialog with the key's SHA256 fingerprint;
+   only their yes records the key in the app's file, and the handshake is then
+   run once more against it (see "SSH host keys (persisted data)"). Every waiter
+   of a failed handshake gets that error. For remote,
    the host is `connected` only after its helper RPC is ready (after `launch()`)
    and its dev environment is ensured, and a project only after that, its own
    transport and its callback bind, so a read at `connected` never hits "helper
@@ -172,11 +182,8 @@ the tree (VS Code Remote-inspired thin client).
    ARCHITECTURE.md → "Terminal Callback Socket"), and a request that overtakes the
    bind reply is not lost. A protocol-version mismatch re-provisions and
    relaunches once, else hard-fails.
-4. `RemoteTerminalManager.open` runs `tmux -L agent-cockpit new-session -A -s
-agent-cockpit-terminal-<projectId>-<key>` over a PTY shell channel
-   (attach-or-create, on a dedicated socket). The agent runs inside tmux.
-   Under the Cockpit mux backend the project's terminals instead go through its
-   view of the host's ONE mux bridge (`HostMuxBridge`): the first project to open
+4. The project's terminals go through its view of the host's ONE mux bridge
+   (`HostMuxBridge`, `RemoteMuxTerminalManager`): the first project to open
    it on a cold host launches the daemon (concurrent projects share that launch),
    every request names its project, and later projects reuse the open channel;
    a bridge drop reattaches once for the host and re-initializes every project's
@@ -186,8 +193,8 @@ agent-cockpit-terminal-<projectId>-<key>` over a PTY shell channel
    `.beads/issues.jsonl` via `readFile` and parsing client-side (no dependency
    on `br` being installed remotely).
 6. On a dropped link the transport transitions to `disconnected`/`reconnecting`;
-   reattaching opens a fresh shell channel that re-attaches the same tmux
-   session — the agent kept running and tmux repaints scrollback.
+   the daemon and its panes keep running on the host, and the next connect
+   reattaches them, the daemon replaying each pane's screen and scrollback.
    With the shared connection, a dropped SSH connection disconnects every
    project that depends on it (each through its own transport and machine); a
    drop of the connection that carries the host's helper (or the helper ending)
@@ -208,12 +215,11 @@ agent-cockpit-terminal-<projectId>-<key>` over a PTY shell channel
    launches nothing and starts or stops no watch. Disconnecting a project releases
    only its own socket, watches, channels, mux terminals and share of the host's
    mux bridge; the other projects' panes stay live, and the last one disconnects
-   the host. A user can toggle the
-   connection from the status bar (connect / confirm-then-disconnect); a
-   user-initiated disconnect tears down the terminal control session, disposes
-   the project's pane registry entries and IPC control/terminal caches, and
-   clears panels — reconnect rebuilds a fresh provider and re-acquires the
-   terminal. See ARCHITECTURE.md → "Connection State Machine (invariant)".
+   the host. A user controls the
+   connection from the status bar (Reconnect while it is down / confirm-then-disconnect); a
+   user-initiated disconnect retires the project's terminal renderers and IPC
+   terminal caches and clears panels — reconnect rebuilds a fresh provider and
+   re-acquires the terminals on a new terminal epoch. See ARCHITECTURE.md → "Connection State Machine (invariant)".
 
 #### Details
 
@@ -231,10 +237,10 @@ the host). A live or still-starting daemon is never replaced or started twice. S
 
 #### References
 
-<!-- AI NOTE: source: electron/main/providers/remote/index.ts:139 -->
-<!-- AI NOTE: source: electron/main/providers/remote/transport.ts:92 -->
-<!-- AI NOTE: source: electron/main/providers/remote/helper.ts:267 -->
-<!-- AI NOTE: source: electron/main/providers/remote/tmux.ts:42 -->
+<!-- AI NOTE: source: electron/main/providers/remote/index.ts:128 -->
+<!-- AI NOTE: source: electron/main/providers/remote/transport.ts:123 -->
+<!-- AI NOTE: source: electron/main/providers/remote/helper.ts:170 -->
+<!-- AI NOTE: source: electron/main/providers/remote/hostMux.ts:56 ; electron/main/providers/remote/muxTerminal.ts:290 -->
 
 ### UC-3 Switch Projects Without Losing Background Sessions
 
@@ -250,7 +256,7 @@ Workgraph data stay current and a return is instant — no warm/hot distinction.
    `projects:activate` runs.
 2. `SessionManager.activate` only sets/persists `activeId`; it does **not** pause
    any other session (`suspend()`/`resume()` are removed). Every live session's
-   PTY/tmux, watch subscription, and helper RPC stay live.
+   mux terminals, watch subscription, and helper RPC stay live.
 3. Because each live session's home location keeps its watch (held in
    `LocationManager`) and events arrive tagged with project and location,
    `panelDataSync` keeps each location's `byLocation` slice current in the
@@ -267,8 +273,8 @@ Workgraph data stay current and a return is instant — no warm/hot distinction.
 
 #### References
 
-<!-- AI NOTE: source: electron/main/providers/sessionManager.ts:41 -->
-<!-- AI NOTE: source: electron/main/providers/local/index.ts:140 ; electron/main/providers/remote/index.ts:301 -->
+<!-- AI NOTE: source: electron/main/providers/sessionManager.ts:675 -->
+<!-- AI NOTE: source: electron/main/providers/local/index.ts:91 ; electron/main/providers/remote/index.ts:356 -->
 
 ### UC-4 Open a File from a Terminal Pane (`cockpit open`)
 
@@ -282,12 +288,11 @@ and the renderer opens the tab without taking the keyboard.
 
 #### Key Design Rationale
 
-The variables must reach the pane by the mechanism that actually reaches a pane on each
-backend. A tmux pane inherits its SESSION environment, never the attaching client's, so local
-tmux uses a local-only `update-environment` entry fed by the attaching client (the shared
-server is started variable-free), remote control-mode applies `set-environment` over the
-control channel before the channel is announced, and Cockpit mux adds env operands at its
-three creation sites. The pane identity is not a secret; the socket's filesystem permissions
+The variables must reach exactly the panes of their own project. The Cockpit mux daemon is
+shared by every project on a host, so nothing is put in its own environment: each pane gets
+them as `NAME=value` operands of the command that creates it, at the three creation sites
+(a new terminal, a split, a new window), together with the pane's own key
+(`COCKPIT_CALLBACK_MUX_KEY`). The pane identity is not a secret; the socket's filesystem permissions
 are the access control. See [the design breakout](design/terminal-callback-socket.md).
 
 #### Walkthrough
@@ -297,7 +302,7 @@ are the access control. See [the design breakout](design/terminal-callback-socke
    helper binds its socket during the handshake and returns the path.
 2. In a pane of project A (root `/work/a`, active), the user types
    `"$COCKPIT_CLI" open docs/plan.md`.
-3. The CLI sends `{v:1, id:1, op:'open', pane:{kind:'tmux', id:'%3'}, args:{path:'/work/a/docs/plan.md',
+3. The CLI sends `{v:1, id:1, op:'open', pane:{kind:'mux', id:'t1'}, args:{path:'/work/a/docs/plan.md',
 canonicalPath:'/work/a/docs/plan.md'}}` on `COCKPIT_CALLBACK_SOCK`.
 4. The listener — main's, or the helper's, which forwards a `callback` event to main — hands it
    to `CallbackBroker.handle('A', …)`. The broker checks the envelope, the allowlist, the rate
@@ -317,8 +322,9 @@ Failure modes are all visible and bounded: a disconnected, never-activated or st
 project makes the CLI exit 3 within 5 s with a reason; an over-rate, malformed or unsupported
 request is refused with exit 4; no reply in time is exit 1 ("no confirmation", not "the tab did
 not open"). A request whose path cannot be classified after `dispatched` is logged and opens
-nothing. With `deterministicSessionNames` on the tmux sessions are shared between installs, so
-nothing is injected into them and the CLI exits 3.
+nothing. A pane created inside a pane by `cockpit-mux pane split` or `cockpit-mux window new`
+lacks the variables (the daemon creates it without the app), so the CLI run there exits 3
+(`COCKPIT_CALLBACK_SOCK` is not set).
 
 #### References
 
@@ -339,32 +345,32 @@ nothing is injected into them and the CLI exits 3.
 
 A user wants to start an agent session next to the terminals of the active project, see when it
 needs them, and move context between the agent and a terminal without copy and paste mistakes. The
-terminal panel shows one strip of terminal and agent tabs; the `+` menu starts either kind in the
-launching tab's directory; consent is asked inside the new tab once per directory; the agent's
+terminal panel shows one strip of terminal and agent tabs; the `+` control starts either kind in the
+launching tab's directory (a terminal at once, an agent through the New agent dialog); consent is asked once per directory; the agent's
 attention state shows on its tab and in the status bar; hand-offs type a command at a prompt or
 quote terminal output into a composer, never executing or sending anything (FR-16, NFR-8).
 
 #### Key Design Rationale
 
-The strip orders identities and never owns terminal or agent state, so the three terminal backends
-keep their protocols and a backend's list sync cannot remove an agent tab. Consent is enforced in
+The strip orders identities and never owns terminal or agent state, so the Cockpit mux topology
+keeps its own protocol and a topology sync cannot remove an agent tab. Consent is enforced in
 main because only main can resolve a directory's real path and gate every harness spawn. Attention
 comes from main because a background agent tab has no mounted view. See
 [the design breakout](design/unified-tabs.md).
 
 #### Walkthrough
 
-1. Project A (local, root `<root-a>`, control-mode tmux) shows one terminal tab, `a`, whose shell has
-   run `cd sub`.
-2. The user presses Cmd/Ctrl+Shift+T. The launching directory is the active terminal's pane path,
-   read with one addressed `display-message '#{pane_current_path}'`: `<root-a>/sub`. A pending
-   Claude tab opens next to `a` and main reports no approval for `(claude, <root-a>/sub)`.
+1. Project A (local, root `<root-a>`) shows one terminal tab, `a`, whose shell has run `cd sub`.
+2. The user presses Cmd/Ctrl+Shift+T. The launching directory is the active tab's: a terminal tab
+   reports no live directory (the mux topology carries none), so it is the project's default, the
+   active worktree's directory, `<root-a>`. A pending Claude tab opens next to `a` and main reports
+   no approval for `(claude, <root-a>)`.
 3. The tab shows "Start this session?", the directory and Start/Cancel; no host or process exists.
    Start records the resolved path in the app settings, `agent:start` re-checks it in main and
    starts the host there; the pending tab is replaced in place and the composer takes focus.
 4. The agent asks to run `npm test` (one line). The approval card's "Type in terminal tab" picks `a`;
-   the pane is read as not in copy-mode and not synchronized, `npm test` is pasted at the prompt
-   with no newline, and `a` is selected and focused. The approval stays pending.
+   the daemon reports no input broadcast for its pane, `npm test` is pasted at the prompt with no
+   newline, and `a` is selected and focused. The approval stays pending.
 5. The user switches to the Changes panel. The status bar reads `1 needs you (1 in this project)`;
    Cmd/Ctrl+Shift+J selects the Claude tab and focuses its approval card without changing any other
    dock group. The same need is a row of the attention inbox (Cmd/Ctrl+Shift+A), which lists every
@@ -374,14 +380,15 @@ comes from main because a background agent tab has no mounted view. See
 
 #### Details
 
-The order of the three tabs is saved per project (`agent-cockpit:tabs:<projectId>`) and survives a
+The order of the tabs is saved per project (`agent-cockpit:tabs:<projectId>`) and survives a
 project switch and an app restart. Closing the Claude tab while its approval is pending asks first;
-closing it when idle ends the session at once. A multi-line command, a pane in copy-mode or a pane
-whose state cannot be read refuses the hand-off with a message and the terminal untouched.
+closing it when idle ends the session at once. A multi-line command, a pane with input broadcast
+on or a pane whose broadcast state cannot be read or is not yet listed refuses the hand-off with a message and the terminal
+untouched.
 
 #### References
 
-<!-- AI NOTE: source: src/renderer/workspace/useUnifiedStrip.ts:195 ; src/renderer/agent/pendingAgent.ts:44 ; electron/main/agent/consent.ts:52 ; src/renderer/workspace/terminalInput.ts:170 ; src/renderer/workspace/attentionJump.ts:49 -->
+<!-- AI NOTE: source: src/renderer/workspace/useUnifiedStrip.ts:549 ; src/renderer/agent/pendingAgent.ts:44 ; electron/main/agent/consent.ts:52 ; src/renderer/workspace/terminalInput.ts:93 ; src/renderer/workspace/attentionJump.ts:49 -->
 
 - [docs/design/unified-tabs.md](design/unified-tabs.md) — implementation design.
 - [docs/requirements/unified-tabs.md](requirements/unified-tabs.md) — U1 to U13.
@@ -446,6 +453,12 @@ line>`, and `anchor_text` is a snapshot of that line's text. The Content panel
   Window records whose project was removed count as a use until they are forgotten in the
   orphan list, so such a host stays listed (its Remove reason still reads "they cannot be
   cleared yet").
+
+- `agent_cockpit_recent_folders(host_id, directory, used_at)` (migration `0020`) and
+  `agent_cockpit_terminal_folders(project_id, host_id, pane_key, directory, created_at)`
+  (migration `0021`) — the folders the app remembers: the folders last used to start
+  something on a host, and the folder each terminal on its project folder's host was
+  created in. Both are create-only with no foreign key; see "Folders (persisted data)".
 
 - The host and project model adds four create-only tables (migrations `0015` to
   `0018`). The agent window registry (`agent/windowRegistry.ts`) reads and writes
@@ -528,7 +541,9 @@ Renderer zustand stores (selector-consumed so background-project changes do not
 re-render the active view, the mechanism behind FR-3/NFR-5):
 
 - `projectsStore` — project list + active id.
-- `sessionStore` — per-project connection/session status.
+- `sessionStore` — the presence store: one connection status per presence (a project's
+  session on one host), keyed by terminal scope id; a project id reads the project's
+  status on its own folder's host (ARCHITECTURE.md "One Status per Presence").
 - per-surface stores: `changesStore` and `beadsStore` hold one
   `byLocation[locationKey]` slice per shown location (baseline/changeset/
   selection for Changes; graph/selection/view for Workgraph; the worktree
@@ -549,7 +564,7 @@ SQLite and none needing a migration:
   `agent:<agentId>` keys) and the active key, persisted in `localStorage` under
   `agent-cockpit:tabs:<projectId>`, separate from the layout key so a layout save or Reset
   cannot clobber it; pending agent keys are never persisted.
-- `terminalTabLabelsStore` — app-side names for mux, session-per-tab and agent tabs, in
+- `terminalTabLabelsStore` — app-side names for mux terminal tabs and agent tabs, in
   `localStorage` under `agent-cockpit:tab-labels:<projectId>`.
 - `muxTopologyStore` and `terminalsStore` — per-project terminal lists, moved out of
   component state so every project's tabs are readable without a mounted panel.
@@ -597,27 +612,32 @@ erDiagram
   }
 ```
 
-<!-- AI NOTE: source: src/renderer/workspace/workspaceTabsStore.ts:118 ; src/renderer/workspace/terminalTabLabelsStore.ts:28 ; src/shared/settings.ts:208 -->
+<!-- AI NOTE: source: src/renderer/workspace/workspaceTabsStore.ts:152 ; src/renderer/workspace/terminalTabLabelsStore.ts:27 ; src/shared/settings.ts:409 -->
 
-**Terminal backend default (persisted-data rule).** `terminalBackend` in `config.json` is
-resolved once, in main ([electron/main/config.ts](../electron/main/config.ts)
-`normalizeConfigSettings`):
+**Terminal backend default (persisted-data rule).** Cockpit mux is the only terminal backend.
+Main ([electron/main/config.ts](../electron/main/config.ts) `normalizeConfigSettings`) resolves
+what the file holds; nothing is written at startup (one exception: the once-only conversion in
+"Agent permission defaults (persisted data)" is a save like any other, so for a profile it converts
+the "this build writes" column applies from that start on):
 
-| File state | Result |
-| --- | --- |
-| explicit `control-mode`, `session-per-tab` or `cockpit-mux` | kept as written |
-| no file and no `store.db` (fresh profile) | `cockpit-mux` (with the `wterm` renderer), written to the file at once |
-| established profile (`store.db` exists) whose file is absent or names no backend | `control-mode`, the legacy implicit default |
-| unparseable file | `control-mode` (established), the file left as it is |
-| Windows | `cockpit-mux` becomes `control-mode`; every other explicit value kept |
+| Stored thing | This build reads | This build writes | An older build then reads |
+| --- | --- | --- | --- |
+| `terminalBackend`: `control-mode`, `session-per-tab`, `cockpit-mux`, anything else, or absent | `cockpit-mux` in force | the constant `cockpit-mux` on the next save (a mirror for older builds) | before that save, its own old value (it runs tmux as it always did); after it, `cockpit-mux` |
+| an unparseable file | `cockpit-mux` in force; the file is copied to `config.json.unreadable-*.bak` before the next save replaces it | the normalized object | the rewritten file |
+| `tmuxPauseMode`, `tmuxFormatSubscriptions`, `deterministicSessionNames` | ignored (off) | dropped by the next save | each defaults to `false` |
+| `devEnv.mode` | `systemd-scope` or absent is the cap; any other string, the older builds' uncapped `tmux` included, is `none` | `systemd-scope` or `none` | `none` reads as `systemd-scope`: capped, with that build's own uncapped fallback |
+| `localStorage` `agent-cockpit:tabs:<projectId>` | a saved `term:` id of a removed backend is dropped once the home terminal source is authoritative (loaded and connected); agent and off-home ids are untouched; the parser is unchanged | mux and off-home ids | its own backend's ids are gone from the order and come back as new tabs |
+| `localStorage` `agent-cockpit:tab-labels:<projectId>` | names of ids that no longer exist are pruned against the live set (`terminalTabLabelsStore.retain`) | live ids only | a rename made on a removed backend's tab is lost |
+| saved layouts, `LAYOUT_VERSION`, `agent-cockpit:global-area:v1`, `store.db`, `agent-windows.json`, `agent-pane-resume.json`, `agy-session-choices.json`, `agent-efforts.json` | unchanged (no schema change, no migration, no layout version change; a terminal window record holds only mux pane keys) | unchanged | unchanged |
+| persisted log lines written under a removed backend's log context | shown under the `app` source (`sourceOfContext` in [src/shared/logs.ts](../src/shared/logs.ts) has no row for them) | the current contexts only | n/a |
+| terminal sessions an older build's other backend left running, on this computer or a host | never listed, attached or killed | nothing | still attaches to them |
 
-Every save since the key was added (May 2026) writes the whole normalized object, so a file that
-names no backend comes only from an earlier build, and a profile with `store.db` but no file has
-never saved a preference. Both have run tmux, so resolving them to Cockpit mux would move their live
-tmux sessions under another backend without the switch confirm (locally nothing asks at all); they
-keep control mode until the user switches. The renderer's `DEFAULT_SETTINGS` is only a placeholder
-until main's settings arrive. How the file is shared between processes: docs/ARCHITECTURE.md
-"Settings persistence".
+A fresh profile also gets the `wterm` renderer, written at once. The renderer's `DEFAULT_SETTINGS`
+(`terminalBackend: 'cockpit-mux'`) is only a placeholder until main's settings arrive. An older
+build left on control mode that connects to a remote host where this build's mux daemon runs in the
+dev-environment scope asks before stopping it (its own backend reconcile); declining leaves the
+daemon alone. How the file is shared between processes: docs/ARCHITECTURE.md "Settings
+persistence".
 
 The terminal callback socket persists nothing and needs no migration: its sockets and the
 local CLI link live under `userData/callback/` (or the `/tmp/ac-cb-<uid>/` fallback; remotely
@@ -641,12 +661,12 @@ The provider seam realizes the primary flows as follows:
   lifecycle, terminal, git, fs, beads, and watch (no suspend/resume — every live
   session stays fully active). `LocalProvider` delegates to `reads.ts`
   (simple-git/fs/beads), `watch.ts` (`LocalWatchManager`: native recursive
-  `fs.watch` on macOS/Windows, chokidar on Linux), `terminal.ts` (node-pty) and
-  `mux.ts` (the local Cockpit mux daemon).
-  `RemoteProvider` delegates to a `RemoteTransport` (a per-project
-  `SharedHostTransport` over the host's pooled `Ssh2Transport` connections, via
-  `createRemoteTransport()`), `RemoteHelperLauncher` + `HelperRpcClient`, and
-  `RemoteTerminalManager`.
+  `fs.watch` on macOS, chokidar on Linux) and `mux.ts` (`LocalMuxLauncher`, this
+  computer's Cockpit mux daemon). `RemoteProvider` delegates to a `RemoteTransport`
+  (a per-project `SharedHostTransport` over the host's pooled `Ssh2Transport`
+  connections, via `createRemoteTransport()`), `RemoteHelperLauncher` +
+  `HelperRpcClient`, and its view of the host's mux bridge (`HostMuxView`). Both
+  serve terminals through the same `RemoteMuxTerminalManager`.
 - **Registry + SessionManager.** `ProviderRegistry.create` builds a provider
   from `{ projectId, spec }`; `SessionManager` holds at most one provider per
   project and a single `activeId`, owning open/activate/close, the hold of its
@@ -656,214 +676,61 @@ The provider seam realizes the primary flows as follows:
 - **IPC bridge.** [electron/main/ipc/index.ts](../electron/main/ipc/index.ts)
   registers typed handlers that route each renderer call to the provider of the project,
   terminal scope or location it names (`providerFor`, `terminalProviderFor`, `readsFor`; a request
-  naming none is refused `address-required`; only an on-screen tmux command resolves the active
-  project, through `activeProvider()`) and to the SQLite store, validate inputs at the boundary,
+  naming none is refused `address-required`; nothing resolves the active project ambiently)
+  and to the SQLite store, validate inputs at the boundary,
   and forward provider push events (`evtTerminalData`, `evtTerminalExit`,
-  `evtWatch`, `evtStatus` (deprecated: kept until the renderer's session store is keyed by host
-  and scope)) to the renderer. `src/shared/ipc/` is the contract
+  `evtWatch`, `evtStatus` (deprecated: main's feed of a project's status on its own folder's
+  host; no new consumer)) to the renderer. `src/shared/ipc/` is the contract
   source of truth (`Channels` + `RendererApi`), exposed as `window.api` by
   preload and wrapped as `cockpit` in `providerClient`.
-- **Terminal & Run (session-per-tab backend).** Both surfaces share
-  one terminal seam. The live xterm instances are owned by a module-level
-  registry ([terminalRegistry.ts](../src/renderer/terminal/terminalRegistry.ts))
-  keyed by `(projectId, kind, key)`, decoupled from React/Dockview lifecycle:
-  `acquire` builds the xterm + fit addon in a detached container, opens the PTY
-  once via `terminal:open`, and subscribes to `evtTerminalData`/`evtTerminalExit`
-  filtered by **both** `projectId` and `terminalId` (the bare key is not unique
-  across projects, so id-only matching would let two projects' `t1` streams
-  cross). `XtermView` is a thin view that reparents the registry container into
-  its host on mount and detaches (never disposes) on unmount, so terminals
-  survive layout rebuilds and project switches; the instance is disposed only on
-  an explicit tab close. The host keys terminal subscription disposers by
-  `(projectId, terminalId)` for the same reason. `terminal:resize` pushes size
-  on fit. Each terminal is its own `tmux` session
-  (`agent-cockpit-terminal-<projectId>-<key>`); the project's key list lives in
-  `terminalsStore`, and the unified tab strip (see "Unified terminal and agent
-  tabs") shows one tab per key; `TerminalPanel`'s own strip is hidden inside the
-  `terminal` panel. The `RunPanel` reuses `XtermView` with `kind: 'run'` against a single
-  per-project `agent-cockpit-run-<projectId>` session, plus an editable command
-  bound to the project's `run_command`; Run writes `"<command>\n"` into the tty
-  and Stop sends Ctrl-C (write-to-tty, so no separate run IPC). Both managers
-  use a dedicated `agent-cockpit` socket so sessions persist and stay isolated
-  from the user's tmux; `listTerminals` filters the terminal namespace so the
-  run session never shows as a tab. Each tty surface has a reset control
-  (TerminalPanel header for the active tab, RunPanel header) that calls
-  `registry.reset` — renderer teardown without a kill — so the view re-acquires
-  and reattaches the same tmux session, recovering a wedged tty. A background
-  reaper (`startReaper`/`sweepIdle`) disposes terminals that are detached from
-  the live DOM (i.e. belong to a non-active project after a switch) and idle past
-  ~30 min, keeping the tmux session so returning to the project reattaches it;
-  the active project's tabs stay connected and are never reaped.
-- **Terminal (control-mode backend, opt-in).** When `terminalBackend` is
-  `control-mode`, the terminal panel mounts
-  [`ControlTerminalPanel`](../src/renderer/tmux/ControlTerminalPanel.tsx)
-  instead of `TerminalPanel`, and `RunPanel` rebinds onto a distinguished pane
-  of the same control session. Layering:
-  - **Shared protocol** ([src/shared/tmux/](../src/shared/tmux/)) is the pure,
-    transport-agnostic core: a streaming
-    [parser](../src/shared/tmux/parser.ts) that frames `%begin`/`%end`/`%error`
-    reply blocks, decodes `%output` octal-escaped bytes, and types every
-    handled `%`-notification; a [layout parser](../src/shared/tmux/layout.ts)
-    that turns tmux's window-layout string into a `{ dir: 'lr'|'tb', children }`
-    / `{ paneId, w, h, x, y }` tree; an output [codec](../src/shared/tmux/codec.ts)
-    and hex `send-keys` builder; and [command builders](../src/shared/tmux/commands.ts)
-    for structure/size/input operations. The parser accepts `string |
-Uint8Array` but the data path must feed it raw bytes — see the raw-byte
-    invariant in [docs/ARCHITECTURE.md](ARCHITECTURE.md#terminal-lifecycle-decoupling-invariant).
-  - **Host control-session manager** owns one `tmux -L agent-cockpit -CC
-new-session -A -s agent-cockpit-<token>` connection per project. `<token>`
-    is the per-machine project id by default, or — when the optional
-    `deterministicSessionNames` setting is on — a sha of the project root
-    (`sessionKey(root)`, [sessionKey.ts](../electron/main/providers/sessionKey.ts)),
-    so the same project opened from different client machines shares one session.
-    The token is resolved at session-open time, so toggling never renames a live
-    session.
-    Local ([electron/main/providers/local/tmuxControl.ts](../electron/main/providers/local/tmuxControl.ts))
-    spawns it via `node-pty` with `encoding: null`; remote
-    ([electron/main/providers/remote/tmuxControl.ts](../electron/main/providers/remote/tmuxControl.ts))
-    runs the same protocol over the SSH shell channel and resyncs after
-    reconnect. Commands are sequenced FIFO and tagged so tmux's `%begin`/`%end`
-    correlates replies; input goes back as `send-keys -t %<pane> -H
-<hex-pairs>` to avoid quoting pitfalls.
-  - **IPC bridge.** The host exposes `tmuxControl:open|close|command|input|
-resize|capture-pane` request channels and forwards parsed notifications on
-    a single `evt:tmux` push channel ([src/shared/ipc/channels.ts](../src/shared/ipc/channels.ts)).
-  - **Renderer state.** [`tmuxStore`](../src/renderer/tmux/tmuxStore.ts) is a
-    zustand reducer keyed by `(projectId)` (single `activeProjectId`, slice in
-    `byProject`) that ingests notifications into windows/panes/layout state.
-    `evtTmux` is subscribed once globally so a project's slice keeps updating
-    even when it is not the active project — switching back is instant.
-    [`controlPaneRegistry`](../src/renderer/tmux/controlPaneRegistry.ts) is
-    the per-pane xterm registry keyed by `(projectId, paneId)`; on `acquire`
-    it builds the xterm in a detached container, binds the per-pane output
-    sink, wires keystrokes to `tmuxControl:input`, and seeds prior scrollback
-    via `capture-pane -peJ`. The capture seed is re-encoded from the parser's
-    latin1-mapped string back to bytes before `term.write` to preserve C1
-    control bytes (CSI/DCS/OSC) — feeding the seed through as a JS string
-    breaks xterm's VT parser on any pane containing escape sequences. The
-    seed is also skipped when the captured content is all blank, so a fresh
-    pane does not flash an empty viewport.
-  - **View binding.**
-    [`PaneXterm`](../src/renderer/tmux/PaneXterm.tsx) is the React view that
-    reparents the registry container into the current panel host; tabs are
-    driven from `%window-add`/`%window-close`/`%window-renamed`, and split
-    layouts from `%layout-change`. Pane focus tracks
-    `%window-pane-changed`/`%session-window-changed`. Tab labels are the tmux
-    window name — stable because `automatic-rename` is globally off, set via
-    `rename-window` (to the cwd basename at creation, or by the user via
-    double-click) — falling back to the 1-based tab index when the window is
-    unnamed. The SCREEN-style title (`\ek...\e\\`, extracted and stripped by
-    [`extractScreenTitle`](../src/renderer/tmux/extractScreenTitle.ts)) is
-    shown only in the tab's hover tooltip; it is never promoted to the label.
-    `automatic-rename off` lives in `TMUX_SERVER_OPTIONS`
-    (`src/shared/tmux/terminalConfig.ts`), used by both the local and remote
-    openers, because tmux's default re-derives every window's name on each
-    server refresh (a `new-window` triggers one), relabelling idle tabs. Every
-    real tab is created by `createTerminalWindow()` (`new-window -P -F
-    "#{window_id}"`, then `rename-window -t <id> '#{b:pane_current_path}'`,
-    which tmux expands once to the cwd basename). A user rename escapes `#` as
-    `##` (`escapeFormat`) before `rename-window`.
-  - **In-place tab refresh (three tiers).** The tab toolbar refresh control has
-    two click modes (`refreshActiveTab(hard)`), and both run all three tiers.
-    Tier 1 repaints every pane from xterm's OWN buffer (`recoverTab` — refit +
-    glyph-atlas rebuild + `term.refresh()`, never a dispose/remount). Tier 2
-    forces a real client resize round-trip (`nudgeClientSize`: shrink one row
-    from tmux's own current window-layout size, restore that exact captured
-    value next frame — captured once at click time, never recomputed) — the
-    key fix for size/reflow desync: tmux only re-emits `%output` (and
-    SIGWINCHes the pane apps) when the client size actually CHANGES, so a
-    same-size push is a no-op, which is why a plain repaint rarely fixed
-    mis-wrapped output. The resize starts **synchronously** at click time so
-    it targets the project active then; the next-frame restore is guarded on
-    `activeProjectId` so a fast project switch never resizes the wrong
-    project. Tier 3 (`nudgePaneRows`) is a per-pane
-    absolute-height `resize-pane` round-trip (shrink one row, brief
-    server-side delay, restore) for every leaf pane in the active window's
-    layout: it exists because tmux's layout algorithm propagates a same-axis
-    ±1 row/col client resize (tier 2) to only the FIRST child of a split, so a
-    stacked (top/bottom) split's non-first panes never got a SIGWINCH from
-    tier 2 alone. `nudgePaneRows` is skipped (zero commands sent) for a
-    **zoomed** window and for a window with **fewer than 2** layout leaves —
-    both already fully covered by tier 2 — and, per leaf, for any pane with
-    **height < 2**. It MUST be called **immediately after** `nudgeClientSize`:
-    both defer to one `requestAnimationFrame`, rAF callbacks fire in
-    registration order, and the command channel's FIFO ordering then
-    guarantees the per-pane commands execute only after the client-level
-    shrink+restore completes. **Shift-click** is a _hard refresh_
-    (`hardRecoverTab`, tiers 1+2+3 plus a gated re-seed): one `list-panes`
-    round-trip reads each pane's `#{alternate_on}`, then panes positively on
-    the NORMAL screen are destructively re-seeded from `capture-pane`
-    (`reseedPane` — clear + re-write, reusing the latin1 re-encode seed path)
-    for deep desync, while alternate-screen panes (a live TUI) get only the
-    non-destructive repaint, now backed by tier 3's per-pane SIGWINCH
-    (previously only tier 2's first-pane-only SIGWINCH) — re-seeding them
-    would still runaway-scroll. Safe default (`mayReseed`): re-seed ONLY when
-    positively normal-screen; unknown / query-failed / alternate fall back to
-    repaint. A structured diagnostic entry (project/window/pane ids, sizes,
-    layout, `trigger=manual-refresh|hard-refresh`) is logged — no buffer dump.
-    All three tiers work identically on local and remote
-    (`capturePane`/`resizeClient`/`command` exist on both transports).
-    Guardrails:
-    - Tier 2 reads its shrink base and restore value from the active window's
-      `visibleLayout ?? layout` root (a control client's root height equals the
-      pushed rows), captured once before either push; `clientCells` (the
-      pixel-derived sum of each pane's floored `term.rows`) is only the fallback
-      before a layout exists. Recomputing the restore through `clientCells`
-      oscillated `window_layout` by a row on repeated clicks. `clientCells` and
-      `clientCellsFromLayout` themselves stay pane-summing: their other callers
-      (host resize, `onCellSizeReady`, font change, project switch, structural
-      commands) derive a NEW size from pixel changes.
-    - Tier 3 sends three SEPARATE `command()` calls per leaf (`resize-pane -y
-      h-1`, `run-shell -d 0.05`, `resize-pane -y h`), never one `;`-sequenced
-      line: control mode answers each sub-command with its own `%begin`/`%end`
-      block, which would desync the reply FIFO. On tmux < 3.2 the delay command
-      errors harmlessly. Its restore height is tmux's own integer, so the
-      window's `window_layout` is byte-identical before and after.
-    - Tier 3 is single-flight per `(project, window)` (`paneNudgeInFlight`): a
-      second nudge during one in flight would read transient heights and
-      "restore" to a shrunken one. The guard clears when every command settled,
-      or at once on a pre-send bail (zoomed, single pane, or the active project
-      changed before the deferred frame).
-    - Known residual: tier 1's `recover()` calls `invalidateCellSize()` for every
-      pane, so a later `fit()` repopulates the cache and fires `onCellSizeReady`,
-      whose `pushClientSize` can land after tier 2's restore with the
-      pane-summed size; repeated clicks on a settled split can therefore still
-      move `window_layout` by a row (confirmed by bisection with that call
-      disabled). Fixing it needs a change to `recover()` or `clientCells`.
-  - **New-split focus.** A split issues `split-window … -P -F '#{pane_id}'` and
-    records the reply's pane id as a pending-active pane; the active-pane
-    resolution prefers it once it appears in `layout`, moving **both** the visual
-    selection and xterm keyboard/input focus to the new pane (previously only the
-    visual selection moved, leaving input focus on the original pane).
-  - **Run tty in control mode.** The Run panel rebinds onto a distinguished
-    pane (typically a `run` window) of the project's control session; Run
-    writes the command via `send-keys`, Stop sends `C-c`. The Run panel is
-    **optional** (see Run Panel Optional below): when `showRunPanel` is off, the
-    control session's `reconcile()` does not create `run-1`, and the panel
-    creates it on demand if opened from the Layout menu (Panels).
-  - **Backend switching.**
-    [`switchTerminalBackend`](../src/renderer/terminal/backendSwitch.ts) flips
-    the `terminalBackend` setting; before persisting, it closes the active
-    project's terminals, kills every cockpit-socket tmux session, disposes the
-    registries and resets the session-per-tab, mux and control-mode state
-    (including each project's channel epoch) so the new backend starts from a
-    clean slate. The terminal panel remounts and re-initializes for the chosen
-    backend; main's side (closing control managers) is in ARCHITECTURE.md
-    "Terminal backend switch".
-  - **Cockpit-mux backend.** The local and remote providers route terminal
-    opens through one MessagePack terminal-manager contract when
-    `terminalBackend` is `cockpit-mux`; the local side opens the daemon's Unix
-    socket and the remote side provisions a manifest-verified binary then opens
-    its SSH exec bridge. Terminal output stays as `Uint8Array` through provider,
-    IPC, and the selected terminal-renderer adapter. The mux controller owns
-    provider open/close, input/reply routing, output, geometry, and persistence;
-    the adapter owns only the grid. `terminalRenderer=dom`/`webgl` uses xterm and
-    `terminalRenderer=wterm` uses the Ghostty-backed DOM adapter. The renderer owns tab/copy-overlay state, while
-    the daemon owns session/window/pane topology, attached-client ownership,
-    persisted Ghostty snapshots/tails, and broadcast scope. Fresh macOS/Linux
-    config resolves to this backend; existing installations silently retain their
-    saved backend without a migration prompt or automatic change. Windows is
-    normalized to a tmux backend. WTerm 0.5 renders the direct Kitty PNG/RGB/RGBA
+- **Terminal & Run.** Cockpit mux is the only terminal backend (ARCHITECTURE.md
+  "Terminal backend"). Both surfaces share one terminal seam. The live renderer
+  instances are owned by a module-level registry
+  ([terminalRegistry.ts](../src/renderer/terminal/terminalRegistry.ts)) keyed by
+  `(projectId, kind, key)`, decoupled from React/Dockview lifecycle: `acquire`
+  builds the pane renderer (`PaneRenderer`, see "Terminal renderer") in a detached
+  container, opens the terminal once via `terminal:open`, and subscribes to
+  `evtTerminalData`/`evtTerminalExit` filtered by **both** `projectId` and
+  `terminalId` (the bare key is not unique across projects, so id-only matching
+  would let two projects' `t1` streams cross). `XtermView` is a thin view that
+  reparents the registry container into its host on mount and detaches (never
+  disposes) on unmount, so terminals survive layout rebuilds and project switches;
+  the instance is disposed only on an explicit tab close. The host keys terminal
+  subscription disposers by `(projectId, terminalId)` for the same reason.
+  `terminal:resize` pushes the size on fit, only from a non-zero container and never
+  the same size twice in a row. Each terminal is a pane of the project's mux
+  session; the unified tab strip (see "Unified terminal and agent tabs") shows one
+  tab per mux window. The `RunPanel` reuses `XtermView` with `kind: 'run'` and the
+  terminal key `run`, which main withholds from the project's terminal list
+  (`RemoteMuxTerminalManager`, `MUX_RUN_KEY`) and never moves, plus an editable
+  command bound to the project's `run_command`;
+  Run writes `"<command>\n"` into the tty and Stop sends Ctrl-C (write-to-tty, so no
+  separate run IPC). Each tty surface has a reset control (the terminal panel's
+  pane actions for the active tab, the RunPanel header) that calls `registry.reset`
+  — renderer teardown and a detach without a kill — so the view re-acquires and
+  reattaches the same mux pane, recovering a wedged tty. A background reaper
+  (`startReaper`/`sweepIdle`) disposes renderers that are detached from the live
+  DOM (i.e. belong to a non-active project after a switch) and idle past ~30 min,
+  keeping the mux pane so returning to the project reattaches it; the active
+  project's tabs are never reaped.
+  - **Cockpit-mux backend.** The local and remote providers route terminal opens
+    through one MessagePack terminal-manager contract; the local side opens the
+    daemon's Unix socket and the remote side provisions a manifest-verified binary
+    then opens its SSH exec bridge. Terminal output stays as `Uint8Array` through
+    provider, IPC, and the selected terminal-renderer adapter. The mux controller
+    owns provider open/close, input/reply routing, output, geometry, and
+    persistence; the adapter owns only the grid. `terminalRenderer=dom`/`webgl`
+    uses xterm and `terminalRenderer=wterm` uses the Ghostty-backed DOM adapter.
+    The renderer owns tab state, while the daemon owns
+    session/window/pane topology, attached-client ownership, persisted Ghostty
+    snapshots/tails, and broadcast scope. Every profile resolves to this backend
+    (see "Terminal backend default" above). Scrollback depth has one source,
+    `TERMINAL_SCROLLBACK` ([src/shared/terminal/scrollback.ts](../src/shared/terminal/scrollback.ts)),
+    which is the daemon policy's `max_lines` and the renderers' retained history.
+    Mux artifacts exist for macOS arm64 and Linux amd64 and arm64 only; on any
+    other platform the terminal shows its failed state (`TerminalFailedState`) with
+    the reason (no artifact for that os and architecture) instead of a blank pane, and `npm run dev` refuses to start without an artifact
+    for this machine (`scripts/check-mux-artifact.mjs`, the `predev` step). WTerm 0.5 renders the direct Kitty PNG/RGB/RGBA
     subset through Ghostty's public graphics state and a pointer-transparent DOM
     canvas overlay. The live mux shadow exports only its current visible direct
     resources and placements under the attach barrier, then emits a quiet WTerm-only
@@ -888,27 +755,14 @@ resize|capture-pane` request channels and forwards parsed notifications on
     independent of window placement. If a later feature permits one window in
     several logical sessions, the relation becomes a first-class `WindowLink` or
     `WindowPlacement` record instead of being overloaded onto `WindowRecord`.
-  - **Known issue.** At very tight split widths (one pane roughly prompt-
-    wide), three independent layers (tmux's layout math, xterm's FitAddon
-    floor, React's flex rounding) can disagree by one cell and zsh's `%`
-    missing-newline marker appears on the next prompt. The trade-off was
-    accepted because every compensating push strategy explored either drifts
-    the same way under `floor()` or self-loops on tmux's layout-change ack;
-    resizing the panel/window forces a clean `pushClientSize` and clears the
-    ghost.
 - **Run Panel Optional.** The Run panel is gated by a global `showRunPanel`
   setting (`src/shared/settings.ts`, **default off**) surfaced as the "Show the
-  Run panel" switch in Preferences (Panels), because it consumes vertical space and is not always wanted.
-  The setting gates two things: the layout **presets** (`presets.ts`) add the Run
-  panel only when it is on, and the control session's `reconcile()` creates the
-  reserved `run-1` window only when on (`ensureWindows` passes
-  `createRun: settings.showRunPanel` to the pure `reconcile()` in
-  [controlSession.ts](../src/renderer/tmux/controlSession.ts)). The Run panel
-  stays available in the Panels
-  reopen menu regardless, and opening it while off (no `run-1`) creates the window
-  **on demand** from `RunPanel`. Turning the setting off never reaps an existing
-  `run-1`, and the duplicate-`run-N` dedup in `reconcile()` is unchanged — the
-  setting gates **creation only**.
+  Run panel" switch in Preferences (Panels), because it consumes vertical space and
+  is not always wanted. The setting gates only the layout **presets**
+  ([presets.ts](../src/renderer/workspace/presets.ts)), which add the Run panel only
+  when it is on. The Run panel stays available in the Panels reopen menu
+  regardless; its terminal is created on demand when it is opened, and turning the
+  setting off never ends an existing one.
 - **Run panel field, recent commands and state line.** The command field has a
   visible "Command" label; Enter or Run types the command and a newline into the
   run terminal, Stop types Ctrl-C, and the restart button respawns the run
@@ -920,8 +774,10 @@ resize|capture-pane` request channels and forwards parsed notifications on
   last did and when ("Ran `npm test` at 10:42:07 · Stop (Ctrl-C) sent at
   10:43:01"), kept in memory per project. It does not say whether the command is
   running, finished or failed: Run types into a shell, and no terminal backend
-  reports a command's end or exit code. Nothing is recorded when there is no run
-  terminal to type into yet (control mode before `run-1` exists). Until a project
+  reports a command's end or exit code. Nothing is recorded, and an error toast
+  says so, when the write to the run terminal is refused. The recent list is
+  plaintext renderer storage and may hold a command with a credential in it:
+  "Clear recent commands" empties it. Until a project
   has a saved command, a recent command or a run, a state block above the run
   terminal says what the panel is for; it sits above the terminal rather than
   over it, so the terminal and its own failure state stay visible
@@ -1037,10 +893,12 @@ resize|capture-pane` request channels and forwards parsed notifications on
 
 - **Sessions.** `SessionsDialog` is a management modal (opened from a Sessions
   button in the Terminal panel header, mirroring Manage Projects — not a dock
-  panel) that lists `tmux` sessions on the cockpit socket via `sessions:list` and
-  supports `sessions:kill` / `sessions:kill-detached` plus a copyable manual
-  attach command. It spans the local socket regardless of the active project, so
-  orphaned sessions from removed projects stay manageable.
+  panel) that lists the Cockpit mux sessions of every project via
+  `mux-sessions:list` and pins or destroys one (`mux-sessions:pin`,
+  `mux-sessions:destroy`), plus the agent panes no session of this app runs in
+  (orphans), which it can only remove. It spans every project regardless of the
+  active one, so sessions of removed projects stay manageable.
+  ([SessionsDialog.tsx](../src/renderer/sessions/SessionsDialog.tsx))
 - **Project tabs.** `ProjectTabs` is the top strip: drag-to-reorder (persisted
   via `projects:reorder` → `sort_order`), `Cmd/Ctrl+1..9` activation by tab
   position, add-local / add-remote dialogs, and a Manage Projects dialog that
@@ -1062,8 +920,8 @@ resize|capture-pane` request channels and forwards parsed notifications on
     (beads signals; never descended into); (5) a non-recursive `fs.watch` on
     `.git/worktrees` (a linked worktree added or removed). A worktree-rooted
     subscription (`subscribeWorktree`) has only the working-tree watcher. The working-tree watcher is platform-split: on
-    **macOS/Windows** it is a single OS-level recursive `fs.watch(root,
-{recursive:true})` (FSEvents / ReadDirectoryChangesW) — one handle for the
+    **macOS** it is a single OS-level recursive `fs.watch(root,
+{recursive:true})` (FSEvents) — one handle for the
     whole subtree, no upfront tree walk, no per-file FD; on **Linux** it is
     chokidar, because Linux has no recursive inotify (`fs.watch({recursive:true})`
     is emulated per-directory and cannot prune `node_modules` before adding
@@ -1330,21 +1188,18 @@ base)` and feeds file selections to the shared content viewer. Its worktree drop
   right; On/Off switches; number fields that save on Enter or blur and refuse an
   out-of-range value, which is never written; the 10 to 24 px font stepper over the stored
   8 to 32 range). The tags come from where the code reads each value: "Applies on next
-  connect" (devEnv limits and mode, tmux pause mode and format subscriptions, predictable
-  session names), "New sessions only" (agent idle period, permission defaults), "Rebuilds
-  terminals now" (renderer, shown only under tmux control mode). The Cockpit mux
+  connect" (devEnv limits and mode), "New sessions only" (agent idle period, permission
+  defaults); the renderer has none (terminals opened afterwards use it). The terminal
+  backend and the retired terminal settings have no row. The Cockpit mux
   scrollback pair has no tag: main sends it before every topology read, create and
   reattach and the daemon applies it at once, so turning persistence off asks first with
   the destructive confirm (the daemon erases its stored content). `settingsStore.set`
   applies at once and persists; a failed write (`config.ts` keeps its cache only after the
   file is written) shows the value main holds for those keys and records the reason with
   Retry, which stays until those keys save, in the footer or as a toast when Preferences is
-  closed. The terminal backend changes through a button and a
-  destructive confirm that lists what ends, then the unchanged
-  `switchTerminalBackend` (main's per-host `confirmBackendSwitch` still asks before a
-  remote host ends the other backend). Maintenance holds the danger zone (shut down
+  closed. Maintenance holds the danger zone (shut down
   Cockpit mux, forget approved directories through the consent channel, reset all
-  preferences except the backend, renderer and approvals). `settings:file` and
+  preferences except the renderer and approvals). `settings:file` and
   `settings:reveal` give the renderer the file's path and show it in the file manager;
   the renderer has no filesystem access. Every value is global; per-host limit overrides
   wait for the host records. See [design/ui-ux-revamp.md](design/ui-ux-revamp.md)
@@ -1360,8 +1215,8 @@ flowchart TB
   end
   subgraph main["electron/main"]
     Providers["providers/{registry,sessionManager}"]
-    Local["providers/local/{index,reads,watch,terminal}"]
-    Remote["providers/remote/{transport,helper,rpcClient,tmux,index}"]
+    Local["providers/local/{index,reads,watch,mux}"]
+    Remote["providers/remote/{transport,helper,rpcClient,hostMux,muxTerminal,index}"]
     IpcReg["ipc/index.ts"]
     StoreM["store/{sqlite,migrations,projects,notes}"]
   end
@@ -1441,10 +1296,10 @@ holds (`openPanels`) on every layout change.
 One 36px top bar (`ProjectTabs`; [the UI record](design/ui-ux-revamp.md#top-bar-project-tabs-and-status-bar))
 replaces the old empty title strip and the project row. It is the window's drag area
 beside the OS window controls: macOS insets its traffic lights at the bar's left end
-(the bar leaves 80px), Windows overlays its caption buttons at the right end (the bar
-leaves the Window Controls Overlay area), and Linux keeps a native frame above it
-(`electron/main/window.ts` centres the controls in the same 36px). The bar holds the
-project tabs, Add project (Local folder…, Remote (SSH)…, New project…), Go to
+(the bar leaves 80px; `electron/main/window.ts` centres them in the same 36px), and
+Linux keeps a native frame above it. The bar holds the
+project tabs, Add project (New project…: a name and a folder on any listed host; New project from
+folder…: a folder on this computer in one step; Remote (SSH)…: a project on a host not listed yet), Go to
 (Cmd/Ctrl+Shift+P; disabled with no project), then Layout, Attention (Cmd/Ctrl+Shift+A), Hosts
 (Cmd/Ctrl+Shift+H), Manage projects, Logs, Preferences and, last, the All projects
 area toggle (Cmd/Ctrl+Shift+G; see "All projects area" below); every control opts out of
@@ -1455,7 +1310,16 @@ menu; the active project is always shown, and a project that needs the user is k
 in preference to a quiet one. Under 1200px wide, Layout, Attention and Hosts keep their
 icon and count only.
 
-The status bar keeps the project, its host chip and connection state on the left. On
+The status bar reads "project · tab · host chip folder" for the project's shown tab on
+the left, then the state of the project's own connection to that tab's host (its
+**presence** there) with Reconnect while it is down, or Disconnect (after a confirm)
+for a remote project's own folder's host. Once the project is on two or more hosts a
+**host list** follows: every host the project uses, each with this project's state
+there and its own Reconnect. A project tab's dot is every presence of that project
+together, and a `! host` badge (removed tone, the host names in its tooltip and
+accessible name) marks a host that is down while the project is otherwise in use, or
+whose connection failed; a project that is simply not connected shows no badge. The
+rules are in ARCHITECTURE.md, "One Status per Presence". On
 the right a **problems indicator** counts the warnings and errors main's log stream
 carried since this window opened (each level with its icon and word); clicking it
 opens Logs filtered to those two levels. It counts in memory only and is hidden while
@@ -1468,12 +1332,12 @@ flashes it), the workbench's place is a **welcome**
 ([the UI record](design/ui-ux-revamp.md#first-run)): "Choose folder…" (adds a local
 project and switches to it), "Add host…" (the remote project dialog: a host is listed
 once a project uses it), and a **setup check** of the tools the app starts by name
-(`git`, `tmux`, `br`, `claude`, `codex`, `pi`). Main looks each up on the PATH it runs
+(`git`, `br`, `claude`, `codex`, `pi`). Main looks each up on the PATH it runs
 with (the login-shell PATH bootstrapped at startup plus the fixed fallback
 directories) and reports the first regular executable file of that name; nothing is
 run, installed or changed. Each row says found (with its path) or not found and what
-that affects: git is needed, tmux is needed while a tmux terminal backend is chosen and
-optional under Cockpit mux, the rest are optional. "Check again" repeats the lookup.
+that affects: git is needed, the rest are optional (terminals need no tool on the PATH: the
+Cockpit mux binary ships with the app). "Check again" repeats the lookup.
 "Hide this welcome" is remembered in renderer storage under the new key
 `agent-cockpit:welcome-dismissed` (written only on hide, removed on "Show welcome" in
 the empty top bar); no existing key or default changes and an older build ignores it.
@@ -1738,22 +1602,19 @@ usage.
 
 ### Terminal & Workgraph Feature Batch
 
-A batch of control-mode-terminal, panel, and workgraph features layered on the
-existing seams without new architecture (except the beads write surface, below).
+A batch of terminal, panel, and workgraph features layered on the existing seams
+without new architecture (except the beads write surface, below).
 
-- **Split-pane zoom.** tmux already reports the zoomed `visible-layout` and a `Z`
-  window flag in `%layout-change`; the parser surfaces both. `WindowState` gains
-  `isZoomed` + `visibleLayout`, the reducer mirrors them
-  ([tmuxStore.ts](../src/renderer/tmux/tmuxStore.ts)), and the panel renders
-  `visibleLayout ?? layout` — so a zoom driven from inside or outside the app is
-  reflected with no extra round-trip. A per-pane hover button (placed clear of the
-  xterm scrollbar lane) issues `resize-pane -Z`.
+- **Split-pane zoom.** The daemon's topology carries each window's `zoomedPaneId`;
+  `TerminalPanel` renders only that pane while it is set, and the zoom action
+  (the pane actions, or the zoom key below) toggles it through
+  `mux-topology:zoom-pane`, so a zoom made in any client is shown from the next
+  topology snapshot.
 - **Byobu/screen keybindings.** A default-on `byobuKeybindings` setting (with an
-  explicit false opt-out) gates a
-  capture-phase `keydown` listener on the control-terminal host that arms a 2 s
-  `Ctrl+a` prefix (`stopImmediatePropagation` so the byte never reaches the pane)
-  for z/n/p/a, plus `Shift+Arrow` pane nav. The handler reads the setting through a
-  ref so toggling needs no re-bind; the ⌘ shortcuts are untouched.
+  explicit false opt-out) arms a 2 s `Ctrl+a` prefix in the mux keyboard layer
+  below (the key never reaches the pane) for z/n/p/a, plus `Shift+Arrow` pane nav;
+  `Ctrl+a,a` sends a literal Ctrl+a. The setting is read at each key, so toggling
+  needs no re-bind; the ⌘ shortcuts are untouched.
 - **Cockpit mux keyboard command layer.** `muxKeyboard.ts` is a pure frontend
   reducer from key events to mux intentions (`pane.split`, `pane.move`,
   `window.new`, `window.move`, `window.close`, and zoom). `TerminalPanel` is
@@ -1767,11 +1628,6 @@ existing seams without new architecture (except the beads write surface, below).
   the strip shows its empty start state instead of respawning. A root shell whose
   open fails, or that finishes while another project is on screen, releases the
   project's root claim and drops its dead tab so the next create works.
-- **Native arm64 spawn.** `withNativeArch`
-  ([nativeArch.ts](../electron/main/providers/local/nativeArch.ts)) detects
-  `sysctl.proc_translated`, probes `arch -arm64`, and (memoized) prefixes the three
-  local pty spawn sites so a Rosetta-launched app still forks native shells;
-  identity off-macOS / on probe failure; server-query calls are left alone.
 - **Panel fullscreen.** A `PanelFullscreenContext` (in `ui/`, so the dependency
   points inward) is provided by the Dockview panel host from the live panel API
   (`maximize`/`isMaximized`/`exitMaximized`, re-rendered on
@@ -1796,10 +1652,9 @@ hops)`. A shared banner lives in `BeadsPanel`; the state filter persists per
 ### Terminal renderer (`PaneRenderer`)
 
 The concrete terminal grid is pluggable behind a `PaneRenderer` interface (see
-ARCHITECTURE → _Terminal renderer boundary_). `controlPaneRegistry` keeps control-mode
-identity, the raw-byte sink, the seed, the reaper, and the cell cache. The Cockpit-mux
-terminal registry independently keeps provider open/close, input/reply routing, output,
-and resize state. Both use the same adapter contract for readiness, byte write, input,
+ARCHITECTURE → _Terminal renderer boundary_). The terminal registry keeps provider
+open/close, input/reply routing, output, and resize state. It uses one adapter contract
+(`src/renderer/terminal/paneRenderer/`) for readiness, byte write, input,
 reply, fit/measure, appearance, local-scrollback fallback, and disposal; adapters own
 only presentation. Its provider operations are explicitly project-addressed from the
 registry through preload and main IPC; no retained pane is routed by the app's changing
@@ -1828,8 +1683,9 @@ destroying a replacement. Two adapters:
   share one geometry. `GhosttyCore` loads from Cockpit's private packaged
   `cockpit-wasm:` endpoint rather than Electron's
   unfetchable `file:` asset URL. Switching renderers
-  rebuilds the active project's control panes on the new adapter without killing
-  tmux (`switchTerminalRenderer`, the reconnect teardown). WTerm 0.5 renders
+  is a plain setting write: terminals opened afterwards use the new adapter
+  (`acquire` in `terminalRegistry.ts` reads it when it creates an entry), and open
+  ones keep theirs; nothing is torn down or killed. WTerm 0.5 renders
   Ghostty-provided OSC-8 metadata as native HTTP(S) anchors and its documented
   direct Kitty PNG/RGB/RGBA subset through a bounded canvas overlay. The adapter
   retains its raw-byte/reply provenance boundary; it only advertises the typed
@@ -1843,16 +1699,16 @@ remote helper remotely) carrying a length-prefixed JSON envelope with a default-
 whose only operation is `open`. One decision function (`CallbackBroker.handle`) serves both the
 local listener and the remote `callback` event path; it replies `dispatched` after cheap checks and
 classifies the path afterwards, and the renderer opens the tab without moving keyboard focus. The
-environment reaches each backend's panes by its own mechanism (see UC-4), the `cockpit` CLI is a
-multi-call mode of the helper's Go binary, and the whole feature is verified live on every local
-backend. The envelope, injection, helper, CLI, bridge, failure-handling and limitation detail is in
+environment reaches each mux pane as operands of the command that creates it (see UC-4), the
+`cockpit` CLI is a multi-call mode of the helper's Go binary, and the whole feature is verified
+live against the built app on Cockpit mux. The envelope, injection, helper, CLI, bridge, failure-handling and limitation detail is in
 [docs/design/terminal-callback-socket.md](design/terminal-callback-socket.md); the structure and
 invariants are in [docs/ARCHITECTURE.md](ARCHITECTURE.md) ("Terminal Callback Socket").
 
 ### Unified terminal and agent tabs
 
-The `terminal` panel renders `TerminalWorkspace`: one strip of terminal tabs (any backend) and
-agent tabs (native Claude, Codex, Pi or Antigravity sessions, local or remote) with one `+` menu, a
+The `terminal` panel renders `TerminalWorkspace`: one strip of terminal tabs (Cockpit mux
+windows, on the project folder's host or on another host) and agent tabs (native Claude, Codex, Pi or Antigravity sessions, local or remote) with one `+` control, a
 per-project saved order, keep-mounted bodies, consent enforced in main once per harness and
 directory, a main-published attention feed with a status-bar count, a jump chord and an optional
 OS notification, two hand-offs (an agent command typed at a terminal prompt; a terminal
@@ -1867,12 +1723,11 @@ cross-process sequences are in [docs/ARCHITECTURE.md](ARCHITECTURE.md) ("Unified
 Agent Tabs") and [docs/arch/unified-tabs.md](arch/unified-tabs.md).
 
 The strip is the terminal group's header row: it sits beside Dockview's "Terminal" tab and ends
-in the shown terminal's pane actions (control mode: split right, split down, zoom, refresh with a
-menu naming "Redraw this tab" and "Reload from tmux", kill pane; session-per-tab and the mux:
-reset and sessions), which collapse into "More pane actions" before the tabs are squeezed. A
-tab's menu (right-click, Shift+F10, the menu key) holds Rename, Move left, Move right and Close
-tab; the All tabs list puts tabs that need the user first. In a control-mode split the active
-pane carries an accent line and a "pane N of M · W×H" label, both overlays. Every other panel's
+in the shown terminal's pane actions (reset, which reattaches the session, and Sessions), which
+collapse into "More pane actions" before the tabs are squeezed; splits, pane moves and zoom are
+keyboard commands of the mux keyboard layer ("Terminal & Workgraph Feature Batch"). A tab's menu
+(right-click, Shift+F10, the menu key) holds Rename, Move left, Move right, Move to project… (for
+a window that can move) and Close tab; the All tabs list puts tabs that need the user first. Every other panel's
 actions sit in its group header the same way, beside its Dockview tab, and collapse into a "More
 … actions" popover when the group is narrow; no panel repeats its name in a row of its own. See
 [design/ui-ux-revamp.md](design/ui-ux-revamp.md) "Panel groups" and "Window strip and terminal".
@@ -1904,8 +1759,9 @@ connects or disconnects all projects of a host at once, renames a host,
 edits a host's address (user, host, port) and adds a host without a project
 (FR-19; [the UI record](design/ui-host-project-model.md#hosts-dialog)). The
 status bar shows the host chip; project tabs and the Manage projects rows show no
-host or host code (a project's home host is only a default), only the tab's tooltip
-gives the full connection.
+host or host code (the host of a project's project folder is only a default), only the tab's tooltip
+gives the full connection. Under each Manage projects row the folders the project uses are listed
+by host, its project folder first, and the project folder is changed there (FR-23).
 
 Persisted-data rules (the repository's upgrade rule applied to hosts):
 
@@ -1949,7 +1805,7 @@ Persisted-data rules (the repository's upgrade rule applied to hosts):
   project of the edited host (its session is closed, as a project's own Edit does),
   and the persisted active project is forgotten when it is one of them, so no
   cold-boot restore reconnects it; the user selects it again. Remote agent brokers, mux
-  panes and tmux sessions keep running on the old machine: the edit only stops this
+  terminal panes keep running on the old machine: the edit only stops this
   app reaching them through these projects. A `same-host` edit does not drop the
   host's SSH pool (the identity, so the pool key, is unchanged; the projects
   disconnect and reconnect over it); only an edit to another identity starts a new
@@ -1964,6 +1820,196 @@ Persisted-data rules (the repository's upgrade rule applied to hosts):
   record's `conn_json` is written once, at insert, and never rewritten by an edit
   (`store/windows.ts`); a remembered agent tab whose typed address changed stays on the
   host it ran on.
+
+### SSH host keys (persisted data)
+
+Which SSH hosts the app connects to is decided by files in OpenSSH's
+`known_hosts` format: the user's `~/.ssh/known_hosts` and `~/.ssh/known_hosts2`, the
+system's `/etc/ssh/ssh_known_hosts` (all read only) and the app's own
+`userData/ssh_known_hosts` (rules: ARCHITECTURE.md "Remote Transport Provider
+Boundary").
+
+- **First use is the user's decision.** A host no line names is shown to the user
+  with its key type and SHA256 fingerprint; Cancel is the default. Only "Trust This
+  Host" records the key, and the next handshake must present that key. Declining
+  records nothing and the next connect asks again.
+- **The app writes only its own file.** `~/.ssh/known_hosts` is read and never
+  written (nor `known_hosts2` or the system file). `userData/ssh_known_hosts` is a new file, created on the first accepted
+  key and absent until then; each accepted key is one appended line
+  (`name type key agent-cockpit-first-use-<time>`), written as a whole-file
+  replace through a temporary name (mode 0600). The app never removes or rewrites a line: a
+  host whose key really changed is fixed by the user, by correcting the line in
+  whichever file holds it or by recording the new key in `known_hosts` (a match
+  in either file connects).
+- **Older builds.** They do not read the file and keep their own behaviour
+  (accepting a host they do not find); it needs no migration, and deleting it
+  only makes the app ask again.
+- **Refused, with no question:** a changed key, a `@revoked` key, a host recorded
+  only with other key types, a host named only by a `@cert-authority` line or by a
+  line that cannot be read, and a known-hosts file that cannot be read. Hosts the
+  app connected to before without any record are asked about once.
+
+### Agent permission defaults (persisted data)
+
+`agentPermissions` in `userData/config.json` holds what a new agent session may do without asking, per
+harness (rules: [design/agent-pane-controls.md](design/agent-pane-controls.md) "Permission modes"). The
+shipped default is Auto on every harness (Claude `auto`, Codex Auto-review, agy Auto); before, it was Ask
+(Claude `default`, Codex `on-request` + `workspace-write` with the user answering, agy `default`).
+
+- **A value that is not stored reads as Ask.** Reading decides per field (`normalizeAgentPermissions`): a
+  valid stored value is used exactly as it is; everything else (no `agentPermissions` key, no entry for a
+  harness, a value of another shape such as a string or `null`, an unknown mode) is Ask, never the shipped
+  Auto. A config file that cannot be read starts sessions at Ask. The shipped Auto is therefore in force only
+  where it was written into the file.
+- **Where Auto is written.** Three places: a brand-new profile's first file (`normalizeConfigSettings` with
+  source `fresh`: no file and no `store.db`), the one-time conversion below, and the user's own choice or Reset
+  in Preferences. Nothing else writes it, and nothing is written at the start of an established profile except
+  that conversion.
+- **The one-time conversion (owner's decision).** Once per profile, a STORED value equal to the earlier
+  shipped default becomes Auto, per harness (`convertOldPermissionDefaults`): Claude `default` becomes `auto`;
+  Codex `on-request` + `workspace-write` with no reviewer or the reviewer `user` gains `auto_review`; agy
+  `default` becomes `auto`. Every other stored value (Plan, Accept edits, Don't ask, Bypass, Read Only, Full
+  Access, a custom pair, Skip permissions) is kept exactly, and a harness with nothing stored is not converted
+  (it reads as Ask and is written as Ask by the same save). A stored Ask cannot be told from one the user chose,
+  which is why this is an explicit, recoverable step and not a reading rule.
+  - It runs in main at startup (`electron/main/agent/permissionDefaultsMigration.ts`, called from
+    `electron/main/index.ts`) after the settings were loaded and the store was opened, under the
+    single-instance lock, before any IPC is registered.
+  - Its done-marker is the row `agent_permissions_auto_default_v1` of `agent_cockpit_model_meta` in `store.db`,
+    never a `config.json` key (an older build's settings save drops keys it does not know, and the conversion
+    would run again over a choice made since). With the marker set, nothing is read or written.
+  - Before the file changes, it is copied byte for byte to `config.json.pre-auto-default.bak` beside it (mode
+    0600, created exclusively: an existing file of that name is never written over, the next free name
+    `config.json.pre-auto-default-2.bak`, `-3`, ... is used). To undo the conversion, choose Ask in Preferences
+    or copy the backup back with the app closed; the marker stays, so it is not converted again.
+  - Only the `agentPermissions` key is set, through `ConfigStore.save` (on a fresh read of the file). Like
+    every save it writes the whole normalized file, so for a converted profile this is also this build's
+    first save: the `terminalBackend` constant is written and keys this build does not know are dropped then,
+    not at the user's first preference change. The backup holds the file as it was.
+  - The marker is written in one database transaction around the backup and the file write: a marker that
+    cannot be written stops before anything changes, and a failed backup or write rolls the marker back. A
+    failure is a WARN in the log, the app starts normally reading what the file stores, and the next start
+    tries again.
+  - Nothing to convert (a new profile, whose first file already records Auto; a profile that stores other
+    choices or none) writes nothing to `config.json` and sets the marker. So an Ask the user chooses AFTER
+    this ran stays Ask. A settings file that cannot be read is never converted (what it stored is not known),
+    and the marker is set, so the file written later is not converted either.
+  - **The notice.** A conversion that changed something is told once, in the window
+    (`electron/main/agent/permissionDefaultsNotice.ts`, read through `agent:permission-defaults-notice`; the
+    text and its buttons: [design/agent-pane-controls.md](design/agent-pane-controls.md) "Permission modes").
+    Whether one is due is read from the conversion's own marker: only `outcome: "converted"` naming at least
+    one harness gives a notice, with the backup's file name from the same marker and the folder of
+    `config.json`. Its shown-marker is a second row of `agent_cockpit_model_meta`,
+    `agent_permissions_auto_default_notice_v1` (a JSON record of when), never a `config.json` key, for the
+    reason the conversion's marker is not one. The row is written BEFORE the notice is first handed to a
+    window; main then holds the notice in memory until it is dismissed, so it is shown in one run of the app
+    and never in a later one. Nothing is read at startup (the first read is the window's request) and nothing
+    throws: a marker that cannot be read gives no notice and a WARN, and a row that cannot be written gives no
+    notice either, with its content (the harnesses, the backup's file name, where to change it) in a WARN, so
+    a failing write can never show it at every start. No log line of the notice carries a path. An older build
+    reads neither row.
+- **Sessions keep their own record.** The default is read only when a session is created. A restart, a
+  restore and a reattach read the session's record in `agent-permissions.json` (unchanged, never converted); a
+  session with no record falls back to Ask (Claude, agy) or Codex's strict values, never to the shipped default.
+- **A conversation keeps its level across tabs** (`userData/agent-session-permissions.json`, written only by
+  main; `electron/main/agent/permissionRecord.ts`). One JSON object, replaced whole (temp file, then rename;
+  mode 0600) on each write, of the same value shapes as `agent-permissions.json`, keyed
+  `<harness> <harness session id> <host id>` (`sessionRecordKey`; the host is `local` or the id of the host
+  record the session ran through). It holds what each Claude and Codex harness session last ran with and is
+  read only when that conversation is resumed under a new agent id; the rules are in
+  [design/agent-pane-controls.md](design/agent-pane-controls.md) "Which mode a start uses".
+  - **Created only.** The file is new with this record: no existing file, table or key changes form, and
+    `agent-permissions.json` is written exactly as before (the record by agent id still leaves with its tab).
+    Nothing is imported into it: a conversation gets an entry once a view of this build shows it.
+  - **Absent or dropped means "no record"**, and a resume then starts at the Preferences default, as every
+    resume did before the file existed. So a deleted file, a profile an older build ran in the meantime (it
+    neither reads nor writes the file) and an entry that left the bounded record (`SESSION_RECORD_LIMIT`,
+    10 000: the entry written longest ago leaves first, in the file's own key order) all degrade to that, never
+    to a failure.
+  - **Unreadable means Ask.** A file that is not a JSON object is never written over in that run and makes
+    every entry read as unreadable; so does an entry this build cannot read as that harness's values (kept in
+    the file as it is). A resume then starts at Ask with a notice, never at the Preferences default.
+  - **Residuals.** The host id is the host record's: a conversation recorded through one host entry is not
+    found when resumed through another entry that reaches the same account (the Preferences default then).
+    Deleting a conversation leaves its entry, which nothing reads again. A dangerous level is not restored from
+    this file unless it is the Preferences default, so the file can at most restore a level the user already
+    has as the default or one that asks more.
+- **Older builds on the same profile.** No older build fails on the file. What each does on its next settings
+  save, and what this build then reads:
+
+  | Older build | Its settings save | This build reads |
+  |-------------|-------------------|------------------|
+  | Before agent permission defaults existed (the release before the latest and older) | drops the whole `agentPermissions` key | Ask on every harness |
+  | Before agy had a default | keeps Claude and Codex, drops `agy` | the stored Claude and Codex values; agy Ask |
+  | Before the Codex reviewer default | keeps the Codex pair, drops `approvalsReviewer` | Codex Ask for approval |
+  | The latest release | keeps all three; writes Ask for an `agy` entry that is absent or holds `auto` (it does not accept agy Auto as a default) | the stored values; agy Ask |
+
+  Every row moves toward Ask: an older build can take the user's Auto away, and can never give a profile Auto
+  it did not store. Reading the converted file, the builds that keep the key start new sessions with what it
+  stores; the latest release starts Claude at `auto` with no fallback for a refusal, so where the account or
+  the Claude binary lacks Auto, that build's new Claude sessions fail until Ask is picked in its Preferences
+  (this build starts such a session at Ask with a notice). The conversion does not run again afterwards (its marker is in the database). One case
+  converts a value the older build wrote: a profile that stored no `agy` entry, saved by the latest release
+  (which writes agy Ask) BEFORE this build's first start, then has a stored agy Ask like any other and is
+  converted.
+- **Residuals.** The marker lives in `store.db` and the values in `config.json`: a profile whose `store.db`
+  is replaced by one without the marker (a restore from a backup taken before this build) is converted once
+  more, an Ask chosen since included. The same holds for a start on which the marker could not be set (the
+  database locked after a successful open, for example): the conversion is tried again at the next start, and
+  an Ask the user chose in between is converted then like any other stored Ask. When only the marker's commit
+  failed after the file was written, the file is converted with its backup beside it and the WARN says so;
+  the next start finds nothing to convert and sets the marker. A consent given for agy in a directory was given under the earlier
+  consent text, which did not describe Auto; the conversion still moves agy's default to Auto for new sessions
+  there. Both are accepted with the owner's decision.
+
+### Agent effort record (persisted data)
+
+Claude keeps an effort chosen in the pane or the New agent dialog only in the binary that took it (its flag
+layer, `applyFlagSettings`); a new binary resuming the conversation brings the model back but runs the model's
+own effort. So main keeps the effort each Claude and Codex agent id took, and sets it again when that agent id
+is started again (a restore after its broker went, a restart, a `/cd`); the rules are in
+[design/agent-pane-controls.md](design/agent-pane-controls.md) "Start options".
+
+- **The file.** `userData/agent-efforts.json` (`electron/main/agent/effortRecord.ts`), written only by main:
+  one JSON object keyed by agent id, each entry exactly `{"effort": "<level>"}`, replaced whole (temp file, then
+  rename; mode 0600) on each write. Written when a session took an effort (`BrokerAgentManager.setSetting`, a
+  successful reply only), deleted when a model change drops that level and when its tab closes.
+- **Created only.** No existing file, table or key changes form: `agent-permissions.json`,
+  `agent-session-permissions.json`, `agent-windows.json` and `agent-pane-resume.json` are written exactly as
+  before (their parsers refuse an extra field, so the effort is not added to any of them). An older build
+  neither reads nor writes the file: a session it starts again runs the harness's own effort, as before.
+- **Absent, dropped or unreadable means "no effort"**: the session runs what the harness runs, as every start
+  again did before the file existed. A file that is not a JSON object is never written over in that run (the
+  value is kept in memory); an entry this build cannot read is kept in the file as it is.
+- **Residuals.** Only a close through `BrokerAgentManager.close` deletes an entry, as for `agent-permissions.json`:
+  an entry is left in the file when the tab memory forgets the agent another way (the restore's forget, the mux
+  panes' forget, the project's removal) or when an older build closed the tab. Nothing reads it again, since agent
+  ids are never reused. A Fork and a resume from the earlier-sessions list are new agent ids and
+  start at the harness's own effort.
+
+### Claude Agent SDK install and consent (persisted data)
+
+The packaged app downloads Anthropic's Claude Agent SDK into its own profile once the user agreed (rules:
+[design/agent-pane-controls.md](design/agent-pane-controls.md) "Claude Agent SDK download"). Two new things are kept,
+both created only:
+
+- **`userData/claude-sdk-consent.json`** (`electron/main/agent/claudeSdk/consent.ts`), written only by main after its
+  own dialog was answered: `{"versions": {"<version>": {"choice": "accepted" | "declined", "at": "<ISO time>"}}}`.
+  A write merges into a fresh read and keeps every key and version it does not know (per-write temp file, then
+  rename; mode 0600). A file that is missing, not JSON or not an object, or a version with another value, is no
+  answer: the user is asked again, never taken as agreeing.
+- **`userData/sdk/<version>/`**: the unpacked package plus `.cockpit-sdk-install.json` (`{version, integrity,
+  installedAt}`), written last before the directory is renamed into place. A directory whose marker does not name
+  this build's pinned version and integrity is not an install: it is replaced by the next download, never loaded.
+  `.incoming-*` and `.stale-*` entries beside it are an install's own leftovers, removed by the next install.
+- **Verified at install only.** A load checks the marker and that `sdk.mjs` exists, not the files' hashes: an install
+  that is marked but damaged later is loaded as it is, with no repair by itself (removing the directory makes the next
+  start download it again).
+- **Electron's own profile data.** The download goes through `net.fetch`, which uses Chromium's HTTP cache and cookie
+  jar in the same profile, as every request of the app does; the app writes no other file for it.
+- **No existing file changes form**, and nothing is written at startup. An older build neither reads nor writes
+  either: it carries its own copy of the SDK in its package. A build with another pin keeps its own
+  `sdk/<version>` beside this one (earlier versions are not removed) and asks again for its version.
 
 ### Projects and windows (persisted data)
 
@@ -1980,7 +2026,7 @@ locations (`store/noteLocations.ts`) and Remove host's use count (`store/hosts.t
 
 Persisted-data rules:
 
-- **Create-only.** Migrations `0015` to `0019` are `CREATE TABLE/INDEX IF NOT EXISTS`
+- **Create-only.** Migrations `0015` to `0021` are `CREATE TABLE/INDEX IF NOT EXISTS`
   only: no existing table is altered, no project row is copied, nothing is inserted,
   updated or deleted, and nothing is added to `config.json`. A static test pins this
   for each of these migrations. Each migration is its own transaction, so a failure
@@ -1990,7 +2036,7 @@ Persisted-data rules:
   new rows. A window record or meta row of a removed project is kept and reported as
   an orphan (`orphanWindowsOn`), never deleted by a sweep.
 - **Older build on the same profile.** Its runner applies only the versions it knows
-  and ignores `0015`..`0019`; it lists, adds, edits, reorders and removes projects and
+  and ignores `0015`..`0021`; it lists, adds, edits, reorders and removes projects and
   notes exactly as before and never touches the new tables (verified per older build,
   see TEST_PLAN.md "Host and project model persisted data").
 - **New flags never go to `config.json`.** Every older build's settings save rewrites
@@ -2009,8 +2055,8 @@ location is `hostId NUL canonicalRoot` (`locationKey`): the root is an absolute 
 or Windows-drive path with trailing separators removed (`/` and `C:\` stay). An
 agent window's id is its agent id and a mux window keeps its mux key, so neither
 re-keys; `hostId` is `local` or a hosts id. Golden strings for these and for the
-existing keys a window inherits (host link key, agent pane key, callback socket hash,
-control session name) are pinned in `modelKeys.test.ts`.
+existing keys a window inherits (host link key, agent pane key, mux namespace key,
+callback socket hash) are pinned in `modelKeys.test.ts`.
 
 **Store modules** (each a `*On(db)` core like `projects.ts`):
 [windows.ts](../electron/main/store/windows.ts) (insert, get, list by project or host,
@@ -2022,7 +2068,18 @@ projects and their promotion into `agent_cockpit_projects` under the same id in 
 transaction; and `adoptPanelLocationOn`, which stores that default for a project
 with no mode once, on the first `projects:list`, and never replaces a stored mode,
 including one a newer build wrote, so a later change of "Follow terminal cwd" no
-longer moves an existing project; a project added by this build is stored `follow`), [noteLocations.ts](../electron/main/store/noteLocations.ts) (a note
+longer moves an existing project; a project added by this build is stored `follow`. A
+`pinned` row may name any host where the project owns a record; the stored form
+(`panel_mode`, `pin_host_id`, `pin_root`) is the one every build since the model wrote,
+so nothing about a pin on another host is a new key or a changed value: a build that
+has panel locations but shows them only on the project folder's host reads that row
+with its own code and shows the project folder for it, holds and connects nothing on
+the pin's host, and leaves the row as it is, and a build before panel locations never
+reads the table. `npm run test:compat` runs the latest release's own
+`getProjectMetaOn` and `shownLocationOf` on such a row and asserts exactly that. In the
+other direction, a profile that already stores a pin on another host, which the
+earlier build showed as the project folder, shows the pinned location from this build
+on), [noteLocations.ts](../electron/main/store/noteLocations.ts) (a note
 with no row is at its project's home; rows of removed notes are ignored and swept),
 [modelMeta.ts](../electron/main/store/modelMeta.ts) and
 [compat.ts](../electron/main/store/compat.ts). A line note taken in a Content
@@ -2047,14 +2104,47 @@ running is recorded again after the restart (ARCHITECTURE.md "Windows on Other H
 migration or `config.json` key is added; an older build never reads these rows. Terminal scope ids
 (`projectId NUL hostId`, ARCHITECTURE.md "Windows on Other Hosts") are never stored.
 
+**Agents on a host other than the project folder's.** Nothing new is stored and no stored key
+changes form. Such an agent is one ordinary `agent_cockpit_windows` row (`kind = 'agent'`, the id
+the agent id, `host_id` and `conn` that host's) plus one entry of the version-2 `agent-windows.json`
+under that host's id, the project a field as for every entry. Rules:
+
+- The entry is NEVER mirrored into the older builds' `agent-pane-resume.json`: that file lists a
+  project's tabs with no host and an older build starts what it lists on the project folder's host.
+  The mirror holds an entry only when the section project's folder is on the entry's host.
+- An older build that reads only the old file lists the agent under no project, starts nothing for
+  it and keeps the row. The latest
+  release, which reads the version-2 file, reads a project's tabs only under the project folder's
+  host, so it lists the agent under no project too, and keeps the entry through its own rewrites.
+- A revert of this build leaves the row and the entry in place, unread, until a build that reads
+  them returns.
+- Residual: an entry of a session started through a host record that has the same user, host
+  name, port and identity file as the project folder's host record is moved under the project
+  folder's record when the store settles (this build and the latest release). It is the same
+  account on the same machine. A broker merely listed through a second record of one account is
+  never written under it (ARCHITECTURE.md "Agents on Any Host", "Two host records, one account"),
+  and an entry already under the project folder's host is never overwritten by a copy held under
+  another record: the copy is dropped.
+- An entry an earlier project address edit left under the project's earlier host is, while the
+  Hosts list still lists that host, an agent of the project on another host: its record is
+  ensured there, opening the project attaches that host, and its session is restored there under
+  that host's approval. Nothing about the entry changes form.
+- A tab that waits for its host has no row and no entry until its session starts.
+
+Verified by `npm run test:compat` (TEST_PLAN.md "Agents on Any Host Scenarios", T-CH5); design:
+ARCHITECTURE.md "Agents on Any Host".
+
 **Moved windows, name-only projects and orphans.** A move rewrites one column of an existing
 window record (`project_id`, `moveWindowOn`) and one field of the tab memory entry (`projectId` in
 `agent-windows.json`); a moved agent entry also carries `originProjectId`, the project its broker
 stores, which an older version-2 build keeps as an unknown field. The older builds'
 `agent-pane-resume.json` keeps a moved tab under that origin with its current facts, so a
 previous-build round trip lists it there and deletes nothing (`npm run test:compat`). A Cockpit
-mux window moved into a project at its home gets a terminal record there (`backend_ref` = its first
-terminal pane key) for callback attribution only; it leaves on the window's close or next move. The
+mux window moved into a project gets a terminal record there (`backend_ref` = its first terminal pane
+key): at the target's home for callback attribution only, on another host as that project's window
+there; it leaves on the window's close or next move. A project deleted with "Keep windows" writes the
+same record for each of its home mux windows, all in one transaction, so they are listed as orphans;
+when any cannot be written the delete is refused. The
 daemon's move rewrites rows of its own catalog (`sessions`, `windows`, `panes`,
 `active_logical_sessions`) in one transaction with no schema change; a window that is its whole session
 moves with that session (its row keeps its id and changes `project_id`), and a new destination session
@@ -2065,8 +2155,18 @@ manifest version (7) every older daemon refuses, so an older binary never adopts
 another project; the running daemon keeps serving. A name-only
 project is a `homeless` row of `agent_cockpit_project_meta` (created by `projects:create`, deleted only
 by `projects:delete` while it is still name-only and no window record names it, moved into
-`agent_cockpit_projects` under the same id by its first window, before the host moves that window; a
-move the host then refuses moves it back, same id, label and order). Forgetting an orphan agent window
+`agent_cockpit_projects` under the same id by its first window, moved in or opened by
+`windows:create`, before the host moves or opens that window; a refusal then moves it back, same id,
+label and order; `projects:rename` rewrites only its `label`). The New project dialog (a name and a
+folder) stores nothing of its own and adds no stored form: it is `projects:create` followed by
+`windows:create` for the first terminal, which places the project as above, and a dialog closed after
+a refused first tab removes the project it created with `projects:delete` (`keep`, which a name-only
+project ignores), so a cancelled New project leaves no row. The folders Manage projects lists are
+read from what is already stored (the project's connection, `agent_cockpit_windows`,
+`agent_cockpit_terminal_folders`); nothing is written to list them. Changing a project folder is
+the existing `projects:update`, which keeps the row's id and kind. A project's name is the user's: the
+launch-time relabel of remote projects rewrites only the label forms older builds wrote (ARCHITECTURE.md
+"Moving Windows Between Projects", Projects as names), never a name the user gave (in this build and newer; an older build's relabel on a shared profile can still rewrite one). Forgetting an orphan agent window
 removes its tab memory entry from both files (the new file and its origin section in the older builds'
 one). The acknowledged orphans are a JSON array under
 `agent_cockpit_model_meta['windows.orphans-acknowledged']`, bounded to records that still exist. No
@@ -2075,8 +2175,8 @@ window refusals it remembers, a drag in progress and Go to live in memory, and a
 name is written under its new tab id in the target's existing tab-label key, as a rename does.
 The renderer keeps no copy of either: a window on another host's tab order, active tab and the
 user's name for it are stored under its tab id `term:host:<hostId>:<recordId>` in the existing
-`agent-cockpit:tabs:<projectId>` and tab-label keys, like any tab; the attachments the New window
-dialog opened and the attachments' statuses live in memory only.
+`agent-cockpit:tabs:<projectId>` and tab-label keys, like any tab; the attachments a create
+opened and the attachments' statuses live in memory only.
 
 **Location key separator.** `locationKey` keeps NUL between the host id and the root.
 NUL is the one byte a POSIX path cannot contain, so no root can forge another host's
@@ -2135,6 +2235,256 @@ flowchart TD
 into the model beyond their panel mode (`adoptPanelLocationOn`). The agent-memory import and mirror are in
 ARCHITECTURE.md "Unified Terminal and Agent Tabs", the orphan notice under "Moved
 windows, name-only projects and orphans".
+
+### Folders (persisted data)
+
+Two tables hold the folders the app remembers
+([store/folders.ts](../electron/main/store/folders.ts)); how they are used is in
+ARCHITECTURE.md "Windows on Other Hosts" ("A terminal's folder", "Choosing a folder").
+
+| Table | Row | Written | Removed | Bound |
+| --- | --- | --- | --- | --- |
+| `agent_cockpit_recent_folders` (0020) | `(host_id, directory)` with `used_at`: a folder a terminal or an agent session was started in on that host | by main, after a terminal create or an agent start succeeded (an upsert that moves `used_at`) | when the host has more than 20: the oldest use leaves, in the same transaction | 20 per host |
+| `agent_cockpit_terminal_folders` (0021) | `(project_id, host_id, pane_key)` with `directory`: the folder a terminal pane on its project folder's host was created in | by main at the create and at a split (the new pane takes its source's) | when the daemon destroyed the window on a user close, and when the window moves to another project (its folder is written again under the project it arrives in) | 500 per project and host, the oldest leaving first |
+
+Persisted-data rules:
+
+- **Create-only, no foreign key, nothing in `config.json`.** Both migrations are
+  `CREATE TABLE IF NOT EXISTS` only and are listed with the model's create-only
+  migrations, so the same static test pins them. `host_id` is `local` or an
+  `agent_cockpit_hosts` id by value; `project_id` is a project id by value. An older
+  build applies only the versions it knows, never reads either table and works as
+  before; this build reading a profile an older build used meanwhile finds the rows it
+  left.
+- **Per profile, across projects.** Recent folders are one list per host for every
+  project of the profile, so a folder used in one project is a quick pick in another
+  on the same host.
+- **No backup of its own.** The verified store backup is taken before the first of the
+  model's migrations only; a profile that already has them gets no further backup
+  before `0020` and `0021`, because a create-only table rewrites nothing. A profile
+  that has not yet been migrated to the model gets that backup before all of them.
+- **Why a terminal's folder is not a window record.** A terminal on the project
+  folder's host has no row in `agent_cockpit_windows`: the daemon already lists the
+  window, and recording every such terminal would change what an older build lists as
+  orphan windows. The folder is therefore kept beside the records, keyed by the pane
+  key the app gave the pane. A terminal on another host keeps its folder in its window
+  record.
+- **Validated writes, tolerant reads.** A write needs a host id, an absolute POSIX
+  path of at most 4096 characters with no control character, and for a terminal a
+  project id and a pane key; a trailing slash is dropped so one folder is one row.
+  A read skips a row this build cannot use and never changes it. A failed write is a
+  WARN and never fails the create or the start it belongs to.
+- **Read for ownership, never written for it.** Main also reads the distinct
+  `(project, host, directory)` of the terminal-folder rows (`listTerminalFolderPlacesOn`)
+  to decide which locations a project owns: a stored folder on the project folder's own
+  host is a location main serves reads for, accepts a panel pin on and holds a watch
+  for, exactly as a window record's location is. A row whose host is not its project's
+  folder's host counts for nothing. The read changes no row, and an older build that
+  never reads the table serves fewer locations, never different ones. A stored folder
+  can be any directory the terminal was started in, so owning a location never means
+  watching it: a location too broad to watch is held read-only (docs/ARCHITECTURE.md
+  "Panels by Location", "A location too broad to watch is held read-only"). That
+  verdict is computed on every hold and stored nowhere.
+- **What is not cleaned.** Rows of a project that was removed stay (bounded by the
+  cap; no listed project owns them), as do recent folders of a host that was removed. A
+  terminal started before this table existed, or by an older build, has no row and
+  reads as the project's own folder.
+- **What a row holds.** A directory path and ids. No command, environment value,
+  address or credential is stored.
+
+Known residuals:
+
+- **A split after an app restart.** The directory a split starts in comes from the
+  running app's memory of its source terminal, which a restart empties: the split then
+  starts in the project's own folder, while its stored folder is still copied from the
+  source's row. The hint and tooltip of that split can therefore name a folder its
+  shell did not start in.
+- **Rows of a pane whose shell exited.** A row leaves only on a user close of the
+  window or a move. A pane that ends because its shell exited leaves its row behind
+  (bounded by the 500 cap). Should a later pane of that project and host be given the
+  same `t<digits>` key, it reads the old pane's folder until its own create writes
+  the row again; a pane created by a path that stores no folder would keep the old one.
+- **A stored folder that was deleted.** Cmd/Ctrl+T on a tab whose stored folder no
+  longer exists is refused `directory-missing` with the reason; it does not fall back
+  to the project's own folder.
+
+Tests: `electron/main/store/folders.test.ts`, the "a terminal's folder on the project
+folder's host" block of `electron/main/windows/terminalRecords.test.ts`,
+`electron/main/store/step4Migration.test.ts` (an older build's profile, migrated) and
+the previous-build harness.
+
+### Folder listing and check on a host
+
+The create dialogs list and check folders through `folders:list` and `folders:check`
+(what they answer and their rules: ARCHITECTURE.md "Windows on Other Hosts", "Choosing a
+folder"). They persist nothing: no table, no settings key, no file on the host. The
+choices behind the rules:
+
+- **One reader per host kind, behind one interface.** `HostFolderReads` (`list`,
+  `check`) has two implementations in
+  [hostFolders.ts](../electron/main/windows/hostFolders.ts): this computer by `fs`, another
+  host by the helper's `folderList` and `folderCheck`. `listFolders` and `checkFolder`
+  hold the refusal order and the words once, so a host kind cannot differ in what is
+  refused. The project's session is not used: the read needs only the host, and going
+  through a session would tie a folder on a host to a project being connected at that
+  host.
+- **A new helper call, not the Explorer's `listDir`.** `listDir` answers files with
+  their kinds and takes a project root; widening it would have exposed file names of
+  any typed path. The folder methods can answer folder names and nothing else, and the
+  bounds live in the helper, so a huge folder never crosses the link whole.
+- **Why the name narrows on the host.** With a cap of 500 names a listing of a larger
+  folder is partial, and a client-side filter over a partial listing would hide a
+  folder that exists. The typed name is therefore sent with the path and applied
+  before the cap; the renderer keeps a whole listing for every name typed in that
+  folder and asks again, narrowed, only when the listing was cut short. Past the cap
+  the names answered are the first 500 the directory yields, sorted, not the first 500
+  in alphabetical order (reading everything to sort would defeat the bound).
+- **Time.** Main allows 5 s for a read from the request to the answer. The helper stops
+  its own walk at 4 s and answers what it has, marked `time`; a filesystem call that
+  does not return (a dead network mount) is answered from another goroutine 250 ms
+  later, with what was read so far or `timed out`. The helper runs one request at a
+  time, so a listing holds its worker for at most that long (later requests wait behind
+  it, as for any slow helper method); the goroutine of a call that never returns stays
+  until the helper ends.
+- **A link.** A link is `stat`ed once to learn whether it leads to a folder and is then
+  a name like any other; nothing below it is read until the user's own path goes through
+  it. Recursion never happens: one call reads one folder.
+- **The check's answer.** Exists and is a folder, can be read, and git with a branch.
+  It does not answer the folder's real path: nothing needed it, and the start resolves
+  the real path itself (`consentedRoot`, or the create's own `cd`).
+- **Failure handling.** A read that cannot be made (host not connected, older helper,
+  no answer in time, any other failure) is told apart from a folder that cannot be used
+  (missing, cannot be read). Only the second blocks Start; after the first the path is
+  typed and main checks it at the create. A failure other than those named is logged as
+  a WARN with the host's name and the error.
+- **Compatibility.** The two helper methods and the `folders:list` channel are
+  additions. An older helper answers `unknown method` and the dialog says the host runs
+  an older helper; an older app never sends them. Nothing stored changes meaning, so a
+  downgrade has nothing to undo.
+
+Tests: `electron/main/windows/folderList.test.ts`, `folderCheck.test.ts`,
+`hostFolders.test.ts` (one suite over this computer and the real helper),
+`windowsWiring.test.ts`, `remote-helper/folders_test.go`,
+`src/renderer/folders/HostFolderControl.test.tsx` and
+`src/renderer/agent/DirectoryTree.test.tsx`.
+
+### Cross-host model: presences and the project folder
+
+A project is present on each host it has windows on, and every **presence** (its live session on
+one host) has the same capabilities: terminals, agents, panel locations, one status. The stored
+connection is the project's **project folder**, a default for creation and the anchor older
+builds read, not a type. The structure (model diagram, the one rule that replaces every home
+check, the create flow) is in ARCHITECTURE.md "Windows on Other Hosts"; agents in "Agents on Any
+Host"; status in "One Status per Presence"; panels in "Panels by Location"; wording, New project
+and hand-offs in "Projects as Names in the UI". This section keeps why it is built this way and
+what is left.
+
+**Why.** The host and project model first kept the stored connection as the project's home and
+added other hosts as a narrower mechanism (an attachment only terminal and mux calls could reach).
+Every feature written for the home was then re-implemented for attachments or refused there: a
+first terminal on another host needed a separate dialog and a renderer-driven create through a
+hidden body, agents were refused off the home, panels never followed a tab on another host,
+status had two feeds and two stores, hand-offs refused another host, moves refused agents across
+hosts, and a name-only project took its first window's host as its home for good. The split was
+made in one place, main resolving an agent's host, client and consent from the project id alone,
+so the fix is there and not in the surfaces.
+
+**Alternatives weighed.**
+
+| Option | What it is | Why not, or why |
+| --- | --- | --- |
+| Surface only | Keep home and attachments; new dialogs, chips and status lines over them | Agents stay refused and panels keep showing the wrong directory, the two largest gaps; every later feature is still written twice |
+| **Peer presences (built)** | Every presence has the same capabilities; the stored connection is a default; one create path, one status store, one strip rule | Removes the split where it is made with no stored key changing; the cost is that agent addressing and panel liveness are re-derived per presence, the two riskiest areas, each gated by its own suites |
+| Linked projects | Keep "a project is one host and one directory"; a group shows several projects' tabs in one strip | A third concept beside project and window; existing windows on other hosts would move to new project ids on their daemons; layouts, tab order and attention are per project id; an older build shows the member projects as ordinary ones |
+| Pure groups | Remove the stored connection; every project is name-only | `agent_cockpit_projects` requires a connection per row, and emptying or removing rows is a rewrite older builds would see. It is the end state of the built option once no older build opens the profile |
+
+**Decisions, as built.**
+
+| Decision | As built | Why |
+| --- | --- | --- |
+| Wording | "Project folder" (a host and a folder) for the stored connection; no "home", "other host" or "default place" in the UI. Changing it is the existing connection edit, which ends the project's sessions on every host, and the dialog says so; the Run panel and `cockpit open` move with it | No new mechanism; held by a static wording test |
+| Follow across hosts | Projects set to follow start following tabs on other hosts and terminal tabs' stored folders, with no notice. A stored pin whose host differs from the project folder's (one can exist only where it came about some other way, for example the project folder was moved to another host after the pin was stored) showed the project folder before and shows the pinned location now, and opening the project connects that host in the background | It is what "follow" says; other pinned projects are untouched |
+| Agents elsewhere are tabs | An agent on a host other than the project folder's is a tab of its own, never a split beside a terminal pane | A tab with its own body needs no daemon work; a split is deferred |
+| A terminal's folder | The folder of every terminal is stored (a create-only table keyed by pane key on the project folder's host; the window record elsewhere); terminals on the project folder's host are not recorded as windows | The hint, the status bar and the panels need the folder; recording every terminal would change what an older build lists as orphans. Full recording is deferred |
+| Folder completion and Browse | Built for any folder on a listed, connected host, with fixed bounds (500 names, 5 s, dot names on request, links marked) | See "Folder listing and check on a host" |
+| Recent folders | One list per host for the whole profile, across projects; no extra store backup before the new table | A create-only table rewrites nothing |
+| `cockpit open` elsewhere | Not offered on a host other than the project folder's | Callback socket ownership per host is undecided |
+| A tab that waits | A tab created for a host that is down is accepted, lives in memory only and is lost at quit; the folder is checked and any approval asked when its host connects | One behaviour for every host state; a stored record with no backend reference would show in an older build as a tab that never opens |
+| A missing folder | An error that keeps Start disabled; there is no "Create folder" | Nothing writes on a host to create a folder today, and this would be the first write |
+| Completion keys | Tab completes the highlighted folder only while the list is open; Esc closes it and Tab then moves focus | The shell habit where it helps, with the standard way out |
+| Quick picks | This tab's folder, the project's folders on that host, recent folders on that host; other projects' folders appear only as recents | Short lists |
+| Chords | ⇧⌘T opens the New agent dialog, ⌥1 to ⌥4 choose the harness, ↵ starts the one used last; the per-harness chords and ⇧⌘O are retired | One way to start an agent, as short as a chord for the usual harness |
+| One launcher | The New agent dialog took over from "New session with options…", keeping its earlier-session list with archive and delete | Two launchers would differ in host, model and approval |
+| Dialog defaults | Approval is the per-harness default Preferences stores (see "Agent permission defaults (persisted data)"); model and effort are the harness's own ("Default"), a specific one offered only where that harness reported its list on that host in this run. The harness used last is a renderer value (`agent-cockpit:agent-dialog:v1`); nothing else is stored | A model or effort preference would need a stored key older builds drop |
+
+**Persisted data.** No existing table, file or key changes form and nothing is copied or
+rewritten. The rows and entries this adds and how older builds treat them are in "Projects and
+windows (persisted data)" (an agent window whose host is not the project folder's, its
+version-2 memory entry never mirrored into the older builds' file, a pin on another host) and
+"Folders (persisted data)" (recent folders, a terminal's folder). Approvals for another host use
+the existing `remote:user@host:port:` consent prefix built from that host's stored address. A
+revert is running the previous build: it shows what it always could, the rows it cannot serve
+stay and return with this build, and there is no migration to undo and no flag to clear.
+
+**Security.**
+
+- No ambient resolution is added. A create names project, host and folder; a call on an
+  existing agent names project and agent id and main reads the host from its own window record;
+  a start naming a host main does not list, or one that differs from the record's, is refused
+  with nothing changed.
+- Consent is checked on the presence's host for the resolved real path before anything spawns,
+  for every start, restart, resume, fork and `/cd`; a presence that is not connected refuses. The
+  dialog's folder check and approval text are a convenience; `consentedRoot` at start is the gate,
+  so a folder that changed or vanished after the check is refused there.
+- No dialog connects a host that is not listed: adding a host stays in the Hosts dialog, and an
+  unknown host key is still asked only by main's own dialog. Folder reads never connect.
+- A folder listing exposes folder names of an account the user already reaches on that host, and
+  nothing else (no files, sizes, dates or contents); main checks the path's shape first and treats
+  the helper's answer as untrusted.
+- Start options go through main: an approval, model or effort that harness does not offer on that
+  host is refused before anything spawns; the approval becomes the new session's permission
+  record, and model and effort apply to that session only, never to a harness's configuration.
+- The single-writer lookup, the session-hold gates and the mux daemon's project boundary were
+  already per host and are unchanged.
+
+**Known residuals.**
+
+- **Panels and a waiting tab (open design question).** A terminal tab that waits for a host that
+  is down leaves Changes, Explorer and Workgraph on the project folder's location, since it has
+  no folder main serves yet. Whether the panels should show that host's not-connected block
+  instead is undecided (seen again in live run 7, TEST_PLAN.md "Cross-Host Scenarios").
+- **A never-conversed agent whose broker ended.** On reconnect, the agent tab of a session that
+  never had a turn and whose broker ended meanwhile leaves the strip with no message: there is no
+  conversation to resume, and nothing tells the user why the tab went (seen in the live run,
+  TEST_PLAN.md "Cross-Host Scenarios" T-CH11).
+- **A revived agent loses the effort chosen at start.** When a remembered Claude session is started
+  again (its broker ended while its host was down, or at the app's relaunch), it keeps the model
+  chosen at start but shows the effort as high, not the effort chosen at start (seen in live run 7
+  after a revival on reconnect and after an app restart; TEST_PLAN.md "Cross-Host Scenarios",
+  T-CH3, T-CH4, T-CH14).
+- **Another host named as this computer.** The inbox labels an agent on another host "local"
+  (seen in live run 7), and the read-error log lines of a panel at a location on another host
+  carry the scope "This computer" (seen in the live run 6 log only; run 7's log was not kept).
+- **A picked model that is the host's Default (open verification).** When the model picked in
+  the New agent dialog is the one the host's Default stands for, the pane shows the Default entry;
+  whether the start applied that model explicitly or left the harness on its own default is not
+  verified (live run 7, TEST_PLAN.md "Cross-Host Scenarios" T-CH14). This is not known to be a
+  defect.
+- **Project-folder-only surfaces.** The Run panel runs only at the project folder, and the UI does
+  not yet say where it runs (the requirement that it say so is open). The inbox coverage note, the harness status line, the ended
+  agent body's Resume and the two-views notice read the project folder's presence only; a
+  hand-off's new agent (a terminal selection quoted into a new session) starts in the project
+  folder whichever host the terminal is on.
+- **Project folder edits.** The edit of a project folder on a host over SSH keeps its typed
+  address form (no completion or Browse), and no edit changes a project between this computer
+  and a host over SSH (main refuses the kind change). A new project's first tab is always a
+  terminal, and its folder check is a listing (no git branch).
+- **A watch walk in the helper.** A panel location too broad to watch is held read-only in main
+  ("Panels by Location"); the remote helper's own `watch.subscribe` still has no walk cap.
+- **Startup reconnect of recorded hosts** runs for the project restored as active and on
+  `projects:activate`, in the background; a project that is not shown keeps whatever presences
+  it has until it is shown.
+- Verification gaps per scenario: TEST_PLAN.md "Cross-Host Scenarios".
 
 ### Agent panes in the Cockpit mux topology
 
@@ -2196,7 +2546,7 @@ that gap without changing the logger core:
   streams live entries. It rotates at ~5 MB keeping the last 3 backups, and is
   best-effort throughout: any filesystem error is swallowed so a failing disk can
   never throw into a `logger.*` call. It introduces no new log source — it writes
-  `LogEntry.message` verbatim, so the "never log raw pane `%output`" rule is
+  `LogEntry.message` verbatim, so the "never log raw terminal pane output" rule is
   preserved upstream. Wired once in `whenReady`, right after `bootstrapPath()`.
   The structured fields are **additive JSON keys** (`source`, `event`, `scope`,
   `fields`, and the `debug` level): every key an older build reads (`ts`, `level`,
@@ -2217,7 +2567,7 @@ compress: true })` runs at main module load (before `app.whenReady`) so a native
   suspend/resume all route through `logger.*` (in addition to `console.*` for dev),
   so they land in the persisted file instead of the invisible unified log. The
   suspend/resume markers exist to correlate a future crash timeline against the
-  sleep/wake control-mode reattach path. `uncaughtException` still cannot catch a
+  sleep/wake mux reattach path. `uncaughtException` still cannot catch a
   native `brk 0` — that is what `crashReporter` covers.
 
 ## Implementation Phases
@@ -2230,7 +2580,8 @@ runnable checkpoint; later additions are listed after them:
    styled empty shell boots.
 2. **Provider seam + Local** — `WorkspaceProvider` interface, `SessionManager`,
    `LocalProvider` (git/fs/beads reads + watch), renderer provider client.
-3. **Terminal surface** — xterm.js panel, node-pty host, IPC streaming, resize.
+3. **Terminal surface** — xterm.js panel, PTY host, IPC streaming, resize (the PTY host was later
+   replaced by the Cockpit mux daemon, entry 16).
    Checkpoint (after phases 2–3): working local terminal + project.
 4. **Review surfaces re-home** — beads workgraph, changes list, content viewer
    modes, notes/since-seen on the provider seam.
@@ -2239,23 +2590,17 @@ runnable checkpoint; later additions are listed after them:
 6. **Remote helper** — Go static binary, JSON-RPC protocol codec, commands,
    watch push, build/package + dist manifest.
 7. **RemoteProvider** — ssh2 transport, SFTP helper upload/launch, RPC client,
-   tmux attach/reattach, reconnect/backoff scaffolding.
+   terminal attach/reattach, reconnect/backoff scaffolding.
 8. **Observability/recovery** — connection/session states, error surfaces, safe
    restart/re-upload. Checkpoint (after phases 6–8): remote cockpit.
 9. **Validation** — see [docs/TEST_PLAN.md](TEST_PLAN.md).
 10. **Workbench increments** (post-foundation) — top project tab strip with
     drag order + `Cmd/Ctrl+number` switching and persisted `sort_order`; a
-    Sessions panel over the cockpit `tmux` socket; namespaced terminal/run
-    `tmux` sessions; and a per-project Run panel (saved `run_command`) as the
-    third left-column split. Each is a small self-contained increment on the
-    established seam.
-11. **tmux control-mode backend** (additive) — pure shared protocol in
-    `src/shared/tmux/`, host local/remote control-session managers, the
-    `tmuxControl:*` / `evt:tmux` IPC slice, a renderer `tmuxStore` reducer +
-    per-pane `controlPaneRegistry` + `PaneXterm` view, and a `terminalBackend`
-    setting that selects between the session-per-tab default and control mode.
-    Shipped alongside the per-key backend rather than replacing it; backend
-    switching is a clean-slate operation.
+    Sessions dialog; namespaced terminal and run sessions; and a per-project Run
+    panel (saved `run_command`) as the third left-column split. Each is a small
+    self-contained increment on the established seam.
+11. **Alternative terminal backends** (later removed, entry 16) — two further terminal
+    backends selectable by a setting, each with its own IPC slice and renderer state.
 12. **Layered watch subsystem** — single-source watch policy (`src/shared/watch/policy.ts`),
     refactored `LocalWatchManager` (policy-driven), the remote provider sending
     `WatchSpec` over `watch.subscribe` RPC, Go helper updated to consume received spec
@@ -2266,12 +2611,11 @@ runnable checkpoint; later additions are listed after them:
 13. **Terminal callback socket** (additive) — delivered in sequenced increments, each with a
     runnable checkpoint: the shared wire codec, the identity model, socket paths and the
     `CallbackBroker` with its local listener and the startup environment scrub; environment
-    injection on every terminal-creation path (local-only indexed `update-environment`, remote
-    `set-environment`, mux operands, the shared-session gate); the remote helper's listener,
+    injection on every terminal-creation path (mux operands); the remote helper's listener,
     reader/worker split, `callback`/`callback.reply` and the multi-call `cockpit` CLI with its
     local and remote links; the renderer event and the no-focus reveal; and an integrated
-    acceptance suite against the built app (every local backend, a restart, shared session
-    names). The per-increment checks are in
+    acceptance suite against the built app (mux panes, a split, a new window, a relaunch with
+    the daemon alive). The per-increment checks are in
     [docs/test/terminal-callback-socket.md](test/terminal-callback-socket.md).
 14. **Unified terminal and agent tabs** — delivered in sequenced increments: the per-project
     terminal stores and the `TerminalTabsSource` adapters; the tab model, strip composition and
@@ -2279,13 +2623,19 @@ runnable checkpoint; later additions are listed after them:
     migration); main-side consent with in-tab disclosure; the main-published attention feed,
     status-bar count, jump chord and OS notification; drafts and the two hand-offs; launch
     directories and tooltip context; the two-views toggle with harness terminal windows; and an
-    integrated live run of the built app on every local backend against stubs. Scenarios, evidence
+    integrated live run of the built app against stubs. Scenarios, evidence
     and gaps are in [docs/test/unified-tabs.md](test/unified-tabs.md).
 15. **Attention inbox**
     ([docs/design/ui-host-project-model.md](design/ui-host-project-model.md))
     — main's attention ledger and `attention:*` IPC; the renderer's inbox store, top-bar button and
     popover, dock panel, project-tab marks, status-bar count and jump announcement; the jump chord
     continued across projects; Cmd/Ctrl+Shift+A. Tests T21 to T24 and T27 (unit and component).
+16. **Cockpit mux the only terminal backend** — the alternative backends, their IPC slices,
+    renderer state, settings rows, backend switch and the `node-pty` dependency removed; every
+    profile resolves to Cockpit mux with no migration (see "Terminal backend default"); an
+    isolated run is marked by `AC_ISOLATED_RUN` with a private mux home
+    ([electron/main/isolatedRun.ts](../electron/main/isolatedRun.ts)); Windows special cases
+    removed.
 
 ## Directory Structure
 
@@ -2296,27 +2646,27 @@ electron/main/
     registry.ts           # ProviderRegistry.create({projectId, spec})
     sessionManager.ts     # background-live sessions, single activeId, per-session watch + local callback socket + activity tracker, local soft-disconnect
     sessionReaper.ts      # remote-only idle aging-out (first periodic main timer)
-    local/                # index, reads (simple-git/fs/beads), watch (chokidar), terminal (node-pty), tmuxControl (per-project -CC session), tmuxServer (variable-free shared-server start + attaching-client env), controlManager (control-mode manager + shared-session gate)
-    remote/               # transport (Ssh2Transport — only ssh2 importer), transportTypes/transportFactory (RemoteTransport seam), hostLink + sharedTransport (shared SSH connections per host), hostConnection (one per host: link state, helper, dev-env ensure, callback demux and bind, mux bridge), hostMux (the host's one mux bridge and each project's view of it), projectStatus (a project's status as a projection of its host's), helper (SFTP launch), rpcClient (helper RPC client with event registry; frame codec in src/shared/wire), tmux, tmuxControl (-CC over SSH shell channel; session-environment injection), muxTerminal (mux env operands), index (RemoteProvider: host use, own channels, bind-derived callback environment)
+    local/                # index, reads (simple-git/fs/beads), watch (native recursive on macOS, chokidar on Linux), mux (LocalMuxLauncher: this computer's daemon), muxHarnessWindows (the daemon's harness windows, read for the earlier-session gate)
+    remote/               # transport (Ssh2Transport — only ssh2 importer), transportTypes/transportFactory (RemoteTransport seam), hostLink + sharedTransport (shared SSH connections per host), hostConnection (one per host: link state, helper, dev-env ensure, callback demux and bind, mux bridge), hostMux (the host's one mux bridge and each project's view of it), projectStatus (a project's status as a projection of its host's), helper (SFTP launch), rpcClient (helper RPC client with event registry; frame codec in src/shared/wire), mux (RemoteMuxLauncher: provision and start the host's daemon), muxTerminal (RemoteMuxTerminalManager, local and remote; mux env operands), index (RemoteProvider: host use, own channels, bind-derived callback environment)
   agent/                  # native agent sessions: manager (host attach + attention publish), ipc, consent (per-directory approval, realpath, settings:set strip), notify (OS notification), attentionLedger + attentionIpc (the attention inbox), host launcher/process
   ipc/harnessTerminal.ts  # consent-gated harness terminal windows (guardHarnessSpec, resumeHarnessGuarded)
-  callback/               # terminal callback socket (terminal -> app): CallbackBroker, per-project listener, socket paths, path classification, startup env scrub, injection support (local/remote environment sources, safe resolver, shared-session gate note), remoteBridge (helper `callback` events -> the broker's decision function -> `callback.reply`), cliLink (the local `cockpit` CLI link under userData), rendererForward (classified opens -> `evt:callback-open`, main window only)
-  ipc/index.ts            # typed provider IPC bridge + event forwarding (incl. tmuxControl:* and evt:tmux)
+  callback/               # terminal callback socket (terminal -> app): CallbackBroker, per-project listener, socket paths, path classification, startup env scrub, injection support (local/remote environment sources, safe resolver), remoteBridge (helper `callback` events -> the broker's decision function -> `callback.reply`), cliLink (the local `cockpit` CLI link under userData), rendererForward (classified opens -> `evt:callback-open`, main window only)
+  ipc/index.ts            # typed provider IPC bridge + event forwarding (every call names its project, scope or location)
   watch/
     ingest.ts             # per-project ingest pipeline: normalize → classify → debounce → CanonicalWatchEvent
-  sessions.ts             # tmux session inventory (cockpit socket) for SessionsDialog
-  store/                  # sqlite, migrations, projects, notes
-remote-helper/            # Go static helper: protocol, commands, watch, main (reader/worker), callback_* (callback wire/protocol/path/listener/service), cockpit_cli + cockpit_link (the multi-call `cockpit` CLI), agent_* (agent brokers: spec, broker, ring, the Codex and agy (`agent_acp.go`, ACP) protocol proxies, list/collect), build
+  store/                  # sqlite, migrations, projects, notes, folders (recent folders per host, a terminal's folder)
+  windows/                # windows:create (createWindow: checks and attaches; createTerminal: main creates the terminal and answers with it), terminalRecords (records off the home, a terminal's folder), folderList (folders:list), folderCheck (folders:check), hostFolders (the folder reads of a host: this computer by fs, another host by its helper), moves and project lifecycle
+remote-helper/            # Go static helper: protocol, commands, folders (folderList, folderCheck: bounded folder names and the folder check), watch, main (reader/worker), callback_* (callback wire/protocol/path/listener/service), cockpit_cli + cockpit_link (the multi-call `cockpit` CLI), agent_* (agent brokers: spec, broker, ring, the Codex and agy (`agent_acp.go`, ACP) protocol proxies, list/collect), build
 src/renderer/
   shell/                  # AppShell, ProjectTabs (the one top bar and the project tab list; projectTabsFit), LayoutMenu, StatusRegion (+ problemsStore), Welcome (+ welcomeStore: first run and setup check), addProject
   ui/                     # owned primitives over Radix
   workspace/              # Dockview host, presets, panels, theme; panelFocus (keyboard-focus seam), panelReveal (show a panel without focus), callbackOpen (`evt:callback-open` handler), layoutMigration; unified tabs: TerminalWorkspace, UnifiedTabStrip, useUnifiedStrip, workspaceTabsStore, terminalTabsSource, terminalTabLabelsStore, tabShortcuts, attentionJump, handoff, terminalInput, HandoffChoosers, twoViews, harnessTabsStore
-  agent/                  # native agent pane, harnessStore (agent tabs incl. pending), pendingAgent, ConsentDisclosure, attentionStore, attentionNotifier, inboxStore (main's inbox snapshots), draftStore, AgentLauncher
+  agent/                  # native agent pane, harnessStore (agent tabs incl. pending), pendingAgent, ConsentDisclosure, attentionStore, attentionNotifier, inboxStore (main's inbox snapshots), draftStore, AgentLauncher (the New agent dialog)
+  folders/                # HostFolderControl (the shared Host and Folder controls, useFolderCheck), folderPath (completion path arithmetic)
   attention/              # the attention inbox: AttentionButton (top bar + popover), InboxList, AttentionPanel (dock panel), inboxOpenStore, useInboxShortcut, attentionVisibility (visible agent tab -> main), requestFocus, jumpCueStore, inboxNames
-  terminal/               # session-per-tab backend: XtermView, TerminalPanel, terminalRegistry, backendSwitch, terminalsStore, muxTopologyStore, terminalEpochStore, hostVisibility
-  tmux/                   # control-mode backend: ControlTerminalPanel, PaneXterm, controlPaneRegistry, controlSession, tmuxStore, extractScreenTitle
-  run/                    # RunPanel (per-project run command; binds to a tab-namespace tty or a control-mode pane)
-  sessions/               # SessionsDialog (tmux session management modal, spans both backends)
+  terminal/               # the Cockpit mux terminal: TerminalPanel, XtermView, terminalRegistry, terminalsStore, muxTopologyStore, muxKeyboard, terminalEpochStore; paneRenderer/ (PaneRenderer, xterm and wterm adapters, osc52, oscLinkHandler)
+  run/                    # RunPanel (per-project run command; its own mux tty, key `run`)
+  sessions/               # SessionsDialog (mux sessions of every project, orphan agent panes)
   beads/ changes/ content/ notes/ explorer/   # read-only feature panels
   watch/
     hub.ts                # renderer dispatch hub: routes CanonicalWatchEvent by WatchCategory interest
@@ -2324,10 +2674,10 @@ src/renderer/
 src/shared/
   providers/types.ts      # WorkspaceProvider (the seam)
   ipc/                    # channels + api (typed IPC contract)
-  tmux/                   # pure control-mode protocol: parser, codec, layout, commands, types
+  terminal/scrollback.ts  # TERMINAL_SCROLLBACK, the daemon policy's max_lines
   agent/                  # attention.ts (AgentAttention, attentionOf, isBusy), inbox.ts (InboxItem, InboxSnapshot, sections and ages), host protocol, terminalCommand (validated harness terminal spec)
   wire/frame.ts           # length-prefixed JSON framing shared by the helper RPC stream and the callback socket
-  callback/               # callback socket protocol: envelope, limits, validation, pane identity, wire fixtures for the Go mirror; env.ts (injected variables, tmux update-environment indices, mux operands)
+  callback/               # callback socket protocol: envelope, limits, validation, pane identity, wire fixtures for the Go mirror; env.ts (injected variables, mux operands)
   watch/
     policy.ts             # SINGLE SOURCE: WatchCategory, classifyWatchPath, deriveWatchSpec, isHiddenFromChanges, WATCH_DEBOUNCE_MS
 ```
@@ -2360,9 +2710,7 @@ src/shared/
   agent pane's message box: a proposed UI design, not built.
 - [docs/design/ui-host-project-model.md](design/ui-host-project-model.md) — hosts, projects as
   groups of windows and the attention inbox: a UI design breakout, implemented except the parts
-  its Summary lists as not built (the first-run screen after the upgrade, the New window dialog's
-  directory tree, the project tab's host badge, panels following a window on another host and
-  agent windows on other hosts).
+  its Summary lists as not built (the first-run screen after the upgrade and the other items it names).
 - [docs/design/ui-ux-revamp.md](design/ui-ux-revamp.md) — UX and styling revamp of every
   screen, Preferences and Logs redesigns, and colour schemes: a UI design breakout,
   implemented (its Phased Packages list what each package left out).

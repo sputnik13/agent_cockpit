@@ -251,6 +251,20 @@ describe('LogViewerBody follow, details and keys', () => {
     expect(screen.queryByRole('button', { name: /new entries · Follow/ })).toBeNull();
   });
 
+  it('leaves Escape with Ctrl, Cmd or Alt held to its own meaning', async () => {
+    add(entry({ source: 'connection', message: 'one', event: 'connection.state' }));
+    await renderView();
+    const list = screen.getByRole('listbox');
+    fireEvent.keyDown(list, { key: 'ArrowDown' });
+    fireEvent.keyDown(list, { key: 'Enter' });
+    for (const mod of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }]) {
+      fireEvent.keyDown(list, { key: 'Escape', ...mod });
+      expect(screen.getByRole('region', { name: 'Entry details' })).toBeInTheDocument();
+    }
+    fireEvent.keyDown(list, { key: 'Escape' });
+    expect(screen.queryByRole('region', { name: 'Entry details' })).toBeNull();
+  });
+
   it('selects with arrows, opens details with Enter, closes with Escape, and filters to the source', async () => {
     add(entry({ source: 'connection', message: 'one', event: 'connection.state' }), entry({ source: 'terminal', message: 'two' }));
     await renderView();

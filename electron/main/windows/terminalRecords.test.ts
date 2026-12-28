@@ -1,5 +1,5 @@
 /**
- * Mux terminal windows on another host as records (P4.5, plan Q2, risk 5): recorded on the first listing of an
+ * Mux terminal windows on another host as records (plan Q2, risk 5): recorded on the first listing of an
  * attachment, never removed by a listing (empty, partial, failed or after a daemon restart), one record per window
  * whatever its panes do, deleted only by a confirmed close, and only marked closed by a forget while the host cannot
  * destroy the window. Real migrations over an in-memory SQLite database.
@@ -296,11 +296,17 @@ describeDb('TerminalRecorder', () => {
     recorder.listed(SCOPE, snapshot([{ id: 'w1', panes: [pane('k1')] }]));
     const windows = terminalWindowsOf({ recorder, homeOf: () => ({ hostId: 'h-home', root: '/srv' }) }, 'p1');
     expect(windows).toEqual([expect.objectContaining({ hostId: 'h-other', backendRef: 'k1', scopeId: SCOPE })]);
+    // Each carries the location the panels follow to: its own directory on its own host (the window rule), never
+    // the project folder's, even where the same path exists there.
+    expect(windows[0]!.location).toEqual({ hostId: 'h-other', root: windows[0]!.directory });
+    expect(
+      terminalWindowsOf({ recorder, homeOf: () => ({ hostId: 'h-home', root: windows[0]!.directory }) }, 'p1')[0]!.location,
+    ).toEqual({ hostId: 'h-other', root: windows[0]!.directory });
     // A project whose home is now that host lists none (it is the home's own window).
     expect(terminalWindowsOf({ recorder, homeOf: () => ({ hostId: 'h-other', root: '/work' }) }, 'p1')).toEqual([]);
     expect(terminalWindowsOf({ recorder, homeOf: () => null }, 'p1')).toEqual([]);
   });
-  describe('a window moved into a project (P4.6)', () => {
+  describe('a window moved into a project', () => {
     it('is recorded under its new project at the home by its first terminal key, once, and found by that key', () => {
       recorder.movedIn('p2', 'local', { kind: 'local', rootPath: '/w' }, '/w', 'k9');
       recorder.movedIn('p2', 'local', { kind: 'local', rootPath: '/w' }, '/w', 'k9');
@@ -330,10 +336,164 @@ describeDb('TerminalRecorder', () => {
       expect(recorder.ownerOfKey('local', 'k6')).toBe('p2');
     });
 
+    it('a failed write after a move is logged, never thrown (the move is done)', () => {
+      failInsertsOf(db, 'k5');
+      expect(() => recorder.movedIn('p2', 'local', null, '/w', 'k5')).not.toThrow();
+      expect(recorder.records('p2')).toEqual([]);
+      expect(changed).toEqual([]);
+    });
+
     it('a closed-marked record names no owner', () => {
       recorder.movedIn('p2', 'local', null, '/w', 'k7');
       db.prepare("UPDATE agent_cockpit_windows SET closed_at = '2026-12-22T00:00:00Z'").run();
       expect(recorder.ownerOfKey('local', 'k7')).toBeNull();
     });
   });
+
+  describe('a project deleted with "Keep windows" (keptAtHome)', () => {
+    it('records each home window once by its key, keeps one already recorded, and tells the project once', () => {
+      recorder.movedIn('p2', 'local', null, '/w', 'k1');
+      changed.length = 0;
+      expect(recorder.keptAtHome('p2', 'local', { kind: 'local', rootPath: '/w' }, '/w', ['k1', 'k2', 'k3'])).toBe(2);
+      expect(recorder.records('p2').map((r) => r.backendRef).sort()).toEqual(['k1', 'k2', 'k3']);
+      expect(changed).toEqual(['p2']);
+      expect(recorder.keptAtHome('p2', 'local', null, '/w', [])).toBe(0);
+      expect(changed).toEqual(['p2']);
+    });
+
+    it('a remote one keeps its typed address', () => {
+      recorder.keptAtHome('p2', 'h-other', SPEC, '/work', ['k4']);
+      expect(recorder.records('p2')[0]).toMatchObject({ hostId: 'h-other', directory: '/work', conn: { user: 'me', host: 'other', port: 22 } });
+    });
+
+    it('a failed insert throws and writes nothing, not even the windows before it', () => {
+      failInsertsOf(db, 'k2');
+      expect(() => recorder.keptAtHome('p2', 'local', null, '/w', ['k1', 'k2', 'k3'])).toThrow(/disk I\/O/);
+      expect(listWindowsOn(db, {}).records).toEqual([]);
+      expect(changed).toEqual([]);
+    });
+
+    it('a directory that is not absolute (a remote path stored as `repo`) throws and writes nothing', () => {
+      expect(() => recorder.keptAtHome('p2', 'h-other', SPEC, 'repo', ['k1'])).toThrow(/not absolute/);
+      expect(listWindowsOn(db, {}).records).toEqual([]);
+    });
+  });
 });
+
+/**
+ * Every terminal keeps the folder it was created in. A window on the project folder's host has no window record
+ * (an older build would list one as an orphan), so its panes' folders are kept by pane key in their own table.
+ */
+describeDb("a terminal's folder on the project folder's host", () => {
+  let db: DB;
+  let changed: string[];
+  let warned: string[];
+  let recorder: TerminalRecorder;
+  const homes = new Map<string, string>([
+    ['p1', 'local'],
+    ['p2', 'local'],
+    ['p3', 'h-other'],
+  ]);
+
+  beforeEach(() => {
+    db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    runMigrations(db);
+    changed = [];
+    warned = [];
+    recorder = new TerminalRecorder({
+      db: () => db,
+      specOf: () => SPEC,
+      scopeConnected: () => true,
+      changed: (p) => changed.push(p),
+      homeHostOf: (p) => homes.get(p) ?? null,
+      warn: (m) => warned.push(m),
+    });
+  });
+  afterEach(() => db.close());
+
+  it('is kept by pane key, with no window record written', () => {
+    recorder.created('p1', 't1', '/work/api');
+    recorder.created('p1', 't2', '/work/web');
+    expect(recorder.folders('p1')).toEqual({ t1: '/work/api', t2: '/work/web' });
+    expect(recorder.folders('p2')).toEqual({});
+    expect(listWindowsOn(db, {}).records).toEqual([]);
+    expect(changed).toEqual(['p1', 'p1']);
+  });
+
+  it('is not kept for a relative folder or a project main does not know', () => {
+    recorder.created('p1', 't1', 'relative');
+    recorder.created('nope', 't1', '/work/api');
+    expect(recorder.folders('p1')).toEqual({});
+    expect(db.prepare('SELECT count(*) AS n FROM agent_cockpit_terminal_folders').get()).toEqual({ n: 0 });
+    expect(changed).toEqual([]);
+  });
+
+  it("a window on another host keeps its folder in its record, never in the home table", () => {
+    recorder.created(SCOPE, 'k1', '/work/sub');
+    recorder.listed(SCOPE, snapshot([{ id: 'w1', panes: [pane('k1')] }]));
+    expect(recorder.records('p1')[0]).toMatchObject({ directory: '/work/sub' });
+    expect(recorder.folders('p1')).toEqual({});
+  });
+
+  it("a split pane takes its source pane's folder; a split of an unknown pane keeps nothing", () => {
+    recorder.created('p1', 't1', '/work/api');
+    recorder.split('p1', 't1', 't1-split');
+    recorder.split('p1', 'unknown', 't9');
+    recorder.split(SCOPE, 't1', 't-away');
+    expect(recorder.folders('p1')).toEqual({ t1: '/work/api', 't1-split': '/work/api' });
+  });
+
+  it('leaves with its window when the window is closed, and only that window', () => {
+    recorder.created('p1', 't1', '/work/api');
+    recorder.created('p1', 't2', '/work/web');
+    recorder.created('p2', 't1', '/other');
+    changed.length = 0;
+    recorder.closed('p1', ['t1']);
+    expect(recorder.folders('p1')).toEqual({ t2: '/work/web' });
+    expect(recorder.folders('p2')).toEqual({ t1: '/other' });
+    expect(changed).toEqual(['p1']);
+  });
+
+  it('follows a window moved to another project on the same host', () => {
+    recorder.created('p1', 't1', '/work/api');
+    recorder.movedOut('p1', ['t1']);
+    expect(recorder.folders('p1')).toEqual({});
+    recorder.movedIn('p2', 'local', null, '/other', 't1');
+    expect(recorder.folders('p2')).toEqual({ t1: '/work/api' });
+    // Held once: a later, unrelated window that reuses the key takes nothing from the first move.
+    recorder.closed('p2', ['t1']);
+    recorder.movedIn('p2', 'local', null, '/other', 't1');
+    expect(recorder.folders('p2')).toEqual({});
+  });
+
+  it("is not written under a project whose own folder is on another host than the window's", () => {
+    recorder.created('p1', 't1', '/work/api');
+    recorder.movedOut('p1', ['t1']);
+    recorder.movedIn('p3', 'local', null, '/other', 't1');
+    expect(recorder.folders('p3')).toEqual({});
+    expect(db.prepare('SELECT count(*) AS n FROM agent_cockpit_terminal_folders').get()).toEqual({ n: 0 });
+  });
+
+  it('a failed write is logged and never throws', () => {
+    db.exec("CREATE TRIGGER fail_folder BEFORE INSERT ON agent_cockpit_terminal_folders BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
+    expect(() => recorder.created('p1', 't1', '/work/api')).not.toThrow();
+    expect(warned.join('\n')).toMatch(/terminal folder not saved: .*disk I\/O/);
+    expect(changed).toEqual([]);
+  });
+
+  it('keeps nothing when main was not told where projects are (an older wiring)', () => {
+    const plain = new TerminalRecorder({ db: () => db, specOf: () => SPEC, scopeConnected: () => true, changed: () => {} });
+    plain.created('p1', 't1', '/work/api');
+    expect(plain.folders('p1')).toEqual({});
+    expect(db.prepare('SELECT count(*) AS n FROM agent_cockpit_terminal_folders').get()).toEqual({ n: 0 });
+  });
+});
+
+/** Make every insert of a window record with `backendRef` fail as a store error would (busy, full, I/O). */
+function failInsertsOf(db: DB, backendRef: string): void {
+  db.exec(
+    `CREATE TRIGGER fail_insert BEFORE INSERT ON agent_cockpit_windows WHEN NEW.backend_ref = '${backendRef}' ` +
+      `BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`,
+  );
+}

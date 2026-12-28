@@ -987,6 +987,11 @@ func TestOperationsRefusesShutdownWhilePanesAreLive(t *testing.T) {
 	if !errors.Is(err, ErrLiveSessions) {
 		t.Fatalf("mux.shutdown error = %v, want ErrLiveSessions", err)
 	}
+	// The app recognizes this refusal by its text (the protocol carries no error code):
+	// electron/main/providers/remote/muxConnection.ts MUX_SHUTDOWN_REFUSED_TEXT.
+	if err.Error() != "mux shutdown refused while live sessions exist" {
+		t.Fatalf("ErrLiveSessions text changed to %q; update MUX_SHUTDOWN_REFUSED_TEXT", err.Error())
+	}
 	requestOperation(t, operations, 3, methodSessionDestroy, DestroySessionRequest{SessionID: session.SessionID})
 	if _, err := operations.Handle(context.Background(), operationRequest(t, 4, methodMuxShutdown, struct{}{})); err != nil {
 		t.Fatalf("mux.shutdown after destroy: %v", err)

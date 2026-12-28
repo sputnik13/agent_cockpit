@@ -10,10 +10,6 @@ import (
 	"time"
 )
 
-type threadsReply struct {
-	Sessions []threadInfo `json:"sessions"`
-}
-
 // claudeHome points CLAUDE_CONFIG_DIR at a fixture and returns the slug directory of cwd.
 func claudeHome(t *testing.T, cwd string) string {
 	t.Helper()
@@ -41,19 +37,6 @@ func user(text string) string {
 	return fmt.Sprintf(`{"type":"user","uuid":"u","gitBranch":"main","message":{"role":"user","content":%q}}`, text)
 }
 
-func runThreads(t *testing.T, args ...string) (threadsReply, int, string) {
-	t.Helper()
-	var out, errb strings.Builder
-	code := runAgentThreads(args, &out, &errb)
-	var r threadsReply
-	if code == 0 {
-		if err := json.Unmarshal([]byte(out.String()), &r); err != nil {
-			t.Fatalf("output %q: %v", out.String(), err)
-		}
-	}
-	return r, code, errb.String()
-}
-
 func TestAgentThreadsClaudeListsNewestFirstWithTitleAndBranch(t *testing.T) {
 	cwd := realPathOf(t.TempDir())
 	dir := claudeHome(t, cwd)
@@ -69,7 +52,7 @@ func TestAgentThreadsClaudeListsNewestFirstWithTitleAndBranch(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("x"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "bad.jsonl"), []byte("x"), 0o644) // id too short
 
-	r, code, errs := runThreads(t, "claude", cwd)
+	r, code, errs := threadsOf(t, "claude", cwd)
 	if code != 0 {
 		t.Fatalf("code %d %s", code, errs)
 	}
@@ -89,13 +72,13 @@ func TestAgentThreadsClaudeListsNewestFirstWithTitleAndBranch(t *testing.T) {
 func TestAgentThreadsIsBoundedAndPrintsAnEmptyListForNoSessions(t *testing.T) {
 	cwd := realPathOf(t.TempDir())
 	dir := claudeHome(t, cwd)
-	if r, code, _ := runThreads(t, "claude", cwd); code != 0 || r.Sessions == nil || len(r.Sessions) != 0 {
+	if r, code, _ := threadsOf(t, "claude", cwd); code != 0 || r.Sessions == nil || len(r.Sessions) != 0 {
 		t.Fatalf("empty: %+v %d", r, code)
 	}
 	for i := 0; i < 60; i++ {
 		writeTranscript(t, dir, fmt.Sprintf("sess%04d-x", i), time.Duration(i)*time.Minute, user("p"))
 	}
-	r, _, _ := runThreads(t, "claude", cwd)
+	r, _, _ := threadsOf(t, "claude", cwd)
 	if len(r.Sessions) != maxThreads || r.Sessions[0].ID != "sess0000-x" {
 		t.Fatalf("%d sessions, first %s", len(r.Sessions), r.Sessions[0].ID)
 	}
@@ -109,11 +92,11 @@ func TestAgentThreadsResolvesASymlinkedDirectoryAndRefusesBadArguments(t *testin
 	if err := os.Symlink(cwd, link); err != nil {
 		t.Fatal(err)
 	}
-	if r, code, _ := runThreads(t, "claude", link); code != 0 || len(r.Sessions) != 1 {
+	if r, code, _ := threadsOf(t, "claude", link); code != 0 || len(r.Sessions) != 1 {
 		t.Fatalf("symlink: %+v %d", r, code)
 	}
 	for _, a := range [][]string{{"claude", "rel"}, {"claude", filepath.Join(cwd, "nope")}, {"other", cwd}, {"claude"}, {"claude", cwd, "x"}} {
-		if _, code, _ := runThreads(t, a...); code == 0 {
+		if _, code, _ := threadsOf(t, a...); code == 0 {
 			t.Fatalf("%v accepted", a)
 		}
 	}
@@ -129,7 +112,7 @@ func TestAgentThreadsReadsLongTranscriptsFromTheirEdges(t *testing.T) {
 	}
 	lines = append(lines, `{"type":"user","uuid":"t","gitBranch":"late-branch","message":{"content":"tail"}}`)
 	writeTranscript(t, dir, "aaaaaaaa-1", 0, lines...)
-	r, _, _ := runThreads(t, "claude", cwd)
+	r, _, _ := threadsOf(t, "claude", cwd)
 	if len(r.Sessions) != 1 || r.Sessions[0].Title != "opening prompt" || r.Sessions[0].Branch != "late-branch" {
 		t.Fatalf("%+v", r.Sessions)
 	}
@@ -150,7 +133,7 @@ func TestAgentThreadsCodexAsksThreadListOnlyAndMapsTheThreads(t *testing.T) {
 	stamp := filepath.Join(bin, "request.json")
 	_ = os.WriteFile(filepath.Join(bin, "codex"), []byte(strings.ReplaceAll(fakeThreadListSh, "STAMP", stamp)), 0o755)
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	r, code, errs := runThreads(t, "codex", cwd)
+	r, code, errs := threadsOf(t, "codex", cwd)
 	if code != 0 {
 		t.Fatalf("code %d %s", code, errs)
 	}

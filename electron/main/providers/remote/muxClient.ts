@@ -6,6 +6,14 @@ const MAX_FRAME_BYTES = 16 << 20;
 type Response = { id: number; data?: Uint8Array; error?: string };
 export type MuxEvent = { event: 'session.stolen'; session_id: string; by_kind?: 'cockpit' | 'tty' };
 
+/**
+ * The daemon's refusal of a `mux.upgrade` live handoff while it holds no pane (cockpit-mux/daemon/handoff_prepare.go):
+ * there is nothing to hand over. The mux protocol carries a response error as text only (`Response.Error`), with no
+ * code, so both launchers recognize it by this exact text and restart the idle daemon instead (it is shut down through
+ * its own `mux.shutdown`, never signalled). `local/muxIdleRestart.test.ts` pins the text against the Go source.
+ */
+export const MUX_IDLE_HANDOFF_REFUSAL = 'mux handoff requires at least one live pane';
+
 export class MuxClientError extends Error {
   constructor(message: string, cause?: unknown) {
     super(message, { cause });
@@ -81,7 +89,14 @@ export class MuxClient {
 
   close(): void {
     this.fail(new MuxClientError('mux client closed'));
-    this.channel.stdin.end();
+    // Best-effort. A channel whose transport is already gone may throw from end()
+    // (an SSH channel on a dead connection did); the client is closed either way,
+    // and its caller is often in the middle of reporting exactly that loss.
+    try {
+      this.channel.stdin.end();
+    } catch {
+      // the channel is already gone
+    }
   }
 
   private writeFrame(value: unknown): void {

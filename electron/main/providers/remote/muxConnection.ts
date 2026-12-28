@@ -2,6 +2,7 @@ import type { MuxShutdownOutcome } from '@shared/providers/types';
 import type { ConnectionMachine } from '../connectionMachine';
 import type { DuplexChannel } from './transportTypes';
 import { MuxClient } from './muxClient';
+import { logger } from '../../logger';
 
 const REATTACH_BACKOFF_MS = [500, 1_000, 2_000, 5_000];
 /**
@@ -303,7 +304,7 @@ export interface MuxShutdownTarget {
 /**
  * A provider's explicit mux shutdown (Settings, "Shut down Cockpit mux"), shared by local and remote projects.
  *
- * The daemon is resident like a tmux server: a disconnect or an app quit only closes the channel. This is the one path
+ * The daemon is resident: a disconnect or an app quit only closes the channel. This is the one path
  * that takes it down, and it latches BEFORE anything is sent, synchronously: the provider's flag and the current
  * manager's {@link RemoteMuxConnectionManager.hold}. So nothing that opens the channel on demand starts the daemon
  * again, and a channel the daemon drops while it stops (for this project or another project of the same daemon) is
@@ -381,6 +382,17 @@ async function shutdownOverChannel(channel: DuplexChannel, projectId: string): P
   client.close();
 }
 
+/**
+ * The daemon's refusal of `mux.shutdown` while a pane is live (`ErrLiveSessions`, cockpit-mux/daemon/operations.go).
+ * The mux protocol carries a response error as text only (`Response.Error`), with no code, so this is the one place
+ * that recognizes it by that stable text; `muxConnection.test.ts` and the Go `TestShutdown...` pin the text on both sides.
+ */
+export const MUX_SHUTDOWN_REFUSED_TEXT = 'mux shutdown refused while live sessions exist';
+
+export function isLiveSessionsRefusal(error: unknown): boolean {
+  return error instanceof Error && error.message.includes(MUX_SHUTDOWN_REFUSED_TEXT);
+}
+
 /** One open project taking part in an explicit shutdown. */
 export interface MuxShutdownParticipant {
   projectId: string;
@@ -403,13 +415,19 @@ export interface MuxShutdownParticipant {
  */
 export async function shutdownMuxDaemons(
   participants: MuxShutdownParticipant[],
-): Promise<{ failedProjectIds: string[]; stopped: boolean; unreached: boolean }> {
+): Promise<{ failedProjectIds: string[]; refusedProjectIds: string[]; stopped: boolean; unreached: boolean }> {
   const results = await Promise.all(
     participants.map(async (participant) => {
       const key = participant.muxDaemonKey();
       try {
         return { participant, key, outcome: await participant.shutdownMux() };
-      } catch {
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        if (isLiveSessionsRefusal(error)) {
+          logger.warn(`cockpit-mux shutdown refused for project ${participant.projectId}: ${detail}`, 'mux');
+          return { participant, key, outcome: 'refused' as const };
+        }
+        logger.warn(`cockpit-mux shutdown failed for project ${participant.projectId}: ${detail}`, 'mux');
         return { participant, key, outcome: 'failed' as const };
       }
     }),
@@ -421,6 +439,8 @@ export async function shutdownMuxDaemons(
   }
   return {
     failedProjectIds: results.filter((r) => r.outcome === 'failed').map((r) => r.participant.projectId),
+    // The daemon answered and kept running because it holds live sessions: not a failure to reach or stop it.
+    refusedProjectIds: results.filter((r) => r.outcome === 'refused').map((r) => r.participant.projectId),
     stopped: stopped.size > 0,
     // Nothing stopped and nothing failed, but some project could not reach its daemon (remote, no channel).
     unreached: stopped.size === 0 && results.some((r) => r.outcome === 'not-open'),

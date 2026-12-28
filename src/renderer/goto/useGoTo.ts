@@ -1,7 +1,6 @@
-import { useEffect } from 'react';
 import { create } from 'zustand';
-import { isModalDialogOpen } from '../terminal/keyboardScope';
-import { isMacPlatform, matchGoToShortcut } from '../workspace/tabShortcuts';
+import { matchGoToShortcut } from '../workspace/tabShortcuts';
+import { useAppChord } from '../workspace/useAppChord';
 
 interface GoToState {
   open: boolean;
@@ -21,16 +20,5 @@ export const useGoToStore = create<GoToState>((set) => ({
  * repeat is ignored.
  */
 export function useGoToShortcut(): void {
-  useEffect(() => {
-    const isMac = isMacPlatform();
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.defaultPrevented || e.isComposing || !matchGoToShortcut(e, isMac)) return;
-      if (e.target instanceof HTMLInputElement || isModalDialogOpen()) return;
-      e.preventDefault();
-      e.stopPropagation();
-      useGoToStore.getState().setOpen(true);
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, []);
+  useAppChord(matchGoToShortcut, () => useGoToStore.getState().setOpen(true));
 }

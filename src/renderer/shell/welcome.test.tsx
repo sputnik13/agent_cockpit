@@ -21,7 +21,6 @@ vi.mock('./ProjectTabs', () => ({ ProjectTabs: () => null }));
 vi.mock('./StatusRegion', () => ({ StatusRegion: () => null }));
 
 import { useProjectsStore } from '../providerClient';
-import { useSettingsStore } from '../settings';
 import { TooltipProvider } from '../ui';
 import { installFakeLocalStorage, removeFakeLocalStorage } from '../testing/dockviewHarness';
 import { AppShell } from './AppShell';
@@ -32,7 +31,6 @@ import { resetWelcomeForTest, shouldShowWelcome, useWelcomeStore, WELCOME_DISMIS
 const RESULT: SetupCheckResult = {
   tools: [
     { name: 'git', path: '/usr/bin/git' },
-    { name: 'tmux', path: null },
     { name: 'br', path: null },
     { name: 'claude', path: '/opt/homebrew/bin/claude' },
     { name: 'codex', path: null },
@@ -61,7 +59,6 @@ beforeEach(() => {
     projects: { openDialog },
     events: { onCallbackOpen: () => () => undefined },
   };
-  useSettingsStore.setState({ settings: { ...useSettingsStore.getState().settings, terminalBackend: 'control-mode' } });
 });
 afterEach(() => {
   cleanup();
@@ -130,23 +127,21 @@ describe('the welcome', () => {
     await act(async () => resolve(RESULT));
     expect(rows()).toEqual([
       ['git', 'found'],
-      ['tmux', 'needed'], // control mode starts terminals with tmux
       ['br', 'optional'],
       ['claude', 'found'],
       ['codex', 'optional'],
       ['pi', 'found'],
     ]);
     expect(screen.getByText('/usr/bin/git')).toBeInTheDocument();
-    expect(screen.getByText(/Not found · terminals cannot start without it/)).toBeInTheDocument();
-    expect(document.querySelector('[data-setup-announcement]')).toHaveTextContent('Setup check: 3 of 6 tools found');
+    expect(screen.getByText(/Not found · optional, needed only for the Workgraph panel/)).toBeInTheDocument();
+    expect(document.querySelector('[data-setup-announcement]')).toHaveTextContent('Setup check: 3 of 5 tools found');
   });
 
-  it('calls tmux optional under Cockpit mux', async () => {
-    useSettingsStore.setState({ settings: { ...useSettingsStore.getState().settings, terminalBackend: 'cockpit-mux' } });
+  it('lists exactly the five tools: terminals need no tool of their own', async () => {
     renderWelcome();
     await flush();
-    expect(rows()[1]).toEqual(['tmux', 'optional']);
-    expect(toolLine('tmux', true, 'cockpit-mux').text).toBe('Found · used only by the tmux terminal backends');
+    expect(rows().map(([name]) => name)).toEqual(['git', 'br', 'claude', 'codex', 'pi']);
+    expect(toolLine('git', false)).toEqual({ tone: 'needed', text: 'Not found · Changes, diffs and worktrees need it' });
   });
 
   it('checks again on request, keeping the list on screen meanwhile', async () => {
@@ -172,7 +167,7 @@ describe('the welcome', () => {
     expect(alert).toHaveTextContent('no bridge');
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
     await flush();
-    expect(rows()).toHaveLength(6);
+    expect(rows()).toHaveLength(5);
   });
 
   it('"Choose folder…" asks main for a folder and adds nothing when cancelled', async () => {

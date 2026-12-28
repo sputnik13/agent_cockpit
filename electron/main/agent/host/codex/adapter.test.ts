@@ -3106,3 +3106,24 @@ describe('CodexAdapter under the host session: queued messages sent together', (
     await adapter.stop();
   });
 });
+
+describe('CodexAdapter /cd', () => {
+  it("offers the pane's /cd only over a helper broker (main restarts the thread in the new directory), never as a message", async () => {
+    const fake = fakeCodex();
+    brokerView.open = () => fake.spawn(['app-server'], '/nowhere/r');
+    const events: AgentEvent[] = [];
+    const adapter = new CodexAdapter({ spawn: fake.spawn });
+    await adapter.start({ cwd: '/nowhere/r', broker: { client: {} as never, id: 'b', from: 0, override: null, fresh: true } }, (e) => events.push(e));
+    await tick();
+    const of = <T extends AgentEvent['type']>(t: T) => events.filter((e): e is Extract<AgentEvent, { type: T }> => e.type === t);
+    expect(of('session').at(-1)!.capabilities.changeDirectory).toBe('resume');
+    expect(of('commands').at(-1)!.commands.map((c) => c.name).slice(0, 2)).toEqual(['rename', 'cd']);
+    // Codex moves by the restart alone: the adapter has no move of its own for the host to run.
+    expect((adapter as { changeDirectory?: unknown }).changeDirectory).toBeUndefined();
+    await adapter.stop();
+    brokerView.open = null;
+    const direct = await started();
+    expect(direct.of('session').at(-1)!.capabilities.changeDirectory).toBeUndefined();
+    expect(direct.of('commands').at(-1)!.commands.map((c) => c.name)).not.toContain('cd');
+  });
+});

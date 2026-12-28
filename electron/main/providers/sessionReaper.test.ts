@@ -1,7 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
 import type { AppSettings } from '@shared/settings';
 import { DEFAULT_SETTINGS } from '@shared/settings';
-import type { ConnectionStatus } from './types';
+import type { ConnectionSpec, ConnectionStatus } from './types';
+import { FakeProvider } from '@shared/providers/fakeProvider';
+import { ProviderRegistry } from './registry';
+import { SessionManager } from './sessionManager';
 import {
   AGED_OUT_DETAIL,
   sweepIdleSessions,
@@ -177,7 +180,7 @@ describe('startSessionReaper lifecycle (FR7)', () => {
   });
 });
 
-describe('attachments to other hosts (P4.5)', () => {
+describe('attachments to other hosts', () => {
   it('never ages out an attachment of the active project, and ages out another project\'s idle one', async () => {
     const stale = NOW - THRESHOLD_MS * 10;
     const sessions: Record<string, FakeSession> = {
@@ -191,5 +194,84 @@ describe('attachments to other hosts (P4.5)', () => {
     sm.listScopes = () => Object.keys(sessions);
     await sweepIdleSessions({ sessionManager: sm, loadSettings: settings(20), now: () => NOW });
     expect(closed).toEqual([{ id: 'b\0h-other', detail: AGED_OUT_DETAIL }]);
+  });
+});
+
+/**
+ * The idle clock of a project's attachments over a REAL SessionManager (REL-004): an attachment is in use whenever its
+ * project is, so it shares the project's clock, and a project leaving focus starts its idle time (and its
+ * attachments') at that moment. Before, an attachment's clock was only its open, so it aged out within a minute of
+ * its project going to the background.
+ */
+describe('attachment idle clock over a real SessionManager', () => {
+  const MIN = 60_000;
+  const HOME_SPEC: ConnectionSpec = { kind: 'remote', user: 'me', host: 'home', port: 22, remotePath: '/srv/repo' };
+
+  function setup() {
+    let at = NOW;
+    const registry = new ProviderRegistry();
+    for (const kind of ['local', 'remote'] as const) registry.register(kind, ({ projectId }) => new FakeProvider(projectId, kind));
+    const sm = new SessionManager(registry, {
+      loadSpec: (id) => (id === 'p' || id === 'q' ? HOME_SPEC : null),
+      persistActive: () => undefined,
+      homeLocation: () => ({ hostId: 'h-home', root: '/srv/repo' }),
+      scopeSpec: (_p, hostId, directory) =>
+        hostId === 'h-other' ? { kind: 'remote', user: 'me', host: 'other', port: 22, remotePath: directory } : null,
+      now: () => at,
+    });
+    const advance = (ms: number): void => {
+      at += ms;
+    };
+    const sweep = () => sweepIdleSessions({ sessionManager: sm, loadSettings: settings(20), now: () => at });
+    return { sm, advance, sweep };
+  }
+
+  it('an attachment of a project navigated to again, then left, survives a sweep a minute later', async () => {
+    const { sm, advance, sweep } = setup();
+    await sm.activate('p');
+    const scope = await sm.attach('p', 'h-other', '/work/p');
+    advance(60 * MIN);
+    await sm.navigate('p');
+    sm.touch('p'); // as nav:set does once the project is open
+    await sm.activate('q');
+    advance(MIN);
+    await sweep();
+    expect(sm.listScopes()).toEqual(['p', scope, 'q']);
+  });
+
+  it('an attachment of a project that was the active one until a minute ago survives a sweep', async () => {
+    const { sm, advance, sweep } = setup();
+    await sm.activate('p');
+    const scope = await sm.attach('p', 'h-other', '/work/p');
+    advance(60 * MIN);
+    await sm.activate('q'); // p was on screen all along, untouched since its activation
+    advance(MIN);
+    await sweep();
+    expect(sm.listScopes()).toEqual(['p', scope, 'q']);
+  });
+
+  it('the project and its attachment still age out once idle past the threshold after leaving', async () => {
+    const { sm, advance, sweep } = setup();
+    await sm.activate('p');
+    await sm.attach('p', 'h-other', '/work/p');
+    advance(60 * MIN);
+    await sm.navigate('q');
+    advance(20 * MIN + 1);
+    await sweep();
+    expect(sm.listScopes()).toEqual(['q']);
+  });
+
+  it('touching an attachment does not touch its project or another project\'s attachment', async () => {
+    const { sm, advance } = setup();
+    await sm.activate('p');
+    const pScope = await sm.attach('p', 'h-other', '/work/p');
+    const qScope = await sm.attach('q', 'h-other', '/work/q');
+    const opened = sm.activityOf(qScope);
+    advance(MIN);
+    sm.touch(pScope);
+    expect(sm.activityOf(pScope)).toBe(NOW + MIN);
+    expect(sm.activityOf('p')).toBe(NOW);
+    sm.touch('p');
+    expect(sm.activityOf(qScope)).toBe(opened);
   });
 });

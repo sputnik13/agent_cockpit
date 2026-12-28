@@ -11,7 +11,7 @@ export interface NoteFilter {
 export interface NoteGroup {
   /**
    * Stable key: the file path for a file note, otherwise `<kind>:<target>`; a note taken at a location away from the
-   * project's home (P4.3) adds that location, so the same path in two directories is two groups.
+   * project's home adds that location, so the same path in two directories is two groups.
    */
   key: string;
   /** What the group heading shows: the file path, "Project", or `<kind> <target>`, then `(in <directory>)` when away. */

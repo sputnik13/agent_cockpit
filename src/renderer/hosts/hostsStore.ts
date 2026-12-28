@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type { HostActionResult, HostAddress, HostEditPreview, HostEditResult, HostInfo } from '@shared/hosts';
+import { ipcErrorText } from '../providerClient/ipcError';
 
 /**
  * Renderer mirror of main's host list (docs/ARCHITECTURE.md "Hosts (first-class, derived from projects)"). Hosts are derived from
@@ -35,10 +36,6 @@ interface HostsState {
 
 let seq = 0;
 
-function message(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
 export const useHostsStore = create<HostsState>((set, get) => ({
   hosts: [],
   load: 'idle',
@@ -56,7 +53,7 @@ export const useHostsStore = create<HostsState>((set, get) => ({
       const hosts = await window.api.hosts.list();
       if (mine === seq) set({ hosts, load: 'ready', error: null });
     } catch (err) {
-      if (mine === seq) set({ load: 'error', error: message(err) });
+      if (mine === seq) set({ load: 'error', error: ipcErrorText(err) });
     }
   },
 

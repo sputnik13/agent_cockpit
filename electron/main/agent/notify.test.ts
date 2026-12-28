@@ -150,6 +150,17 @@ describe('the live map does not keep a notification for a tab that is gone', () 
     expect(created.map((c) => c.closed)).toEqual([1, 1, 1]);
   });
 
+  it('forgetProject for ONE presence closes only the notifications of the agents on that host', () => {
+    const n = make();
+    n.show(ref, text);
+    n.show({ projectId: 'p1', agentId: 'a2' }, text);
+    n.show(other, text);
+    // `a2` runs on the host whose presence went; the project's other agent is still known.
+    n.forgetProject('p1', (agentId) => agentId === 'a2');
+    expect(created.map((c) => c.closed)).toEqual([0, 1, 0]);
+    n.dispose();
+  });
+
   it('an ended or removed session on the status feed drops its notification; running and needs-you keep it', () => {
     const n = make();
     const pushed: unknown[] = [];

@@ -1,62 +1,22 @@
 // @vitest-environment jsdom
 /** The typed `!command`: asked in the pane, run only by the confirm's Run (docs/design/agent-pane-controls.md "Shell escape"). */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
-import { emptyAgentView, foldAgentEvent, type AgentSnapshot } from '@shared/agent/fold';
+import { LOCAL, agentApi as api, flush, localProject, mountAgentPane, setupAgentPaneTest } from '../testing/agentPaneHarness';
+
 import type { AgentEvent, HarnessCapabilities, HarnessId } from '@shared/agent/types';
 
-// `agentCockpit` captures `window.api` at import time: install the fake first.
-const api = vi.hoisted(() => {
-  const fake = {
-    homeDir: vi.fn(),
-    provider: { listDir: vi.fn().mockResolvedValue([]), resolvePath: vi.fn() },
-    agent: {
-      attach: vi.fn(),
-      close: vi.fn(),
-      send: vi.fn(),
-      shell: vi.fn(),
-      rename: vi.fn(),
-      compact: vi.fn(),
-      goal: vi.fn(),
-      interrupt: vi.fn(),
-      setModel: vi.fn(),
-      setSetting: vi.fn(),
-      harnessStatus: vi.fn(),
-      snapshot: vi.fn(),
-    },
-    events: { onTmux: () => () => {}, onAgent: () => () => {} },
-  };
-  const w = (globalThis as unknown as { window: Record<string, unknown> }).window;
-  w.api = fake;
-  w.ResizeObserver ??= class {
-    observe(): void {}
-    unobserve(): void {}
-    disconnect(): void {}
-  };
-  return fake;
-});
-
-import { useProjectsStore } from '../providerClient';
-import { applyAgentPush, resetAgentStoreForTest } from './agentStore';
-import { AgentPane } from './AgentPane';
+import { applyAgentPush } from './agentStore';
 import { useDraftStore } from './draftStore';
-import { useHarnessStatusStore } from './harnessStatusStore';
 import { parseShellCommand } from './shellCommand';
 import { ShellConfirm } from './ShellConfirm';
 import { PNG_1PX } from '@shared/agent/fixtures/images';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-const LOCAL = 'p-local';
 const REMOTE = 'p-remote';
 const ref = { projectId: LOCAL, agentId: 'ag' };
-
-const flush = async (): Promise<void> => {
-  await act(async () => {
-    for (let i = 0; i < 6; i += 1) await Promise.resolve();
-  });
-};
 
 const session = (harness: HarnessId, caps: Partial<HarnessCapabilities>): AgentEvent => ({
   type: 'session',
@@ -76,17 +36,8 @@ async function mount(
   projectId = LOCAL,
   extra: AgentEvent[] = [],
 ) {
-  let view = emptyAgentView('e');
-  [session(harness, caps), ...extra, { type: 'status', state } as AgentEvent].forEach((event, i) => (view = foldAgentEvent(view, { epoch: 'e', seq: i + 1, event })));
-  const snap: AgentSnapshot = { ...view, agentId: 'ag', cwd: '/repo', harness, link: 'attached', linkDetail: null };
-  api.agent.snapshot.mockResolvedValue(snap);
-  const r = render(<AgentPane projectId={projectId} agentId="ag" active />);
-  await flush();
   // The mount-time focus of the message box (a frame later) is settled before anything is typed.
-  await act(async () => {
-    await new Promise((done) => setTimeout(done, 40));
-  });
-  return r;
+  return mountAgentPane([session(harness, caps), ...extra, { type: 'status', state } as AgentEvent], { harness, projectId, settleMs: 40 });
 }
 
 const box = (r: ReturnType<typeof render>) => r.getByRole('textbox', { name: /Message to/ }) as HTMLTextAreaElement;
@@ -97,24 +48,14 @@ async function type(r: ReturnType<typeof render>, text: string): Promise<void> {
   await flush();
 }
 
-beforeEach(() => {
-  for (const fn of Object.values(api.agent)) {
-    fn.mockReset();
-    fn.mockResolvedValue(undefined);
-  }
-  resetAgentStoreForTest();
-  useHarnessStatusStore.setState({ byProject: {} });
-  useDraftStore.setState({ byKey: {} });
-  useProjectsStore.setState({
-    projects: [
-      { id: LOCAL, label: LOCAL, kind: 'local', connection: { kind: 'local', rootPath: '/repo' } },
-      { id: REMOTE, label: REMOTE, kind: 'remote', connection: { kind: 'remote', host: 'devbox', remotePath: '/repo' } },
-    ] as never,
-    activeId: LOCAL,
-  });
+setupAgentPaneTest({
+  projects: [
+    localProject(LOCAL),
+    { id: REMOTE, label: REMOTE, kind: 'remote', connection: { kind: 'remote', host: 'devbox', remotePath: '/repo' } },
+  ],
+  activeId: LOCAL,
+  reset: () => useDraftStore.setState({ byKey: {} }),
 });
-
-afterEach(() => cleanup());
 
 describe('a typed !command', () => {
   it('Enter asks first and runs nothing; the confirm shows the command, where and that it runs without a sandbox', async () => {

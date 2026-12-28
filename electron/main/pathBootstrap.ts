@@ -5,7 +5,7 @@
  * environment, whose PATH is the minimal `/usr/bin:/bin:/usr/sbin:/sbin`.
  * Homebrew (`/opt/homebrew/bin`, `/usr/local/bin`) and user-local
  * (`~/.local/bin`) install dirs are absent, so tools the app spawns by bare name
- * — `tmux`, `br` — fail with ENOENT even though they are installed. Launched
+ * — `br`, a harness — fail with ENOENT even though they are installed. Launched
  * from a terminal it works because the shell's PATH already contains those dirs
  * (which is why the failure looks intermittent / "but it's installed").
  *
@@ -96,13 +96,11 @@ export function mergePathDirs(...fragments: Array<string | null | undefined>): s
 
 /**
  * Restore a realistic PATH for tools the app spawns by bare name, mutating `env`
- * in place. No-op on Windows (POSIX login-shell semantics do not apply). The
- * login-shell PATH wins, then the static fallback dirs, then whatever PATH the
+ * in place. The login-shell PATH wins, then the static fallback dirs, then whatever PATH the
  * process already had — so the user's own resolution order is preserved and the
  * fallbacks only fill gaps.
  */
 export function bootstrapPath(env: NodeJS.ProcessEnv = process.env): void {
-  if (process.platform === 'win32') return;
   const shellPath = importLoginShellPath();
   env.PATH = mergePathDirs(shellPath, staticPathDirs().join(':'), env.PATH);
 }

@@ -1,9 +1,8 @@
 /**
- * Lexical POSIX containment for link targets from untrusted text (agent output).
+ * Lexical POSIX helpers for link targets from untrusted text (agent output).
  * Pure: no filesystem access. The provider's `resolvePath` resolves the target on
- * the correct host; these helpers decide whether the result lies inside one of the
- * allowed roots (the project root, a listed worktree, or an agent session's own
- * directory when it clears the shared floor in `@shared/paths/directoryFloor`).
+ * the correct host; these helpers pick the deepest listed worktree containing the
+ * result (a link outside every root still opens, as an external file).
  *
  * Lexical only: a symlink inside a root that points outside it is NOT detected (the
  * provider does not canonicalize; remote has no realpath). The callback classifier

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -35,6 +35,12 @@ describe('the resume facts file', () => {
     store.record('p', 'agent-1', facts);
     expect(JSON.parse(readFileSync(file, 'utf8')).profiles[PROFILE].p['agent-1']).toBeTruthy();
     expect(readdirSync(dir).filter((n) => n.endsWith('.tmp') && n !== 'agent-pane-resume.json.tmp')).toEqual([]);
+  });
+
+  (process.platform === 'win32' ? it.skip : it)('writes the file private, mode 0600', () => {
+    const store = fileResumeFacts(() => file, () => PROFILE);
+    store.record('p', 'agent-1', facts);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
   });
 
   it('ignores __proto__ and other non-plain keys and values, and pollutes nothing', () => {

@@ -1,5 +1,5 @@
 import type { ProjectInfo } from '@shared/ipc/channels';
-import { resolveAbsolutePath } from '../files/rowMenu';
+import { absoluteUnder, projectRootPath, resolveAbsolutePath } from '../files/rowMenu';
 import type { ContentSelection } from './selectionStore';
 
 /** One open file in the Content panel. `id` is the file's fully-qualified path
@@ -23,13 +23,32 @@ export const EMPTY_TABS: ContentTabsSlice = Object.freeze({
 
 /** Tab identity: the fully-qualified path, independent of how it was opened. */
 export function tabIdFor(selection: ContentSelection, project: ProjectInfo | null): string {
-  // A tab at a location away from the home (P4.3) resolves against that location (its root when no worktree is
+  // A tab at a location away from the home resolves against that location (its root when no worktree is
   // selected), and names the host: the same path at the home, or on another host, is another tab.
   if (selection.location) {
     const abs = resolveAbsolutePath(selection.path, selection.worktreePath || selection.location.root, project);
     return `${selection.location.hostId}|${abs}`;
   }
   return resolveAbsolutePath(selection.path, selection.worktreePath, project);
+}
+
+/** What a Content tab's copy items copy. Null where there is nothing to copy. */
+export interface TabPaths {
+  /** The file's absolute path where the tab reads it: under its worktree, else its location's root, else the project
+   *  folder (on a remote host, the path on that host). Null for a relative path with no root to put it under. */
+  absolute: string | null;
+  /** The path relative to that root, for a tab whose file is named relative to one; null for an external file. */
+  relative: string | null;
+}
+
+/** The paths a tab's "Copy path" and "Copy relative path" copy (the same resolution as the tab's identity). */
+export function tabPaths(selection: ContentSelection, project: ProjectInfo | null): TabPaths {
+  const path = selection.path;
+  if (path === '') return { absolute: null, relative: null };
+  if (path.startsWith('/')) return { absolute: path, relative: null };
+  const relative = selection.kind === 'external-file' ? null : path;
+  const base = selection.worktreePath || selection.location?.root || projectRootPath(project);
+  return { absolute: base ? absoluteUnder(base, path) : null, relative };
 }
 
 /** Open `selection`: reuse and activate the tab with the same `id` (the latest

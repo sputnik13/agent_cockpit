@@ -284,7 +284,7 @@ describe('SessionManager background-live lifecycle', () => {
     await sm.activate('b');
     // a stays fully live (still in the map, still connected) — no suspend.
     expect(sm.get('a')!.status().state).toBe('connected');
-    expect(sm.getActive()).toBe(sm.get('b'));
+    expect(sm.activeProjectId()).toBe('b');
     expect(persistActive).toHaveBeenLastCalledWith('b');
     expect(sm.listOpen().sort()).toEqual(['a', 'b']);
   });
@@ -416,7 +416,7 @@ describe('SessionManager session-owned watch lifecycle (FR7/NFR1)', () => {
       return p;
     });
     const watchEvents: Array<{ projectId: string; paths: string[] }> = [];
-    // Each project on its own root unless `roots` says otherwise (P4.2: one watch per LOCATION).
+    // Each project on its own root unless `roots` says otherwise (one watch per LOCATION).
     const roots: Record<string, string> = {};
     const sm = new SessionManager(registry, {
       loadSpec: (projectId): ConnectionSpec => ({ kind: 'local', rootPath: roots[projectId] ?? `/repo/${projectId}` }),
@@ -462,7 +462,7 @@ describe('SessionManager session-owned watch lifecycle (FR7/NFR1)', () => {
     expect(sm.watchSubCount()).toBe(1);
   });
 
-  describe('two projects on one root share one watch (P4.2, T12 through the session edges)', () => {
+  describe('two projects on one root share one watch (T12 through the session edges)', () => {
     it('one watch for both; each project hears each batch once; it survives one close and ends with both', async () => {
       const { sm, created, watchEvents, roots } = setupWatch();
       roots.a = '/shared';
@@ -875,7 +875,7 @@ describe('SessionManager active-external-worktree watch lifecycle (local_repo_ex
   });
 });
 
-describe('SessionManager panel location hold (step 4, P4.3)', () => {
+describe('SessionManager panel location hold', () => {
   function setup() {
     const created = new Map<string, FakeProvider>();
     const registry = new ProviderRegistry();
@@ -951,6 +951,83 @@ describe('SessionManager panel location hold (step 4, P4.3)', () => {
       expect(sm.watchSubCount()).toBe(edge.startsWith('reconnect') ? 1 : 0);
     });
   }
+
+  describe('a panel location too broad to watch (with no project store: the folders the manager knows)', () => {
+    function setupRoots(roots: Record<string, string>) {
+      const asked: string[] = [];
+      const registry = new ProviderRegistry();
+      registry.register('local', ({ projectId }) => {
+        const p = new FakeProvider(projectId, 'local');
+        vi.spyOn(p, 'subscribeWorktreeWatch').mockImplementation((path) => {
+          asked.push(path);
+          return Promise.resolve({ token: `wt-${path}`, unsubscribe: () => Promise.resolve() });
+        });
+        return p;
+      });
+      const sm = new SessionManager(registry, {
+        loadSpec: (id) => ({ kind: 'local', rootPath: roots[id]! }),
+        persistActive: vi.fn(),
+        localHome: () => '/Users/u',
+      });
+      return { sm, asked };
+    }
+
+    it('the root, the home directory and an ancestor of the asking project\'s folder are held and never watched', async () => {
+      const { sm, asked } = setupRoots({ a: '/work/x/a' });
+      await sm.activate('a');
+      for (const root of ['/', '/Users/u', '/work', '/work/x']) {
+        await sm.holdPanelLocation('a', { hostId: 'local', root });
+        expect(sm.heldPanelLocation('a'), root).toEqual({ hostId: 'local', root });
+        expect(sm.panelLocationUnwatched('a'), root).toBe(true);
+        expect(sm.watchSubCount(), root).toBe(1);
+      }
+      expect(asked).toEqual([]);
+      await sm.holdPanelLocation('a', { hostId: 'local', root: '/work/x/a/sub' });
+      expect(sm.panelLocationUnwatched('a')).toBe(false);
+      expect(asked).toEqual(['/work/x/a/sub']);
+      expect(sm.watchSubCount()).toBe(2);
+    });
+
+    it('an ancestor of another project\'s HELD folder is never watched; before that project connects it is', async () => {
+      const { sm, asked } = setupRoots({ a: '/work/x/a', b: '/work/y/b' });
+      await sm.activate('a');
+      await sm.holdPanelLocation('a', { hostId: 'local', root: '/work/y' });
+      expect(asked).toEqual(['/work/y']);
+      await sm.holdPanelLocation('a', null);
+      await sm.activate('b');
+      asked.length = 0;
+      await sm.holdPanelLocation('a', { hostId: 'local', root: '/work/y' });
+      expect(sm.panelLocationUnwatched('a')).toBe(true);
+      expect(asked).toEqual([]);
+    });
+
+    it('a store that cannot list its projects leaves the other rules in force', async () => {
+      const asked: string[] = [];
+      const registry = new ProviderRegistry();
+      registry.register('local', ({ projectId }) => {
+        const p = new FakeProvider(projectId, 'local');
+        vi.spyOn(p, 'subscribeWorktreeWatch').mockImplementation((path) => {
+          asked.push(path);
+          return Promise.resolve({ token: `wt-${path}`, unsubscribe: () => Promise.resolve() });
+        });
+        return p;
+      });
+      const sm = new SessionManager(registry, {
+        loadSpec: () => ({ kind: 'local', rootPath: '/work/x/a' }),
+        persistActive: vi.fn(),
+        localHome: () => '/Users/u',
+        projectRootsOn: () => {
+          throw new Error('store closed');
+        },
+      });
+      await sm.activate('a');
+      await sm.holdPanelLocation('a', { hostId: 'local', root: '/work/x' });
+      await sm.holdPanelLocation('a', { hostId: 'local', root: '/' });
+      expect(asked).toEqual([]);
+      await sm.holdPanelLocation('a', { hostId: 'local', root: '/elsewhere' });
+      expect(asked).toEqual(['/elsewhere']);
+    });
+  });
 
   describe('a panel hold on another project\'s home never leaves that home without its full watch', () => {
     function setupTwo() {
@@ -1058,7 +1135,7 @@ describe('SessionManager activity tracker (idle aging-out)', () => {
 
 describe('SessionManager eviction lifecycle (D2 / FR5)', () => {
   it('onEviction fires before reconnect builds a new provider (D2 regression)', async () => {
-    // The IPC layer subscribes to eviction to dispose stale tmuxDisposers/tmuxControl.
+    // The IPC layer subscribes to eviction to dispose its stale terminal forwarders.
     // This test asserts that:
     //   1. The eviction listener fires with the correct projectId on reconnect.
     //   2. It fires BEFORE the new provider is created (so the IPC layer can
@@ -1125,15 +1202,15 @@ describe('SessionManager eviction lifecycle (D2 / FR5)', () => {
 
   it('IPC cache disposal pattern: stale disposer replaced by new one after reconnect', async () => {
     // Simulates what the IPC layer does: subscribe to eviction to dispose the
-    // stale tmux notification forwarder, and wire a new one on next activeControl.
+    // stale terminal forwarder, and wire a new one on the next terminal open.
     const { sm, createdAll } = setup();
     await sm.activate('a');
 
-    // Simulate IPC layer's tmuxDisposers map.
+    // Simulate the IPC layer's disposer map.
     const fakeDisposers = new Map<string, () => void>();
     const disposeCalled: string[] = [];
 
-    // Wire a fake "old" disposer as if activeControl() had wired it.
+    // Wire a fake "old" disposer as if a terminal open had wired it.
     fakeDisposers.set('a', () => disposeCalled.push('old-a'));
 
     // Subscribe to eviction — mirrors what registerIpc does.

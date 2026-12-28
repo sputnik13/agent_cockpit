@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -12,7 +12,6 @@ vi.mock('../../config', () => ({
   loadSettings: () => ({
     terminalBackend: 'cockpit-mux',
     muxPersistScrollback: true,
-    deterministicSessionNames: false,
   }),
 }));
 
@@ -20,6 +19,20 @@ import { loadMuxArtifactManifest, selectMuxArtifact, verifyMuxArtifact } from '.
 import { LocalProvider } from './index';
 import { localMuxSocketPath, LocalMuxLauncher, stopLocalMuxOwners } from './mux';
 import { MuxClient } from '../remote/muxClient';
+
+/**
+ * The live-daemon tests need the built mux artifacts (`cockpit-mux/dist`, produced by the mux build, not checked
+ * in). Without them they skip, and the title says why, instead of failing on a missing directory.
+ */
+const hasMuxDist = (() => {
+  try {
+    return readdirSync(join(process.cwd(), 'cockpit-mux', 'dist')).some((name) => /^manifest.*\.json$/.test(name));
+  } catch {
+    return false;
+  }
+})();
+const liveMuxIt = (name: string, fn: () => Promise<void>, timeout?: number): void =>
+  it.skipIf(!hasMuxDist)(hasMuxDist ? name : `${name} (skipped: no cockpit-mux/dist)`, fn, timeout);
 
 const roots: string[] = [];
 const paneProcessGroups = new Map<number, Map<number, string>>();
@@ -139,7 +152,7 @@ describe('mux artifact manifest', () => {
 });
 
 describe('LocalMuxLauncher socket liveness', () => {
-  it('preserves powerline, private-use, and emoji bytes through the live mux terminal path', async () => {
+  liveMuxIt('preserves powerline, private-use, and emoji bytes through the live mux terminal path', async () => {
     const root = await mkdtemp(join(tmpdir(), 'cockpit-mux-raw-bytes-'));
     roots.push(root);
     const previousHome = process.env['COCKPIT_MUX_HOME'];
@@ -172,7 +185,7 @@ describe('LocalMuxLauncher socket liveness', () => {
     }
   }, 15_000);
 
-  it('opens concurrent renderer terminals without leaving either provider open pending', async () => {
+  liveMuxIt('opens concurrent renderer terminals without leaving either provider open pending', async () => {
     const root = await mkdtemp(join(tmpdir(), 'cockpit-mux-concurrent-open-'));
     roots.push(root);
     const previousHome = process.env['COCKPIT_MUX_HOME'];
@@ -217,7 +230,7 @@ describe('LocalMuxLauncher socket liveness', () => {
     }
   }, 15_000);
 
-  it('surfaces a real daemon crash as reconnecting, restores connected, and reattaches the terminal', async () => {
+  liveMuxIt('surfaces a real daemon crash as reconnecting, restores connected, and reattaches the terminal', async () => {
     const root = await mkdtemp(join(tmpdir(), 'cockpit-mux-provider-crash-'));
     roots.push(root);
     const previousHome = process.env['COCKPIT_MUX_HOME'];
@@ -274,7 +287,7 @@ describe('LocalMuxLauncher socket liveness', () => {
     }
   }, 15_000);
 
-  it('replaces a SIGKILLed real mux daemon and serves protocol requests again', async () => {
+  liveMuxIt('replaces a SIGKILLed real mux daemon and serves protocol requests again', async () => {
     const root = await mkdtemp(join(tmpdir(), 'cockpit-mux-crash-'));
     roots.push(root);
     const previousHome = process.env['COCKPIT_MUX_HOME'];
@@ -315,7 +328,7 @@ describe('LocalMuxLauncher socket liveness', () => {
     }
   });
 
-  it('keeps the production daemon alive when Electron releases ephemeral owners', async () => {
+  liveMuxIt('keeps the production daemon alive when Electron releases ephemeral owners', async () => {
     const root = await mkdtemp(join(tmpdir(), 'cockpit-mux-production-lifetime-'));
     roots.push(root);
     const previousHome = process.env['COCKPIT_MUX_HOME'];
@@ -382,7 +395,7 @@ describe('LocalMuxLauncher socket liveness', () => {
     }
   });
 
-  it('stops an explicitly ephemeral daemon when its owner pipe is released', async () => {
+  liveMuxIt('stops an explicitly ephemeral daemon when its owner pipe is released', async () => {
     const root = await mkdtemp(join(tmpdir(), 'cockpit-mux-ephemeral-lifetime-'));
     roots.push(root);
     const previousHome = process.env['COCKPIT_MUX_HOME'];

@@ -1,51 +1,26 @@
 // @vitest-environment node
 /**
- * Wave A1 (docs/proposals/_active_agy-harness.md AT-A1-*): agy's `/` list, model and thinking pickers, usage meter
+ * Wave A1 (docs/design/agent-pane-controls.md AT-A1-*): agy's `/` list, model and thinking pickers, usage meter
  * and plan, over the in-memory stand-in for the helper's ACP proxy (`fakeAcpProxy.ts`). No agy, no helper, no model.
  */
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { THINKING_SETTING, type AgentEvent, type AgentSetting } from '@shared/agent/types';
 import { AGY_GOAL_REFUSAL, type AgyLevel } from '@shared/agent/agy';
-import type { BrokerClient } from '../broker';
-import type { StartOptions } from '../adapter';
 import { AcpClient } from '../acp/client';
-import { AgyAdapter, OLD_HELPER_CONFIG_MESSAGE } from './adapter';
+import { OLD_HELPER_CONFIG_MESSAGE } from './adapter';
 import { memoryAgyChoices, type AgyChoiceStore } from './choices';
+import { flush, of, startAgy } from './agyRig';
 import { FAKE_SESSION, FakeAcpProxy, MODELS, MODES, type FakeOptions } from './fakeAcpProxy';
-
-const flush = async (): Promise<void> => {
-  for (let i = 0; i < 10; i++) await new Promise<void>((r) => setImmediate(r));
-};
 
 function setup(
   opts: FakeOptions = {},
   start: { sessionId?: string; level?: AgyLevel; choices?: AgyChoiceStore; requestTimeoutMs?: number } = {},
 ) {
-  const t = new FakeAcpProxy(opts);
-  const events: AgentEvent[] = [];
-  const stop = vi.fn(async () => {});
-  const client = { stop } as unknown as BrokerClient;
   const choices = start.choices ?? memoryAgyChoices();
-  const adapter = new AgyAdapter({
-    transport: () => t,
-    version: async () => '1.6.1',
-    settleWaitMs: 50,
-    stateTimeoutMs: 200,
-    choices,
-    ...(start.requestTimeoutMs ? { requestTimeoutMs: start.requestTimeoutMs } : {}),
-  });
-  const so = {
-    cwd: '/w',
-    ...(start.level ? { permissions: { agyLevel: start.level } } : {}),
-    broker: { client, id: 'broker-1', from: 0, sessionId: start.sessionId ?? '' },
-  } as StartOptions;
-  const started = adapter.start(so, (e) => events.push(e));
-  started.catch(() => undefined);
+  const { adapter, t, events, stop, started } = startAgy(opts, { ...start, choices });
   return { adapter, t, events, stop, started, choices };
 }
 
-const of = <T extends AgentEvent['type']>(events: AgentEvent[], type: T): Extract<AgentEvent, { type: T }>[] =>
-  events.filter((e): e is Extract<AgentEvent, { type: T }> => e.type === type);
 const settingsOf = (events: AgentEvent[]): AgentSetting[] => of(events, 'settings').at(-1)?.settings ?? [];
 const thinkingOf = (events: AgentEvent[]): AgentSetting | undefined => settingsOf(events).find((x) => x.id === THINKING_SETTING);
 const notices = (events: AgentEvent[], code?: string): string[] => of(events, 'notice').filter((n) => !code || n.code === code).map((n) => n.text);
@@ -395,8 +370,9 @@ describe('the recorded choice is set again after a load (AT-A1-4)', () => {
   });
 
   it("at the start of a view that waited on another view's load, not on another view's new session", async () => {
-    const ready = (t: FakeAcpProxy, method: string): void =>
+    const ready = (t: FakeAcpProxy, method: string): void => {
       t.frame({ jsonrpc: '2.0', method: '_cockpit/session_ready', params: { sessionId: FAKE_SESSION, method, attach: 2, id: 'x', models: MODELS, modes: MODES, configOptions: t.configOptions() } });
+    };
     const choices = memoryAgyChoices();
     choices.set(FAKE_SESSION, { model: 'gemini-carbon' });
     const s = setup({ state: { loadInFlight: true, sessionId: FAKE_SESSION } }, { sessionId: FAKE_SESSION, choices });

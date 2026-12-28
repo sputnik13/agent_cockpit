@@ -151,7 +151,7 @@ func TestEncodeMatchesTheFixtureBytes(t *testing.T) {
 	}
 	first := callbackRequest{
 		V: 1, ID: 1, Op: "open",
-		Pane: &callbackPane{Kind: "tmux", ID: "%3"},
+		Pane: &callbackPane{Kind: "mux", ID: "%3"},
 		Args: openArgs{Path: "/Users/me/repo/README.md", CanonicalPath: "/Users/me/repo/README.md"},
 	}
 	second := callbackRequest{V: 1, ID: 2, Op: "open", Args: openArgs{Path: "/tmp/a b/notes.md"}}

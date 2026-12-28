@@ -4,8 +4,8 @@
 
 ## Summary
 
-**Status: proposed, not built.** This is the interaction design for the proposal
-[docs/proposals/native-pane-readline.md](../proposals/native-pane-readline.md). Nothing described
+**Status: proposed, not built.** This is the interaction design for the
+native-pane-readline proposal (kept outside the published tree). Nothing described
 here exists in the app yet; the proposal owns scope, architecture, tests and phasing, and this record
 owns what the user sees and presses.
 
@@ -15,13 +15,13 @@ a reverse search on `C-r`, and a keyboard interrupt on `C-c`. The keys act only 
 has focus. They are on by default, the active key set is named in the composer, a cheat sheet is one
 key away, and each key can be switched off.
 
-Two rules frame everything else. The keys never act in a terminal pane, so vim, a shell, byobu, tmux
-and screen running there receive exactly what they do today, and the app's Byobu prefix is untouched.
+Two rules frame everything else. The keys never act in a terminal pane, so vim, a shell, byobu, screen
+or any other multiplexer running there receive exactly what they do today, and the app's Byobu prefix is untouched.
 And the reverse is put right first: where the app's own chords take a key from a program in a
 terminal pane today, the key is returned to the program. The [conflict matrix](#conflict-matrix) shows
 every key against every place focus can be.
 
-Notation: `C-x` is Control+x. `M-x` is Meta+x: Alt on Linux and Windows, Option on macOS. "Primary" is
+Notation: `C-x` is Control+x. `M-x` is Meta+x: Alt on Linux, Option on macOS. "Primary" is
 Command on macOS and Control elsewhere.
 
 ## Diagram
@@ -83,7 +83,7 @@ order; phase 1 is the terminal pass-through and binds no composer key.
 
 **Moving**
 
-| Key | Command | macOS | Linux, Windows | Before, and how a conflict is resolved | Phase |
+| Key | Command | macOS | Linux | Before, and how a conflict is resolved | Phase |
 | --- | --- | --- | --- | --- | --- |
 | `C-a` | Start of line | on | **off** | macOS: same as native. Elsewhere it is Select All and stays so; Home does the job | 2 |
 | `C-e` | End of line | on | on | macOS: same as native. Elsewhere it switched to the Edit view; from the message box it no longer does (notice shown once) | 2 |
@@ -95,7 +95,7 @@ order; phase 1 is the terminal pass-through and binds no composer key.
 
 **Deleting, killing and yanking**
 
-| Key | Command | macOS | Linux, Windows | Before, and how a conflict is resolved | Phase |
+| Key | Command | macOS | Linux | Before, and how a conflict is resolved | Phase |
 | --- | --- | --- | --- | --- | --- |
 | `C-k` | Kill to end of line (at the end: the newline) | on | on | macOS: native kill, now into the shared kill ring. Elsewhere unused | 2 |
 | `C-u` | Kill to start of line (at the start: the newline before) | on | on | Unused | 2 |
@@ -105,7 +105,7 @@ order; phase 1 is the terminal pass-through and binds no composer key.
 | `C-d` | Delete the character after the caret; nothing on an empty draft | on | on | macOS: same as native. Never an end-of-input | 2 |
 | `C-h` | Delete the character before the caret | on | on | macOS: same as native | 2 |
 | `C-t` | Swap the two characters around the caret | on | **off** | Elsewhere it opens a terminal tab and keeps doing so | 2 |
-| `C-y` | Yank the newest kill | on | on | macOS: native yank, now from the kill ring. Windows: was Redo; Redo stays on Control+Shift+Z (notice shown once) | 2 |
+| `C-y` | Yank the newest kill | on | on | macOS: native yank, now from the kill ring | 2 |
 | `M-y` | Right after a yank, replace it with the next older kill | with Option as Meta | on (Alt+Y) | Unused | 2, 4 |
 | `C-/`, `C-_` | Undo | on | on (`C-/` is the reliable one) | Unused. The platform's undo and redo keys are unchanged | 2 |
 | `C-j` | New line | on | on | Unused. Shift+Enter is unchanged | 2 |
@@ -176,12 +176,13 @@ it is.
 | `C-t` | swap characters (macOS); new terminal tab (elsewhere, binding off) | program † | swallowed | tag pop; indent | new terminal tab off macOS |
 | `C-u` | kill to start of line | program | swallowed | half page up | nothing |
 | `C-w` | kill back to whitespace | program † | swallowed | window commands; delete word | closes the window off macOS (menu) |
-| `C-y` | yank | program | swallowed | scroll up a line | Redo on Windows |
+| `C-y` | yank | program | swallowed | scroll up a line | |
 | `C-/`, `C-_` | undo | program | swallowed | none | nothing |
 
 Control keys the composer does **not** bind and vim needs all pass in a terminal pane and do nothing
 new in a composer: `C-v` (visual block), `C-o` and `C-i` (jumps), `C-[` (Escape), `C-x` (decrement),
-`C-]` (tag jump), `C-6` (alternate file), and Control+B for a tmux running in the pane.
+`C-]` (tag jump), `C-6` (alternate file), and Control+B for a multiplexer running in the pane
+that uses it as its prefix.
 
 **Meta and non-character keys**
 
@@ -195,7 +196,7 @@ new in a composer: `C-v` (visual block), `C-o` and `C-i` (jumps), `C-[` (Escape)
 | Enter | send; in the search: use the match | program | swallowed | activates the focused control | platform |
 | Primary+Enter | in the search: use and send | reserved-modifier chord, unused | swallowed | nothing | nothing |
 | Tab | move focus; in the search or command list: accept | program | swallowed | move focus | move focus |
-| Escape | cancel the search; else as today | program † (today a copy overlay or workgraph focus elsewhere also reacts) | swallowed | back to the message box (phase 4) | closes overlays |
+| Escape | cancel the search; else as today | program † (today a workgraph focus elsewhere also reacts) | swallowed | back to the message box (phase 4) | closes overlays |
 | F1 | cheat sheet | program (byobu and others use it) | swallowed | cheat sheet | nothing |
 | Command+/ (macOS) | cheat sheet | app chord, unused in terminals | n/a | cheat sheet | nothing |
 | F2 to F10, F12, with any modifier | nothing | program | swallowed | nothing | F2 renames a focused tab in the strip |
@@ -215,7 +216,7 @@ new in a composer: `C-v` (visual block), `C-o` and `C-i` (jumps), `C-[` (Escape)
 
 **Chords the app owns, and where they are allowed to act**
 
-| Chord | macOS | Linux, Windows | Composer | Terminal pane |
+| Chord | macOS | Linux | Composer | Terminal pane |
 | --- | --- | --- | --- | --- |
 | Switch view | Command+E, Command+R | Control+E, Control+R; and Control+Shift+E, Control+Shift+R (new) | plain form yields to the composer; shifted form acts | plain form yields to the program †; shifted form acts |
 | New terminal tab | Command+T | Control+T; and Control+Shift+N (new) | acts (transpose is off there by default) | plain form yields to the program †; shifted form acts |
@@ -245,8 +246,8 @@ new in a composer: `C-v` (visual block), `C-o` and `C-i` (jumps), `C-[` (Escape)
    terminal, where the mux's split moves to a shifted chord off macOS.
 6. **Control+C.** The clear-and-interrupt rule in a composer. In a terminal it always goes to the
    program: an agent's turn can never be interrupted by a Control+C meant for a shell or vim.
-7. **Escape.** Only ever "cancel the search" in a composer; always the program in a terminal. The copy
-   overlay and the workgraph focus stop reacting to an Escape that is not theirs.
+7. **Escape.** Only ever "cancel the search" in a composer; always the program in a terminal. The
+   workgraph focus stops reacting to an Escape that is not its own (the mux copy overlay that once did the same was deleted as dead code).
 8. **Shift+Arrow.** Text selection in a composer, the Byobu pane move in a terminal. Already so.
 9. **F1.** The cheat sheet only from a composer or the transcript; in a terminal it is the program's.
 10. **Single letters.** Pager keys only when the transcript region itself has focus. In a message box
@@ -375,7 +376,7 @@ it off the word commands still exist on keys that type nothing: Option+Left, Opt
 Option+Backspace and Option+Delete. With it on, Option plus a bound letter is the Meta command and no
 longer types its character; the cheat sheet says so.
 
-On Linux and Windows Alt+letter is Meta. AltGr, and Control and Alt together, are never claimed, which
+On Linux Alt+letter is Meta. AltGr, and Control and Alt together, are never claimed, which
 keeps third-level characters and a screen reader's own modifier working.
 
 ### Keyboard and assistive technology
@@ -410,7 +411,7 @@ keeps third-level characters and a screen reader's own modifier working.
 | One "Option as Meta" switch for message boxes and terminal panes | It would change what vim and shells receive, which this design must not do |
 | A vi key set for the message box now | Not a conflict with Byobu or with vim in a pane, since the message box is its own focus domain; deferred for size. The proposal records what it would need |
 | Keeping the plain Control chords for the app off macOS and telling terminal users to remap vim | The app would keep overriding vim's window, redo and scroll keys and a shell's word delete and reverse search |
-| System key set by default, Readline opt-in | Safest for a user who never uses a shell, but the request is for the pane to feel natural to one, and on macOS the layer only adds to native behaviour. Kept as an open question for Linux and Windows |
+| System key set by default, Readline opt-in | Safest for a user who never uses a shell, but the request is for the pane to feel natural to one, and on macOS the layer only adds to native behaviour. Kept as an open question for Linux |
 | Claim `C-a`, `C-v`, `C-x`, `C-z` off macOS by default | They are the keys every text box on those platforms shares; taking them breaks select-all, paste, cut and undo for everyone to serve start-of-line, which Home already does |
 | History per session | Empties when a tab closes and after `/clear`; a prompt sent to one agent could not be recalled for another |
 | History across all projects | Mixes unrelated codebases into every search and widens what one keypress can paste into the wrong project |
@@ -623,7 +624,7 @@ probe results") and screenshot checks of the session-local mockups.
 
 ## References
 
-- Proposal: [docs/proposals/native-pane-readline.md](../proposals/native-pane-readline.md).
+- Proposal: native-pane-readline (kept outside the published tree).
 - The composer as built: `src/renderer/agent/Composer.tsx:98-289`; its key handling:
   `src/renderer/agent/AgentPane.tsx:301-313`, `754-760`.
 - The app's existing shortcuts: `src/renderer/workspace/tabShortcuts.ts:1-22`,
@@ -637,5 +638,5 @@ probe results") and screenshot checks of the session-local mockups.
 - [docs/design/agent-pane-controls.md](agent-pane-controls.md) — the rules for commands and controls
   in the agent pane.
 - [docs/design/unified-tabs.md](unified-tabs.md) — drafts, hand-offs and what the app remembers.
-- [docs/proposals/native-pane-readline.md](../proposals/native-pane-readline.md) — the proposal this
+- The native-pane-readline proposal (kept outside the published tree) — the proposal this
   record belongs to.

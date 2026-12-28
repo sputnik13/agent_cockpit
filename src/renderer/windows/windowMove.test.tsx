@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * Moving a window to another project, renderer side (step 4, P4.6): which tabs are offered, which targets take them,
+ * Moving a window to another project, renderer side: which tabs are offered, which targets take them,
  * the follow-up each refusal offers, the remembered window refusals, and the one-update apply after a move.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,7 +24,7 @@ import { useMuxTopologyStore, muxSliceOf } from '../terminal/muxTopologyStore';
 import { useAgentWindowsStore } from '../agent/agentWindowsStore';
 import { useHarnessStore } from '../agent/harnessStore';
 import { useTerminalWindowsStore } from './terminalWindowsStore';
-import { useScopeStatusStore } from './scopeStatusStore';
+import { applyScopeStatus } from './scopeStatusStore';
 import { useNameOnlyProjectsStore } from './projectsAsNames';
 import { useTerminalTabLabelsStore, tabLabelsOf } from '../workspace/terminalTabLabelsStore';
 import type { StripTab } from '../workspace/useUnifiedStrip';
@@ -32,10 +32,9 @@ import { useToastStore } from '../ui/Toast';
 import { moveByDrop } from './moveOutcome';
 import { localProject, seedProjects } from '../testing/locationFixtures';
 import {
-  OTHER_HOST_REASON,
-  TMUX_NOT_MOVABLE,
   applyMoveResult,
   moveAvailability,
+  movedTabId,
   moveTargets,
   MOVE_REFUSAL_SENTENCES,
   moveWindowToProject,
@@ -44,29 +43,16 @@ import {
   refusalSentence,
   resetRememberedMoveRefusalsForTest,
 } from './windowMove';
+import { muxPane, muxSession, muxSnapshot, muxWindow } from '../testing/muxFixtures';
 
 const connected = { state: 'connected', since: 1 } as never;
 const down = { state: 'disconnected', since: 2 } as never;
 
-const pane = (key: string, kind: 'terminal' | 'agent' = 'terminal') => ({
-  sessionId: 's1',
-  paneId: `p-${key}`,
-  key,
-  exited: false,
-  cols: 80,
-  rows: 24,
-  actualCols: 80,
-  actualRows: 24,
-  kind,
-  hostRef: null,
-});
-const win = (windowId: string, panes: ReturnType<typeof pane>[]) => ({ windowId, panes, activePaneId: null, zoomedPaneId: null, layout: null });
-const snap = (epoch: string, revision: number, windows: ReturnType<typeof win>[]): MuxTopologySnapshot => ({
-  epoch,
-  revision,
-  activeSessionId: 's1',
-  sessions: [{ sessionId: 's1', windowOrder: windows.map((w) => w.windowId), windows, activeWindowId: windows[0]?.windowId ?? null }],
-});
+const pane = (key: string, kind: 'terminal' | 'agent' = 'terminal') =>
+  muxPane({ paneId: `p-${key}`, key, kind, hostRef: null });
+const win = (windowId: string, panes: ReturnType<typeof pane>[]) => muxWindow({ windowId, panes, activePaneId: null });
+const snap = (epoch: string, revision: number, windows: ReturnType<typeof win>[]): MuxTopologySnapshot =>
+  muxSnapshot({ epoch, revision, sessions: [muxSession({ windows })] });
 
 const muxTab = (id: string, epoch = 'e1', label = id): StripTab => ({
   key: { kind: 'terminal', backend: 'mux', epoch, id },
@@ -74,13 +60,6 @@ const muxTab = (id: string, epoch = 'e1', label = id): StripTab => ({
   label,
   type: 'terminal',
   backend: 'mux',
-});
-const tmuxTab = (backend: 'control' | 'session'): StripTab => ({
-  key: { kind: 'terminal', backend, epoch: 'x', id: '@1' },
-  id: `term:${backend}:x:@1`,
-  label: 'shell',
-  type: 'terminal',
-  backend,
 });
 const agentTab = (id: string, extra: Partial<StripTab> = {}): StripTab => ({
   key: { kind: 'agent', id },
@@ -98,7 +77,6 @@ beforeEach(() => {
   seedProjects([localProject('A', '/a'), localProject('B', '/b'), remoteProject('R', 'h1')], 'A');
   useSessionStore.setState({ statuses: { A: connected, B: connected } });
   useMuxTopologyStore.setState({ byProject: {}, loadError: {} });
-  useScopeStatusStore.setState({ byScope: {} });
   useTerminalWindowsStore.setState({ byProject: {} } as never);
   useNameOnlyProjectsStore.setState({ projects: [], loaded: true, error: null } as never);
   api.windows.list.mockReset().mockResolvedValue([]);
@@ -110,12 +88,6 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('which tabs offer Move to project…', () => {
-  it('a tmux window (control mode or session-per-tab) is never offered (T18)', () => {
-    for (const b of ['control', 'session'] as const) {
-      expect(moveAvailability('A', tmuxTab(b))).toEqual({ offered: false, reason: TMUX_NOT_MOVABLE });
-    }
-  });
-
   it('an agent tab names its agent; a pending one is offered disabled with the reason', () => {
     expect(moveAvailability('A', agentTab('a1'))).toMatchObject({ offered: true, hostId: 'local', target: { kind: 'agent', agentId: 'a1' } });
     const pending = moveAvailability('A', agentTab('pending-1', { pending: true }));
@@ -148,7 +120,7 @@ describe('which tabs offer Move to project…', () => {
     useTerminalWindowsStore.getState().set('A', [record]);
     const tab: StripTab = { key: { kind: 'terminal', backend: 'host', epoch: 'h2', id: 'r1' }, id: 'term:host:h2:r1', label: 'far', type: 'terminal', backend: 'host' };
     expect(moveAvailability('A', tab)).toMatchObject({ offered: true, disabled: expect.stringMatching(/not connected/) });
-    useScopeStatusStore.getState().apply({ scopeId: 'A\u0000h2', projectId: 'A', hostId: 'h2', status: connected });
+    applyScopeStatus({ scopeId: 'A\u0000h2', projectId: 'A', hostId: 'h2', status: connected });
     expect(moveAvailability('A', tab)).toMatchObject({
       offered: true,
       hostId: 'h2',
@@ -158,41 +130,43 @@ describe('which tabs offer Move to project…', () => {
 });
 
 describe('which projects take it', () => {
-  it('lists every other project; one homed on another host with the reason; a name-only one always takes it', () => {
+  it('lists every other project, then the name-only ones: any project takes any window, wherever its folder is', () => {
     const { projects } = useProjectsStore.getState();
-    const targets = moveTargets('A', 'local', projects, [{ id: 'N', label: 'new', sortOrder: 9 }]);
+    // `R` has its folder on another host: it takes a terminal or an agent window, which stays on its own host.
+    const targets = moveTargets('A', projects, [{ id: 'N', label: 'new', sortOrder: 9 }]);
     expect(targets).toEqual([
       { projectId: 'B', label: 'B', nameOnly: false, refusal: null },
-      { projectId: 'R', label: 'R', nameOnly: false, refusal: OTHER_HOST_REASON },
+      { projectId: 'R', label: 'R', nameOnly: false, refusal: null },
       { projectId: 'N', label: 'new', nameOnly: true, refusal: null },
     ]);
+    // The window's own project is never a target.
+    expect(moveTargets('R', projects, []).map((t) => t.projectId)).toEqual(['A', 'B']);
   });
+
+  it('the moved tab is named in its new project only at that project\'s home (a window on another host is a record)', () => {
+    useMuxTopologyStore.getState().commit('B', { epoch: 'eb', revision: 1, sessions: [] } as unknown as MuxTopologySnapshot);
+    const base = { ok: true as const, kind: 'terminal' as const, windowId: 'w1', projectId: 'A', targetProjectId: 'B', hostId: 'local', promoted: false };
+    expect(movedTabId({ ...base, scopes: ['A', 'B'] })).toBe('term:mux:eb:w1');
+    expect(movedTabId({ ...base, scopes: ['A', 'B\u0000h2'] })).toBeNull();
+  });
+
 });
 
 describe('the follow-up each refusal offers', () => {
-  const term = { type: 'terminal' as const, harness: null };
-  it('other host: a new terminal there, or a new session of the same harness', () => {
-    expect(refusalAction('other-host', term, true)).toMatchObject({ kind: 'new-there', label: 'Open a new terminal there', newTab: 'terminal' });
-    expect(refusalAction('other-host', { type: 'agent', harness: 'codex' }, true)).toMatchObject({
-      kind: 'new-there',
-      label: 'Start a new Codex session there',
-      newTab: 'codex',
-    });
-  });
   it('an older daemon: Reconnect to update at the home, the Hosts dialog for another host', () => {
-    expect(refusalAction('mux-update-required', term, true)).toEqual({ kind: 'reconnect', label: 'Reconnect to update' });
-    expect(refusalAction('mux-update-required', term, false)).toEqual({ kind: 'hosts', label: 'Open Hosts' });
-    expect(refusalAction('host-not-connected', term, true)).toEqual({ kind: 'reconnect', label: 'Reconnect' });
+    expect(refusalAction('mux-update-required', true)).toEqual({ kind: 'reconnect', label: 'Reconnect to update' });
+    expect(refusalAction('mux-update-required', false)).toEqual({ kind: 'hosts', label: 'Open Hosts' });
+    expect(refusalAction('host-not-connected', true)).toEqual({ kind: 'reconnect', label: 'Reconnect' });
   });
   it('an ended window: Refresh tabs (its host or not); a target whose tabs all ended: Choose another project', () => {
     for (const home of [true, false]) {
-      expect(refusalAction('exited', term, home)).toEqual({ kind: 'refresh', label: 'Refresh tabs' });
-      expect(refusalAction('target-exited', term, home)).toEqual({ kind: 'choose-another', label: 'Choose another project' });
+      expect(refusalAction('exited', home)).toEqual({ kind: 'refresh', label: 'Refresh tabs' });
+      expect(refusalAction('target-exited', home)).toEqual({ kind: 'choose-another', label: 'Choose another project' });
     }
   });
   it('every other reason has only its sentence (the Run window never moves: nothing to do)', () => {
-    for (const r of ['first-tab', 'legacy-primary', 'tmux-window', 'run-window', 'invalid', 'unknown-project', 'unknown-window', 'same-project', 'failed'] as const) {
-      expect(refusalAction(r, term, true)).toBeNull();
+    for (const r of ['first-tab', 'legacy-primary', 'run-window', 'invalid', 'unknown-project', 'unknown-window', 'same-project', 'failed'] as const) {
+      expect(refusalAction(r, true)).toBeNull();
     }
   });
   it("main's message is said; a blank one falls back to the renderer's sentence for the new reasons", () => {
@@ -228,7 +202,7 @@ describe("a drop's follow-up depends on where the window runs", () => {
     useToastStore.setState({ toasts: [] });
     useMuxTopologyStore.getState().commit('A', snap('e1', 1, [win('w1', [pane('k1')])]));
     useTerminalWindowsStore.getState().set('A', [record]);
-    useScopeStatusStore.getState().apply({ scopeId: 'A\u0000h2', projectId: 'A', hostId: 'h2', status: connected });
+    applyScopeStatus({ scopeId: 'A\u0000h2', projectId: 'A', hostId: 'h2', status: connected });
     useNameOnlyProjectsStore.setState({ projects: [{ id: 'N', label: 'new', sortOrder: 1 }] } as never);
   });
 
@@ -269,10 +243,7 @@ describe('remembered window refusals', () => {
     expect(moveAvailability('A', muxTab('w1'))).toMatchObject({ target: { paneKey: 'k1' } });
   });
 
-  it.each([
-    ['other-host', 'R'],
-    ['target-exited', 'B'],
-  ] as const)("a target's refusal (%s) is not the window's: it is never remembered", async (reason, target) => {
+  it.each([['target-exited', 'B']] as const)("a target's refusal (%s) is not the window's: it is never remembered", async (reason, target) => {
     api.windows.move.mockResolvedValue({ ok: false, reason, message: reason });
     await moveWindowToProject('A', muxTab('w1'), target);
     expect(moveAvailability('A', muxTab('w1'))).toMatchObject({ target: { paneKey: 'k1' } });

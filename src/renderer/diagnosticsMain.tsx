@@ -7,7 +7,7 @@ import { initHostsSync } from './hosts/hostsStore';
 import { Toaster } from './ui/Toast';
 
 // The Logs window. Seed the main buffer and subscribe to live entries. No
-// cockpit/provider/session/tmux stores are initialised here: this renderer only
+// cockpit/provider/session/terminal stores are initialised here: this renderer only
 // handles logs, plus the hosts list for its host strip (read-only).
 initLogsSync();
 

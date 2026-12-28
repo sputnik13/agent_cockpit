@@ -1,18 +1,22 @@
 /**
  * `windows:move` (docs/ARCHITECTURE.md "Moving Windows Between Projects"): move one window of a project into
- * another project. A move never changes the host a window runs on, so the target's home must be that host (a
- * name-only target is located there by the move).
+ * another project. A move never changes the host a window runs on. An agent window or a Cockpit mux terminal window
+ * may move into a project whose folder is on another host: there it becomes one of that project's windows on the
+ * window's host (an agent's session keeps running where it is; a terminal is recorded like one the New window dialog
+ * opened there). A name-only target is located at the window's host by the move.
  *
  * - An AGENT window: its window record and its tab memory entry move (`agentWindowFacts.moveTab`), and the view held
  *   under the old project is dropped. Nothing is written on the host: the broker keeps running and keeps the project
- *   it stores (its origin, under which the older builds' file keeps listing it). Its local mux agent pane, if any, is
- *   the old project's view: the next reconcile there destroys it and the target places its own (`muxPanes.ts`
- *   `movedAway`).
+ *   it stores (its origin, under which the older builds' file keeps listing it only while that origin's folder is on
+ *   the window's host). Its local mux agent pane, if any, is the old project's view: the next reconcile there
+ *   destroys it and the target places its own (`muxPanes.ts` `movedAway`) when the window's host is its folder's
+ *   host; elsewhere the agent is a tab with no pane.
  * - A cockpit-mux TERMINAL window: the host's daemon moves it in one transaction (`window.move`); its shells live on.
  *   A daemon that predates the operation is refused `mux-update-required` (a reconnect updates it). The target records
  *   the window by its first terminal pane's key (`TerminalRecorder.movedIn`) so `cockpit open` from its shells, whose
  *   callback socket is still the project they started in, is attributed to it. An agent shown as a split in the window
- *   moves with it. A tmux window (control mode, session-per-tab) is refused (T18).
+ *   moves with it; into a project whose folder is on another host its split (a view the project folder's host's mux
+ *   places) is taken out of the window first, and the agent arrives as a tab of its own.
  *
  * A name-only target is located BEFORE the host moves anything, so the host's move is the last step that can fail;
  * when the host then refuses, the target is made name-only again (`demote`). The Run panel's own terminal (key `run`)
@@ -22,7 +26,6 @@
 import { agentWindowId } from '@shared/hostProject/keys';
 import { terminalScopeId } from '@shared/hostProject/scope';
 import { agentIdOfPaneKey } from '@shared/agent/panes';
-import type { TerminalBackend } from '@shared/settings';
 import type { WindowMoveRefusal, WindowMoveRequest, WindowMoveResult, WindowMoveTarget } from '@shared/windows';
 import type { ConnectionSpec, MuxTopologySnapshot } from '../providers/types';
 import type { WindowRecord } from '../store/windows';
@@ -39,6 +42,8 @@ export interface MoveScope {
   directory: string;
   spec: ConnectionSpec | null;
   listMuxTopology(): Promise<MuxTopologySnapshot>;
+  /** Destroy one pane of the scope's mux by its daemon session id (an agent's pane is its view only, never its session). */
+  destroyPane(sessionId: string): Promise<void>;
   moveMuxWindow(windowId: string, targetProjectId: string): Promise<MuxWindowMoved>;
 }
 
@@ -51,7 +56,6 @@ export interface MoveWindowDeps {
   promote: (projectId: string, hostId: string, directory: string) => void;
   /** Undo a `promote` just made (the host then refused the move). False when it could not be undone. */
   demote: (projectId: string) => boolean;
-  backend: () => TerminalBackend;
   agents: {
     record: (agentId: string) => WindowRecord | null;
     moveRecord: (agentId: string, toProjectId: string) => void;
@@ -115,20 +119,18 @@ export function parseWindowMove(raw: unknown): WindowMoveRequest | WindowMoveRes
   return { projectId, window, targetProjectId };
 }
 
-/** The target's host, or the refusal: unknown, or homed on another host than the window. */
-function targetAt(deps: MoveWindowDeps, targetProjectId: string, hostId: string): { nameOnly: boolean } | WindowMoveResult {
+/**
+ * The target's home, or the refusal of an unknown project. A window runs where it is and any project can hold a
+ * window on any host, so the target's folder may be on another host than the window. `home` is null for a name-only
+ * target (the move locates it at the window's host).
+ */
+function targetAt(deps: MoveWindowDeps, targetProjectId: string): { nameOnly: boolean; home: string | null } | WindowMoveResult {
   const home = deps.homeHostOf(targetProjectId);
   if (home === null) {
-    if (deps.isNameOnly(targetProjectId)) return { nameOnly: true };
+    if (deps.isNameOnly(targetProjectId)) return { nameOnly: true, home: null };
     return refuse('unknown-project', 'The target project does not exist.');
   }
-  if (home !== hostId) {
-    return refuse(
-      'other-host',
-      "The target project's home is on another host, and a window cannot change host: open a new terminal there instead.",
-    );
-  }
-  return { nameOnly: false };
+  return { nameOnly: false, home };
 }
 
 
@@ -146,7 +148,7 @@ function moveAgent(
   }
   let promoted = false;
   if (!checked) {
-    const target = targetAt(deps, targetProjectId, record.hostId);
+    const target = targetAt(deps, targetProjectId);
     if ('ok' in target) return { result: target };
     if (target.nameOnly) {
       try {
@@ -248,15 +250,13 @@ async function moveTerminal(
   window: Extract<WindowMoveTarget, { kind: 'terminal' }>,
   targetProjectId: string,
 ): Promise<WindowMoveResult> {
-  if (deps.backend() !== 'cockpit-mux') {
-    return refuse('tmux-window', 'Terminal windows move between projects only with the Cockpit mux backend.');
-  }
   if (window.paneKey === MUX_RUN_KEY) return refuse('run-window', "The Run panel's terminal is not a tab and stays with its project.");
   const scope = deps.terminals.scope(window.scopeId);
   if (!scope) return refuse('host-not-connected', "The window's host is not connected.");
   if (scope.projectId !== projectId) return refuse('invalid', 'The window scope is not this project.');
   if (!scope.connected) return refuse('host-not-connected', "The window's host is not connected.");
-  const target = targetAt(deps, targetProjectId, scope.hostId);
+  // A terminal runs where it is and any project can hold a window on any host: the target's home may be elsewhere.
+  const target = targetAt(deps, targetProjectId);
   if ('ok' in target) return target;
   let topology: MuxTopologySnapshot;
   try {
@@ -272,6 +272,11 @@ async function moveTerminal(
   if (found.panes.some((p) => p.key === MUX_RUN_KEY)) {
     return refuse('run-window', "The Run panel's terminal is not a tab and stays with its project.");
   }
+  // An agent shown as a split moves with the window. Its split is a view that only the project folder's host's mux
+  // places: a target whose folder is on another host places none, so the view is taken out of the window before the
+  // host moves it (the session keeps running; the agent arrives as a tab of its own). A view that cannot be taken out
+  // refuses the move with nothing moved. A harness terminal (a harness TUI in a pty pane) moves like any terminal.
+  const splitOut = target.home !== null && target.home !== scope.hostId ? found.panes.filter((p) => p.kind === 'agent') : [];
   // A name-only target is located first: once the host has moved the window it must have a project to be listed in.
   let promoted = false;
   if (target.nameOnly) {
@@ -282,6 +287,15 @@ async function moveTerminal(
     }
     promoted = true;
   }
+  for (const pane of splitOut) {
+    try {
+      await scope.destroyPane(pane.sessionId);
+    } catch (err) {
+      // Any view already taken out is placed again by the source's next reconcile (a live session gets one pane).
+      deps.agents.reconcile(projectId);
+      return refuse('failed', `The agent shown in this window could not be taken out of it: ${errorText(err)}`);
+    }
+  }
   let moved: MuxWindowMoved;
   try {
     moved = await scope.moveMuxWindow(found.windowId, targetProjectId);
@@ -290,6 +304,7 @@ async function moveTerminal(
       deps.warn?.('a located target project was not made name-only again after the host refused the move');
       deps.projectsChanged();
     }
+    if (splitOut.length > 0) deps.agents.reconcile(projectId);
     return daemonRefusal(err);
   }
   // Done on the host from here: what follows is the app's memory of it, logged when it fails.

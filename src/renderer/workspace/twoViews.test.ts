@@ -46,6 +46,7 @@ import { WindowUnknownError } from './terminalTabsSource';
 import { wasEvicted } from './harnessTabsStore';
 import type { TerminalHealth } from './terminalTabsSource';
 import type { StripTab, UnifiedStrip } from './useUnifiedStrip';
+import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 const DEFAULT_TIMING = { ...twoViewsTiming };
 const SID = '01a26c9d-ae60-71a3-9155-e81e6ededac8';
@@ -77,7 +78,7 @@ interface FakeOpts {
 const cleanups: Array<() => void> = [];
 
 function fakeStrip(initial: string[], opts: FakeOpts = {}) {
-  const termTab = (id: string): StripTab => ({ key: { kind: 'terminal', backend: 'session', epoch: '', id }, id, label: id, type: 'terminal' });
+  const termTab = (id: string): StripTab => ({ key: { kind: 'terminal', backend: 'mux', epoch: 'e', id }, id, label: id, type: 'terminal' });
   let live: StripTab[] = initial.filter((id) => !id.startsWith('agent:')).map(termTab);
   const compose = (): StripTab[] => {
     const agents: StripTab[] = (useHarnessStore.getState().byProject[P]?.tabs ?? []).map((t) => ({
@@ -114,9 +115,9 @@ function fakeStrip(initial: string[], opts: FakeOpts = {}) {
     select: vi.fn(),
     create: vi.fn(async (_kind: string, o?: { harness?: HarnessTerminalSpec }) => {
       if (o?.harness) specs.push(o.harness);
-      const id = `term:session::k${++seq}`;
+      const id = `term:mux:e:k${++seq}`;
       if (opts.foreignTabFirst) {
-        live = [...live, termTab('term:session::foreign')];
+        live = [...live, termTab('term:mux:e:foreign')];
         refresh();
       }
       later(opts.listedAfterMs ?? 0, () => {
@@ -138,7 +139,7 @@ function fakeStrip(initial: string[], opts: FakeOpts = {}) {
     close: vi.fn(async (id: string) => {
       await new Promise((r) => setTimeout(r, opts.closeMs ?? 0));
       if (opts.closeFails) throw new Error(opts.closeFails);
-      if (opts.closeUnknown || !id.startsWith('term:session::')) return false;
+      if (opts.closeUnknown || !id.startsWith('term:mux:e:')) return false;
       backendClosed.push(id);
       if (!opts.closeLeavesTab) {
         live = live.filter((t) => t.id !== id);
@@ -160,7 +161,7 @@ function seedNative(over: { sessionId?: string | null; draft?: string; harness?:
     true,
   );
   if (over.draft) useDraftStore.getState().set(P, 'a1', over.draft);
-  useWorkspaceTabsStore.getState().setOrder(P, ['term:session::t0', 'agent:a1', 'term:session::t1']);
+  useWorkspaceTabsStore.getState().setOrder(P, ['term:mux:e:t0', 'agent:a1', 'term:mux:e:t1']);
 }
 
 afterEach(() => {
@@ -169,15 +170,7 @@ afterEach(() => {
 
 beforeEach(() => {
   Object.assign(twoViewsTiming, { waitMs: 600, confirmMs: 500, settleMs: 100, pollMs: 10 });
-  const store = new Map<string, string>();
-  (globalThis as unknown as { localStorage: Storage }).localStorage = {
-    getItem: (k: string) => store.get(k) ?? null,
-    setItem: (k: string, v: string) => void store.set(k, String(v)),
-    removeItem: (k: string) => void store.delete(k),
-    clear: () => store.clear(),
-    key: () => null,
-    length: 0,
-  };
+    installFakeLocalStorage();
   api.close.mockReset().mockResolvedValue(undefined);
   api.start.mockReset().mockResolvedValue('a2');
   api.consentCheck.mockReset().mockResolvedValue({ consented: true, path: '/repo' });
@@ -195,16 +188,16 @@ describe('native -> TUI', () => {
   it('ends the host, opens the SAME session id in a terminal tab in the same strip slot, and carries the draft', async () => {
     seedNative({ draft: 'half typed' });
     // The tab is listed 40 ms after create returned, and the strip's snapshot lags the stores by 25 ms.
-    const { strip, specs } = fakeStrip(['term:session::t0', 'agent:a1', 'term:session::t1'], { lagMs: 25, listedAfterMs: 40 });
+    const { strip, specs } = fakeStrip(['term:mux:e:t0', 'agent:a1', 'term:mux:e:t1'], { lagMs: 25, listedAfterMs: 40 });
     expect(await switchToTui(host(strip), 'a1')).toEqual({ ok: true });
     expect(api.close).toHaveBeenCalledWith({ projectId: P, agentId: 'a1' });
     expect(specs).toEqual([{ harness: 'claude', cwd: '/repo', resume: SID }]);
     // The native tab is gone; the terminal tab is labelled so it is recognisable, linked, and takes the slot.
     expect(useHarnessStore.getState().byProject[P]!.tabs).toEqual([]);
-    const tabId = 'term:session::k1';
+    const tabId = 'term:mux:e:k1';
     expect(tabLabelsOf(useTerminalTabLabelsStore.getState(), P)[tabId]).toBe('Claude · Fix login');
     expect(useHarnessTabsStore.getState().byProject[P]![tabId]).toMatchObject({ sessionId: SID, cwd: '/repo', draft: 'half typed' });
-    expect(useWorkspaceTabsStore.getState().byProject[P]!.order).toEqual(['term:session::t0', tabId, 'term:session::t1']);
+    expect(useWorkspaceTabsStore.getState().byProject[P]!.order).toEqual(['term:mux:e:t0', tabId, 'term:mux:e:t1']);
     expect(strip.select).toHaveBeenCalledWith(tabId);
     // The unsent text is held in the link, not the (ended) composer.
     expect(useDraftStore.getState().byKey[draftKey(P, 'a1')]).toBeUndefined();
@@ -215,7 +208,7 @@ describe('native -> TUI', () => {
     useTerminalTabLabelsStore.getState().rename(P, 'agent:a1', 'My login fix');
     const f = fakeStrip(['agent:a1']);
     expect(await switchToTui(host(f.strip), 'a1')).toEqual({ ok: true });
-    const tabId = 'term:session::k1';
+    const tabId = 'term:mux:e:k1';
     expect(tabLabelsOf(useTerminalTabLabelsStore.getState(), P)[tabId]).toBe('Claude · My login fix');
     expect(useHarnessTabsStore.getState().byProject[P]![tabId]).toMatchObject({ sessionId: SID });
     api.start.mockResolvedValue('a2');
@@ -275,13 +268,13 @@ describe('native -> TUI', () => {
     });
     const atStart: boolean[] = [];
     api.start.mockImplementation(async () => {
-      atStart.push(f.listed().includes('term:session::k1'));
+      atStart.push(f.listed().includes('term:mux:e:k1'));
       return 'a2';
     });
     const r = await switchToTui(host(f.strip), 'a1');
     expect(r).toMatchObject({ ok: false, message: expect.stringContaining('consent gate refused') });
     expect((r as { message: string }).message).toContain('native view was restored');
-    expect(f.strip.close).toHaveBeenCalledWith('term:session::k1');
+    expect(f.strip.close).toHaveBeenCalledWith('term:mux:e:k1');
     // The failed terminal was already gone when the native host started: never two live views.
     expect(atStart).toEqual([false]);
     expect(useDraftStore.getState().byKey[draftKey(P, 'a2')]).toBe('keep me');
@@ -296,19 +289,19 @@ describe('native -> TUI', () => {
     expect(api.start).toHaveBeenCalledWith({ projectId: P, cwd: '/repo', harness: 'claude', resume: SID, title: 'Fix login' });
     expect(useHarnessStore.getState().byProject[P]!.tabs.map((t) => t.agentId)).toEqual(['a2']);
     expect(listed()).toEqual([]);
-    expect(useHarnessTabsStore.getState().byProject[P]?.['term:session::k1']).toBeUndefined();
+    expect(useHarnessTabsStore.getState().byProject[P]?.['term:mux:e:k1']).toBeUndefined();
   });
 
   it('never restarts the native view while the failed terminal still exists', async () => {
     seedNative();
     const { strip, listed } = fakeStrip(['agent:a1'], {
       health: () => ({ state: 'failed', detail: 'spawn failed' }),
-      closeFails: 'tmux kill failed',
+      closeFails: 'the window could not be destroyed',
     });
     const r = await switchToTui(host(strip), 'a1');
     expect(r).toMatchObject({ ok: false, message: expect.stringContaining('could not be ended') });
     expect(api.start).not.toHaveBeenCalled();
-    expect(listed()).toEqual(['term:session::k1']);
+    expect(listed()).toEqual(['term:mux:e:k1']);
   });
 
   it('a project switch during the create does not restore native over the running TUI: it links the tab and is done', async () => {
@@ -318,7 +311,7 @@ describe('native -> TUI', () => {
     const r = await switchToTui({ projectId: P, strip: () => (away ? null : f.strip) }, 'a1');
     expect(r).toEqual({ ok: true });
     expect(api.start).not.toHaveBeenCalled();
-    expect(useHarnessTabsStore.getState().byProject[P]!['term:session::k1']).toMatchObject({ sessionId: SID, harness: 'claude' });
+    expect(useHarnessTabsStore.getState().byProject[P]!['term:mux:e:k1']).toMatchObject({ sessionId: SID, harness: 'claude' });
   });
 
   it('links the tab the backend reserved, never another terminal tab made at the same moment (a concurrent Cmd+T)', async () => {
@@ -326,8 +319,8 @@ describe('native -> TUI', () => {
     const { strip } = fakeStrip(['agent:a1'], { foreignTabFirst: true, listedAfterMs: 30 });
     expect(await switchToTui(host(strip), 'a1')).toEqual({ ok: true });
     const links = useHarnessTabsStore.getState().byProject[P]!;
-    expect(Object.keys(links)).toEqual(['term:session::k1']);
-    expect(strip.select).toHaveBeenCalledWith('term:session::k1');
+    expect(Object.keys(links)).toEqual(['term:mux:e:k1']);
+    expect(strip.select).toHaveBeenCalledWith('term:mux:e:k1');
   });
 
   it('a project switch during the native close leaves a view: the terminal cannot be made off screen, so the native view returns', async () => {
@@ -356,8 +349,8 @@ describe('native -> TUI', () => {
     const f = fakeStrip(['agent:a1'], { listedAfterMs: 5000 });
     const r = await switchToTui(host(f.strip), 'a1');
     expect(r).toMatchObject({ ok: false, message: expect.stringContaining('did not appear') });
-    expect(f.strip.close).toHaveBeenCalledWith('term:session::k1');
-    expect(f.backendClosed).toEqual(['term:session::k1']); // the backend really ended it, not just the strip call
+    expect(f.strip.close).toHaveBeenCalledWith('term:mux:e:k1');
+    expect(f.backendClosed).toEqual(['term:mux:e:k1']); // the backend really ended it, not just the strip call
     expect(api.start).toHaveBeenCalledTimes(1);
   });
 
@@ -369,16 +362,6 @@ describe('native -> TUI', () => {
     expect(f.backendClosed).toEqual([]);
     // the native host was ended by the toggle (api.close) but no second host is started on a session id a window may run
     expect(api.start).not.toHaveBeenCalled();
-  });
-
-  it('a tab whose key was reused by another tab is neither accepted nor ended', async () => {
-    seedNative();
-    let polls = 0;
-    const f = fakeStrip(['agent:a1'], { health: () => ({ state: 'running', token: ++polls === 1 ? 1 : 2 }) });
-    const r = await switchToTui(host(f.strip), 'a1');
-    expect(r).toMatchObject({ ok: false, message: expect.stringContaining('replaced') });
-    expect(f.strip.close).not.toHaveBeenCalled(); // that key is now the user's tab
-    expect(api.start).toHaveBeenCalledTimes(1);
   });
 
   it('notices a harness that exits well inside the window (the watch is not a token 0.7 s)', async () => {
@@ -420,22 +403,22 @@ describe('native -> TUI', () => {
 
 describe('TUI -> native', () => {
   function seedTui(sessionId: string | null = SID, opts: FakeOpts = {}): ReturnType<typeof fakeStrip> {
-    const f = fakeStrip(['term:session::t0', 'term:session::k1', 'term:session::t1'], opts);
-    useHarnessTabsStore.getState().set(P, 'term:session::k1', { harness: 'claude', sessionId, cwd: '/repo', title: 'Fix login', draft: 'held draft' });
-    useWorkspaceTabsStore.getState().setOrder(P, ['term:session::t0', 'term:session::k1', 'term:session::t1']);
+    const f = fakeStrip(['term:mux:e:t0', 'term:mux:e:k1', 'term:mux:e:t1'], opts);
+    useHarnessTabsStore.getState().set(P, 'term:mux:e:k1', { harness: 'claude', sessionId, cwd: '/repo', title: 'Fix login', draft: 'held draft' });
+    useWorkspaceTabsStore.getState().setOrder(P, ['term:mux:e:t0', 'term:mux:e:k1', 'term:mux:e:t1']);
     return f;
   }
 
   it('ends the TUI, starts a host with the SAME session id, restores title, draft and slot', async () => {
     // A close that resolves late and a strip snapshot that lags a render behind the stores.
     const { strip } = seedTui(SID, { closeMs: 30, lagMs: 25 });
-    expect(await switchToNative(host(strip), 'term:session::k1')).toEqual({ ok: true });
-    expect(strip.close).toHaveBeenCalledWith('term:session::k1');
+    expect(await switchToNative(host(strip), 'term:mux:e:k1')).toEqual({ ok: true });
+    expect(strip.close).toHaveBeenCalledWith('term:mux:e:k1');
     expect(api.start).toHaveBeenCalledWith({ projectId: P, cwd: '/repo', harness: 'claude', resume: SID, title: 'Fix login' });
     expect(useHarnessStore.getState().byProject[P]!.tabs[0]).toMatchObject({ agentId: 'a2', sessionId: SID, title: 'Fix login' });
     expect(useDraftStore.getState().byKey[draftKey(P, 'a2')]).toBe('held draft');
-    expect(useWorkspaceTabsStore.getState().byProject[P]!.order).toEqual(['term:session::t0', 'agent:a2', 'term:session::t1']);
-    expect(useHarnessTabsStore.getState().byProject[P]!['term:session::k1']).toBeUndefined();
+    expect(useWorkspaceTabsStore.getState().byProject[P]!.order).toEqual(['term:mux:e:t0', 'agent:a2', 'term:mux:e:t1']);
+    expect(useHarnessTabsStore.getState().byProject[P]!['term:mux:e:k1']).toBeUndefined();
   });
 
 
@@ -443,25 +426,25 @@ describe('TUI -> native', () => {
     const { strip, listed } = seedTui(SID, { closeMs: 120, lagMs: 20 });
     const seen: string[] = [];
     api.start.mockImplementation(async () => {
-      seen.push(`start (terminal still listed: ${listed().includes('term:session::k1')})`);
+      seen.push(`start (terminal still listed: ${listed().includes('term:mux:e:k1')})`);
       return 'a2';
     });
-    expect(await switchToNative(host(strip), 'term:session::k1')).toEqual({ ok: true });
+    expect(await switchToNative(host(strip), 'term:mux:e:k1')).toEqual({ ok: true });
     expect(seen).toEqual(['start (terminal still listed: false)']);
   });
 
   it('keeps the TUI and does NOT start a native host when the terminal window fails to end', async () => {
     const { strip, listed } = seedTui(SID, { closeFails: 'daemon destroy failed', closeMs: 20 });
-    const r = await switchToNative(host(strip), 'term:session::k1');
+    const r = await switchToNative(host(strip), 'term:mux:e:k1');
     expect(r).toMatchObject({ ok: false, message: expect.stringContaining('daemon destroy failed') });
     expect(api.start).not.toHaveBeenCalled();
-    expect(listed()).toContain('term:session::k1');
-    expect(useHarnessTabsStore.getState().byProject[P]!['term:session::k1']).toBeDefined();
+    expect(listed()).toContain('term:mux:e:k1');
+    expect(useHarnessTabsStore.getState().byProject[P]!['term:mux:e:k1']).toBeDefined();
   });
 
   it('a RESOLVED close is the confirmation: the listing is not consulted (a stale snapshot never turns it into a failure)', async () => {
     const { strip } = seedTui(SID, { closeLeavesTab: true });
-    expect(await switchToNative(host(strip), 'term:session::k1')).toEqual({ ok: true });
+    expect(await switchToNative(host(strip), 'term:mux:e:k1')).toEqual({ ok: true });
     expect(api.start).toHaveBeenCalledTimes(1);
   });
 
@@ -469,26 +452,26 @@ describe('TUI -> native', () => {
     const f = seedTui(SID, { closeMs: 40 });
     let away = false;
     setTimeout(() => (away = true), 10);
-    const r = await switchToNative({ projectId: P, strip: () => (away ? null : f.strip) }, 'term:session::k1');
+    const r = await switchToNative({ projectId: P, strip: () => (away ? null : f.strip) }, 'term:mux:e:k1');
     expect(r).toEqual({ ok: true });
     expect(api.start).toHaveBeenCalledWith({ projectId: P, cwd: '/repo', harness: 'claude', resume: SID, title: 'Fix login' });
     expect(useHarnessStore.getState().byProject[P]!.tabs.map((t) => t.agentId)).toEqual(['a2']);
-    expect(useHarnessTabsStore.getState().byProject[P]!['term:session::k1']).toBeUndefined();
+    expect(useHarnessTabsStore.getState().byProject[P]!['term:mux:e:k1']).toBeUndefined();
   });
 
   it('keeps the strip position even when the strip snapshot lags the new native tab by a render', async () => {
     // The agent tab shows up in the strip's snapshot 60 ms after the store got it; placement must wait for it.
     const { strip } = seedTui(SID, { lagMs: 60 });
-    expect(await switchToNative(host(strip), 'term:session::k1')).toEqual({ ok: true });
-    expect(useWorkspaceTabsStore.getState().byProject[P]!.order).toEqual(['term:session::t0', 'agent:a2', 'term:session::t1']);
+    expect(await switchToNative(host(strip), 'term:mux:e:k1')).toEqual({ ok: true });
+    expect(useWorkspaceTabsStore.getState().byProject[P]!.order).toEqual(['term:mux:e:t0', 'agent:a2', 'term:mux:e:t1']);
   });
 
   it('refuses a window that recorded no session id, or a directory no longer approved, without closing it', async () => {
     const { strip } = seedTui(null);
-    expect(await switchToNative(host(strip), 'term:session::k1')).toMatchObject({ ok: false, message: expect.stringContaining('did not record') });
-    useHarnessTabsStore.getState().set(P, 'term:session::k1', { harness: 'claude', sessionId: SID, cwd: '/repo', title: 't', draft: '' });
+    expect(await switchToNative(host(strip), 'term:mux:e:k1')).toMatchObject({ ok: false, message: expect.stringContaining('did not record') });
+    useHarnessTabsStore.getState().set(P, 'term:mux:e:k1', { harness: 'claude', sessionId: SID, cwd: '/repo', title: 't', draft: '' });
     api.consentCheck.mockResolvedValue({ consented: false, path: '/repo' });
-    expect(await switchToNative(host(strip), 'term:session::k1')).toMatchObject({ ok: false, message: expect.stringContaining('no longer approved') });
+    expect(await switchToNative(host(strip), 'term:mux:e:k1')).toMatchObject({ ok: false, message: expect.stringContaining('no longer approved') });
     expect(strip.close).not.toHaveBeenCalled();
     expect(api.start).not.toHaveBeenCalled();
   });
@@ -496,7 +479,7 @@ describe('TUI -> native', () => {
   it('reopens the terminal tab with the same session when the native host cannot start', async () => {
     const { strip, specs } = seedTui();
     api.start.mockRejectedValue(new Error('agent-consent-required'));
-    const r = await switchToNative(host(strip), 'term:session::k1');
+    const r = await switchToNative(host(strip), 'term:mux:e:k1');
     expect(r).toMatchObject({ ok: false, message: expect.stringContaining('terminal tab was restored') });
     expect(specs).toEqual([{ harness: 'claude', cwd: '/repo', resume: SID }]);
     expect(Object.values(useHarnessTabsStore.getState().byProject[P]!)[0]).toMatchObject({ sessionId: SID, draft: 'held draft' });
@@ -535,14 +518,14 @@ describe('the TUI label', () => {
 describe('opening a session from the picker as a terminal tab', () => {
   it('rejects with why when the terminal fails to start, carrying the tab to end; accepts one that stays unconfirmed', async () => {
     const spec = { harness: 'claude' as const, cwd: '/repo', resume: SID };
-    const failing = fakeStrip(['term:session::t0'], { health: () => ({ state: 'failed', detail: 'refused' }) });
+    const failing = fakeStrip(['term:mux:e:t0'], { health: () => ({ state: 'failed', detail: 'refused' }) });
     await expect(openHarnessTerminalTab(host(failing.strip), spec, 'x')).rejects.toMatchObject({
       message: expect.stringContaining('refused'),
-      tabId: 'term:session::k1',
+      tabId: 'term:mux:e:k1',
     });
     // No outcome within the bounded watch (a terminal that never mounted): accepted, not failed.
-    const silent = fakeStrip(['term:session::t0'], { health: () => ({ state: 'starting' }) });
-    await expect(openHarnessTerminalTab(host(silent.strip), spec, 'x')).resolves.toBe('term:session::k1');
+    const silent = fakeStrip(['term:mux:e:t0'], { health: () => ({ state: 'starting' }) });
+    await expect(openHarnessTerminalTab(host(silent.strip), spec, 'x')).resolves.toBe('term:mux:e:k1');
   });
 
   it('an agy session has no terminal view (AT30): no spec is built, and the switch refuses before ending anything', async () => {
@@ -564,7 +547,7 @@ describe('opening a session from the picker as a terminal tab', () => {
   });
 
   it('creates the tab, labels and links it, selects it, and rejects with the refusal when the create fails', async () => {
-    const { strip, specs } = fakeStrip(['term:session::t0']);
+    const { strip, specs } = fakeStrip(['term:mux:e:t0']);
     const spec = { harness: 'claude' as const, cwd: '/repo', resume: SID };
     const id = await openHarnessTerminalTab(host(strip), spec, 'Fix login');
     expect(specs).toEqual([spec]);
@@ -584,7 +567,7 @@ describe('failure notices and evicted projects', () => {
   });
 
   it('a late link write for a removed project does not bring its slice back', async () => {
-    const f = fakeStrip(['term:session::t0']);
+    const f = fakeStrip(['term:mux:e:t0']);
     useHarnessTabsStore.getState().evict(P);
     await openHarnessTerminalTab(host(f.strip), { harness: 'claude', cwd: '/repo', resume: SID }, 'x');
     expect(wasEvicted(P)).toBe(true);

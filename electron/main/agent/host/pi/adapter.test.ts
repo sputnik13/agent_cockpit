@@ -1092,6 +1092,28 @@ describe('compact now (compact; gap 19)', () => {
     expect(s.events.filter((e) => e.type === 'turn').map((e) => (e as { phase: string }).phase)).toEqual(['started', 'ended']);
   });
 
+  describe('a failed compaction names its trigger', () => {
+    const failText = async (reason: unknown, errorMessage: string): Promise<string> => {
+      const s = await setup({ state: { isCompacting: true } });
+      s.t.push({ type: 'compaction_end', ...(reason === undefined ? {} : { reason }), aborted: false, willRetry: false, errorMessage });
+      const n = s.events.find((e) => e.type === 'notice' && e.level === 'warn') as { text: string } | undefined;
+      return n?.text ?? '';
+    };
+    it('overflow, threshold, manual, unknown and missing reasons', async () => {
+      expect(await failText('overflow', 'Compaction failed: boom')).toBe('Automatic compaction after a context overflow failed: boom');
+      expect(await failText('threshold', 'boom')).toBe('Automatic compaction failed: boom');
+      expect(await failText('manual', 'boom')).toBe('Compaction failed: boom');
+      expect(await failText('other', 'boom')).toBe('Compaction failed: boom');
+      expect(await failText(undefined, 'boom')).toBe('Compaction failed: boom');
+    });
+    it('adds the hint only when the summary hit the token cap', async () => {
+      const capped = await failText('manual', 'summary hit the token cap');
+      expect(capped).toContain('/thinking off');
+      expect(capped).toContain('models.json');
+      expect(await failText('manual', 'network down')).not.toContain('/thinking off');
+    });
+  });
+
   it('Interrupt stops a compaction (abort); Send now is refused while it runs', async () => {
     const s = await setup({ state: { isCompacting: true }, answer: () => ({ data: {} }) });
     await expect(s.adapter.steer('later')).rejects.toThrow(/compacting/);

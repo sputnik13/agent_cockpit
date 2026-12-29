@@ -86,6 +86,21 @@ panels never touch a real transport.
   or refuse the removed multiplexer's two pane variables, so nothing they start believes it runs
   inside the terminal the app or the script was started from) and the persisted
   values of older builds that the compatibility and normalizer tests feed.
+- **Agent harness feature matrix** ([agent-harness-inventory.md](design/agent-harness-inventory.md) "At a glance",
+  "Keeping this current"): [electron/main/agent/harnessInventory.static.test.ts](../electron/main/agent/harnessInventory.static.test.ts)
+  reads the document and fails when, under "### Matrix", a `|` block is not a well-formed table (a stray row after a
+  blank line, no delimiter row); a matrix table's columns are not exactly Capability, Claude, Codex, Pi, agy, Notes; the
+  tables and their capability names, in order, differ from the pinned list (9 tables, 70 rows: a deleted or split table,
+  an added, dropped, renamed or moved row); a row has no capability name, a duplicate name or a missing cell; a cell is
+  not a status and a mark of the closed sets, or those sets differ from the section's own vocabulary tables; a
+  `decided-against` row links no rationale; a link to an anchor of the document in the section resolves to no heading;
+  the "Version floors" or the "Version basis" table does not name all four of `CLAUDE_MIN_VERSION`,
+  `CODEX_MIN_VERSION`, `PI_MIN_VERSION`, `AGY_MIN_VERSION`; or a row naming one states another value than the code.
+  Each rule also runs against a broken copy of the document in the test itself. Mutation-verified: each of 38
+  mutations (21 of the document, among them a renamed header, a dropped column, a blank line splitting a table, a stray
+  row, a junk short row, a duplicate name, a deleted table and a deleted Version basis row; 4 of the constants; 13 of
+  the test's checks), one at a time, failed it. Not checked: whether a cell is still true of the code, the marks, the
+  per-harness rows, the comparison and the gaps list (the document's rule and its review).
 - Renderer live-refresh orchestration (`panelDataSync`): a per-session
   `connected` status loads the Changes + Workgraph slices of the location that
   project shows; a watch event refreshes the slice of the location it was
@@ -3348,9 +3363,10 @@ one. Go helper tests (`protocol_test.go`, `commands_test.go`,
 These parts of the terminal callback socket are NOT verified; the full list is in
 [docs/test/terminal-callback-socket.md](test/terminal-callback-socket.md).
 
-- **No live remote host has been run (scenario 18: not executed).** The ssh hop, provisioning of the helper build, a reconnect
-  or half-open ssh drop during a request and remote mux panes receiving the variables are covered
-  only with fakes and in-process tests. The live-remote acceptance scenario remains open.
+- **Live remote host (scenario 18): `open` executed once, the rest not executed.** One live run on a Linux host over ssh
+  (2026-12-29) covered `cockpit open` from a mux pane and a second window. The ssh hop beyond that, a reconnect or
+  half-open ssh drop during a request, two projects on one host and a mux bridge reattach are covered only with fakes
+  and in-process tests; the live-remote acceptance scenario remains partly open.
 - **Linux:** the helper's `SO_PEERCRED` check is compiled for linux/amd64 and linux/arm64 and has
   Linux-only tests, but they have not run on a Linux kernel; everything was exercised on macOS.
 - **A packaged, notarized app:** a real `electron-builder` package, its notarization and the packaged

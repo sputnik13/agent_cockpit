@@ -51,7 +51,7 @@ plan: [docs/TEST_PLAN.md](../TEST_PLAN.md). Requirements:
 | 15  | Main listener read deadline and `maxConnections`; NUL/newline value rejection; values with spaces and shell characters passed as argv                                                                                                                                                | Verified                         |
 | 16  | Renderer leg: a new tab, no duplicate, label and full-path hover, a non-active project records without switching or revealing, keyboard focus stays in the terminal in every Dockview layout                                                                       | Verified (local)                 |
 | 17  | Live: `cockpit open` from a mux pane, a split, a new window, in-pane mux commands lacking the variables, two projects never crossing                                                                                                                              | Verified (local)                 |
-| 18  | Live remote host: mux with two projects; helper reconnect, half-open drop, mux bridge reattach                                                                                                                                                                     | **Not executed**                 |
+| 18  | Live remote host: `cockpit open` from a mux pane and a second window (executed); two projects, helper reconnect, half-open drop, mux bridge reattach (not executed)                                                                                                                                                                     | Partly executed (gaps)                   |
 | 19  | Restart: relaunch with the mux daemon alive; a re-activated project's existing pane works; a not-yet-activated project reports not-connected                                                                                                                       | Verified (local)                 |
 | 20  | Negative: disconnected project or stale socket exits within 5 s; a stored `deterministicSessionNames` (retired) changes nothing for the mux                                                                                                                         | Verified (local)                 |
 | 21  | Regression: terminal, mux, IPC, panel-focus and content-tab suites pass                                                                                                                                                                                            | Verified (see gaps)              |
@@ -180,10 +180,13 @@ and were not repeated after it.
 
 These are not verified, and should not be read as passing:
 
-- **Live remote host (scenario 18).** The ssh hop, provisioning of the helper build, a reconnect or half-open ssh drop
-  during a request, remote mux panes receiving the variables, a stale helper after a half-open drop, and an
-  NFS-shared home. Everything about the remote path that can run without a host is covered (scenarios 8, 13, 14),
-  but no live remote run has been made.
+- **Live remote host (scenario 18), the part not run.** One live run on a Linux host over ssh (a built app, an isolated
+  profile, one remote project, no agent sessions; 2026-12-29) executed `cockpit open` from a mux pane and from a second
+  window: the helper was provisioned, the panes received the variables, each open returned 0 in a few milliseconds and
+  opened a Content tab in the pane's own project with the terminal keeping the keyboard. A missing path also exits 0 and
+  opens a tab that shows its own read error (the documented no-existence-check behaviour). Not run: two projects on one
+  host, a reconnect or half-open ssh drop during a request, a stale helper after a half-open drop, a mux bridge
+  reattach, a split pane, a packaged app and an NFS-shared home.
 - **Linux.** The helper's `SO_PEERCRED` check is compiled for linux/amd64 and linux/arm64 and covered by Linux-only
   tests, but those tests have not been run on a Linux kernel; the whole feature has been exercised on macOS only.
 - **A packaged, notarized app.** A real `electron-builder` package, its notarization, and the packaged app launching

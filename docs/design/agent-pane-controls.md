@@ -1345,7 +1345,12 @@ untouched, and each refusal is shown as Pi wrote it.
   than main's 15 s reply timeout, so the command's reply is given at `compaction_start` (Pi emits it after aborting
   any run, before the summary) and the outcome is told by `compaction_end` alone, as the notices "Conversation
   compacted", "Compaction was stopped" (Interrupt; Pi's "Compaction cancelled" answer is not a refusal) or
-  "Compaction failed: <Pi's reason>" ("Nothing to compact (session too small)", "Already compacted"). Only an
+  "Compaction failed: <Pi's reason>" ("Nothing to compact (session too small)", "Already compacted"). The failure
+  notice names what triggered the compaction, from `compaction_end.reason`: `overflow` reads "Automatic compaction
+  after a context overflow failed: ...", `threshold` "Automatic compaction failed: ...", `manual` and any other or
+  missing value "Compaction failed: ...". A failure that says the summary hit the token cap adds one hint: turn
+  thinking off (`/thinking off`) and compact again, or declare the model's real context window and max tokens in
+  Pi's `models.json` (the cockpit reads and writes none of Pi's files). Only an
   answer before any `compaction_start`, or no start within 10 s, is a refused reply. A compaction Pi runs inside a
   run (automatic) is a notice only.
 - **Send now.** `capabilities.steer` is true, so the queue offers Send now; the host's `queue-send-now` calls
@@ -2535,7 +2540,9 @@ Codex (`codex app-server`, version floor `CODEX_MIN_VERSION`):
    the real app.
 8. Update the inventory tables in this document and the affected rows of
    [agent-harness-inventory.md](agent-harness-inventory.md), and remove the command from
-   `SETTINGS_COMMANDS` only if it now works as plain text.
+   `SETTINGS_COMMANDS` only if it now works as plain text. Update its
+   [At a glance](agent-harness-inventory.md#at-a-glance) matrix cell with each new control, in the same change
+   ([Keeping this current](agent-harness-inventory.md#keeping-this-current)).
 
 ## Open items
 

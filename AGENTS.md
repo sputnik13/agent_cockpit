@@ -6,6 +6,10 @@
 - The app is single-instance per profile: a second `npm run dev` (from any worktree) or launch on a profile that already has a running app focuses that app and quits. Use `npm run dev:isolated` (or an explicit `--user-data-dir`) for a second instance.
 - Development and test launches that need isolation must use an explicit isolated command or option. They must identify their temporary profile and mux home as belonging only to that invocation.
 
+## Agent Harness Features
+
+- A change to what the agent pane offers for a harness (capability flag, start option, control, typed command, version floor, protocol allowlist) updates the "At a glance" matrix of `docs/design/agent-harness-inventory.md` in the same change; see its "Keeping this current" and the matching `CLAUDE.md` entry.
+
 ## Code Style
 
 - Process cleanup must be scoped to processes and temporary resources created by the current explicit isolated run. Never remove or replace an existing user profile, `store.db`, settings file, or persistent session data as part of normal development startup or shutdown.

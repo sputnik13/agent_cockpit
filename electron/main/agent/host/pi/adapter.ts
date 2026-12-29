@@ -153,6 +153,22 @@ const obj = (v: unknown): PiRecord | null => (v && typeof v === 'object' && !Arr
 const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+/** What to try when Pi's summary hit the output token cap. */
+const COMPACTION_CAP_HINT =
+  "Turn thinking off (/thinking off) and compact again, or declare the model's real context window and max tokens in Pi's models.json.";
+
+/**
+ * The warning for a failed compaction. Pi's `compaction_end.reason` says what triggered it: `overflow` (an automatic
+ * one after a context overflow), `threshold` (an automatic one at the size limit) or `manual`; any other value or none
+ * keeps the plain wording. A failure that hit the summary's token cap gets one hint.
+ */
+export const compactionFailureText = (reason: unknown, failed: string): string => {
+  const what =
+    reason === 'overflow' ? 'Automatic compaction after a context overflow failed' : reason === 'threshold' ? 'Automatic compaction failed' : 'Compaction failed';
+  const why = shortReason(failed);
+  return `${what}: ${why}${/token cap/i.test(failed) ? `. ${COMPACTION_CAP_HINT}` : ''}`;
+};
+
 /** A model as the picker offers it: `provider/id` is what the pane sends back; Pi takes the two apart. */
 interface PiModelRow {
   key: string;
@@ -844,7 +860,7 @@ export class PiAdapter implements HarnessAdapter {
         this.compacting = false;
         const failed = typeof r['errorMessage'] === 'string' ? r['errorMessage'].replace(/^Compaction failed:\s*/, '') : null;
         if (r['aborted'] === true) this.notice('info', 'compaction', 'Compaction was stopped');
-        else if (failed !== null) this.notice('warn', 'compaction', `Compaction failed: ${shortReason(failed)}`);
+        else if (failed !== null) this.notice('warn', 'compaction', compactionFailureText(r['reason'], failed));
         else this.notice('info', 'compaction', 'Conversation compacted');
         return this.closeCompactionTurn();
       }

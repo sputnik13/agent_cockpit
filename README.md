@@ -37,6 +37,7 @@ seam. The exception is **task detail**, which can also act on the beads issue gr
 
 See [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) and
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full picture.
+See [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) for what changed in each release.
 
 ## Screenshots
 

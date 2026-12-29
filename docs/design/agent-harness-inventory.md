@@ -4,14 +4,184 @@
 
 ## Summary
 
-Every feature, command and protocol surface of the three native harnesses the agent pane drives
-(Claude through the Claude Agent SDK, Codex through `codex app-server`, Pi through `pi --mode rpc`),
-and what the cockpit does with each one today. Use it before adding a control, answering "does the
-pane support X", or choosing the next capability to build. The rules for turning a capability into
-a control live in [agent-pane-controls.md](agent-pane-controls.md); this document is the inventory
-those rules consume. Any later harness extends the same tables: one section per harness with the
-same groups and columns, plus a column in the
-[cross-harness comparison](#cross-harness-comparison).
+Every feature, command and protocol surface of the four native harnesses the agent pane drives
+(Claude through the Claude Agent SDK, Codex through `codex app-server`, Pi through `pi --mode rpc`,
+Antigravity through `agy acp`), and what the cockpit does with each one today. Use it before adding a
+control, answering "does the pane support X", or choosing the next capability to build. The rules for
+turning a capability into a control live in [agent-pane-controls.md](agent-pane-controls.md); this
+document is the inventory those rules consume, and the one owner of the harness-versus-cockpit mapping.
+[At a glance](#at-a-glance) is the family-level matrix; the per-harness sections hold the evidence; the
+[cross-harness comparison](#cross-harness-comparison) sets the mechanisms side by side. Any later harness
+extends the same tables: one section per harness with the same groups and columns, a column in the
+comparison and a column in the matrix. How the matrix is kept true: [Keeping this current](#keeping-this-current).
+
+## At a glance
+
+Matrix as of 2026-12-29, against `main` at `e8ed3ace`: every cell was derived from the per-harness rows below and
+checked against the code (each adapter's `capabilities()` under `electron/main/agent/host/<harness>/`, the shared
+types in `src/shared/agent/`, the pane under `src/renderer/agent/`). Where the two disagreed the code won and the row
+below was corrected. One row per capability family; the detail and the evidence stay in the harness sections.
+[`harnessInventory.static.test.ts`](../../electron/main/agent/harnessInventory.static.test.ts) parses this section
+(see [Keeping this current](#keeping-this-current)).
+
+### Status and verification marks
+
+Each cell is a status and a verification mark, separated by one space (`control T`). Statuses (closed set):
+
+| Status | Meaning |
+| --- | --- |
+| control | a native pane control (picker, toggle, button, card) drives it |
+| pane | the pane handles it itself: a command it runs, an event it shows |
+| typed | offered in the `/` list, sent as typed for the harness to run |
+| plumbing | used internally (a start, a check, a listing), no control of its own |
+| gap | the harness supports it, the cockpit does not offer it |
+| n/a | the harness lacks it (or it belongs to a terminal UI or cloud product) |
+| decided-against | deliberately not offered; the row's Notes link the rationale |
+
+Marks (closed set), the strongest run recorded in this document, [agent-pane-controls.md](agent-pane-controls.md) or
+[TEST_PLAN.md](../TEST_PLAN.md). For an offered cell (control, pane, typed, plumbing) the mark is how the cockpit's own
+path was run; for gap, n/a and decided-against it is how the harness side was established.
+
+| Mark | Meaning |
+| --- | --- |
+| T | tests only (a fake SDK, RPC peer or transport; renderer tests) |
+| F | a fake harness: a stand-in binary over the real helper, or agy's fake model endpoint |
+| P | a probe of the real harness with no model turn |
+| L | live: a real model turn or a real remote host |
+| - | not run: from the schema, the types, the source or the docs only |
+
+The harness sections use the older, finer states; they map as: control → control, handled by the pane → pane, typed
+command → typed, plumbing → plumbing, not offered → gap (or decided-against when its Notes give a reason), hidden →
+decided-against (or control, when a control replaces the command), not available and not applicable → n/a.
+
+### Version floors
+
+What the cockpit refuses below, per harness. The test compares each floor with its constant, here and in
+[Version basis](#version-basis).
+
+| Constant | Floor | Harness | Defined in |
+| --- | --- | --- | --- |
+| `CLAUDE_MIN_VERSION` | 2.1.335 | Claude | [claude.ts](../../src/shared/agent/claude.ts) |
+| `CODEX_MIN_VERSION` | 0.173.0 | Codex | [protocol.ts](../../electron/main/agent/host/codex/protocol.ts) |
+| `PI_MIN_VERSION` | 1.10.0 | Pi | [pi.ts](../../src/shared/agent/pi.ts) |
+| `AGY_MIN_VERSION` | 1.5.30 | agy | [agy.ts](../../src/shared/agent/agy.ts) |
+
+### Matrix
+
+**Sessions and history**
+
+| Capability | Claude | Codex | Pi | agy | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Start a new session | plumbing L | plumbing F | plumbing F | plumbing F | session id chosen by the cockpit |
+| Resume an earlier session | control L | control F | control F | control F | one writer per session; agy resumes at Ask |
+| Restart, restore after reconnect | control L | control F | control F | control F | same agent id; Claude revived live |
+| List earlier sessions | control T | control F | control F | control F | Pi and agy through the helper |
+| History on resume | plumbing T | control T | plumbing F | plumbing F | only Codex pages back ("Show earlier items") |
+| Fork into a new tab | control F | control F | gap - | control F | Pi: [rank 26](#gaps-worth-building) |
+| Archive, unarchive, delete | control T | control F | n/a - | n/a P | Claude on this computer only |
+| Rename (`/rename`) | pane T | pane T | pane T | n/a P | agy: the tab only; agy keeps its own title |
+| Rewind | control T | control T | gap - | n/a - | Claude files, Codex history; Pi `/tree` is TUI only |
+| Change directory (`/cd`) | pane T | pane T | n/a - | gap - | agy: [open item](agent-pane-controls.md#open-items) |
+| One writer per session | plumbing F | plumbing F | plumbing F | plumbing F | a resume attaches to the live holder |
+
+**Turns and input**
+
+| Capability | Claude | Codex | Pi | agy | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Send a message | control L | control F | control F | control F | |
+| Interrupt | control T | control T | control F | control F | |
+| Queue while a turn runs | control T | control T | control T | control T | the host queue |
+| Send now (steer) | control T | control T | control F | control F | agy: a second open prompt |
+| Images in a message | control T | control T | control F | control F | only where the model takes images |
+| Audio or documents in a message | gap - | gap - | n/a - | gap P | Claude documents; Codex and agy audio |
+| `@` file mentions | control T | control T | n/a - | control F | the helper's `agent-files`, over a helper only |
+| Shell escape (`!command`) | n/a - | pane P | pane P | n/a - | confirmed per command, `danger` |
+| Streamed text and thinking | pane T | pane T | pane T | pane F | Codex streams a reasoning summary |
+| Errors, retries, refusals | pane T | pane T | pane T | pane T | notices in the transcript |
+
+**Models, effort and output**
+
+| Capability | Claude | Codex | Pi | agy | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Model picker | control L | control F | control F | control F | Pi also takes a typed `/model` |
+| Effort or thinking level | control L | control F | control F | control F | Pi also takes a typed `/thinking` |
+| Effort set again on a new binary | plumbing F | plumbing F | n/a - | plumbing F | Pi keeps it in its session |
+| Fast mode, speed tier | control T | control T | n/a - | n/a P | |
+| Start options (approval, model, effort) | control F | control F | control F | control F | the New agent dialog, checked in main |
+| Output style | control P | n/a - | n/a - | n/a - | |
+| Advisor model | control T | n/a - | n/a - | n/a - | only when the binary lists `/advisor` |
+| Auto-compact window | control P | n/a - | decided-against - | n/a - | Pi's setter writes settings: [invariants](#pi-vs-the-cockpit-invariants) |
+| Reasoning summary | n/a - | control P | n/a - | n/a - | |
+| Personality | n/a - | decided-against P | n/a - | n/a - | deprecated in 0.178: [gaps](#gaps-worth-building) |
+
+**Permissions and approvals**
+
+| Capability | Claude | Codex | Pi | agy | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Permission level picker | control T | control T | control F | control F | Pi: the tool level, a restart |
+| Preferences default | control T | control T | n/a - | control T | Pi never asks |
+| Approval cards | control T | control T | n/a - | control F | |
+| Approve for the session | control T | control T | n/a - | n/a P | agy offers once only |
+| Deny with a message | control T | n/a - | n/a - | n/a - | |
+| Questions to the user | control T | control T | control F | control F | Pi: extension dialogs; agy: forms |
+| Plan mode | control T | gap P | n/a - | control F | Codex `collaborationMode` is experimental |
+| Sandbox settings | gap - | control T | n/a - | n/a P | Codex: part of each preset |
+| Extra working directories | gap - | gap - | n/a - | gap P | |
+| Directory consent | control T | control T | control T | control T | the cockpit's own, before every start |
+
+**Plans, goals and agent work**
+
+| Capability | Claude | Codex | Pi | agy | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Plan or todo display | pane T | pane T | n/a - | pane F | |
+| Subagents shown | pane T | pane T | n/a - | gap P | agy: [rank 38](#agy-gaps-ranks-28-to-42) |
+| Stop one subagent | control T | control T | n/a - | gap - | agy needs rank 38 first |
+| Background work | gap - | gap P | n/a - | gap P | agy: [rank 42](#agy-gaps-ranks-28-to-42) |
+| Goal | typed - | pane T | n/a - | gap P | Codex goal row; agy: [rank 40](#agy-gaps-ranks-28-to-42) |
+| Code review | typed - | pane P | n/a - | n/a - | Claude's `/code-review` skill, if listed |
+| Compact now | typed T | pane T | pane F | typed P | Pi takes instructions |
+| Turn diff | n/a - | pane T | n/a - | n/a - | |
+
+**MCP**
+
+| Capability | Claude | Codex | Pi | agy | Notes |
+| --- | --- | --- | --- | --- | --- |
+| MCP server status | control T | pane T | n/a - | n/a P | |
+| MCP enable, disable, reconnect | control T | gap P | n/a - | n/a P | Codex: only a config write |
+| MCP sign-in | n/a - | control T | n/a - | n/a P | Codex on this computer only |
+| MCP input (elicitation) | control T | control T | n/a - | control F | agy: forms only |
+
+**Commands, skills, hooks and extensions**
+
+| Capability | Claude | Codex | Pi | agy | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `/` list: commands and skills | typed T | typed T | typed F | typed F | settings commands hidden for their controls |
+| Hooks | plumbing - | pane T | plumbing - | n/a - | Codex counts them in setup |
+| Plugins and extensions | pane T | pane T | pane T | n/a - | names and load errors |
+| Extension status, widgets, title | n/a - | n/a - | pane T | n/a - | |
+| Install or configure plugins, skills | decided-against - | decided-against P | decided-against - | n/a - | changes the user's setup: [rules](#gaps-worth-building) |
+
+**Usage, limits and account**
+
+| Capability | Claude | Codex | Pi | agy | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Token usage and context meter | pane T | pane T | pane F | pane F | |
+| Cost | pane T | n/a P | pane F | n/a P | Pi: only when `harness.yaml` asks |
+| Plan rate limits | pane T | pane T | n/a - | pane F | agy through `agy usage` |
+| Sign-in state | pane T | plumbing T | n/a - | pane F | |
+| Account details | gap - | gap P | n/a - | gap P | agy tier: [rank 41](#agy-gaps-ranks-28-to-42) |
+| Sign in and out from the pane | decided-against - | gap P | n/a - | decided-against P | [Claude](#claude-code-slash-commands), [agy](#antigravity-agy-acp) |
+
+**Start-time instructions, config, versions and hosts**
+
+| Capability | Claude | Codex | Pi | agy | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Extra instructions at start | gap - | gap P | gap - | gap P | [rank 43](#gaps-worth-building) |
+| Write the harness's own config | decided-against - | decided-against P | decided-against - | decided-against P | rule 5: [rules](#gaps-worth-building) |
+| Working directory and environment | plumbing T | plumbing T | plumbing F | plumbing F | the consented, resolved root |
+| Version floor check | plumbing F | plumbing F | plumbing F | plumbing F | [Version floors](#version-floors) |
+| Session on a remote host | plumbing L | plumbing F | plumbing F | plumbing F | the helper's broker on that host |
+| Agent on another host | plumbing L | plumbing F | plumbing T | plumbing T | than the project folder's |
 
 ## Diagram
 
@@ -37,6 +207,11 @@ flowchart LR
     PU["extension UI requests"]
     PF["session file<br/>(helper agent-history pi)"]
   end
+  subgraph Agy["agy acp (ACP JSON-RPC)"]
+    AR["requests<br/>(ACP_CLIENT_REQUESTS, acpForwarded)"]
+    AU["session/update"]
+    AQ["permission and<br/>elicitation requests"]
+  end
   CQ --> CA["ClaudeAdapter"]
   CM --> CA
   CS --> MAP["ClaudeMapper"] --> CA
@@ -49,9 +224,13 @@ flowchart LR
   PE --> PMAP["PiMapper"] --> PA
   PU --> PA
   PF --> PA
+  AR --> GA["AgyAdapter"]
+  AU --> GMAP["AgyMapper"] --> GA
+  AQ --> GA
   CA --> HS["HostSession<br/>(queue, pending, run state)"]
   XA --> HS
   PA --> HS
+  GA --> HS
   HS -->|"events / snapshot"| PANE["Agent pane<br/>controls, / menu, cards, transcript"]
   PANE -->|"ops: send, setting, model,<br/>rename, compact, goal,<br/>mcp, approve, answer"| HS
 ```
@@ -128,6 +307,8 @@ flowchart LR
 ## Version basis
 
 Inventoried on 2026-12-19 against `main` at `91afde4`.
+The [At a glance](#at-a-glance) matrix, the agy column of the comparison and rank 43 are as of 2026-12-29 against
+`main` at `e8ed3ace`, from these rows and the code (no harness was run for them).
 The Codex Compact and Goal rows were re-verified on 2026-12-20 against `codex-cli` 0.178.0 (its generated
 schema, and a no-turn probe of the goal methods with a throwaway `CODEX_HOME`); the goal resume on 2026-12-22, the
 same way.
@@ -215,7 +396,7 @@ project, local`); the cockpit writes none of them.
 
 | Capability | Mechanism | Cockpit state | Where | Notes |
 | --- | --- | --- | --- | --- |
-| Send a message | `SDKUserMessage` on the prompt iterable (S) | control | CA `send`, `PromptQueue` | text only; up to 20 waiting in the adapter, 20 in the host queue (HS `QUEUE_LIMIT`) |
+| Send a message | `SDKUserMessage` on the prompt iterable (S) | control | CA `send`, `PromptQueue` | text, and images where attached (row below); up to 20 waiting in the adapter, 20 in the host queue (HS `QUEUE_LIMIT`) |
 | Add to the running turn | `SDKUserMessage.priority: 'next'` (S) | control | CA `steer`; "Send now" on a queued message, Send all now (HS `queue-send-all-now`) | `capabilities.steer`; `now` and `later` priorities not used |
 | Queue while a turn runs | host queue (cockpit) | control | HS `queue`, `queue-cancel`, `queue-send-now` | Edit, Cancel, Send now; HST |
 | Interrupt the turn | `interrupt()` (S) | control | CA `interrupt`; Interrupt button | declines the turn's pending requests first; the interrupt receipt (`still_queued`) is ignored |
@@ -384,7 +565,7 @@ project, local`); the cockpit writes none of them.
 | Working directory | option `cwd` (S) | plumbing | CA `start` | the consented, resolved root |
 | Move the session's directory | `Query.setCwd` → control request `set_cwd` (runtime only, not in the SDK's types; binary 2.1.335, D) | handled by the pane (`/cd`) | CA `changeDirectory`, `BrokerAgentManager.changeDirectory` | moves the session and its transcript, then main restarts it in the new directory resuming it; `needs_trust` is refused, never accepted (accepting writes Claude's config); see [Change directory](agent-pane-controls.md#change-directory) |
 | Environment | option `env` (S) | plumbing | CA `start` | process env plus two flags |
-| System prompt | option `systemPrompt` (S) | plumbing | CA `start` | `claude_code` preset |
+| System prompt | option `systemPrompt` (S) | plumbing | CA `start` | `claude_code` preset, no `append`: extra instructions at start are [rank 43](#gaps-worth-building) |
 | Binary path, runtime | options `pathToClaudeCodeExecutable`, `executable`, `executableArgs`, `extraArgs`, `spawnClaudeCodeProcess` (S) | plumbing | CA `start` | always the bare `claude` (`CLAUDE_EXECUTABLE`), which the SDK never runs: the broker's process is the view, and the helper runs the host's own `claude` from its login PATH; the app ships no CLI (without a path the SDK would look for its own platform package and throw) |
 | Version check | `claude --version` against `CLAUDE_MIN_VERSION`, the SDK's `claudeCodeVersion` (S) | plumbing | helper `checkClaude`; CA `probe` | refused before any broker exists, in plain words naming the host (`claudeRefusal`); this computer's launcher greys Claude out below the floor |
 | Abort and timeouts | options `abortController`, `loadTimeoutMs` (S) | not offered | | |
@@ -454,7 +635,7 @@ experimental API they are callable, but they may change without notice.
 
 | Capability | Mechanism | Cockpit state | Where | Notes |
 | --- | --- | --- | --- | --- |
-| Send a message | `turn/start` (`threadId`, `input`, `model`, `effort`, `serviceTier`, `serviceTierForTurn`, `summary`, `approvalPolicy`, `approvalsReviewer`, `sandboxPolicy`, `cwd`, `disabledPluginIds`, `clientUserMessageId`, `turnTrigger`, `parentTurnId`, `rootTurnId`, `toolOutput`; exp: `collaborationMode`, `permissions`, `additionalContext`, `environments`, `multiAgentMode`, ...) (P) | control | XA `send` | sends `input`, `model`, `effort`, `serviceTier`, and permission changes |
+| Send a message | `turn/start` (`threadId`, `input`, `model`, `effort`, `serviceTier`, `serviceTierForTurn`, `summary`, `approvalPolicy`, `approvalsReviewer`, `sandboxPolicy`, `cwd`, `disabledPluginIds`, `clientUserMessageId`, `turnTrigger`, `parentTurnId`, `rootTurnId`, `toolOutput`; exp: `collaborationMode`, `permissions`, `additionalContext`, `environments`, `multiAgentMode`, ...) (P) | control | XA `send` | sends `input`, `model`, `effort`, `serviceTier`, `summary` (once chosen), and permission changes |
 | Input kinds | `UserInput`: `text`, `image`, `localImage`, `audio`, `localAudio`, `skill`, `mention` (P) | control (`text`, `skill`, `image`) | XA `send`, `steer` | `/name` matching an enabled skill becomes a `skill` input; an attached image is an `image` input with a `data:` URL; `localImage`, audio and `mention` not offered (an `@` file mention is `@path` text, see [agent-pane-controls.md](agent-pane-controls.md#file-mentions)) |
 | Add to the running turn | `turn/steer` (`expectedTurnId`, `input`) (P) | control | XA `steer`; "Send now", Send all now | |
 | Interrupt | `turn/interrupt` (P) | control | XA `interrupt`, `stopSubagent` | also used to stop a child thread looser than the session, and one subagent (SA "Stop this subagent") |
@@ -497,7 +678,7 @@ rules, skill approval, request permissions, MCP elicitations); `SandboxMode` = `
 | Speed tier | `serviceTier` on `turn/start`; `serviceTiers` (P) | control | XA `currentSettings` | Standard (`default`) plus the model's tiers; `service_tier` from `config/read` |
 | Reasoning summary | `summary` (`auto`, `concise`, `detailed`, `none`) on `turn/start`; `summary` in `thread/settings/updated`; `model_reasoning_summary` from `config/read` (P) | control (Reasoning summary picker, a model with reasoning efforts only) | XA `currentSettings`, `levelsToSend`; XAT "CodexAdapter reasoning summary" | the value in use: chosen here, else reported, else, on a new thread only, configured (codex applies its own config to a new thread; a resumed one keeps what it recorded), else `Auto (not reported)`; a choice is sent once (codex keeps it); a value outside the four is refused by codex as -32600 "unknown variant" (probed) and never sent; nothing written to config |
 | Personality | `personality` (`none`, `friendly`, `pragmatic`) on `turn/start` (and start/resume); `supportsPersonality` of `model/list` (P) | not offered (decided) | | deprecated in 0.178 ("`friendly` and `pragmatic` no longer select a style"; `supportsPersonality` "always false", probed: every listed model false): a picker would change nothing |
-| Instructions | `baseInstructions`, `developerInstructions` on start (P) | not offered | | |
+| Instructions | `baseInstructions`, `developerInstructions` on start and resume (P) | not offered | | `developerInstructions` is [rank 43](#gaps-worth-building); `baseInstructions` replaces Codex's own prompt |
 | Model providers | `modelProvider/list`, `modelProvider/capabilities/read`, `modelProvider/config/write`, `modelProvider/default/set`, `account/gatewayOAuth/read`, `account/gatewayOAuth/login`, `account/gatewayOAuth/cancel`, notifications `account/gatewayOAuth/changed`, `modelProvider/authRecoveryStarted`, `modelProvider/authRecoveryCompleted` (P) | not offered | | the two writes change Codex config |
 | Experimental features | `experimentalFeature/list`, `experimentalFeature/enablement/set` (P) | not offered | | enablement writes config |
 | Collaboration (plan) mode | exp: `collaborationMode/list`; `collaborationMode` on `turn/start` (P) | not offered | | listed as unsupported in setup ("plan mode") |
@@ -793,7 +974,7 @@ written by four RPC setters (`set_auto_compaction`, `set_auto_retry`, `set_steer
 | Environment | helper scrub of loader and outer-Pi variables (cockpit) | plumbing | helper `piEnv` | provider key variables kept |
 | Pi's files | `settings.json`, `models.json`, `auth.json` (D) | not offered | | never read or written by the cockpit (rule 5) |
 | Version check | `pi --version` against `PI_MIN_VERSION` (P) | plumbing | helper `checkPi`; PX | refusals in plain words |
-| System prompt | `--system-prompt`, `--append-system-prompt` (D) | not offered | | |
+| System prompt | `--system-prompt`, `--append-system-prompt` (D) | not offered | | `--append-system-prompt` is [rank 43](#gaps-worth-building); `--system-prompt` replaces Pi's own |
 | Offline | `PI_OFFLINE`, `--offline` (D) | not offered | | |
 
 ### Pi slash commands
@@ -845,8 +1026,9 @@ questions, interrupt, resume, restore and the transcript work, and so do the `/`
 pickers, the context meter and the plan (ranks 28, 29, 30, 32), Send now, images in a message and `@` file mentions
 (ranks 31, 33, 36), the earlier-sessions list, plan limits and Fork (ranks 34, 35, 37), and the Auto level as the default of a new session (rank 39), all verified with a stand-in agy over the real helper and unit tests (no real agy ran in the app, and no real
 `agy usage`). Still missing: the rest of
-[agy gaps](#agy-gaps-ranks-28-to-42), ranked from the surface probed below. agy has no column in the
-[cross-harness comparison](#cross-harness-comparison) yet.
+[agy gaps](#agy-gaps-ranks-28-to-42), ranked from the surface probed below, and extra instructions at start
+([rank 43](#gaps-worth-building)). agy is the fourth column of the [cross-harness comparison](#cross-harness-comparison)
+and of [At a glance](#at-a-glance).
 
 What the adapter sends and how each of agy's messages maps (the probe record of the wider surface is
 [agy surface probed for the controls](#agy-surface-probed-for-the-controls)):
@@ -959,47 +1141,49 @@ sent as a prompt; what it then does is the model's and agy's tools', under the s
 
 ## Cross-harness comparison
 
-C = Claude, X = Codex, P = Pi. Parity: **same** (offered alike where the harness has it), **gap**
-(supported by the harness but not offered for it), **n/a** (a harness lacks it).
+C = Claude, X = Codex, P = Pi, A = agy. Parity: **same** (offered alike where the harness has it), **gap**
+(supported by the harness but not offered for it), **n/a** (a harness lacks it). The family-level status of every
+cell, with how it was verified, is [At a glance](#at-a-glance); this table names the mechanisms.
 
-| Capability | Claude mechanism | Codex mechanism | Pi mechanism | Cockpit C / X / P | Parity |
-| --- | --- | --- | --- | --- | --- |
-| Start, resume | `query`, `resume` | `thread/start`, `thread/resume` | `--session-id` | control / control / control | same |
-| List earlier sessions | `listSessions` | `thread/list` | none (files on disk; helper read) | control / control / control | same (P for an approved directory only) |
-| History replay | `getSessionMessages` | `thread/items/list` | helper `agent-history pi` | plumbing / control / plumbing | same (Claude and Pi show the newest 200 messages; only Codex pages back on request, "Show earlier items") |
-| Send, interrupt | prompt iterable, `interrupt()` | `turn/start`, `turn/interrupt` | `prompt`, `clear_queue` + `abort` | control / control / control | same |
-| Steer (Send now) | `priority: 'next'` | `turn/steer` | `steer` | control / control / control | same |
-| Queue | host queue | host queue | host queue | control / control / control | same |
-| Model | `setModel` | `model` | `set_model`, `get_available_models` | control / control / control | same (P also handles a typed `/model`) |
-| Effort, thinking level | `effortLevel` | `effort` | `set_thinking_level` | control / control / control | same (P also handles a typed `/thinking`) |
-| Fast mode, speed tier | `fastMode` | `serviceTier` | none | control / control / n/a | n/a P |
-| Permissions | mode picker | preset picker | tool level (launch flags) | control / control / control | same (P has no approvals) |
-| Approvals, questions | `canUseTool`, `AskUserQuestion` | approval and input requests | extension dialogs only | control / control / control (questions) | same (deny-with-message C only; approvals n/a P) |
-| Rename | `renameSession` | `thread/name/set` | `set_session_name` | pane / pane / pane | same |
-| MCP status | `mcpServerStatus` | `mcpServerStatus/list` | none over RPC | control / pane / not available | n/a P |
-| MCP reconnect, toggle | `reconnectMcpServer`, `toggleMcpServer` | config write | none over RPC | control / not offered / not available | gap (X needs a config write); n/a P |
-| MCP sign-in, elicitation | `onElicitation` | `mcpServer/oauth/login`, elicitation | TUI `/mcp` only | control (no sign-in call) / control (sign-in local only) / n/a | built (rank 10) |
-| Compact | `/compact` | `thread/compact/start` | `compact` (takes instructions) | typed / pane / pane | same (instructions P only) |
-| Goal | `/goal` (U) | `thread/goal/*` | none | typed if listed / pane + goal row / n/a | same (no goal row for C) |
-| Review | `/code-review` skill (U) | `review/start` | none (an extension could) | typed if listed / pane / n/a | same |
-| Plan mode | `plan` permission mode | `collaborationMode` (exp) | none (an extension could) | control / not offered / n/a | gap X (experimental) |
-| Fork | `forkSession` | `thread/fork` | `fork`, `clone` | control / control / hidden | same for C, X; gap P (needs a decision) |
-| Archive, delete | `archiveSession`, `deleteSession` | `thread/archive`, `thread/delete` | none over RPC | control (local only) / control / n/a | gap C on a remote host |
-| Rewind | `rewindFiles` (files) | `thread/revert` (history) | `/tree` branch navigation (TUI) | control / control / not offered | built (rank 16, different meanings); gap P |
-| Stop one subagent | `stopTask` | `turn/interrupt` on the child thread | none | control / control / n/a | same |
-| Background work | `backgroundTasks` | background terminals (exp) | none | not offered / not offered / n/a | gap C, X |
-| Images in prompt | content blocks | `image`, `localImage` | `images` on `prompt` | control / control (`image`) / control | built (ranks 6, 24) |
-| File mention | `@path` text (U) | `@path` text (`mention`, `fuzzyFileSearch` not used) | none over RPC | control / control / n/a | built (rank 11) |
-| Shell escape | CLI only | `thread/shellCommand` | `bash` | not available / pane / pane | built (ranks 15, 27); n/a C |
-| Output style | `outputStyle` + list | none | none | control / n/a / n/a | n/a X, P |
-| Reasoning summary, personality | none | `summary`, `personality` | none | n/a / control / n/a | same (X summary only; personality is deprecated in 0.178 and not offered) |
-| Usage, context, cost | `result`, `getContextUsage` | `thread/tokenUsage/updated` (no cost) | `get_session_stats` | pane / pane / pane | same (cost C and P only; P's cost only when `harness.yaml` asks) |
-| Plan limits | `usage_EXPERIMENTAL...` | `account/rateLimits/*` | none | pane / pane / n/a | same |
-| Slash-command list | `supportedCommands` | `skills/list` | `get_commands` | typed / typed / typed | same |
-| Skills | `/` list | `skills/list` | `/skill:name` | typed / typed / typed | same |
-| Hooks | settings | `hooks/list` | extensions | plumbing / pane (count) / plumbing | near (count X only) |
-| Extension status widgets | none | none | `setStatus`, `setWidget`, `setTitle` | n/a / n/a / pane | n/a C, X |
-| Turn diff | none | `turn/diff/updated` | none | n/a / pane / n/a | same |
+| Capability | Claude mechanism | Codex mechanism | Pi mechanism | agy mechanism | Cockpit C / X / P / A | Parity |
+| --- | --- | --- | --- | --- | --- | --- |
+| Start, resume | `query`, `resume` | `thread/start`, `thread/resume` | `--session-id` | `session/new`, `session/load` | control / control / control / control | same |
+| List earlier sessions | `listSessions` | `thread/list` | none (files on disk; helper read) | `session/list` (the helper's short `agy acp`) | control / control / control / control | same (P and A for an approved directory only) |
+| History replay | `getSessionMessages` | `thread/items/list` | helper `agent-history pi` | `session/load` replay | plumbing / control / plumbing / plumbing | same (C and P show the newest 200 messages; only X pages back on request, "Show earlier items") |
+| Send, interrupt | prompt iterable, `interrupt()` | `turn/start`, `turn/interrupt` | `prompt`, `clear_queue` + `abort` | `session/prompt`, `session/cancel` | control / control / control / control | same |
+| Steer (Send now) | `priority: 'next'` | `turn/steer` | `steer` | a second open `session/prompt` | control / control / control / control | same |
+| Queue | host queue | host queue | host queue | host queue | control / control / control / control | same |
+| Model | `setModel` | `model` | `set_model`, `get_available_models` | `session/set_config_option` `model` | control / control / control / control | same (P also handles a typed `/model`) |
+| Effort, thinking level | `effortLevel` | `effort` | `set_thinking_level` | `session/set_config_option` `thought_level` | control / control / control / control | same (P also handles a typed `/thinking`) |
+| Fast mode, speed tier | `fastMode` | `serviceTier` | none | none | control / control / n/a / n/a | n/a P, A |
+| Permissions | mode picker | preset picker | tool level (launch flags) | `session/set_mode` levels, Skip permissions (a launch flag) | control / control / control / control | same (P has no approvals) |
+| Approvals, questions | `canUseTool`, `AskUserQuestion` | approval and input requests | extension dialogs only | `session/request_permission`, `elicitation/create` (form) | control / control / control (questions) / control | same (approve for the session C, X only; deny-with-message C only; approvals n/a P) |
+| Rename | `renameSession` | `thread/name/set` | `set_session_name` | none (agy titles the session itself) | pane / pane / pane / n/a | n/a A (the tab is renamed) |
+| MCP status | `mcpServerStatus` | `mcpServerStatus/list` | none over RPC | none over ACP | control / pane / n/a / n/a | n/a P, A |
+| MCP reconnect, toggle | `reconnectMcpServer`, `toggleMcpServer` | config write | none over RPC | none over ACP | control / not offered / n/a / n/a | gap (X needs a config write); n/a P, A |
+| MCP sign-in, elicitation | `onElicitation` | `mcpServer/oauth/login`, elicitation | TUI `/mcp` only | `elicitation/create` (form) | control (no sign-in call) / control (sign-in local only) / n/a / control (forms) | built (rank 10) |
+| Compact | `/compact` | `thread/compact/start` | `compact` (takes instructions) | `/compact` as text | typed / pane / pane / typed | same (instructions P only) |
+| Goal | `/goal` (U) | `thread/goal/*` | none | `/goal` (a stop hook, no read or clear) | typed if listed / pane + goal row / n/a / refused | same for C, X (no goal row for C); gap A (rank 40) |
+| Review | `/code-review` skill (U) | `review/start` | none (an extension could) | none (a skill could) | typed if listed / pane / n/a / n/a | same |
+| Plan mode | `plan` permission mode | `collaborationMode` (exp) | none (an extension could) | `plan` mode | control / not offered / n/a / control | gap X (experimental) |
+| Fork | `forkSession` | `thread/fork` | `fork`, `clone` | `session/fork` (the helper's short `agy acp`) | control / control / hidden / control | same for C, X, A; gap P (needs a decision) |
+| Archive, delete | `archiveSession`, `deleteSession` | `thread/archive`, `thread/delete` | none over RPC | none over ACP (only `agy conversations clean`) | control (local only) / control / n/a / n/a | gap C on a remote host |
+| Rewind | `rewindFiles` (files) | `thread/revert` (history) | `/tree` branch navigation (TUI) | none | control / control / not offered / n/a | built (rank 16, different meanings); gap P |
+| Stop one subagent | `stopTask` | `turn/interrupt` on the child thread | none | none (children not reported) | control / control / n/a / not offered | same; A waits on rank 38 |
+| Background work | `backgroundTasks` | background terminals (exp) | none | `schedule`, `manage_task` (U) | not offered / not offered / n/a / not offered | gap C, X, A (A: rank 42) |
+| Images in prompt | content blocks | `image`, `localImage` | `images` on `prompt` | `image` block | control / control (`image`) / control / control | built (ranks 6, 24, 33) |
+| File mention | `@path` text (U) | `@path` text (`mention`, `fuzzyFileSearch` not used) | none over RPC | `resource_link` | control / control / n/a / control | built (ranks 11, 36) |
+| Shell escape | CLI only | `thread/shellCommand` | `bash` | none over ACP | n/a / pane / pane / n/a | built (ranks 15, 27); n/a C, A |
+| Output style | `outputStyle` + list | none | none | none | control / n/a / n/a / n/a | n/a X, P, A |
+| Reasoning summary, personality | none | `summary`, `personality` | none | none | n/a / control / n/a / n/a | same (X summary only; personality is deprecated in 0.178 and not offered) |
+| Usage, context, cost | `result`, `getContextUsage` | `thread/tokenUsage/updated` (no cost) | `get_session_stats` | `usage_update` (no cost) | pane / pane / pane / pane | same (cost C and P only; P's cost only when `harness.yaml` asks) |
+| Plan limits | `usage_EXPERIMENTAL...` | `account/rateLimits/*` | none | `agy usage --json` (outside ACP) | pane / pane / n/a / pane | same (A only when `harness.yaml` names a limit) |
+| Slash-command list | `supportedCommands` | `skills/list` | `get_commands` | `available_commands_update` | typed / typed / typed / typed | same |
+| Skills | `/` list | `skills/list` | `/skill:name` | in the `/` list | typed / typed / typed / typed | same |
+| Hooks | settings | `hooks/list` | extensions | none over ACP | plumbing / pane (count) / plumbing / n/a | near (count X only) |
+| Extension status widgets | none | none | `setStatus`, `setWidget`, `setTitle` | none | n/a / n/a / pane / n/a | n/a C, X, A |
+| Turn diff | none | `turn/diff/updated` | none | none | n/a / pane / n/a / n/a | same |
+| Extra instructions at start | `systemPrompt` preset `append` | `developerInstructions` | `--append-system-prompt` | `_meta.antigravity.systemPrompt.append` announced (shape U) | not offered / not offered / not offered / not offered | gap all (rank 43) |
 
 ## Gaps worth building
 
@@ -1046,12 +1230,13 @@ checkpoints, Codex history through `thread/revert`, dry run first and main's own
 [agent-pane-controls.md](agent-pane-controls.md#rewind). The other ranks keep their numbers.
 
 Pi's gaps are ranked from 17 on, in their own order (Pi parity first, then the rest); ranks 1 to 16
-are not re-ranked against them. agy's are ranked from 28 on, in [their own table](#agy-gaps-ranks-28-to-42). For Pi, adding a command means adding it to `PI_COMMANDS` on purpose
+are not re-ranked against them. agy's are ranked from 28 on, in [their own table](#agy-gaps-ranks-28-to-42). Rank 43 (extra instructions at start, every harness) was ranked after them and is in the table below. For Pi, adding a command means adding it to `PI_COMMANDS` on purpose
 and checking it against [Pi vs the cockpit invariants](#pi-vs-the-cockpit-invariants).
 
 | Rank | Gap | Harness | Mechanism | Value | Size | Safety notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | 26 | Fork and clone | Pi | `get_fork_messages`, then a new tab; `fork`/`clone` themselves move the running process | try another direction | L | needs the decision in [Pi vs the cockpit invariants](#pi-vs-the-cockpit-invariants): never change the session behind an agent id |
+| 43 | Extra instructions at start | Claude, Codex, Pi, agy | Claude: `systemPrompt` `{type: 'preset', preset: 'claude_code', append}` (S; the cockpit passes the preset with no `append`); Codex: `developerInstructions` on `thread/start` and `thread/resume` (P; `baseInstructions` replaces Codex's own prompt); Pi: `--append-system-prompt` (D; `--system-prompt` replaces Pi's own); agy: no request field seen: `initialize` announces `_meta.antigravity.systemPrompt.append` (P) but its shape was not probed, and the helper refuses any `_meta` on `session/new` (`remote-helper/agent_agy_contract_test.go`), so today the only path is a first message | standing guidance for one session (a role, a constraint, a style) without editing `CLAUDE.md` or `AGENTS.md` or the harness's config | M (agy: L, it needs a probe and both allowlists) | a start option like approval, model and effort (`src/shared/agent/startOptions.ts`): checked in main before consent and before anything spawns, refused with nothing written; stored by agent id like the effort record (`agent-efforts.json`) and supplied again on every start of that agent id (resume, restart, revive, `/cd`), since a new binary keeps none of it (whether a resumed Codex thread keeps its developer instructions is (U)); a length cap and no control or invisible characters (as `checkShellCommand`); carried in the start spec to the helper for a session on another host (an older helper refuses the field by name, and the option is then withdrawn with the reason); append only, never a replacement of the harness's own prompt; never written to the harness's config; agy: the `_meta` shape probed first, then the helper's `session/new` check and the adapter's exact keys widened for that one key only |
 
 ### agy gaps (ranks 28 to 42)
 
@@ -1086,6 +1271,41 @@ status and control, archive and delete (only `agy conversations clean`, a CLI th
 | 41 | Account tier | `_meta.antigravity.tier` (plan name, upgrade address) on `session/new` (P) | a line in the setup panel | S | none | display only; the upgrade address is never opened by the pane |
 | 42 | Background work outside a prompt | a one-shot `schedule` kept its prompt open until it fired (P, fake); a recurring or daemon schedule, `manage_task` background tasks and subagent wake-ups outside a prompt are (U) | the broker's prompt bookkeeping and idle reaper | L | a probe of a daemon schedule (no quota on the fake endpoint) | today a request raised outside a prompt with no view attached is declined, and the idle reaper stops an agy with no open prompt, which may end its schedules |
 
+## Keeping this current
+
+**The rule.** Any change that adds, removes or changes a harness capability the cockpit offers updates, in the same
+change, the matching cell of [At a glance](#at-a-glance), its row in the harness's own section, the
+[cross-harness comparison](#cross-harness-comparison) row and the [gaps list](#gaps-worth-building) (a gap built is
+marked built; a gap found is ranked). Such a change is any of: an adapter capability flag (`capabilities()` of an
+adapter under `electron/main/agent/host/`, the `HarnessCapabilities` type in `src/shared/agent/types.ts`), a start
+option (`src/shared/agent/startOptions.ts`), a pane control or a typed command the pane runs or lists
+(`src/renderer/agent/`), a harness version floor (`CLAUDE_MIN_VERSION`, `CODEX_MIN_VERSION`, `PI_MIN_VERSION`,
+`AGY_MIN_VERSION`), or a harness's protocol allowlist (`PI_COMMANDS`; `ACP_CLIENT_REQUESTS` with the helper's
+`acpForwarded` and `acpConfigIDs`; Claude's `SETTINGS_COMMANDS` and `NEVER_OFFERED`). The author of the change does it,
+agent or person; a review reads the matrix diff beside the code diff. When rows are re-verified, the matrix's as-of
+date (the first line of At a glance, and [Version basis](#version-basis)) is moved to that day and commit. The same
+instruction is in the repository's `CLAUDE.md` ("Agent pane: settings are controls, not slash commands") and pointed
+to from `AGENTS.md`, so no copy is the only one; the wiring checklist of
+[agent-pane-controls.md](agent-pane-controls.md#adding-a-control-checklist) names the matrix too.
+
+**Machine-checked** by [`harnessInventory.static.test.ts`](../../electron/main/agent/harnessInventory.static.test.ts),
+which reads this document: under Matrix every `|` block is a well-formed table (a stray row after a blank line, or
+a block with no delimiter row, fails); every matrix table has exactly the columns Capability, Claude, Codex, Pi, agy,
+Notes; the tables and their capability names, in order, equal the test's pinned list (9 tables, 70 rows: adding,
+removing, renaming or moving a row edits that list in the same change); every row names a capability once and has a
+cell per column; every cell is a status and a mark of the closed sets, and those sets are the ones the two tables
+above define; a `decided-against` cell's row links its rationale; every link to an anchor of this document in At a
+glance resolves to a heading; [Version floors](#version-floors) and Version basis each name all four floor constants,
+and every row naming one states its value in the code.
+
+**Not machine-checked:** whether a cell is still true of the code (a capability flag that flips fails nothing), the
+marks, the per-harness rows, the comparison and the gaps list. A change of that kind is caught only by the rule above
+and its review.
+
+**Against a newer harness version:** follow [How to refresh this inventory](#how-to-refresh-this-inventory) (its probes
+start no turn), update the per-harness rows and the Version basis, then the matrix cells they feed, and move the as-of
+date. No test runs a harness; a floor raised in the code without this document fails the test.
+
 ## How to refresh this inventory
 
 Run in a worktree (never the main one), with the repo's `tmp/` for output. No probe starts a
@@ -1109,7 +1329,8 @@ session, calls a model, or writes harness config. In a shell where `codex` is al
 6. Slash commands: the official command reference pages for each CLI; which built-ins the Claude
    binary lists needs the no-quota probe in [agent-pane-controls.md](agent-pane-controls.md) "How to
    explore the SDKs for the next capability".
-7. Update the Version basis table, every changed row, and the comparison; run the docs validator.
+7. Update the Version basis table, every changed row, the comparison and the [At a glance](#at-a-glance) cells they
+   feed; run the docs validator and `harnessInventory.static.test.ts`.
 8. Pi: `pi --version`; the package directory is the target of `readlink -f "$(command -v pi)"` up to
    `@earendil-works/pi-coding-agent`. Diff the `RpcCommand` union in `dist/modes/rpc/rpc-types.d.ts`
    and the shipped `docs/rpc-commands.md`, `docs/json.md`, `docs/rpc-extension-ui.md` and

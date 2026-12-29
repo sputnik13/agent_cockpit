@@ -1270,6 +1270,19 @@ anything, or exploring what an SDK can do, read
 [docs/design/agent-pane-controls.md](docs/design/agent-pane-controls.md): the rules, the inventory,
 the wiring checklist, the old-host compatibility rules, and the no-quota SDK probe method.
 
+**Keep the harness matrix current:** a change that adds, removes or changes a harness capability the cockpit
+offers (an adapter capability flag in `capabilities()` or `HarnessCapabilities`, a start option, a pane control or a
+typed command the pane runs or lists, a version floor `CLAUDE_MIN_VERSION`/`CODEX_MIN_VERSION`/`PI_MIN_VERSION`/
+`AGY_MIN_VERSION`, or a protocol allowlist: `PI_COMMANDS`, `ACP_CLIENT_REQUESTS` with the helper's `acpForwarded` and
+`acpConfigIDs`, Claude's `SETTINGS_COMMANDS` and `NEVER_OFFERED`) MUST update, in the same change, its cell in "At a
+glance" of [docs/design/agent-harness-inventory.md](docs/design/agent-harness-inventory.md), its per-harness section
+row, its cross-harness comparison row and the gaps list; move the matrix's as-of date when rows are re-verified. The
+same rule is in that document's "Keeping this current". **Regression check:** `npx vitest run
+electron/main/agent/harnessInventory.static.test.ts` (fails on a malformed or unpinned matrix table, a missing or
+renamed column, a missing, duplicate or unlisted row, a cell outside the closed vocabulary, a broken anchor, and a
+floor missing from either table or differing from its constant; each rule mutation-verified; it cannot see a cell that
+is no longer true of the code, so review that).
+
 ## Agent transcript: scroll anchoring is off while it follows the end
 
 **Invariant:** `AgentPane`'s transcript carries `[overflow-anchor:none]` while `atEnd` (following), and only then.

@@ -81,7 +81,7 @@ sequenceDiagram
   size-producing path therefore treats a zero box as "no observation": a terminal fits only with a
   non-zero container and skips a same-size push.
 - **Consent is a main-process decision.** The renderer asks first (to show the disclosure without a
-  round trip at Start), but `agent:start`, `agent:restart`, `agent:change-directory` (`/cd`) and every
+  round trip at Start), but `agent:start`, `agent:restart`, `agent:reload` (`/restart`), `agent:change-directory` (`/cd`) and every
   harness terminal window resolve the directory with `realpath` once, check the record under the resolved path and start the harness
   in that resolved path, so a renderer bug or a symlink swapped after the check cannot start a harness
   in an unapproved directory.
@@ -177,6 +177,11 @@ An agent session may also have a daemon pane (kind `agent`, no pty), placed by
 `agent:start`'s optional `place` or by main's reconcile ([docs/design/mux-agent-panes.md](mux-agent-panes.md)). The renderer
 reads two facts: main's `AgentPanesReport` (`agentPanesStore`: `supported`, and per pane `live` or `ended`) and the
 topology (`muxTopologyStore`, where the pane sits). `useAgentPlacement` derives from them; nothing is stored.
+
+A proposed change, not built: [ui-mixed-windows-and-vendor-panes.md](ui-mixed-windows-and-vendor-panes.md) adds a
+vendor's own terminal program as a harness terminal window created like a native session (the New agent dialog's
+"Open in terminal", on any host). Its model where a tab is a window whatever its panes are (a placed agent would no
+longer have a tab of its own) is deferred. What follows describes the app as built.
 
 - Keys do not change: an agent tab is `agent:<id>` (no topology epoch), the strip still owns order only, and the
   mux terminal adapter lists only windows that hold a terminal pane (an agent-only window is that agent's tab).
@@ -370,13 +375,75 @@ One create path serves every host
   checked queues the start; a refused folder keeps Start disabled. The harness used last is remembered in the
   window's `localStorage` under the versioned key `agent-cockpit:agent-dialog:v1` (written merged onto a fresh
   read, only after a start succeeded; an id this build does not know is ignored); nothing else is stored.
+- **Grok: an agent tab and a terminal tab.** Grok is a native harness like the others
+  ([src/renderer/agent/AgentLauncher.tsx](../../src/renderer/agent/AgentLauncher.tsx),
+  [electron/main/agent/brokerManager.ts](../../electron/main/agent/brokerManager.ts)): Start and ↵ open an agent
+  tab, on any host the project has a presence on, and the dialog shows one fixed line in place of the approval
+  choice ("Ask (Grok asks before it edits or runs a command)", and under the options that grok's own permission
+  rules on the host can allow an action before it asks, after which the session is stopped if an open tab saw it
+  run; see
+  [agent-pane-controls.md](agent-pane-controls.md) "Grok levels and controls"). It also keeps "Open in terminal",
+  which runs grok's own terminal UI in a terminal tab
+  ([electron/main/ipc/harnessTerminal.ts](../../electron/main/ipc/harnessTerminal.ts)). The two are separate tabs:
+  there is no switch from one view to the other for grok (`harnessSwitchesViews`), because grok lets one process
+  write a session.
+  - *One approval list.* `agentConsent.grok` approves a directory for both. Its text is the terminal UI's ("cannot
+    see or answer its approvals"), the one that promises least, whichever view asks.
+  - *One writer, decided by main, in both directions and across every project on the host.* A native start of an
+    earlier session (from the list, an ended pane, a restart, a restore) reads, in order: the host's brokers (a live
+    one of this project in the same directory is attached to; one of another project or directory refuses), the
+    grok terminal panes of every project (one that runs the session refuses), and, for an id the renderer named,
+    grok's own list for the approved directory (an id it does not return, a subagent's child session included, is
+    refused). A terminal open of an earlier session reads the terminal panes, the brokers, the remembered agent
+    tabs of every project and the native starts under way, and then grok's list. Any source that cannot
+    be read refuses, on both sides, and the refusal names why it could not be read (some causes, such as a mux
+    daemon that keeps no specs, do not pass by trying again); a new session asks no holder. A restore that finds a
+    terminal tab on the session, or cannot read the terminal tabs, starts nothing and writes nothing: the tab says
+    why, and the next connect starts it once the terminal tab is closed or the read works (see "Remembered
+    sessions"). Starts of one grok session id are serialized in main. grok's own refusal of a load (`held_by_other_process`) fails the start naming the holder, and the broker
+    launched for it is stopped so it does not stay listed as that session's holder.
+  - *Not closed.* A grok started by hand outside the cockpit is seen only by grok's own refusal. A terminal pane on
+    a host whose daemon cannot be read refuses rather than guesses.
+  - *The terminal tab.* Main decides what starts: the gate takes only the directory and, for an earlier session, its
+    id; main picks a new session's id and finds the executable (`PATH`, then `~/.grok/bin`, then `~/.local/bin`;
+    nothing is run to find it); the argv is `<exe> -s <id>` or `<exe> -r <id>` and nothing else. Because `-r` of an
+    id grok does not have starts another session, an earlier one is started only after the holder reads above and
+    grok's list. Its tab is "Grok (terminal)" or "Grok · <title>"; the folder kept and the recent folder are the
+    resolved real path. It offers no Resume in place, is never a hand-off target, and input broadcast cannot be
+    turned on for it. Grok is remembered as used last after either kind of tab opened.
+- **A harness terminal on a remote host.** "Open in terminal" works on a remote project folder and on another
+  connected host chosen in the dialog, for Claude, Codex, Pi and grok, new and resumed. For a host that is not
+  connected the button is disabled with "<host> is not connected: connect it first" (a waiting tab has no terminal
+  form). It is offered only where that host's mux daemon can respawn a pane, which is also what keeps a pane's spec
+  for the holder reads. Everything is that host's: the approval (`remote:user@host:port:`, the directory resolved
+  there), Pi's tool level (the record of the tabs there), grok's holder reads and list, and the executable, which
+  the helper finds (`agent-which <claude|codex|pi|grok>`, under the login shell, nothing run; grok also in its two
+  install directories) and the pane runs by absolute path, stored as `exe` in its `resume_spec`. A harness not
+  found there, a host that cannot be asked (a helper older than `agent-which` included) or a path a pane could not
+  start refuses before any pane exists. A window on this computer as the project folder's host still runs by bare
+  name, its spec unchanged. On a remote project folder, Resume in place is offered for Claude, Codex and Pi and
+  resolves the executable again; the tab of such a window on another host is recognised from its pane's spec, asks
+  before it is closed (strip and ⌘W) and offers that Resume. The switch between the native and terminal views stays
+  on this computer. A Claude, Codex or Pi open on another host or a remote project folder notes no recent folder.
+  An absolute path does not remove the need for `PATH`: an npm-installed harness is a `#!/usr/bin/env node` script,
+  and a pane starts with the daemon's environment. So `agent-which` also answers the `PATH` it ran with, and main
+  gives the pane its absolute entries as one `PATH=` operand of the trampoline (read again at Resume, never stored;
+  left out when it is not clean or the helper sends none, and never set on this computer).
 - **No-dialog agent entries remain**: a hand-off's new agent and "beside this pane" open a pending agent tab
   that asks for the folder's approval in the tab (see "Launch and consent").
 - **What still creates through the terminal source of the project folder's host**: a hand-off's "type in a new
   terminal" for an agent on that host, a harness terminal window (the two views, the dialog's terminal path) and
   the fallback for a project with no folder. They run on the project folder's host only, through the mounted mux
-  panel as before; main keeps the folder of a pane created with a directory there too. A hand-off's new terminal
+  panel; main keeps the folder of a pane created with a directory there too. A hand-off's new terminal
   for an agent on another host is created by main on that host (see "Hand-offs").
+- **A harness window with no window to open it next to.** A harness terminal window is a new window beside the
+  shown session's current terminal pane (`terminal:new-window`). With none (a fresh project, agent tabs only,
+  the last terminal closed) the mux panel asks main for it instead: `windows:create` with
+  `harnessTerminal {harness, resume?, newSessionId?}` in the harness's directory. Main runs the same gate as for
+  every harness window (`guardHarnessSpec`: a backend that can run one; the directory approved on the window's host;
+  the Pi tool level from its own record; no agy) before anything is created, then creates the window as it does
+  any terminal. A refusal creates nothing and its reason is what the dialog or the strip shows. The folder
+  approval the dialog recorded before the create stays recorded when the create then fails.
 - **Focus.** The new terminal takes the keyboard once it is the shown tab, unless the user moved to another
   panel meanwhile; the wait ends after 6 s so a later unrelated tab never takes focus. A dialog that created a
   tab does not return focus to where it was: the tab that now shows gets it.
@@ -808,9 +875,9 @@ is reached two ways:
 ### Two views of one session
 
 - An agent tab's header offers the harness TUI where a harness terminal window exists: the mux on a local project
-  whose backend reports `harnessSupport.open`. It is hidden on remote projects (`harnessTerminalSupport` answers
-  `{open:false}` there), on a daemon that reports `{open:false}`, and on a mux project with no terminal window (a harness window is created
-  next to an existing one). A daemon that reports `{open:true, resume:false}` keeps the toggle; only Resume of a
+  whose backend reports `harnessSupport.open`. It is hidden on remote projects and agents on another host (the
+  switch is offered on this computer only) and on a daemon that reports `{open:false}`. It is offered on a mux project with no
+  terminal window too: main then creates the harness window itself (see "Creating a tab"). A daemon that reports `{open:true, resume:false}` keeps the toggle; only Resume of a
   recovered pane is refused with "this mux daemon cannot resume a pane; restart the mux to update it".
 - Order: every pre-check that can fail without side effects (backend support, directory still approved, valid
   session id) runs first; then the view being left is ended ("ended" means the backend's own close resolved: the
@@ -1014,6 +1081,12 @@ tab went with the broker although the harness still had the conversation.
   cleared when main sees the session up (attached, and idle, running or waiting)
   ([electron/main/agent/brokerManager.ts:1803](../../electron/main/agent/brokerManager.ts#L1803)), so a session that
   works is started again every time its broker is gone. A restart from the tab clears both.
+  A start refused only for now is not a failed start: a grok session a grok terminal tab holds, or whose terminal
+  tabs could not be read (`isHeldForNow`,
+  [electron/main/agent/brokerManager.ts](../../electron/main/agent/brokerManager.ts)), sets neither `halted` nor
+  `tries`. Its tab comes back not running with that reason, and every later connect asks again, so it starts by
+  itself once the terminal tab is closed. Written as `halted`, one terminal tab open during one connect would have
+  kept the agent tab from ever starting again by itself.
 - **A tab that is not running** (its restore settled without starting it) is an ordinary agent tab whose link is `not-running`: the pane says why
   ("The session host is not running (reason)."), and offers Restart, which resumes from the remembered facts, and
   Close tab, which removes the entry. Entries leave only when the user closes the tab, when the plan forgets them, or

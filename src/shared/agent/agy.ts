@@ -141,7 +141,7 @@ export function agyVersionAtLeast(have: string, need: string = AGY_MIN_VERSION):
  * The config options the cockpit may set with `session/set_config_option` (inventory rank 29): the model and the
  * thinking level, and nothing else. `mode` above all is never set this way: agy changes the permission mode for it
  * without a `current_mode_update` [P, CP fake], so the level would change behind the mode rule. The adapter's client
- * and the helper's proxy (`acpConfigIDs`, `remote-helper/agent_acp.go`) both refuse every other id.
+ * and the helper's proxy (`acpAgyTable.configIDs`, `remote-helper/agent_acp.go`) both refuse every other id.
  */
 export const AGY_CONFIG_IDS = ['model', 'thought_level'] as const;
 export type AgyConfigId = (typeof AGY_CONFIG_IDS)[number];

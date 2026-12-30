@@ -17,6 +17,7 @@
  */
 
 import { unknownHarness, type HarnessId } from './types';
+import { GROK_FALLBACK_LEVEL, GROK_LEVEL_SETTING, isGrokLevel, type GrokLevel } from './grok';
 import { AGY_AUTO_DESCRIPTION, AGY_FALLBACK_LEVEL, AGY_LEVEL_SETTING, AGY_OFFERED_MODES, agyLevelDangerous, DEFAULT_AGY_LEVEL, isAgyLevel, type AgyLevel } from './agy';
 
 export const CLAUDE_PERMISSION_MODES = ['default', 'dontAsk', 'acceptEdits', 'auto', 'plan', 'bypassPermissions'] as const;
@@ -50,6 +51,7 @@ export const PERMISSION_SETTING = {
   codex: 'permissions',
   pi: 'toolAccess',
   agy: AGY_LEVEL_SETTING,
+  grok: GROK_LEVEL_SETTING,
 } as const;
 export const PERMISSION_SETTING_IDS: readonly string[] = Object.values(PERMISSION_SETTING);
 
@@ -205,6 +207,8 @@ export function isDangerousPermissionChoice(settingId: string, value: string): b
   if (settingId === PERMISSION_SETTING.pi) return value !== 'tools-read-only';
   // agy: Skip permissions, anything that is not one of the modes the pane may offer, and Auto when its tone says so.
   if (settingId === PERMISSION_SETTING.agy) return agyLevelDangerous(value) || !(AGY_OFFERED_MODES as readonly string[]).includes(value);
+  // grok: Ask is the one level on offer; anything else (Auto, always approve, yolo, bypass) is not a level it is given.
+  if (settingId === PERMISSION_SETTING.grok) return !isGrokLevel(value);
   return false;
 }
 
@@ -221,6 +225,11 @@ export interface AgentPermissions {
    * of its own uses (those read the session's record, else Ask): this default may be Skip permissions.
    */
   agy: { agyLevel: AgyLevel };
+  /**
+   * The level a NEW grok session starts at. Optional, and absent reads Ask ({@link GROK_FALLBACK_LEVEL}): Ask is the
+   * one grok level on offer, so no build writes this key yet and nothing is stored for it.
+   */
+  grok?: { grokLevel: GrokLevel };
 }
 
 /** The start values one session is given (only its own harness's fields). */
@@ -234,6 +243,8 @@ export interface StartPermissions {
   toolAccess?: PiToolAccess;
   /** agy only: the level the session starts at; absent means Ask. */
   agyLevel?: AgyLevel;
+  /** grok only: the level the process is started at; absent means Ask (the start with grok's Ask variable). */
+  grokLevel?: GrokLevel;
 }
 
 /**
@@ -369,7 +380,7 @@ export function parseAgentPermissions(v: unknown): AgentPermissions | null {
   const claude = record(o?.['claude']);
   const codex = record(o?.['codex']);
   if (!o || !claude || !codex) return null;
-  if (Object.keys(o).some((k) => k !== 'claude' && k !== 'codex' && k !== 'agy')) return null;
+  if (Object.keys(o).some((k) => k !== 'claude' && k !== 'codex' && k !== 'agy' && k !== 'grok')) return null;
   if (Object.keys(claude).some((k) => k !== 'permissionMode')) return null;
   // agy is optional (absent: Ask, the strict reading); named, it holds exactly a level Preferences offers.
   let agy: AgentPermissions['agy'] = { agyLevel: AGY_FALLBACK_LEVEL };
@@ -378,13 +389,20 @@ export function parseAgentPermissions(v: unknown): AgentPermissions | null {
     if (!a || Object.keys(a).some((k) => k !== 'agyLevel') || !isAgyDefaultLevel(a['agyLevel'])) return null;
     agy = { agyLevel: a['agyLevel'] };
   }
+  // grok is optional too (absent: Ask); named, it holds exactly a level grok is offered.
+  let grok: Pick<AgentPermissions, 'grok'> = {};
+  if ('grok' in o) {
+    const g = record(o['grok']);
+    if (!g || Object.keys(g).some((k) => k !== 'grokLevel') || !isGrokLevel(g['grokLevel'])) return null;
+    grok = { grok: { grokLevel: g['grokLevel'] } };
+  }
   if (Object.keys(codex).some((k) => k !== 'approvalPolicy' && k !== 'sandbox' && k !== 'approvalsReviewer')) return null;
   const { permissionMode } = claude;
   const { approvalPolicy, sandbox, approvalsReviewer } = codex;
   if (!isClaudePermissionMode(permissionMode) || !isCodexApprovalPolicy(approvalPolicy) || !isCodexSandbox(sandbox)) return null;
   // Named but not a reviewer (the legacy alias included: Preferences never writes it) is refused.
   if (approvalsReviewer !== undefined && !isCodexReviewer(approvalsReviewer)) return null;
-  return { claude: { permissionMode }, codex: { approvalPolicy, sandbox, ...reviewerField(approvalsReviewer) }, agy };
+  return { claude: { permissionMode }, codex: { approvalPolicy, sandbox, ...reviewerField(approvalsReviewer) }, agy, ...grok };
 }
 
 /**
@@ -402,6 +420,7 @@ export function normalizeAgentPermissions(v: unknown): AgentPermissions {
   const claude = record(o?.['claude']);
   const codex = record(o?.['codex']);
   const agy = record(o?.['agy']);
+  const grok = record(o?.['grok']);
   const ask = ASK_PERMISSIONS;
   return {
     claude: { permissionMode: isClaudePermissionMode(claude?.['permissionMode']) ? claude['permissionMode'] : ask.claude.permissionMode },
@@ -411,6 +430,8 @@ export function normalizeAgentPermissions(v: unknown): AgentPermissions {
       ...reviewerField(codex?.['approvalsReviewer']),
     },
     agy: { agyLevel: isAgyDefaultLevel(agy?.['agyLevel']) ? agy['agyLevel'] : ask.agy.agyLevel },
+    // Kept only when stored and valid; absent reads Ask where it is used ({@link startPermissionsFor}).
+    ...(isGrokLevel(grok?.['grokLevel']) ? { grok: { grokLevel: grok['grokLevel'] } } : {}),
   };
 }
 
@@ -481,6 +502,10 @@ export function startPermissionsFor(harness: HarnessId, p: AgentPermissions): St
     case 'agy':
       // Only a NEW session's level (decision Q2); a restore, a restart and a reattach read the session's record.
       return { agyLevel: p.agy.agyLevel };
+    case 'grok':
+      // Ask unless a stored value names another offered level (none exists yet). A grok terminal pane takes no level
+      // from the cockpit: only the native session reads this.
+      return { grokLevel: p.grok?.grokLevel ?? GROK_FALLBACK_LEVEL };
     default:
       return unknownHarness(harness);
   }

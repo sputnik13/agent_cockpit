@@ -721,6 +721,64 @@ describe('every start that is not a new session reads the record (AT28)', () => 
   });
 });
 
+describe('a typed /restart (docs/design/agent-pane-controls.md "Restart in place")', () => {
+  it('agy is stopped and started again loading the same session at its recorded level, the model picked set again; nothing is sent', async () => {
+    const a = app();
+    const root = newRoot();
+    const { id, sid } = await started(a, root);
+    await turn(a.m, ref(id), 'hello');
+    expect(await a.m.setModel(ref(id), 'model-b')).toMatchObject({ ok: true });
+    await until(() => a.m.snapshot(ref(id))?.currentModel === 'model-b', 'model-b in use');
+    const pid = agyLog(root).find((l) => l.kind === 'start')!.pid!;
+    expect(await a.m.reload(ref(id), async (_h, r) => r)).toEqual({ resumed: true });
+    await until(() => up(a.m, ref(id)) && a.m.snapshot(ref(id))?.currentModel === 'model-b', 'up again on model-b');
+    expect(alive(pid)).toBe(false);
+    expect(starts(root)).toEqual([ASK, ASK]);
+    expect(calls(root, 'session/load').map((c) => c.arg)).toEqual([sid]);
+    expect(calls(root, 'session/prompt')).toHaveLength(1);
+    expect(calls(root, 'session/set_config_option').map((c) => c.arg)).toEqual(['model=model-b', 'model=model-b']);
+    expect(texts(a.m, ref(id))).toEqual(['user:hello', 'agy:ok hello']);
+    await a.m.close(ref(id));
+  });
+
+  it('a model change still on its way when Skip permissions is picked is answered by the old agy first, never lost', async () => {
+    const a = app();
+    const root = newRoot();
+    const { id } = await started(a, root);
+    await turn(a.m, ref(id), 'hello');
+    const mm = a.m as unknown as { issue: (...x: unknown[]) => Promise<unknown> };
+    const issue = mm.issue.bind(a.m);
+    let release!: () => void;
+    const gate = new Promise<void>((done) => (release = done));
+    mm.issue = async (...x: unknown[]) => {
+      if ((x[1] as { op?: string }).op === 'model') await gate;
+      return issue(...x);
+    };
+    const model = a.m.setModel(ref(id), 'model-b');
+    const skip = a.m.setAgyLevel(ref(id), 'skip-permissions', async (_h, r) => r);
+    await new Promise((done) => setTimeout(done, 100));
+    release();
+    expect(await model).toMatchObject({ ok: true });
+    expect(await skip).toEqual({ ok: true });
+    await until(() => up(a.m, ref(id)) && a.m.snapshot(ref(id))?.currentModel === 'model-b', 'up again on model-b');
+    await a.m.close(ref(id));
+  });
+
+  it('the one-writer check after consent cannot be read: refused, and nothing is stopped or started', async () => {
+    const u = unlisting(client);
+    u.down.on = false;
+    const a = app({ client: u.client });
+    const root = newRoot();
+    const { id } = await started(a, root);
+    await turn(a.m, ref(id), 'hello');
+    await expect(a.m.reload(ref(id), async (_h, r) => ((u.down.on = true), r))).rejects.toThrow(AGY_LIST_FAILED);
+    u.down.on = false;
+    expect(starts(root)).toHaveLength(1);
+    expect(agyRunning(root)).toBe(true);
+    await a.m.close(ref(id));
+  });
+});
+
 describe('Skip permissions of a live process comes from the helper (AT24)', () => {
   it.each([
     ['says Ask', (r: PermissionRecord, id: string) => r.set(id, { agyLevel: 'default' })],

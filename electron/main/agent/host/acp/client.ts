@@ -1,10 +1,11 @@
 /**
- * The cockpit's ACP client: JSON-RPC 2.0, one message per line, over the broker's view of `agy acp`
+ * The cockpit's ACP client: JSON-RPC 2.0, one message per line, over the broker's view of `agy acp` or `grok agent stdio`
  * (docs/design/agent-pane-controls.md "Adapter: methods and events"). Hand-written; no dependency.
  *
- * - One write site ({@link AcpClient.write}). A request or notification outside {@link ACP_CLIENT_REQUESTS} and
- *   {@link ACP_CLIENT_NOTIFICATIONS} is refused there; an answer is written only to a request agy made of this view and
- *   that this view has not answered yet (first answer wins). Every line carries `"jsonrpc":"2.0"`.
+ * - One write site ({@link AcpClient.write}). A request or notification outside the harness's table (`AcpHarnessTable`;
+ *   named by the caller) is refused there; an answer is written only to a request the harness made of this view and
+ *   that this view has not answered yet (first answer wins), and a result only to a request of a method in the row's
+ *   `agentRequests` (any other is answered only with an error). Every line carries `"jsonrpc":"2.0"`.
  * - Every request id carries this view's nonce; an answer to another id (an earlier view's, or one this view did not
  *   send) is ignored.
  * - A request with no answer in time fails (a prompt has no time limit: its answer is the turn's end); every request
@@ -12,16 +13,12 @@
  * - Nothing a line holds is logged: not an answer, not an unknown update, not an elicitation's text.
  */
 import {
-  ACP_CLIENT_NOTIFICATIONS,
-  ACP_CLIENT_REQUESTS,
+  type AcpHarnessTable,
   AcpError,
-  type AcpClientNotification,
-  type AcpClientRequest,
   type AcpMessage,
   type JsonRpcId,
 } from './protocol';
 import type { AcpTransport, AcpViewEnd } from './transport';
-import { isAgyConfigId } from '@shared/agent/agy';
 
 export const ACP_REQUEST_TIMEOUT_MS = 60_000;
 
@@ -47,20 +44,43 @@ const idKey = (id: JsonRpcId): string => JSON.stringify(id);
  * `session/set_config_option` only as `{sessionId, configId, value}` with a config id of `AGY_CONFIG_IDS`: never
  * `mode`, which changes agy's permission mode with no `current_mode_update` [P, CP fake]. The helper refuses the same.
  */
-function checkConfigParams(params: unknown): void {
-  const p = params && typeof params === 'object' && !Array.isArray(params) ? (params as Record<string, unknown>) : null;
+function checkConfigParams(params: unknown, table: AcpHarnessTable): void {
+  const p = asRecord(params);
   const keys = p ? Object.keys(p).sort().join(',') : '';
-  if (!p || keys !== 'configId,sessionId,value' || !isAgyConfigId(p['configId']) || typeof p['value'] !== 'string' || typeof p['sessionId'] !== 'string') {
-    throw new Error('the Antigravity adapter sets only the model and the thinking level');
+  if (!p || keys !== 'configId,sessionId,value' || typeof p['configId'] !== 'string' || !table.configIds.includes(p['configId']) || typeof p['value'] !== 'string' || typeof p['sessionId'] !== 'string') {
+    throw new Error(table.label === undefined ? 'the Antigravity adapter sets only the model and the thinking level' : `the ${table.label} adapter sets only ${table.configIds.length === 1 ? `the ${table.configIds[0]}` : table.configIds.join(' and ')}`);
   }
+}
+
+const asRecord = (v: unknown): Record<string, unknown> | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+
+/** A request of the row's `paramKeys`: exactly those keys, each a string (the helper refuses the same). */
+function checkKeyedParams(method: string, params: unknown, keys: readonly string[], label: string): void {
+  const p = asRecord(params);
+  const ok = p !== null && Object.keys(p).sort().join(',') === [...keys].sort().join(',') && keys.every((k) => typeof p[k] === 'string');
+  if (!ok) throw new Error(`the ${label} adapter sends ${method} only with ${keys.join(', ')}`);
+}
+
+/** `session/cancel` of a row with `cancelMeta`: exactly `{sessionId, _meta: {cancelSubagents: boolean}}`. */
+function checkCancelMeta(params: unknown, label: string): void {
+  const p = asRecord(params);
+  const meta = asRecord(p?.['_meta']);
+  const ok =
+    p !== null &&
+    Object.keys(p).sort().join(',') === '_meta,sessionId' &&
+    typeof p['sessionId'] === 'string' &&
+    meta !== null &&
+    Object.keys(meta).join(',') === 'cancelSubagents' &&
+    typeof meta['cancelSubagents'] === 'boolean';
+  if (!ok) throw new Error(`the ${label} adapter cancels only with _meta.cancelSubagents set`);
 }
 const isId = (v: unknown): v is JsonRpcId => typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v));
 
 export class AcpClient {
   private n = 0;
   private readonly waiting = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer?: NodeJS.Timeout }>();
-  /** agy's requests to this view that it has not answered yet, by id. */
-  private readonly asked = new Set<string>();
+  /** The harness's requests to this view that it has not answered yet: their method, by id. */
+  private readonly asked = new Map<string, string>();
   private closed: Error | null = null;
 
   constructor(
@@ -69,6 +89,8 @@ export class AcpClient {
     readonly nonce: string,
     private readonly handlers: AcpHandlers,
     private readonly timeoutMs = ACP_REQUEST_TIMEOUT_MS,
+    /** What this harness may send: its row of the per-harness tables. Required: no caller gets a harness's allowlist by omission. */
+    private readonly table: AcpHarnessTable,
   ) {
     transport.onLine((l) => {
       try {
@@ -85,6 +107,10 @@ export class AcpClient {
     });
   }
 
+  private get label(): string {
+    return this.table.label ?? 'Antigravity';
+  }
+
   /** Whether `id` is one of this view's request ids. */
   isOwn(id: unknown): boolean {
     return typeof id === 'string' && id.startsWith(`${this.nonce}-`);
@@ -98,7 +124,7 @@ export class AcpClient {
    * stream order, not a microtask later. A request answered with a result passes it as the second argument.
    */
   request<T = unknown>(
-    method: AcpClientRequest,
+    method: string,
     params: unknown,
     opts: { timeoutMs?: number | null; onId?: (id: string) => void; onSettled?: (err: Error | null, result?: unknown) => void } = {},
   ): Promise<T> {
@@ -123,7 +149,7 @@ export class AcpClient {
       if (limit !== null) {
         entry.timer = setTimeout(() => {
           this.waiting.delete(idKey(id));
-          entry.reject(new AcpTimeoutError(`agy did not answer ${method}`));
+          entry.reject(new AcpTimeoutError(`${this.table.short ?? 'agy'} did not answer ${method}`));
         }, limit);
         entry.timer.unref?.();
       }
@@ -138,7 +164,7 @@ export class AcpClient {
     });
   }
 
-  notify(method: AcpClientNotification, params: unknown): void {
+  notify(method: string, params: unknown): void {
     this.write({ method, params });
   }
 
@@ -163,7 +189,11 @@ export class AcpClient {
 
   private answer(id: JsonRpcId, body: { result?: unknown; error?: unknown }): void {
     const key = idKey(id);
-    if (!this.asked.has(key)) throw new Error('that request is not waiting for an answer from this view');
+    const method = this.asked.get(key);
+    if (method === undefined) throw new Error('that request is not waiting for an answer from this view');
+    // A result only to a request the row lists: grok's `fs/*` or `terminal/*` request (a capability the cockpit
+    // never offers) can be refused, never served.
+    if (body.result !== undefined && !this.table.agentRequests.includes(method)) throw new Error(`the ${this.label} adapter does not answer ${method}`);
     this.write({ id, ...body });
     this.asked.delete(key);
   }
@@ -172,9 +202,12 @@ export class AcpClient {
   private write(msg: { id?: JsonRpcId; method?: string; params?: unknown; result?: unknown; error?: unknown }): void {
     if (this.closed) throw this.closed;
     if (msg.method !== undefined) {
-      const allowed = msg.id !== undefined ? (ACP_CLIENT_REQUESTS as readonly string[]) : (ACP_CLIENT_NOTIFICATIONS as readonly string[]);
-      if (!allowed.includes(msg.method)) throw new Error(`the Antigravity adapter does not send ${msg.method}`);
-      if (msg.method === 'session/set_config_option') checkConfigParams(msg.params);
+      const allowed = msg.id !== undefined ? this.table.requests : this.table.notifications;
+      if (!allowed.includes(msg.method)) throw new Error(`the ${this.label} adapter does not send ${msg.method}`);
+      if (msg.method === 'session/set_config_option') checkConfigParams(msg.params, this.table);
+      const keyed = this.table.paramKeys;
+      if (msg.id !== undefined && keyed && Object.prototype.hasOwnProperty.call(keyed, msg.method)) checkKeyedParams(msg.method, msg.params, keyed[msg.method]!, this.label);
+      if (msg.id === undefined && msg.method === 'session/cancel' && this.table.cancelMeta) checkCancelMeta(msg.params, this.label);
     } else if (msg.id === undefined || (msg.result === undefined) === (msg.error === undefined)) {
       throw new Error('not a JSON-RPC message');
     }
@@ -205,8 +238,8 @@ export class AcpClient {
       if (!isId(m.id)) return this.handlers.record(null);
       const key = idKey(m.id);
       if (!this.asked.has(key)) {
-        if (this.asked.size >= ASKED_MAX) this.asked.delete(this.asked.values().next().value!);
-        this.asked.add(key);
+        if (this.asked.size >= ASKED_MAX) this.asked.delete(this.asked.keys().next().value!);
+        this.asked.set(key, m.method);
       }
       return this.handlers.request(m.id, m.method, m.params, seq);
     }
@@ -216,7 +249,7 @@ export class AcpClient {
       if (!w) return; // another view's answer, or one to nothing this view waits for
       this.waiting.delete(idKey(m.id));
       if (w.timer) clearTimeout(w.timer);
-      if (m.error) w.reject(new AcpError(typeof m.error.code === 'number' ? m.error.code : undefined, typeof m.error.message === 'string' ? m.error.message : 'agy refused the request'));
+      if (m.error) w.reject(new AcpError(typeof m.error.code === 'number' ? m.error.code : undefined, typeof m.error.message === 'string' ? m.error.message : `${this.table.short ?? 'agy'} refused the request`, m.error.data));
       else w.resolve(m.result);
       return;
     }

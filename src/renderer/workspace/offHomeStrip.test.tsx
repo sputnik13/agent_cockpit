@@ -78,7 +78,7 @@ import { localProject, seedProjects } from '../testing/locationFixtures';
 import { useWorkspaceTabsStore } from './workspaceTabsStore';
 import { useUnifiedStrip } from './useUnifiedStrip';
 import { UnifiedTabStrip } from './UnifiedTabStrip';
-import { useTerminalWindowsStore } from '../windows/terminalWindowsStore';
+import { useTerminalWindowsStore, watchTerminalWindows } from '../windows/terminalWindowsStore';
 import { applyScopeStatus } from '../windows/scopeStatusStore';
 import { useWaitingTabsStore } from '../windows/waitingTabsStore';
 import { useHostsStore } from '../hosts/hostsStore';
@@ -159,6 +159,28 @@ describe('off-home windows in the strip', () => {
     expect(result.current.tabs.map((t) => t.id)).toEqual([HOST_TAB, 'term:mux:e:w1']);
     act(() => useTerminalWindowsStore.getState().set('p1', []));
     expect(useWorkspaceTabsStore.getState().byProject.p1!.order).not.toContain(HOST_TAB);
+  });
+
+  it('leaves the strip when main says its record is gone (its shell exited)', async () => {
+    let changed: (e: { projectId: string }) => void = () => undefined;
+    (window as unknown as { api: unknown }).api = {
+      windows: {
+        listTerminals: h.listTerminals.mockResolvedValue([]),
+        onChanged: (handler: typeof changed) => {
+          changed = handler;
+          return () => undefined;
+        },
+      },
+    };
+    const off = watchTerminalWindows();
+    useTerminalWindowsStore.getState().set('p1', [rec()]);
+    useWorkspaceTabsStore.getState().setOrder('p1', [HOST_TAB, 'term:mux:e:w1']);
+    const { result } = renderHook(() => useUnifiedStrip('p1'));
+    expect(result.current.tabs.map((t) => t.id)).toEqual([HOST_TAB, 'term:mux:e:w1']);
+    await act(async () => changed({ projectId: 'p1' }));
+    expect(result.current.tabs.map((t) => t.id)).toEqual(['term:mux:e:w1']);
+    expect(useWorkspaceTabsStore.getState().byProject.p1!.order).not.toContain(HOST_TAB);
+    off();
   });
 
   it('a saved off-home active tab stays active over the home backend’s current window', () => {

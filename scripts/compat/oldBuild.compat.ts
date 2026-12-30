@@ -47,6 +47,11 @@ const OPS = {
  * (must match AWAY and `hostIdOf` in electron/main/store/step4Migration.test.ts).
  */
 const AWAY = { projectId: 'p-local-1', agentId: 'agent-x1', hostId: 'h-build' };
+/**
+ * A native grok tab the new build opened on its project folder's host (must match GROK in
+ * electron/main/store/step4Migration.test.ts).
+ */
+const GROK = { projectId: 'p-local-1', agentId: 'agent-g1' };
 /** A tab the version-2 reader opens itself for the same project, so that it rewrites both files. */
 const V2_WRITE = { agentId: 'agent-v2w', sessionId: 'sess-v2w0-aaaa' };
 type Conn = { kind: 'local' } | { kind: 'remote'; user: string; host: string; port: number };
@@ -104,6 +109,12 @@ for (const vintage of VINTAGES) {
     };
     const listed = listOn(db).map((p) => p.id);
     obs.listed = listed;
+
+    // ---- whether this build knows grok as a harness id (the new build's grok tab is judged by it) ----
+    const sharedTypes = join(MAIN, '..', '..', 'src', 'shared', 'agent', 'types.ts');
+    const T = existsSync(sharedTypes) ? ((await import(/* @vite-ignore */ sharedTypes)) as { HARNESS_IDS?: readonly string[] }) : null;
+    const knowsGrok = Array.isArray(T?.HARNESS_IDS) && T.HARNESS_IDS.includes('grok');
+    obs.grok = { knows: knowsGrok };
 
     // ---- a panel pin on another host, as this build shows it ----
     // The current build stored p-local-2's panels pinned to a location on a host other than its folder's (must
@@ -234,7 +245,10 @@ for (const vintage of VINTAGES) {
       for (const f of ['store.db', 'store.db-wal', 'store.db-shm', 'agent-windows.json', 'agent-pane-resume.json']) {
         if (existsSync(join(DIR, f))) copyFileSync(join(DIR, f), join(copy, f));
       }
-      const WR = (await import(/* @vite-ignore */ join(MAIN, 'agent/windowRegistry.ts'))) as { WindowRegistry: new (o: unknown) => unknown };
+      const WR = (await import(/* @vite-ignore */ join(MAIN, 'agent/windowRegistry.ts'))) as {
+        WindowRegistry: new (o: unknown) => unknown;
+        agentWindowInfo?: (r: unknown) => { harness?: unknown };
+      };
       const AH = (await import(/* @vite-ignore */ join(MAIN, 'agent/agentHome.ts'))) as { typedAddress: (c: unknown) => unknown };
       const MM = (await import(/* @vite-ignore */ join(MAIN, 'store/modelMeta.ts'))) as {
         MODEL_META_KEYS: { agentResumeMirror: string };
@@ -286,6 +300,19 @@ for (const vintage of VINTAGES) {
         wrote:
           v2.profiles[manifest.profileA]?.['local']?.[V2_WRITE.agentId]?.['sessionId'] === V2_WRITE.sessionId &&
           v1?.profiles?.[manifest.profileA]?.[AWAY.projectId]?.[V2_WRITE.agentId] !== undefined,
+        // The new build's native grok tab, after this build's open and its rewrite of the file.
+        grok: (() => {
+          const record = cdb.prepare('SELECT * FROM agent_cockpit_windows WHERE id = ?').get(GROK.agentId) ?? null;
+          const registry = new WR.WindowRegistry({ db: () => cdb, warn: () => undefined }) as { get?: (id: string) => unknown };
+          const row = typeof registry.get === 'function' ? registry.get(GROK.agentId) : null;
+          return {
+            knows: knowsGrok,
+            listed: Object.values(tabs).flat().includes(GROK.agentId),
+            entry: v2.profiles[manifest.profileA]?.['local']?.[GROK.agentId] ?? null,
+            record,
+            info: row && typeof WR.agentWindowInfo === 'function' ? WR.agentWindowInfo(row) : null,
+          };
+        })(),
       };
       cdb.close();
     }

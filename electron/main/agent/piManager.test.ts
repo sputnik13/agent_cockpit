@@ -564,6 +564,84 @@ describe('every start reads the record (PT17)', () => {
   });
 });
 
+describe('a typed /restart (docs/design/agent-pane-controls.md "Restart in place")', () => {
+  it('a thinking change still on its way when the tool level is changed is answered by the old Pi first, never lost', async () => {
+    const { m } = app();
+    const root = newRoot();
+    const id = await m.start({ projectId: 'p1', harness: 'pi', root, title: 'T' });
+    const r = ref(id);
+    await until(() => up(m, r) && m.snapshot(r)?.settings.some((x) => x.id === 'thinking') === true, 'idle');
+    // Hold the change on its way (the manager's own send), then ask for the restarting change.
+    const mm = m as unknown as { issue: (...a: unknown[]) => Promise<unknown> };
+    const issue = mm.issue.bind(m);
+    let release!: () => void;
+    const gate = new Promise<void>((done) => (release = done));
+    mm.issue = async (...a: unknown[]) => {
+      if ((a[1] as { op?: string }).op === 'setting') await gate;
+      return issue(...a);
+    };
+    const thinking = m.setSetting(r, 'thinking', 'high');
+    const tools = m.setToolAccess(r, 'tools-read-only', async (_h, dir) => dir);
+    await new Promise((done) => setTimeout(done, 100));
+    release();
+    expect(await thinking).toMatchObject({ ok: true });
+    expect(await tools).toEqual({ ok: true });
+    expect(commands(root, 'set_thinking_level')).toBe(1);
+    await m.close(r);
+  });
+
+  it('Pi is stopped and started again on the same session at its recorded level, with its history; nothing is sent', async () => {
+    const told: string[] = [];
+    const g = rig(client, memoryPermissionRecord(), {
+      expectEnd: (r) => told.push(`expect ${r.agentId}`),
+      cancelExpectEnd: (r) => told.push(`cancel ${r.agentId}`),
+      ended: (r) => told.push(`ended ${r.agentId}`),
+    });
+    const root = newRoot();
+    const id = await g.m.start({ projectId: g.pid, harness: 'pi', root, title: 'T' });
+    await until(() => up(g.m, g.r(id)), 'idle');
+    await turn(g.m, g.r(id), 'hello', root);
+    const sid = sessionIdOf(starts(root)[0]!);
+    expect(await g.m.setToolAccess(g.r(id), 'tools-read-only', async (_h, r) => r)).toEqual({ ok: true });
+    await until(() => up(g.m, g.r(id)), 'read-only');
+    told.length = 0;
+    // A turn runs: refused by the restart rule, before the directory is checked; nothing stopped.
+    expect(await g.m.send(g.r(id), 'slow')).toMatchObject({ ok: true });
+    await until(() => g.m.snapshot(g.r(id))?.state === 'running', 'running');
+    const asked: string[] = [];
+    await expect(g.m.reload(g.r(id), async (_h, r) => (asked.push(r), r))).rejects.toThrow(
+      '/restart restarts Pi on this session: wait for the turn to end, or interrupt it.',
+    );
+    expect(asked).toEqual([]);
+    expect(await g.m.interrupt(g.r(id))).toMatchObject({ ok: true });
+    await until(() => up(g.m, g.r(id)), 'idle after the abort');
+    const prompts = commands(root, 'prompt');
+    expect(await g.m.reload(g.r(id), async (_h, r) => (asked.push(r), r))).toEqual({ resumed: true });
+    await until(() => up(g.m, g.r(id)), 'up again');
+    expect(asked).toEqual([root]);
+    expect(starts(root)).toEqual([full(sid), readOnly(sid), readOnly(sid)]);
+    expect(g.m.snapshot(g.r(id))?.session?.setup?.permissionMode).toBe('tools-read-only');
+    expect(texts(g.m, g.r(id))).toContain('user:hello');
+    expect(commands(root, 'prompt')).toBe(prompts);
+    expect(told).toEqual([`expect ${id}`, `cancel ${id}`]);
+    expect(g.store.get(g.pid, id)?.halted ?? null).toBeNull();
+    await g.panes.close(g.r(id));
+  });
+
+  it('a Pi session with no conversation yet starts as a new session in the same tab', async () => {
+    const g = rig();
+    const root = newRoot();
+    const id = await g.m.start({ projectId: g.pid, harness: 'pi', root, title: 'T' });
+    await until(() => up(g.m, g.r(id)), 'idle');
+    expect(await g.m.reload(g.r(id), async (_h, r) => r)).toEqual({ resumed: false });
+    await until(() => up(g.m, g.r(id)), 'up again');
+    const [first, second] = starts(root);
+    expect(second).toBeDefined();
+    expect(sessionIdOf(second!)).not.toBe(sessionIdOf(first!));
+    await g.panes.close(g.r(id));
+  });
+});
+
 describe('changing the tool level (PT18)', () => {
   it('only while idle; the session is gone before the record is written; Pi restarts under the same ids', async () => {
     const base = memoryPermissionRecord();

@@ -12,14 +12,19 @@ const h = vi.hoisted(() => ({
   topology: vi.fn(),
   destroyWindow: vi.fn(),
   newWindow: vi.fn(),
+  windowsCreate: vi.fn(),
 }));
 
-vi.mock('../providerClient', async () =>
-  (await import('../testing/muxPanelMocks')).providerClientMock({
+vi.mock('../providerClient', async () => {
+  const mock = await (await import('../testing/muxPanelMocks')).providerClientMock({
     terminal: { newWindow: h.newWindow },
     muxSessions: { topology: h.topology, destroyWindow: h.destroyWindow },
-  }),
-);
+  });
+  return {
+    ...mock,
+    agentCockpit: { ...mock.agentCockpit, windows: { create: h.windowsCreate, terminalFolders: async () => ({}) } },
+  };
+});
 vi.mock('./XtermView', () => ({ XtermView: () => null }));
 vi.mock('../sessions', () => ({ SessionsDialog: () => null }));
 
@@ -29,6 +34,7 @@ import { TerminalPanel } from './TerminalPanel';
 import { useMuxTopologyStore } from './muxTopologyStore';
 import { useTerminalsStore } from './terminalsStore';
 import { registerUnifiedClose } from '../workspace/unifiedTabNav';
+import { terminalTabsSource } from '../workspace/terminalTabsSource';
 import { mountMuxPanel, setupMuxPanelTest, windowsSnapshot as snap } from '../testing/muxPanelHarness';
 
 async function mount(windowIds: string[]) {
@@ -43,6 +49,7 @@ setupMuxPanelTest({
     h.topology.mockReset();
     h.destroyWindow.mockReset();
     h.newWindow.mockReset();
+    h.windowsCreate.mockReset();
   },
 });
 
@@ -136,12 +143,7 @@ describe('closing the last mux window (U12, UT17)', () => {
     });
     expect(created).not.toBeNull();
     expect(keysOf()).toEqual([created]);
-    // A harness window needs a window to start from: it is still refused, never a half-made root.
-    let second: string | null = 'unset';
-    await act(async () => {
-      second = await actions.create('/repo', { harness: 'claude', cwd: '/repo', resume: 's' });
-    });
-    expect(second).toBeNull();
+    expect(h.windowsCreate).not.toHaveBeenCalled();
   });
 
   it('a first look whose empty topology was already committed by someone else starts no shell', async () => {
@@ -196,6 +198,59 @@ describe('MuxTabActions.create with a harness', () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     await expect(actions.create('/repo', spec)).resolves.toBe('k-w2');
     spy.mockRestore();
+  });
+
+  const made = { ok: true, kind: 'terminal', hostId: 'local', scopeId: 'p1', directory: '/repo', terminalId: 'k-w1' };
+
+  it('with no window to open one next to, asks main to create it and resolves to its pane key', async () => {
+    const actions = await mount([]);
+    h.windowsCreate.mockResolvedValue(made);
+    h.topology.mockResolvedValue(snap(2, ['w1']));
+    let id: string | null = null;
+    await act(async () => {
+      id = await actions.create('/repo', { ...spec, toolAccess: 'tools-read-only' });
+    });
+    expect(id).toBe('k-w1');
+    expect(h.windowsCreate).toHaveBeenCalledWith({
+      projectId: 'p1',
+      hostId: 'local',
+      kind: 'terminal',
+      directory: '/repo',
+      harnessTerminal: { harness: 'claude', resume: 'sess-1' },
+    });
+    expect(useTerminalsStore.getState().byProject.p1?.keys).toEqual(['k-w1']);
+    expect(h.newWindow).not.toHaveBeenCalled();
+  });
+
+  it('after the last window closed it is created the same way, and the strip source names its window', async () => {
+    const actions = await mount(['w1']);
+    h.destroyWindow.mockImplementation(async () => {
+      h.topology.mockResolvedValue(snap(2, []));
+      return snap(2, []);
+    });
+    await act(async () => {
+      await actions.close('w1');
+      await new Promise((r) => setTimeout(r, 120));
+    });
+    // The window main creates, and its pane key as `windowsSnapshot` names it.
+    const after = snap(3, ['w9']);
+    const key = after.sessions[0]!.windows[0]!.panes[0]!.key;
+    h.windowsCreate.mockResolvedValue({ ...made, terminalId: key });
+    h.topology.mockResolvedValue(after);
+    let windowId: string | null = null;
+    await act(async () => {
+      windowId = await terminalTabsSource('p1').create('/repo', spec);
+    });
+    expect(windowId).toBe('w9');
+  });
+
+  it("rejects with main's own reason when main refuses the create, through the strip source too", async () => {
+    await mount([]);
+    h.windowsCreate.mockResolvedValue({ ok: false, reason: 'failed', message: 'The terminal could not be opened: daemon down' });
+    await act(async () => {
+      await expect(terminalTabsSource('p1').create('/repo', spec)).rejects.toThrow('daemon down');
+    });
+    expect(useTerminalsStore.getState().byProject.p1?.keys ?? []).toEqual([]);
   });
 
   it('rejects with the daemon refusal and creates nothing', async () => {

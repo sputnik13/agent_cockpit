@@ -11,10 +11,14 @@
  * - on a host other than the project folder's, the answer's window record is listed at once (its attachment's
  *   body mounts from it) and the records are read again in the background.
  *
+ * With `harnessTerminal` the window runs that harness session (the New agent dialog's "Open in terminal" when the
+ * shown project has no window to open one next to).
+ *
  * Nothing here persists anything, and nothing is touched once the user left the project the create was for: the
  * window exists on its host and is listed when the project is shown again.
  */
 import type { MuxTopologySnapshot } from '@shared/providers/types';
+import type { WindowCreateRequest } from '@shared/windows';
 import { agentCockpit } from '../providerClient';
 import { muxBookkeeping, muxSliceOf, useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { useTerminalsStore } from '../terminal/terminalsStore';
@@ -60,8 +64,15 @@ export async function createTerminalAt(
   hostId: string,
   directory: string,
   stillShown: () => boolean,
+  harnessTerminal?: WindowCreateRequest['harnessTerminal'],
 ): Promise<CreateTerminalOutcome> {
-  const result = await agentCockpit.windows.create({ projectId, hostId, kind: 'terminal', directory });
+  const result = await agentCockpit.windows.create({
+    projectId,
+    hostId,
+    kind: 'terminal',
+    directory,
+    ...(harnessTerminal ? { harnessTerminal } : {}),
+  });
   if (!result.ok) return { ok: false, message: result.message };
   const key = result.terminalId;
   if (!key) return { ok: false, message: 'The terminal was not opened.' };

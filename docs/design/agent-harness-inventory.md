@@ -4,9 +4,10 @@
 
 ## Summary
 
-Every feature, command and protocol surface of the four native harnesses the agent pane drives
+Every feature, command and protocol surface of the five native harnesses the agent pane drives
 (Claude through the Claude Agent SDK, Codex through `codex app-server`, Pi through `pi --mode rpc`,
-Antigravity through `agy acp`), and what the cockpit does with each one today. Use it before adding a
+Antigravity through `agy acp`, [Grok](#grok-grok-agent-stdio) through `grok agent stdio`), and what the cockpit does
+with each one today. Use it before adding a
 control, answering "does the pane support X", or choosing the next capability to build. The rules for
 turning a capability into a control live in [agent-pane-controls.md](agent-pane-controls.md); this
 document is the inventory those rules consume, and the one owner of the harness-versus-cockpit mapping.
@@ -17,7 +18,7 @@ comparison and a column in the matrix. How the matrix is kept true: [Keeping thi
 
 ## At a glance
 
-Matrix as of 2026-12-29, against `main` at `e8ed3ace`: every cell was derived from the per-harness rows below and
+Matrix as of 2026-12-30, against `main` at `6d745e6f` (the Restart in place row: the change that added the typed `/restart`, from the code and its stand-in tests over the real helper, every harness; the other rows as of 2026-12-29 at `e8ed3ace`; the Grok column: the change that gave grok its native pane and the one that added its background and Send now controls, from the code and its stand-in tests; no grok was run for it): every cell was derived from the per-harness rows below and
 checked against the code (each adapter's `capabilities()` under `electron/main/agent/host/<harness>/`, the shared
 types in `src/shared/agent/`, the pane under `src/renderer/agent/`). Where the two disagreed the code won and the row
 below was corrected. One row per capability family; the detail and the evidence stay in the harness sections.
@@ -65,123 +66,125 @@ What the cockpit refuses below, per harness. The test compares each floor with i
 | `CODEX_MIN_VERSION` | 0.173.0 | Codex | [protocol.ts](../../electron/main/agent/host/codex/protocol.ts) |
 | `PI_MIN_VERSION` | 1.10.0 | Pi | [pi.ts](../../src/shared/agent/pi.ts) |
 | `AGY_MIN_VERSION` | 1.5.30 | agy | [agy.ts](../../src/shared/agent/agy.ts) |
+| `GROK_MIN_VERSION` | 2.0.31 | Grok | [grok.ts](../../src/shared/agent/grok.ts) |
 
 ### Matrix
 
 **Sessions and history**
 
-| Capability | Claude | Codex | Pi | agy | Notes |
-| --- | --- | --- | --- | --- | --- |
-| Start a new session | plumbing L | plumbing F | plumbing F | plumbing F | session id chosen by the cockpit |
-| Resume an earlier session | control L | control F | control F | control F | one writer per session; agy resumes at Ask |
-| Restart, restore after reconnect | control L | control F | control F | control F | same agent id; Claude revived live |
-| List earlier sessions | control T | control F | control F | control F | Pi and agy through the helper |
-| History on resume | plumbing T | control T | plumbing F | plumbing F | only Codex pages back ("Show earlier items") |
-| Fork into a new tab | control F | control F | gap - | control F | Pi: [rank 26](#gaps-worth-building) |
-| Archive, unarchive, delete | control T | control F | n/a - | n/a P | Claude on this computer only |
-| Rename (`/rename`) | pane T | pane T | pane T | n/a P | agy: the tab only; agy keeps its own title |
-| Rewind | control T | control T | gap - | n/a - | Claude files, Codex history; Pi `/tree` is TUI only |
-| Change directory (`/cd`) | pane T | pane T | n/a - | gap - | agy: [open item](agent-pane-controls.md#open-items) |
-| One writer per session | plumbing F | plumbing F | plumbing F | plumbing F | a resume attaches to the live holder |
+| Capability | Claude | Codex | Pi | agy | Grok | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Start a new session | plumbing L | plumbing F | plumbing F | plumbing F | plumbing F | session id chosen by the cockpit |
+| Resume an earlier session | control L | control F | control F | control F | control F | one writer per session; agy and Grok resume at Ask |
+| Restart, restore after reconnect | control L | control F | control F | control F | control F | same agent id; Claude revived live |
+| Restart in place (`/restart`) | pane F | pane F | pane F | pane F | pane F | the running harness stopped and resumed in the same tab: [restart in place](agent-pane-controls.md#restart-in-place) |
+| List earlier sessions | control T | control F | control F | control F | control F | Pi and agy through the helper |
+| History on resume | plumbing T | control T | plumbing F | plumbing F | plumbing F | only Codex pages back ("Show earlier items") |
+| Fork into a new tab | control F | control F | gap - | control F | gap - | Pi: [rank 26](#gaps-worth-building) |
+| Archive, unarchive, delete | control T | control F | n/a - | n/a P | gap - | Claude on this computer only |
+| Rename (`/rename`) | pane T | pane T | pane T | n/a P | n/a - | agy and Grok: the tab only |
+| Rewind | control T | control T | gap - | n/a - | gap - | Claude files, Codex history; Pi `/tree` is TUI only |
+| Change directory (`/cd`) | pane T | pane T | n/a - | gap - | gap - | agy: [open item](agent-pane-controls.md#open-items) |
+| One writer per session | plumbing F | plumbing F | plumbing F | plumbing F | plumbing F | a resume attaches to the live holder; Grok: also against its terminal tabs |
 
 **Turns and input**
 
-| Capability | Claude | Codex | Pi | agy | Notes |
-| --- | --- | --- | --- | --- | --- |
-| Send a message | control L | control F | control F | control F | |
-| Interrupt | control T | control T | control F | control F | |
-| Queue while a turn runs | control T | control T | control T | control T | the host queue |
-| Send now (steer) | control T | control T | control F | control F | agy: a second open prompt |
-| Images in a message | control T | control T | control F | control F | only where the model takes images |
-| Audio or documents in a message | gap - | gap - | n/a - | gap P | Claude documents; Codex and agy audio |
-| `@` file mentions | control T | control T | n/a - | control F | the helper's `agent-files`, over a helper only |
-| Shell escape (`!command`) | n/a - | pane P | pane P | n/a - | confirmed per command, `danger` |
-| Streamed text and thinking | pane T | pane T | pane T | pane F | Codex streams a reasoning summary |
-| Errors, retries, refusals | pane T | pane T | pane T | pane T | notices in the transcript |
+| Capability | Claude | Codex | Pi | agy | Grok | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Send a message | control L | control F | control F | control F | control F | |
+| Interrupt | control T | control T | control F | control F | control F | |
+| Queue while a turn runs | control T | control T | control T | control T | control T | the host queue |
+| Send now (steer) | control T | control T | control F | control F | control T | agy: a second open prompt; Grok: withdrawable until read |
+| Images in a message | control T | control T | control F | control F | control - | only where the model takes images |
+| Audio or documents in a message | gap - | gap - | n/a - | gap P | n/a - | Claude documents; Codex and agy audio |
+| `@` file mentions | control T | control T | n/a - | control F | control - | the helper's `agent-files`, over a helper only |
+| Shell escape (`!command`) | n/a - | pane P | pane P | n/a - | n/a - | confirmed per command, `danger` |
+| Streamed text and thinking | pane T | pane T | pane T | pane F | pane F | Codex streams a reasoning summary |
+| Errors, retries, refusals | pane T | pane T | pane T | pane T | pane T | notices in the transcript |
 
 **Models, effort and output**
 
-| Capability | Claude | Codex | Pi | agy | Notes |
-| --- | --- | --- | --- | --- | --- |
-| Model picker | control L | control F | control F | control F | Pi also takes a typed `/model` |
-| Effort or thinking level | control L | control F | control F | control F | Pi also takes a typed `/thinking` |
-| Effort set again on a new binary | plumbing F | plumbing F | n/a - | plumbing F | Pi keeps it in its session |
-| Fast mode, speed tier | control T | control T | n/a - | n/a P | |
-| Start options (approval, model, effort) | control F | control F | control F | control F | the New agent dialog, checked in main |
-| Output style | control P | n/a - | n/a - | n/a - | |
-| Advisor model | control T | n/a - | n/a - | n/a - | only when the binary lists `/advisor` |
-| Auto-compact window | control P | n/a - | decided-against - | n/a - | Pi's setter writes settings: [invariants](#pi-vs-the-cockpit-invariants) |
-| Reasoning summary | n/a - | control P | n/a - | n/a - | |
-| Personality | n/a - | decided-against P | n/a - | n/a - | deprecated in 0.178: [gaps](#gaps-worth-building) |
+| Capability | Claude | Codex | Pi | agy | Grok | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Model picker | control L | control F | control F | control F | control T | Pi also takes a typed `/model` |
+| Effort or thinking level | control L | control F | control F | control F | n/a - | Pi also takes a typed `/thinking` |
+| Effort set again on a new binary | plumbing F | plumbing F | n/a - | plumbing F | n/a - | Pi keeps it in its session |
+| Fast mode, speed tier | control T | control T | n/a - | n/a P | n/a - | |
+| Start options (approval, model, effort) | control F | control F | control F | control F | control T | the New agent dialog, checked in main; Grok: the model only |
+| Output style | control P | n/a - | n/a - | n/a - | n/a - | |
+| Advisor model | control T | n/a - | n/a - | n/a - | n/a - | only when the binary lists `/advisor` |
+| Auto-compact window | control P | n/a - | decided-against - | n/a - | n/a - | Pi's setter writes settings: [invariants](#pi-vs-the-cockpit-invariants) |
+| Reasoning summary | n/a - | control P | n/a - | n/a - | n/a - | |
+| Personality | n/a - | decided-against P | n/a - | n/a - | n/a - | deprecated in 0.178: [gaps](#gaps-worth-building) |
 
 **Permissions and approvals**
 
-| Capability | Claude | Codex | Pi | agy | Notes |
-| --- | --- | --- | --- | --- | --- |
-| Permission level picker | control T | control T | control F | control F | Pi: the tool level, a restart |
-| Preferences default | control T | control T | n/a - | control T | Pi never asks |
-| Approval cards | control T | control T | n/a - | control F | |
-| Approve for the session | control T | control T | n/a - | n/a P | agy offers once only |
-| Deny with a message | control T | n/a - | n/a - | n/a - | |
-| Questions to the user | control T | control T | control F | control F | Pi: extension dialogs; agy: forms |
-| Plan mode | control T | gap P | n/a - | control F | Codex `collaborationMode` is experimental |
-| Sandbox settings | gap - | control T | n/a - | n/a P | Codex: part of each preset |
-| Extra working directories | gap - | gap - | n/a - | gap P | |
-| Directory consent | control T | control T | control T | control T | the cockpit's own, before every start |
+| Capability | Claude | Codex | Pi | agy | Grok | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Permission level picker | control T | control T | control F | control F | control T | Pi: the tool level, a restart; Grok: Ask only |
+| Preferences default | control T | control T | n/a - | control T | n/a - | Pi never asks; Grok has one level |
+| Approval cards | control T | control T | n/a - | control F | control F | |
+| Approve for the session | control T | control T | n/a - | n/a P | control T | agy offers once only; Grok: file edits only |
+| Deny with a message | control T | n/a - | n/a - | n/a - | n/a - | |
+| Questions to the user | control T | control T | control F | control F | n/a - | Pi: extension dialogs; agy: forms |
+| Plan mode | control T | gap P | n/a - | control F | control T | Codex `collaborationMode` is experimental; Grok: a conversation mode, not a level |
+| Sandbox settings | gap - | control T | n/a - | n/a P | n/a - | Codex: part of each preset |
+| Extra working directories | gap - | gap - | n/a - | gap P | n/a - | |
+| Directory consent | control T | control T | control T | control T | control T | the cockpit's own, before every start |
 
 **Plans, goals and agent work**
 
-| Capability | Claude | Codex | Pi | agy | Notes |
-| --- | --- | --- | --- | --- | --- |
-| Plan or todo display | pane T | pane T | n/a - | pane F | |
-| Subagents shown | pane T | pane T | n/a - | gap P | agy: [rank 38](#agy-gaps-ranks-28-to-42) |
-| Stop one subagent | control T | control T | n/a - | gap - | agy needs rank 38 first |
-| Background work | gap - | gap P | n/a - | gap P | agy: [rank 42](#agy-gaps-ranks-28-to-42) |
-| Goal | typed - | pane T | n/a - | gap P | Codex goal row; agy: [rank 40](#agy-gaps-ranks-28-to-42) |
-| Code review | typed - | pane P | n/a - | n/a - | Claude's `/code-review` skill, if listed |
-| Compact now | typed T | pane T | pane F | typed P | Pi takes instructions |
-| Turn diff | n/a - | pane T | n/a - | n/a - | |
+| Capability | Claude | Codex | Pi | agy | Grok | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Plan or todo display | pane T | pane T | n/a - | pane F | pane T | |
+| Subagents shown | pane T | pane T | n/a - | gap P | pane T | agy: [rank 38](#agy-gaps-ranks-28-to-42) |
+| Stop one subagent | control T | control T | n/a - | gap - | control T | agy needs rank 38 first |
+| Background work | gap - | gap P | n/a - | gap P | control T | agy: [rank 42](#agy-gaps-ranks-28-to-42); Grok: Stop per command, Stop all |
+| Goal | typed - | pane T | n/a - | gap P | n/a - | Codex goal row; agy: [rank 40](#agy-gaps-ranks-28-to-42) |
+| Code review | typed - | pane P | n/a - | n/a - | n/a - | Claude's `/code-review` skill, if listed |
+| Compact now | typed T | pane T | pane F | typed P | gap - | Pi takes instructions |
+| Turn diff | n/a - | pane T | n/a - | n/a - | n/a - | |
 
 **MCP**
 
-| Capability | Claude | Codex | Pi | agy | Notes |
-| --- | --- | --- | --- | --- | --- |
-| MCP server status | control T | pane T | n/a - | n/a P | |
-| MCP enable, disable, reconnect | control T | gap P | n/a - | n/a P | Codex: only a config write |
-| MCP sign-in | n/a - | control T | n/a - | n/a P | Codex on this computer only |
-| MCP input (elicitation) | control T | control T | n/a - | control F | agy: forms only |
+| Capability | Claude | Codex | Pi | agy | Grok | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| MCP server status | control T | pane T | n/a - | n/a P | n/a - | |
+| MCP enable, disable, reconnect | control T | gap P | n/a - | n/a P | n/a - | Codex: only a config write |
+| MCP sign-in | n/a - | control T | n/a - | n/a P | n/a - | Codex on this computer only |
+| MCP input (elicitation) | control T | control T | n/a - | control F | n/a - | agy: forms only |
 
 **Commands, skills, hooks and extensions**
 
-| Capability | Claude | Codex | Pi | agy | Notes |
-| --- | --- | --- | --- | --- | --- |
-| `/` list: commands and skills | typed T | typed T | typed F | typed F | settings commands hidden for their controls |
-| Hooks | plumbing - | pane T | plumbing - | n/a - | Codex counts them in setup |
-| Plugins and extensions | pane T | pane T | pane T | n/a - | names and load errors |
-| Extension status, widgets, title | n/a - | n/a - | pane T | n/a - | |
-| Install or configure plugins, skills | decided-against - | decided-against P | decided-against - | n/a - | changes the user's setup: [rules](#gaps-worth-building) |
+| Capability | Claude | Codex | Pi | agy | Grok | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `/` list: commands and skills | typed T | typed T | typed F | typed F | typed T | settings commands hidden for their controls |
+| Hooks | plumbing - | pane T | plumbing - | n/a - | n/a - | Codex counts them in setup |
+| Plugins and extensions | pane T | pane T | pane T | n/a - | n/a - | names and load errors |
+| Extension status, widgets, title | n/a - | n/a - | pane T | n/a - | n/a - | |
+| Install or configure plugins, skills | decided-against - | decided-against P | decided-against - | n/a - | decided-against - | changes the user's setup: [rules](#gaps-worth-building) |
 
 **Usage, limits and account**
 
-| Capability | Claude | Codex | Pi | agy | Notes |
-| --- | --- | --- | --- | --- | --- |
-| Token usage and context meter | pane T | pane T | pane F | pane F | |
-| Cost | pane T | n/a P | pane F | n/a P | Pi: only when `harness.yaml` asks |
-| Plan rate limits | pane T | pane T | n/a - | pane F | agy through `agy usage` |
-| Sign-in state | pane T | plumbing T | n/a - | pane F | |
-| Account details | gap - | gap P | n/a - | gap P | agy tier: [rank 41](#agy-gaps-ranks-28-to-42) |
-| Sign in and out from the pane | decided-against - | gap P | n/a - | decided-against P | [Claude](#claude-code-slash-commands), [agy](#antigravity-agy-acp) |
+| Capability | Claude | Codex | Pi | agy | Grok | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Token usage and context meter | pane T | pane T | pane F | pane F | gap - | |
+| Cost | pane T | n/a P | pane F | n/a P | n/a - | Pi: only when `harness.yaml` asks |
+| Plan rate limits | pane T | pane T | n/a - | pane F | n/a - | agy through `agy usage` |
+| Sign-in state | pane T | plumbing T | n/a - | pane F | pane T | |
+| Account details | gap - | gap P | n/a - | gap P | n/a - | agy tier: [rank 41](#agy-gaps-ranks-28-to-42) |
+| Sign in and out from the pane | decided-against - | gap P | n/a - | decided-against P | decided-against - | [Claude](#claude-code-slash-commands), [agy](#antigravity-agy-acp) |
 
 **Start-time instructions, config, versions and hosts**
 
-| Capability | Claude | Codex | Pi | agy | Notes |
-| --- | --- | --- | --- | --- | --- |
-| Extra instructions at start | gap - | gap P | gap - | gap P | [rank 43](#gaps-worth-building) |
-| Write the harness's own config | decided-against - | decided-against P | decided-against - | decided-against P | rule 5: [rules](#gaps-worth-building) |
-| Working directory and environment | plumbing T | plumbing T | plumbing F | plumbing F | the consented, resolved root |
-| Version floor check | plumbing F | plumbing F | plumbing F | plumbing F | [Version floors](#version-floors) |
-| Session on a remote host | plumbing L | plumbing F | plumbing F | plumbing F | the helper's broker on that host |
-| Agent on another host | plumbing L | plumbing F | plumbing T | plumbing T | than the project folder's |
+| Capability | Claude | Codex | Pi | agy | Grok | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| Extra instructions at start | gap - | gap P | gap - | gap P | gap - | [rank 43](#gaps-worth-building) |
+| Write the harness's own config | decided-against - | decided-against P | decided-against - | decided-against P | decided-against - | rule 5: [rules](#gaps-worth-building) |
+| Working directory and environment | plumbing T | plumbing T | plumbing F | plumbing F | plumbing F | the consented, resolved root |
+| Version floor check | plumbing F | plumbing F | plumbing F | plumbing F | plumbing T | [Version floors](#version-floors) |
+| Session on a remote host | plumbing L | plumbing F | plumbing F | plumbing F | plumbing F | the helper's broker on that host |
+| Agent on another host | plumbing L | plumbing F | plumbing T | plumbing T | plumbing T | than the project folder's |
 
 ## Diagram
 
@@ -208,7 +211,7 @@ flowchart LR
     PF["session file<br/>(helper agent-history pi)"]
   end
   subgraph Agy["agy acp (ACP JSON-RPC)"]
-    AR["requests<br/>(ACP_CLIENT_REQUESTS, acpForwarded)"]
+    AR["requests<br/>(ACP_CLIENT_REQUESTS, acpAgyTable.forwarded)"]
     AU["session/update"]
     AQ["permission and<br/>elicitation requests"]
   end
@@ -288,7 +291,8 @@ flowchart LR
   [TK](../../src/renderer/agent/thinkingCommand.ts) typed `/thinking` (Pi),
   [TC](../../src/renderer/agent/threadCommands.ts) typed `/compact` and `/goal`,
   [SC](../../src/renderer/agent/shellCommand.ts) typed `!command` (Codex, Pi),
-  [CD](../../src/renderer/agent/cdCommand.ts) typed `/cd` (Claude, Codex; refused elsewhere).
+  [CD](../../src/renderer/agent/cdCommand.ts) typed `/cd` (Claude, Codex; refused elsewhere),
+  [RC](../../src/renderer/agent/restartCommand.ts) typed `/restart` (every harness).
   Tests: [CAT](../../electron/main/agent/host/claude/adapter.test.ts),
   [XAT](../../electron/main/agent/host/codex/adapter.test.ts),
   [XRT](../../electron/main/agent/host/codex/review.test.ts),
@@ -302,7 +306,8 @@ flowchart LR
   [PMT](../../src/renderer/agent/piModel.test.tsx),
   [PCT](../../src/renderer/agent/piControls.test.tsx) (Pi thinking, `/compact`, `/` list, Send now),
   [SET](../../src/renderer/agent/shellEscape.test.tsx) (the shell escape's confirm in the pane),
-  [CDT](../../src/renderer/agent/changeDirectory.test.tsx) (the typed `/cd` and its approval in the pane).
+  [CDT](../../src/renderer/agent/changeDirectory.test.tsx) (the typed `/cd` and its approval in the pane),
+  [RCT](../../src/renderer/agent/restartCommand.test.tsx) (the typed `/restart` in the pane).
 
 ## Version basis
 
@@ -353,6 +358,7 @@ agy's Auto level (rank 39) was probed on 2026-12-25 against agy 1.6.4 with a rea
 | Pi docs read (shipped in the package) | `rpc.md`, `rpc-commands.md`, `json.md`, `rpc-extension-ui.md`, `slash-commands.md`, `settings.md`, `mcp.md`, `session-format.md`, `cli.md` (`pi --help`) | (D) |
 | `agy` on the inventory host (Antigravity CLI, `agy acp`) | 1.6.1 (ACP protocol 1) | (P) `agy --version`, `initialize` |
 | Cockpit agy floor `AGY_MIN_VERSION` | 1.5.30 | (S) [agy.ts](../../src/shared/agent/agy.ts) |
+| Cockpit Grok floor `GROK_MIN_VERSION` (read from `initialize`'s `_meta.agentVersion`; no grok was run for this inventory) | 2.0.31 | (S) [grok.ts](../../src/shared/agent/grok.ts) |
 
 The Claude docs describe a newer CLI than the SDK's `claudeCodeVersion`, and a session runs whatever
 `claude` the host has (at least 2.1.335); a command the docs list may be absent from the host's CLI. The
@@ -534,7 +540,7 @@ project, local`); the cockpit writes none of them.
 | Archive, unarchive, delete | `archiveSession`, `unarchiveSession`, `deleteSession` (S) | control (local) | AL resume list ("Show archived", Archive, Unarchive, Delete… with a confirm); CH `sdkSessions.action`; [sessionActions.ts](../../electron/main/agent/sessionActions.ts) | this machine only (no remote: the SDK's own mark and deletion records); `dir` reaches every git worktree of the repository, so never a session held anywhere in the profile; delete confirmed in main's own dialog |
 | Tag | `tagSession` (S) | not offered | | |
 | Rewind files (checkpoints) | option `enableFileCheckpointing`; `rewindFiles()` (S) | control | CA `rewind`, `probeCheckpoints`; [rewind.ts](../../electron/main/agent/rewind.ts); helper `claudeFixedEnv`; TR Rewind… | files only (the conversation is not rewound; files are put back, and those created after the message deleted); checkpointing on for every start (also over the helper, so backups are written on a remote host; a user's own `fileCheckpointingEnabled: false` does not apply, probed); dry run, main's own confirm, files inside the consented root; see [agent-pane-controls.md](agent-pane-controls.md#rewind) |
-| Restart in place | cockpit | control | AP `restart`; BM | resumes the same session id |
+| Restart in place | cockpit | control (Restart on a pane that is not running) and handled by the pane (a typed `/restart` on a running one) | AP `restart`, `reload`; BM `restart`, `reload`; RC | resumes the same session id; `/restart` stops the running binary first, only while nothing is under way (a background subagent included), and starts it again at the session's own mode, model and effort; a session with no conversation starts a new one in the same tab; see [Restart in place](agent-pane-controls.md#restart-in-place); RCT |
 | Remembered sessions after reconnect | cockpit | handled by the pane | [restore.ts](../../electron/main/agent/restore.ts) | see [unified-tabs.md](unified-tabs.md) "Remembered sessions" |
 
 ### Files and attachments
@@ -599,7 +605,8 @@ docs (D).
 | Review and other bundled skills | `/code-review` (`/review`, `/ship:review`), `/security-review`, `/simplify`, `/loop`, `/batch`, `/debug`, `/doctor`, `/claude-api`, `/claude-approvals`, `/claude-in-chrome`, `/dataviz`, `/design`, `/design-sync`, `/eval-builder`, `/fewer-permission-prompts`, `/motion`, `/run`, `/run-skill-generator`, `/verify`, `/ship`, `/steward`, `/slides`, `/whiteboard`, `/update-config`, `/workflow-authoring`, `/plugin-authoring`, `/artifact-capabilities`, `/artifact-diagramming`, `/deep-research`, `/skill-doctor` (D) | typed command if listed (U) | CM `toAgentCommands` | skills, not settings |
 | Session actions | `/branch`, `/fork`, `/subtask`, `/rewind`, `/resume`, `/recap`, `/export`, `/copy`, `/diff`, `/btw`, `/tasks`, `/workflows`, `/list-agents`, `/add-dir`, `/memory`, `/hooks`, `/permissions`, `/skills`, `/plugin`, `/reload-skills`, `/reload-plugins`, `/status`, `/notifications`, `/help`, `/sandbox`, `/rate-limit-options`, `/insights`, `/team-onboarding` (D) | typed command if listed and not terminal-bound (U) | CM `toAgentCommands` | many open dialogs: the binary's `terminal_slash_commands` hides those it tags |
 | Change directory | `/cd` (`local-jsx`, a terminal dialog unavailable over the SDK, D) | handled by the pane | AP `send`, CA `changeDirectory` | the binary's own is hidden; the pane's `/cd` moves the session through `set_cwd` and restarts it there (see Config, "Move the session's directory") |
-| Cloud, account and product | `/access`, `/artifacts`, `/autofix-pr`, `/background`, `/schedule`, `/teleport`, `/remote-control`, `/remote-env`, `/desktop`, `/ultrareview`, `/web-setup`, `/install-github-app`, `/install-slack-app`, `/chrome`, `/ide`, `/mobile`, `/upgrade`, `/passes`, `/privacy-settings`, `/project`, `/tags`, `/setup-bedrock`, `/setup-vertex`, `/bug`, `/feedback`, `/changelog`, `/restart`, `/stop`, `/stickers`, `/buddy`, `/radio`, `/powerup` (D) | not applicable | | terminal or cloud product features; shown only if the binary lists them untagged (U) |
+| Restart | `/restart` (the CLI's own, a terminal-UI reload, D) | handled by the pane | RC; AP `send`; BM `reload` | the pane's `/restart` replaces a listed `restart` in the `/` list and is never sent to the binary: it stops the binary and resumes the session in a new one in the same tab (see [Restart in place](agent-pane-controls.md#restart-in-place)); RCT |
+| Cloud, account and product | `/access`, `/artifacts`, `/autofix-pr`, `/background`, `/schedule`, `/teleport`, `/remote-control`, `/remote-env`, `/desktop`, `/ultrareview`, `/web-setup`, `/install-github-app`, `/install-slack-app`, `/chrome`, `/ide`, `/mobile`, `/upgrade`, `/passes`, `/privacy-settings`, `/project`, `/tags`, `/setup-bedrock`, `/setup-vertex`, `/bug`, `/feedback`, `/changelog`, `/stop`, `/stickers`, `/buddy`, `/radio`, `/powerup` (D) | not applicable | | terminal or cloud product features; shown only if the binary lists them untagged (U) |
 | Terminal display | `/theme`, `/tui`, `/vim` (removed), `/voice`, `/keybindings`, `/terminal-setup`, `/statusline`, `/scroll-speed` (D) | not applicable | | |
 | Removed | `/pr-comments` (D) | not available | | |
 | Re-listed commands | `commands_changed` re-list (S) | typed command | CM `system` | the init message's `terminal_slash_commands` filter is re-applied to every re-list (fixed; it used to let tagged commands reappear) |
@@ -764,7 +771,7 @@ it with an `agentMessage`, probed); `userMessage` (the host shows the user's tex
 | Revert history | `thread/revert` (`beforeTurnId`); notification `thread/reverted` (P) | control | XA `rewind`, `TurnOrder`; [rewind.ts](../../electron/main/agent/rewind.ts); TR Rewind… | history only, files are not reverted; only to a turn of this thread a user message starts; main's own confirm says what is lost; `thread/reverted` ignored (the session's own revert reports it); see [agent-pane-controls.md](agent-pane-controls.md#rewind) |
 | Sections | `threadSection/list`, `threadSection/create`, `threadSection/update`, `threadSection/delete`, `thread/section/move`; `thread/section/changed` (P) | not offered | | |
 | Attachments | `thread/attachment/add`, `thread/attachment/list`, `thread/attachment/remove`, `thread/attachmentOwner/list`; `thread/attachment/updated` (P) | not offered | | |
-| Restart and remembered sessions | cockpit | control | AP `restart`; [restore.ts](../../electron/main/agent/restore.ts) | |
+| Restart and remembered sessions | cockpit | control; a typed `/restart` handled by the pane | AP `restart`, `reload`; BM `reload`; [restore.ts](../../electron/main/agent/restore.ts) | `/restart`: a new app-server resuming the same thread (`thread/resume`) at the session's own permissions, the effort set again; see [Restart in place](agent-pane-controls.md#restart-in-place) |
 
 ### Files and attachments
 
@@ -786,7 +793,7 @@ it with an `agentMessage`, probed); `userMessage` (the host shows the user's tex
 ### Codex CLI slash commands
 
 The pane offers `/rename`, `/compact`, `/goal` and `/review` (all pane-handled, each listed only while the session
-reports it) and enabled skills; any other `/text` is sent to the model as text (XA `send`). The list is the current CLI docs (D);
+reports it), `/restart` (pane-handled, always listed) and enabled skills; any other `/text` is sent to the model as text (XA `send`). The list is the current CLI docs (D);
 0.178's own list was not probed.
 
 | Capability | Mechanism | Cockpit state | Where | Notes |
@@ -807,6 +814,7 @@ reports it) and enabled skills; any other `/text` is sent to the model as text (
 | Memories, experimental, import, feedback | `/memories`, `/experimental`, `/import`, `/feedback` | not offered | | |
 | Background terminals, side chat, subagents | `/ps`, `/stop` (`/clean`), `/side` (`/btw`), `/subagents`, `/agents` | not offered | | |
 | Change directory | `/cd` | handled by the pane (over a helper) | AP `send`, `BrokerAgentManager.changeDirectory` | a restart in the new directory resuming the thread (`thread/resume` with `cwd`); see [Change directory](agent-pane-controls.md#change-directory) |
+| Restart | not a CLI command (D) | handled by the pane | RC; BM `reload` | the app-server stopped and started again on the same thread; see [Restart in place](agent-pane-controls.md#restart-in-place) |
 | Working directory and worktree | `/pwd` (`/cwd`), `/worktree` | not offered | | the pane header shows the directory |
 | Terminal and product UI | `/ide`, `/config`, `/keymap`, `/vim`, `/setup-default-sandbox`, `/copy`, `/exit`, `/quit`, `/logout`, `/presets`, `/daybreak`, `/voice`, `/app`, `/raw`, `/debug-config`, `/statusline`, `/title`, `/theme`, `/pets` (`/pet`), `/tui`, `/export`, `/daemon`, `/warnings` | not applicable | | |
 | `@` file search | TUI (U) | control | AP `useFileMentions`; the helper's `agent-files` | `@path` text through the helper's search, not `fuzzyFileSearch` (see [File mentions](agent-pane-controls.md#file-mentions)) |
@@ -948,7 +956,7 @@ written by four RPC setters (`set_auto_compaction`, `set_auto_retry`, `set_steer
 | Rename | `set_session_name` (S, P) | handled by the pane (`/rename`) | AP `send`; PA `rename` | Pi's own `/name` typed reaches the model as text |
 | Fork, clone | `fork` (`entryId`), `clone`, `get_fork_messages` (S, D) | hidden | PR | excluded: Pi moves the running process to a new session file behind the same agent id |
 | Tree navigation | TUI `/tree`; `get_tree` (D, S) | not offered | | |
-| Restart and remembered sessions | cockpit | control | AP `restart`; [restore.ts](../../electron/main/agent/restore.ts) | at the recorded tool level |
+| Restart and remembered sessions | cockpit | control; a typed `/restart` handled by the pane | AP `restart`, `reload`; BM `reload`; [restore.ts](../../electron/main/agent/restore.ts) | at the recorded tool level; `/restart`: Pi stopped and started again with `--session-id` of the same session, or a new id when no message was sent yet; see [Restart in place](agent-pane-controls.md#restart-in-place) |
 | Tool level change | cockpit restart on the same session | control | BM `setToolAccess` | only while idle |
 
 ### Files and attachments
@@ -980,7 +988,7 @@ written by four RPC setters (`set_auto_compaction`, `set_auto_retry`, `set_steer
 ### Pi slash commands
 
 Pi's built-in commands (D `slash-commands.md`) run only in its terminal UI. In the pane, `/rename`
-`/model`, `/thinking` and `/compact` are handled by the pane; extension commands, prompt templates and
+`/model`, `/thinking`, `/compact` and `/restart` are handled by the pane; extension commands, prompt templates and
 `/skill:name` are listed from `get_commands` (except the bundled `/mcp` and `/llama`) and run as a
 `prompt`; anything else reaches the model as text.
 
@@ -993,6 +1001,7 @@ Pi's built-in commands (D `slash-commands.md`) run only in its terminal UI. In t
 | Session info | `/session` | not offered | | with the usage gap |
 | New, resume, tree, fork, clone, import | `/new`, `/resume`, `/tree`, `/fork`, `/clone`, `/import` | not offered | | each needs a decision (see invariants below) |
 | Change directory | `/cd` typed in the pane (Pi has none; `--fork <file>` into the current directory gives a new session id) | refused in the pane (`/cd` unless an extension lists one) | CD; AP `send` | a resume by `--session-id` in another directory starts an empty session; see [Change directory](agent-pane-controls.md#change-directory) |
+| Restart | none (Pi's `/reload` is its terminal UI's) | handled by the pane | RC; BM `reload` | an extension command or template named `restart` is not listed: the pane's own wins; see [Restart in place](agent-pane-controls.md#restart-in-place) |
 | Copy, export, share, bug | `/copy`, `/export`, `/share`, `/bug` | not applicable | | `/share` uploads the session |
 | Settings and terminal UI | `/settings`, `/scoped-models`, `/hotkeys`, `/changelog`, `/quit`, `/llama` | not applicable | | |
 | Sign-in, trust, MCP, reload | `/login`, `/logout`, `/trust`, `/mcp`, `/reload` | not applicable | | no RPC equivalent; `/trust` saves a decision; the bundled `mcp` extension command does run over RPC with dialogs but is not listed (not verified in the pane) |
@@ -1123,7 +1132,10 @@ A typed command is sent by `session/prompt` as plain text, and agy decides what 
 reaches the model as the user's text with agy's own instruction for it added to the same message (`/name is a [Slash
 Command]: ...`, or a skill's file path to read); `/usage` and `/compact` are agy's own and run without a model turn of
 the usual kind; anything else (`/no-such-command`) reaches the model as text. So every listed command works when
-sent as a prompt; what it then does is the model's and agy's tools', under the session's level.
+sent as a prompt; what it then does is the model's and agy's tools', under the session's level. The pane's own
+`/restart` is the one command never sent: it stops agy and loads the same session in a new `agy acp` at the session's
+recorded level, the model and thinking set again (BM `reload`; [Restart in place](agent-pane-controls.md#restart-in-place)); a command agy listed as `restart` is not
+listed.
 
 | Command | Kind | What it does | Notes |
 | --- | --- | --- | --- |
@@ -1139,53 +1151,104 @@ sent as a prompt; what it then does is the model's and agy's tools', under the s
 | `/teamwork`, `/boost` | listed on the signed-in account only | multi-agent orchestrators ("a team of agents", "multi-agent orchestrator") | (U): not offered in the fake home, not sent |
 | the user's skills | skill | the skill's file path to read, like the built-in ones (P, fake, built-in skills) | 39 of the 53 on the probe account, from the user's own skills directory |
 
+## Grok (`grok agent stdio`)
+
+Grok Build is a native harness: `grok agent stdio` runs as the child of the helper's broker on the
+session's host, behind the broker's ACP proxy with grok's own row of the allowlist tables (`acpGrokTable` in
+[agent_acp_grok.go](../../remote-helper/agent_acp_grok.go), `GROK_TABLE` in
+[protocol.ts](../../electron/main/agent/host/acp/protocol.ts)), and
+[GrokAdapter](../../electron/main/agent/host/grok/adapter.ts) is a view of it, as the agy adapter is of agy. It also
+keeps "Open in terminal" (its own terminal UI in a terminal tab, on this computer or a connected host); the two views
+are separate tabs with no switch between them, and one session has one writer across both (see
+[unified-tabs.md](unified-tabs.md), "Creating a tab"). Everything below is from the code and from stand-in tests (a
+fake grok over the real helper, an in-memory proxy); the wire shapes come from recorded runs of grok 2.0.31 made
+before this integration. No grok was run for this inventory, and no turn with a real grok has been run in the app.
+
+| Capability | Grok | Cockpit | Status | Verified |
+| --- | --- | --- | --- | --- |
+| New session | `session/new` | Start in the New agent dialog; the helper launches grok with no session, the adapter opens one | plumbing | the fake grok over the real helper |
+| Earlier session | `session/load` by id (a lowercase UUID) | a resume from the list or an ended pane, a restart and a restore. A live broker of this project in the same directory that holds the id is attached to; a broker of another project or directory, or a grok terminal pane of any project, refuses it; an id the renderer named is launched only when grok's own list for the directory returns it; a holder source that cannot be read refuses | control | the fake grok over the real helper |
+| List | `session/list` | the helper's own short `grok agent stdio` (`agent-threads grok <dir>`), approved directory only; no archive or delete | control | the helper's stand-in tests |
+| History | the load's replay | the transcript of a loaded session; a view attached to a running broker reads the proxy's ring from its start | plumbing | the fake grok over the real helper |
+| Approval level | the environment at start: `GROK_AUTO_PERMISSION_MODE=false` makes grok ask | Ask on every start, set by the helper; the picker shows Ask only; no Preferences default, no Auto, no skip | control | the fake grok's recorded environment |
+| Conversation mode | `session/set_mode` (`default`, `plan`, `ask`) | the Mode picker (Agent, Plan, Questions only): what grok is told to do, never a permission level, no restart | control | the fake grok over the real helper |
+| Approvals | `session/request_permission` | a card offering only an `allow_once` or `reject_once` option and `allow-edits-session` by its exact id; an "always" option is neither offered nor answered (grok keeps it in its own settings), in the adapter and again in the helper | control | tests, and the fake grok over the real helper |
+| Un-asked action | a tool call with `_meta["x.ai/tool"].read_only` not `true` and no request; not `search_tool`, `spawn_subagent`, grok's read of its own output (`get_command_or_subagent_output`, by its exact shape) or a load's replayed child call (`_meta.isReplay`) | ends the session with a notice naming grok's own rules: the cockpit cannot tell a held rule from a skipped prompt | pane | tests |
+| Send, Interrupt | `session/prompt`, `session/cancel` with `_meta.cancelSubagents: false` | send, the host queue, Interrupt (background work keeps running) | control | the fake grok over the real helper |
+| Send now | `_x.ai/interject` with a fresh id | only while a turn runs; listed until grok settles it, with Withdraw (`_x.ai/interject/withdraw`) | control | tests, and the fake grok over the real helper |
+| Background work | `_x.ai/task_backgrounded`, `_x.ai/task_completed`, `subagent_spawned`, `subagent_finished`, the two live lists | rows for shell tasks and subagents, trued up after every load; a row ends only on grok's report | pane | tests |
+| Stop one subagent | `_x.ai/subagent/cancel` | Stop this subagent on its row | control | tests |
+| Stop one task, Stop all | `_x.ai/task/kill`; `session/cancel` with `cancelSubagents: true`, then `_x.ai/session/background_work/kill` | Stop on each background command and Stop all, in the composer's background section. Close tab and every stop main asks for run Stop all first | control | tests, and the fake grok over the real helper |
+| A turn grok starts by itself | a turn's update with no client prompt open | shown as a running turn (a message waits, Interrupt cancels it); with no view attached the proxy cancels it and the next view says so. An update of a tool call that began earlier starts no such turn | pane | tests; the helper's stand-in tests |
+| Model | `session/set_config_option` `model` | the model picker, only with more than one listed model, only a listed id; the pick is kept by session id in the app (`grok-session-choices.json`) and set again after a load | control | tests |
+| Effort, thinking level | none in 2.0.31 | none | n/a | - |
+| Plan display | `session/update` `plan` | the plan row | pane | tests |
+| `/` list | `available_commands_update` | listed and sent as typed text; grok's configuration commands (`/always-approve`, `/hooks-trust`, `/hooks-add`, `/hooks-remove`, `/hooks-untrust`, `/auto-review`) are refused by the pane, the host and the adapter and never listed | typed | tests |
+| Images, `@` mentions | `image` blocks when `promptCapabilities.image` is announced; `resource_link` | offered as for agy | control | not run for grok |
+| Rate limit | -32003, or the `rate_limit` stop reason | a notice naming the limit; the turn ends; nothing is retried | pane | tests |
+| Usage, context, cost | not read | no meter | gap | - |
+| Restart in place | a new `grok agent stdio` loading the same session (`session/load`) | a typed `/restart`, handled by the pane: refused while a background row runs, after the one-writer check, at Ask; a command grok listed as `restart` is not listed; see [Restart in place](agent-pane-controls.md#restart-in-place) | pane | the fake grok over the real helper |
+| Fork, rewind, compact, archive, delete, rename, `/cd` | not on grok's allowlist | not offered | gap | - |
+| Sign-in, trust | `authenticate`, `_x.ai/auth/*`; a folder-trust request | never sent and never answered: the pane says to sign in, or to decide trust, in grok's own terminal UI | decided-against | tests |
+| grok's own files | `~/.grok`, Claude settings grok imports | never written by any control | decided-against | the fake grok's home unchanged over the manager suite |
+| One writer | `session/load` answers -32600 `held_by_other_process` for a session another grok process holds | main decides first (brokers of every project, remembered tabs, terminal panes, starts under way; an unreadable source refuses); grok's own refusal fails the start naming the holder and the broker launched for it is stopped | plumbing | the fake grok over the real helper |
+| Version floor | `initialize`'s `_meta.agentVersion` | below `GROK_MIN_VERSION`, unreadable or another protocol version: refused, grok stopped | plumbing | tests |
+| Remote host, another host | runs there under that host's helper | that host's approval list, helper and holder reads; grok found on the login-shell `PATH`, then `~/.grok/bin`, then `~/.local/bin` | plumbing | the fake grok through the login-shell route |
+| Terminal UI | `-s <uuid>`, `-r <uuid>` (a new session for an unknown id) | "Open in terminal"; main picks the id and the executable; an earlier session only after the holder and existence checks; no Resume in place | control | tests, stand-ins |
+
 ## Cross-harness comparison
 
-C = Claude, X = Codex, P = Pi, A = agy. Parity: **same** (offered alike where the harness has it), **gap**
+C = Claude, X = Codex, P = Pi, A = agy, G = Grok. The parity column compares Claude, Codex, Pi and agy; Grok's own
+status per family is in [At a glance](#at-a-glance) and its mechanisms in [Grok](#grok-grok-agent-stdio). Parity: **same** (offered alike where the harness has it), **gap**
 (supported by the harness but not offered for it), **n/a** (a harness lacks it). The family-level status of every
 cell, with how it was verified, is [At a glance](#at-a-glance); this table names the mechanisms.
 
-| Capability | Claude mechanism | Codex mechanism | Pi mechanism | agy mechanism | Cockpit C / X / P / A | Parity |
-| --- | --- | --- | --- | --- | --- | --- |
-| Start, resume | `query`, `resume` | `thread/start`, `thread/resume` | `--session-id` | `session/new`, `session/load` | control / control / control / control | same |
-| List earlier sessions | `listSessions` | `thread/list` | none (files on disk; helper read) | `session/list` (the helper's short `agy acp`) | control / control / control / control | same (P and A for an approved directory only) |
-| History replay | `getSessionMessages` | `thread/items/list` | helper `agent-history pi` | `session/load` replay | plumbing / control / plumbing / plumbing | same (C and P show the newest 200 messages; only X pages back on request, "Show earlier items") |
-| Send, interrupt | prompt iterable, `interrupt()` | `turn/start`, `turn/interrupt` | `prompt`, `clear_queue` + `abort` | `session/prompt`, `session/cancel` | control / control / control / control | same |
-| Steer (Send now) | `priority: 'next'` | `turn/steer` | `steer` | a second open `session/prompt` | control / control / control / control | same |
-| Queue | host queue | host queue | host queue | host queue | control / control / control / control | same |
-| Model | `setModel` | `model` | `set_model`, `get_available_models` | `session/set_config_option` `model` | control / control / control / control | same (P also handles a typed `/model`) |
-| Effort, thinking level | `effortLevel` | `effort` | `set_thinking_level` | `session/set_config_option` `thought_level` | control / control / control / control | same (P also handles a typed `/thinking`) |
-| Fast mode, speed tier | `fastMode` | `serviceTier` | none | none | control / control / n/a / n/a | n/a P, A |
-| Permissions | mode picker | preset picker | tool level (launch flags) | `session/set_mode` levels, Skip permissions (a launch flag) | control / control / control / control | same (P has no approvals) |
-| Approvals, questions | `canUseTool`, `AskUserQuestion` | approval and input requests | extension dialogs only | `session/request_permission`, `elicitation/create` (form) | control / control / control (questions) / control | same (approve for the session C, X only; deny-with-message C only; approvals n/a P) |
-| Rename | `renameSession` | `thread/name/set` | `set_session_name` | none (agy titles the session itself) | pane / pane / pane / n/a | n/a A (the tab is renamed) |
-| MCP status | `mcpServerStatus` | `mcpServerStatus/list` | none over RPC | none over ACP | control / pane / n/a / n/a | n/a P, A |
-| MCP reconnect, toggle | `reconnectMcpServer`, `toggleMcpServer` | config write | none over RPC | none over ACP | control / not offered / n/a / n/a | gap (X needs a config write); n/a P, A |
-| MCP sign-in, elicitation | `onElicitation` | `mcpServer/oauth/login`, elicitation | TUI `/mcp` only | `elicitation/create` (form) | control (no sign-in call) / control (sign-in local only) / n/a / control (forms) | built (rank 10) |
-| Compact | `/compact` | `thread/compact/start` | `compact` (takes instructions) | `/compact` as text | typed / pane / pane / typed | same (instructions P only) |
-| Goal | `/goal` (U) | `thread/goal/*` | none | `/goal` (a stop hook, no read or clear) | typed if listed / pane + goal row / n/a / refused | same for C, X (no goal row for C); gap A (rank 40) |
-| Review | `/code-review` skill (U) | `review/start` | none (an extension could) | none (a skill could) | typed if listed / pane / n/a / n/a | same |
-| Plan mode | `plan` permission mode | `collaborationMode` (exp) | none (an extension could) | `plan` mode | control / not offered / n/a / control | gap X (experimental) |
-| Fork | `forkSession` | `thread/fork` | `fork`, `clone` | `session/fork` (the helper's short `agy acp`) | control / control / hidden / control | same for C, X, A; gap P (needs a decision) |
-| Archive, delete | `archiveSession`, `deleteSession` | `thread/archive`, `thread/delete` | none over RPC | none over ACP (only `agy conversations clean`) | control (local only) / control / n/a / n/a | gap C on a remote host |
-| Rewind | `rewindFiles` (files) | `thread/revert` (history) | `/tree` branch navigation (TUI) | none | control / control / not offered / n/a | built (rank 16, different meanings); gap P |
-| Stop one subagent | `stopTask` | `turn/interrupt` on the child thread | none | none (children not reported) | control / control / n/a / not offered | same; A waits on rank 38 |
-| Background work | `backgroundTasks` | background terminals (exp) | none | `schedule`, `manage_task` (U) | not offered / not offered / n/a / not offered | gap C, X, A (A: rank 42) |
-| Images in prompt | content blocks | `image`, `localImage` | `images` on `prompt` | `image` block | control / control (`image`) / control / control | built (ranks 6, 24, 33) |
-| File mention | `@path` text (U) | `@path` text (`mention`, `fuzzyFileSearch` not used) | none over RPC | `resource_link` | control / control / n/a / control | built (ranks 11, 36) |
-| Shell escape | CLI only | `thread/shellCommand` | `bash` | none over ACP | n/a / pane / pane / n/a | built (ranks 15, 27); n/a C, A |
-| Output style | `outputStyle` + list | none | none | none | control / n/a / n/a / n/a | n/a X, P, A |
-| Reasoning summary, personality | none | `summary`, `personality` | none | none | n/a / control / n/a / n/a | same (X summary only; personality is deprecated in 0.178 and not offered) |
-| Usage, context, cost | `result`, `getContextUsage` | `thread/tokenUsage/updated` (no cost) | `get_session_stats` | `usage_update` (no cost) | pane / pane / pane / pane | same (cost C and P only; P's cost only when `harness.yaml` asks) |
-| Plan limits | `usage_EXPERIMENTAL...` | `account/rateLimits/*` | none | `agy usage --json` (outside ACP) | pane / pane / n/a / pane | same (A only when `harness.yaml` names a limit) |
-| Slash-command list | `supportedCommands` | `skills/list` | `get_commands` | `available_commands_update` | typed / typed / typed / typed | same |
-| Skills | `/` list | `skills/list` | `/skill:name` | in the `/` list | typed / typed / typed / typed | same |
-| Hooks | settings | `hooks/list` | extensions | none over ACP | plumbing / pane (count) / plumbing / n/a | near (count X only) |
-| Extension status widgets | none | none | `setStatus`, `setWidget`, `setTitle` | none | n/a / n/a / pane / n/a | n/a C, X, A |
-| Turn diff | none | `turn/diff/updated` | none | none | n/a / pane / n/a / n/a | same |
-| Extra instructions at start | `systemPrompt` preset `append` | `developerInstructions` | `--append-system-prompt` | `_meta.antigravity.systemPrompt.append` announced (shape U) | not offered / not offered / not offered / not offered | gap all (rank 43) |
+| Capability | Claude mechanism | Codex mechanism | Pi mechanism | agy mechanism | Grok mechanism | Cockpit C / X / P / A / G | Parity |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Start, resume | `query`, `resume` | `thread/start`, `thread/resume` | `--session-id` | `session/new`, `session/load` | `session/new`, `session/load` | control / control / control / control / control | same |
+| Restart in place | a new binary, `resume` | a new app-server, `thread/resume` | a new Pi, `--session-id` | a new `agy acp`, `session/load` | a new `grok agent stdio`, `session/load` | pane / pane / pane / pane / pane | same (typed `/restart`; the restart rule in main) |
+| List earlier sessions | `listSessions` | `thread/list` | none (files on disk; helper read) | `session/list` (the helper's short `agy acp`) | `session/list` (the helper's short `grok agent stdio`) | control / control / control / control / control | same (P and A for an approved directory only) |
+| History replay | `getSessionMessages` | `thread/items/list` | helper `agent-history pi` | `session/load` replay | `session/load` replay | plumbing / control / plumbing / plumbing / plumbing | same (C and P show the newest 200 messages; only X pages back on request, "Show earlier items") |
+| Send, interrupt | prompt iterable, `interrupt()` | `turn/start`, `turn/interrupt` | `prompt`, `clear_queue` + `abort` | `session/prompt`, `session/cancel` | `session/prompt`, `session/cancel` (`cancelSubagents: false`) | control / control / control / control / control | same |
+| Steer (Send now) | `priority: 'next'` | `turn/steer` | `steer` | a second open `session/prompt` | `_x.ai/interject` | control / control / control / control / control | same |
+| Queue | host queue | host queue | host queue | host queue | host queue | control / control / control / control / control | same |
+| Model | `setModel` | `model` | `set_model`, `get_available_models` | `session/set_config_option` `model` | `session/set_config_option` `model` | control / control / control / control / control | same (P also handles a typed `/model`) |
+| Effort, thinking level | `effortLevel` | `effort` | `set_thinking_level` | `session/set_config_option` `thought_level` | none | control / control / control / control / n/a | same (P also handles a typed `/thinking`) |
+| Fast mode, speed tier | `fastMode` | `serviceTier` | none | none | none | control / control / n/a / n/a / n/a | n/a P, A |
+| Permissions | mode picker | preset picker | tool level (launch flags) | `session/set_mode` levels, Skip permissions (a launch flag) | the environment at start (Ask only); conversation modes by `session/set_mode` | control / control / control / control / control | same (P has no approvals) |
+| Approvals, questions | `canUseTool`, `AskUserQuestion` | approval and input requests | extension dialogs only | `session/request_permission`, `elicitation/create` (form) | `session/request_permission` (once options, and edits for the session) | control / control / control (questions) / control / control | same (approve for the session C, X only; deny-with-message C only; approvals n/a P) |
+| Rename | `renameSession` | `thread/name/set` | `set_session_name` | none (agy titles the session itself) | none | pane / pane / pane / n/a / n/a | n/a A (the tab is renamed) |
+| MCP status | `mcpServerStatus` | `mcpServerStatus/list` | none over RPC | none over ACP | none over ACP | control / pane / n/a / n/a / n/a | n/a P, A |
+| MCP reconnect, toggle | `reconnectMcpServer`, `toggleMcpServer` | config write | none over RPC | none over ACP | none over ACP | control / not offered / n/a / n/a / n/a | gap (X needs a config write); n/a P, A |
+| MCP sign-in, elicitation | `onElicitation` | `mcpServer/oauth/login`, elicitation | TUI `/mcp` only | `elicitation/create` (form) | none over ACP | control (no sign-in call) / control (sign-in local only) / n/a / control (forms) / n/a | built (rank 10) |
+| Compact | `/compact` | `thread/compact/start` | `compact` (takes instructions) | `/compact` as text | not on the allowlist | typed / pane / pane / typed / not offered | same (instructions P only) |
+| Goal | `/goal` (U) | `thread/goal/*` | none | `/goal` (a stop hook, no read or clear) | none | typed if listed / pane + goal row / n/a / refused / n/a | same for C, X (no goal row for C); gap A (rank 40) |
+| Review | `/code-review` skill (U) | `review/start` | none (an extension could) | none (a skill could) | none | typed if listed / pane / n/a / n/a / n/a | same |
+| Plan mode | `plan` permission mode | `collaborationMode` (exp) | none (an extension could) | `plan` mode | `plan` conversation mode | control / not offered / n/a / control / control | gap X (experimental) |
+| Fork | `forkSession` | `thread/fork` | `fork`, `clone` | `session/fork` (the helper's short `agy acp`) | not on the allowlist | control / control / hidden / control / not offered | same for C, X, A; gap P (needs a decision) |
+| Archive, delete | `archiveSession`, `deleteSession` | `thread/archive`, `thread/delete` | none over RPC | none over ACP (only `agy conversations clean`) | not on the allowlist | control (local only) / control / n/a / n/a / not offered | gap C on a remote host |
+| Rewind | `rewindFiles` (files) | `thread/revert` (history) | `/tree` branch navigation (TUI) | none | not on the allowlist | control / control / not offered / n/a / not offered | built (rank 16, different meanings); gap P |
+| Stop one subagent | `stopTask` | `turn/interrupt` on the child thread | none | none (children not reported) | `_x.ai/subagent/cancel` | control / control / n/a / not offered / control | same; A waits on rank 38 |
+| Background work | `backgroundTasks` | background terminals (exp) | none | `schedule`, `manage_task` (U) | `_x.ai/task_*`, `subagent_*`, the live lists | not offered / not offered / n/a / not offered / pane | gap C, X, A (A: rank 42) |
+| Images in prompt | content blocks | `image`, `localImage` | `images` on `prompt` | `image` block | `image` block | control / control (`image`) / control / control / control | built (ranks 6, 24, 33) |
+| File mention | `@path` text (U) | `@path` text (`mention`, `fuzzyFileSearch` not used) | none over RPC | `resource_link` | `resource_link` | control / control / n/a / control / control | built (ranks 11, 36) |
+| Shell escape | CLI only | `thread/shellCommand` | `bash` | none over ACP | none over ACP | n/a / pane / pane / n/a / n/a | built (ranks 15, 27); n/a C, A |
+| Output style | `outputStyle` + list | none | none | none | none | control / n/a / n/a / n/a / n/a | n/a X, P, A |
+| Reasoning summary, personality | none | `summary`, `personality` | none | none | none | n/a / control / n/a / n/a / n/a | same (X summary only; personality is deprecated in 0.178 and not offered) |
+| Usage, context, cost | `result`, `getContextUsage` | `thread/tokenUsage/updated` (no cost) | `get_session_stats` | `usage_update` (no cost) | not read | pane / pane / pane / pane / not offered | same (cost C and P only; P's cost only when `harness.yaml` asks) |
+| Plan limits | `usage_EXPERIMENTAL...` | `account/rateLimits/*` | none | `agy usage --json` (outside ACP) | a rate-limit turn end only | pane / pane / n/a / pane / n/a | same (A only when `harness.yaml` names a limit) |
+| Slash-command list | `supportedCommands` | `skills/list` | `get_commands` | `available_commands_update` | `available_commands_update` | typed / typed / typed / typed / typed | same |
+| Skills | `/` list | `skills/list` | `/skill:name` | in the `/` list | in the `/` list | typed / typed / typed / typed / typed | same |
+| Hooks | settings | `hooks/list` | extensions | none over ACP | `/hooks-*` refused | plumbing / pane (count) / plumbing / n/a / n/a | near (count X only) |
+| Extension status widgets | none | none | `setStatus`, `setWidget`, `setTitle` | none | none | n/a / n/a / pane / n/a / n/a | n/a C, X, A |
+| Turn diff | none | `turn/diff/updated` | none | none | none | n/a / pane / n/a / n/a / n/a | same |
+| Extra instructions at start | `systemPrompt` preset `append` | `developerInstructions` | `--append-system-prompt` | `_meta.antigravity.systemPrompt.append` announced (shape U) | not sent | not offered / not offered / not offered / not offered / not offered | gap all (rank 43) |
 
 ## Gaps worth building
+
+Grok is not ranked here. What its pane does not offer yet, each with its mechanism in [Grok](#grok-grok-agent-stdio):
+A usage meter, fork, rewind, compact, archive
+and delete, `/cd`, and Resume in place of its terminal tab.
 
 Ranked by value for the pane, with size (S, M, L). Every item keeps the
 [controls rules](agent-pane-controls.md#key-design-rationale): session-only, no write to the
@@ -1245,7 +1308,7 @@ ranks 1 to 27 are not re-ranked against them. Every rank keeps the agy invariant
 [agent-pane-controls.md](agent-pane-controls.md#antigravity-agy-levels) and of the repository's `CLAUDE.md` (consent
 through `consentedRoot`, one writer per session id per host, the level rules and the un-asked-action indicator,
 nothing written to agy's configuration), and every new ACP method is added to BOTH allowlists, the adapter's
-(`ACP_CLIENT_REQUESTS`, `electron/main/agent/host/acp/protocol.ts`) and the helper proxy's (`acpForwarded`,
+(`ACP_CLIENT_REQUESTS`, `electron/main/agent/host/acp/protocol.ts`) and the helper proxy's (`acpAgyTable.forwarded`,
 `remote-helper/agent_acp.go`), with its parameters checked by exact keys; an older helper refuses it, and the control
 is then absent with the refusal's reason. The earlier-sessions list and Fork are the one deliberate exception: `session/list` and `session/fork`
 are in neither list, and are sent only by the helper's own short `agy acp` (`acpOneShot`), never on a session's
@@ -1266,7 +1329,7 @@ status and control, archive and delete (only `agy conversations clean`, a CLI th
 | 36 | `@` file mentions (**built**: fake agy only) | a `resource_link` (or a `resource` with text) becomes an `@[path]` mention the model reads (P, fake); whether typed `@path` text is expanded is (U) | `@` file mentions (`fileMentions`, the helper's `agent-files` search); the chosen file sent as a `resource_link` block | S | rank 33's prompt blocks | the helper's path checks keep the file inside the session directory; agy reads it with its own read tool under the session's level |
 | 37 | Fork into a new tab (**built**: fake agy only) | `session/fork`: a new session id with the whole conversation, no model call; its title is its first message (P; with turns P, fake) | Fork in the pane header (offered only when agy announces `sessionCapabilities.fork`) and `fork.ts`'s rules (new agent id, `consentedRoot`); an agy fork always starts at Ask (owner decision D1), with agy's own model and thinking defaults | M | a fork made by a short `agy acp` in the helper (the source broker's proxy binds one session), then a new tab loading the fork's id; both allowlists | the source is only read by the fork, and whether a fork made while the source's broker writes a turn is consistent is (U): fork only an idle source; the fork is a new conversation for the one-writer guard |
 | 38 | Subagents | `invoke_subagent`, `swarm`, `run_workflow`, `manage_subagents` are tool calls of kind `other` (P, fake); no update of a child conversation reached the client (P, fake); their approvals reach the parent session (D) | the Subagents area, once agy reports children | L | agy reporting child conversations over ACP (U) | until then they stay tool rows; `/browser`, `/swarm`, `/teamwork`, `/boost` start them |
-| 39 | Auto level (**built**: the default of a new session; real agy 1.6.4 probed, the adapter checked against the fake agy only) | `auto` mode, offered by a signed-in session ("approve edits and safe commands; ask before irreversible actions") and set by `session/set_mode` (P); turns agy's terminal sandbox on itself (P); see [the Auto probe](#agy-auto-probed-with-a-real-model) | the level picker (`changed` tone, `AGY_AUTO_TONE`), the Preferences default, the helper's `acpModes` | S | none (the owner decided: Auto is the default on every harness) | offered only when the session lists it; not listed, refused or an older helper is Ask with a notice; a resume and a fork still start at Ask; nothing is watched for un-asked actions at Auto; agy's reviewer is opaque and granted a network command outside the sandbox with no request; "offered" does not prove the sandbox works |
+| 39 | Auto level (**built**: the default of a new session; real agy 1.6.4 probed, the adapter checked against the fake agy only) | `auto` mode, offered by a signed-in session ("approve edits and safe commands; ask before irreversible actions") and set by `session/set_mode` (P); turns agy's terminal sandbox on itself (P); see [the Auto probe](#agy-auto-probed-with-a-real-model) | the level picker (`changed` tone, `AGY_AUTO_TONE`), the Preferences default, the helper's `acpAgyTable.modes` | S | none (the owner decided: Auto is the default on every harness) | offered only when the session lists it; not listed, refused or an older helper is Ask with a notice; a resume and a fork still start at Ask; nothing is watched for un-asked actions at Auto; agy's reviewer is opaque and granted a network command outside the sandbox with no request; "offered" does not prove the sandbox works |
 | 40 | `/goal` | agy's own stop hook: up to 10 continuations per prompt until the model writes `<!-- GOAL_COMPLETE -->`, on for every later prompt; no ACP read or clear; `/goal clear` did not clear it (P, fake) | the `/` list only (no goal row: nothing to read) | S | the owner's decision | quota: up to 11 model calls per message for the rest of the session; listing it as is, refusing it, or listing it with the cost stated is the decision |
 | 41 | Account tier | `_meta.antigravity.tier` (plan name, upgrade address) on `session/new` (P) | a line in the setup panel | S | none | display only; the upgrade address is never opened by the pane |
 | 42 | Background work outside a prompt | a one-shot `schedule` kept its prompt open until it fired (P, fake); a recurring or daemon schedule, `manage_task` background tasks and subagent wake-ups outside a prompt are (U) | the broker's prompt bookkeeping and idle reaper | L | a probe of a daemon schedule (no quota on the fake endpoint) | today a request raised outside a prompt with no view attached is declined, and the idle reaper stops an agy with no open prompt, which may end its schedules |
@@ -1280,8 +1343,8 @@ marked built; a gap found is ranked). Such a change is any of: an adapter capabi
 adapter under `electron/main/agent/host/`, the `HarnessCapabilities` type in `src/shared/agent/types.ts`), a start
 option (`src/shared/agent/startOptions.ts`), a pane control or a typed command the pane runs or lists
 (`src/renderer/agent/`), a harness version floor (`CLAUDE_MIN_VERSION`, `CODEX_MIN_VERSION`, `PI_MIN_VERSION`,
-`AGY_MIN_VERSION`), or a harness's protocol allowlist (`PI_COMMANDS`; `ACP_CLIENT_REQUESTS` with the helper's
-`acpForwarded` and `acpConfigIDs`; Claude's `SETTINGS_COMMANDS` and `NEVER_OFFERED`). The author of the change does it,
+`AGY_MIN_VERSION`, `GROK_MIN_VERSION`), or a harness's protocol allowlist (`PI_COMMANDS`; `ACP_CLIENT_REQUESTS` with the helper's
+`acpAgyTable.forwarded` and `acpAgyTable.configIDs`; grok's `GROK_TABLE` with the helper's `acpGrokTable`; Claude's `SETTINGS_COMMANDS` and `NEVER_OFFERED`). The author of the change does it,
 agent or person; a review reads the matrix diff beside the code diff. When rows are re-verified, the matrix's as-of
 date (the first line of At a glance, and [Version basis](#version-basis)) is moved to that day and commit. The same
 instruction is in the repository's `CLAUDE.md` ("Agent pane: settings are controls, not slash commands") and pointed
@@ -1291,11 +1354,11 @@ to from `AGENTS.md`, so no copy is the only one; the wiring checklist of
 **Machine-checked** by [`harnessInventory.static.test.ts`](../../electron/main/agent/harnessInventory.static.test.ts),
 which reads this document: under Matrix every `|` block is a well-formed table (a stray row after a blank line, or
 a block with no delimiter row, fails); every matrix table has exactly the columns Capability, Claude, Codex, Pi, agy,
-Notes; the tables and their capability names, in order, equal the test's pinned list (9 tables, 70 rows: adding,
+Grok, Notes; the tables and their capability names, in order, equal the test's pinned list (9 tables, 71 rows: adding,
 removing, renaming or moving a row edits that list in the same change); every row names a capability once and has a
 cell per column; every cell is a status and a mark of the closed sets, and those sets are the ones the two tables
 above define; a `decided-against` cell's row links its rationale; every link to an anchor of this document in At a
-glance resolves to a heading; [Version floors](#version-floors) and Version basis each name all four floor constants,
+glance resolves to a heading; [Version floors](#version-floors) and Version basis each name all five floor constants,
 and every row naming one states its value in the code.
 
 **Not machine-checked:** whether a cell is still true of the code (a capability flag that flips fails nothing), the

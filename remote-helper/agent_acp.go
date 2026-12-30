@@ -44,7 +44,7 @@ import (
 //   - `session/load` is refused while a prompt is open or a load is in flight (either cancels the
 //     running turn), a second session is refused, and the session's directory must be the one the
 //     broker was started in;
-//   - only the methods the adapter may send are forwarded (acpForwarded); everything else from a
+//   - only the methods the adapter may send are forwarded (the harness's acpTable); everything else from a
 //     view is refused without reaching agy;
 //   - agy's requests raised while a prompt is open are kept and replayed to a later view, and
 //     dropped when answered or when the last open prompt ends; one raised while no prompt is open
@@ -61,8 +61,9 @@ type acpProto struct {
 	mu     sync.Mutex
 	nextID int64
 
-	dir     string // the broker's directory once symlinks are resolved: every session must be in it
-	dataDir string // agy's data directory on this host ("" when not known), reported to views
+	table   *acpTable // the harness's allowlists
+	dir     string    // the broker's directory once symlinks are resolved: every session must be in it
+	dataDir string    // agy's data directory on this host ("" when not known), reported to views
 
 	asked map[string]acpAsk // broker request id -> who asked, and for what
 
@@ -81,6 +82,9 @@ type acpProto struct {
 	pendingKeys []string
 
 	gone bool // agy has exited: nothing more is forwarded to it
+
+	grok   *grokState // the table's background bookkeeping (grok's row only; nil for agy)
+	outbox [][]byte   // lines the proxy itself sends the harness after an answer (grok's true-up lists)
 }
 
 type acpAsk struct {
@@ -88,6 +92,7 @@ type acpAsk struct {
 	id      json.RawMessage
 	method  string
 	session string
+	own     bool // the proxy's own request (grok: a true-up list, Stop all's kill): no view is answered
 }
 
 type acpPrompt struct {
@@ -105,6 +110,10 @@ type acpPending struct {
 	method  string
 	outside bool   // raised while no prompt was open
 	shownTo uint64 // outside: the attach it was handed to
+	child   string // grok: the running subagent's child session the request names, kept while it runs
+	// options: grok, a permission request: the option ids the approval rule lets a view answer
+	// with (grokAllowedOptions); nil for any other request.
+	options map[string]bool
 }
 
 // The methods the cockpit owns. agy never sends them; a line from agy that uses one is not passed on.
@@ -134,41 +143,96 @@ const (
 // exactly: never passed on raw, since a view would read it another way.
 var acpBadLine = []byte(`{"type":"broker_error","error":"agy wrote a line that is not a JSON-RPC message"}`)
 
-// acpForwarded is every method a view may send: what the adapter sends, nothing else
-// (proposal "Adapter: methods and events"). authenticate, session/resume, session/fork,
-// session/close, session/list, session/set_model, fs/* and terminal/* are refused, and
-// session/set_config_option is forwarded only for a config id of acpConfigIDs. session/list and
-// session/fork (wave A3) are sent only by the helper's own short `agy acp` (acpOneShot,
-// agent_agy_oneshot.go), never through a broker: a broker binds one session, and a view that could
-// fork or list through it could make its agy answer for a session the proxy does not hold.
-var acpForwarded = map[string]bool{
-	"initialize":                true,
-	"session/new":               true,
-	"session/load":              true,
-	"session/prompt":            true,
-	"session/set_mode":          true,
-	"session/set_config_option": true,
-	"session/cancel":            true, // a notification
+// acpTable is what one harness's proxy lets through: the methods a view may send, the config ids
+// it may set, the modes it may set. One table per harness id (acpTables); a harness with no row
+// gets acpNoTable, which refuses everything (the proxy fails closed). A table holds values only:
+// the rules (key matching, bound session, value checks) live in requestLocked for every harness.
+type acpTable struct {
+	forwarded    map[string]bool // every method a view may send (a notification included)
+	configIDs    map[string]bool // config options session/set_config_option may name
+	configIDList []string        // configIDs in a stable order, for the state line
+	modes        map[string]bool // modes session/set_mode may name
+
+	// The fields below were added with grok's row (P3). Their zero values are agy's behaviour as it
+	// was before the tables, so agy's row does not name them.
+
+	// name is the harness in the proxy's own texts ("<name> exited", a line it cannot read); ""
+	// reads as "agy".
+	name string
+	// noForms: initialize may offer no client capability at all, form questions included.
+	noForms bool
+	// cancelMeta: session/cancel carries `_meta.cancelSubagents`, a boolean, rebuilt; a cancel with
+	// no `_meta` is sent with `false`, so a configured grok default never decides. Any other key, or
+	// a value that is not a boolean, drops the cancel (a notification: nothing is answered).
+	cancelMeta bool
+	// extensions are the harness's own requests a view may send: exact wire name -> its exact
+	// params keys (every one required, nothing else; `_meta` never). Each name must be in forwarded.
+	extensions map[string][]string
+	// agentRequests, when set, are the only requests of the harness's a view is shown; any other is
+	// answered "method not found" by the proxy at once (nil: every request is shown, as for agy).
+	agentRequests map[string]bool
+	// background turns on grok's bookkeeping (grokState): the background set, child sessions, the
+	// turns grok starts by itself, Stop all before every stop.
+	background bool
 }
 
-// acpConfigIDs are the config options a view may set (wave A1, rank 29): the model and the
-// thinking level. Never `mode`: agy changes its permission mode through it with no
-// current_mode_update (P, fake), so the cockpit's mode rule would not see the change; the level
-// goes only through session/set_mode. The state line lists them (`configIds`), so an adapter
-// offers a picker only on a helper that forwards it.
-var acpConfigIDs = map[string]bool{"model": true, "thought_level": true}
+// label is the harness's name in the proxy's own texts.
+func (t *acpTable) label() string {
+	if t.name == "" {
+		return "agy"
+	}
+	return t.name
+}
 
-// acpConfigIDList is acpConfigIDs in a stable order, for the state line.
-var acpConfigIDList = []string{"model", "thought_level"}
+// acpNoTable is the table of a harness with no row: nothing is forwarded.
+var acpNoTable = &acpTable{forwarded: map[string]bool{}, configIDs: map[string]bool{}, configIDList: []string{}, modes: map[string]bool{}}
 
-// maxConfigValueBytes bounds a config option value a view may send (agy's ids are short).
-const maxConfigValueBytes = 256
+// acpTables is keyed by harness id (agentSpec.Harness).
+var acpTables = map[string]*acpTable{"agy": acpAgyTable, "grok": acpGrokTable}
 
-// acpModes are the modes a view may set with session/set_mode (docs/design/agent-pane-controls.md
+// acpTableFor is the table of a harness id, or acpNoTable.
+func acpTableFor(harness string) *acpTable {
+	if t, ok := acpTables[harness]; ok && t != nil {
+		return t
+	}
+	return acpNoTable
+}
+
+// acpAgyTable is agy's row. Its forwarded set is every method a view may send: what the adapter
+// sends, nothing else (proposal "Adapter: methods and events"). authenticate, session/resume,
+// session/fork, session/close, session/list, session/set_model, fs/* and terminal/* are refused,
+// and session/set_config_option is forwarded only for a config id of configIDs. session/list and
+// session/fork (wave A3) are sent only by the helper's own short `agy acp` (acpOneShotMethods,
+// agent_agy_oneshot.go), never through a broker: a broker binds one session, and a view that could
+// fork or list through it could make its agy answer for a session the proxy does not hold.
+//
+// configIDs are the config options a view may set (wave A1, rank 29): the model and the thinking
+// level. Never `mode`: agy changes its permission mode through it with no current_mode_update (P,
+// fake), so the cockpit's mode rule would not see the change; the level goes only through
+// session/set_mode. The state line lists them (`configIds`), so an adapter offers a picker only on
+// a helper that forwards it.
+//
+// modes are the modes a view may set with session/set_mode (docs/design/agent-pane-controls.md
 // "Antigravity (agy) levels"): agy's four own modes. `auto` is agy's classifier mode, the level a
 // new session starts at by default; the adapter offers it only when the session lists it. Any
 // other id is refused, and the mode is never set through session/set_config_option.
-var acpModes = map[string]bool{"plan": true, "default": true, "accept-edits": true, "auto": true}
+var acpAgyTable = &acpTable{
+	forwarded: map[string]bool{
+		"initialize":                true,
+		"session/new":               true,
+		"session/load":              true,
+		"session/prompt":            true,
+		"session/set_mode":          true,
+		"session/set_config_option": true,
+		"session/cancel":            true, // a notification
+	},
+	configIDs:    map[string]bool{"model": true, "thought_level": true},
+	configIDList: []string{"model", "thought_level"},
+	modes:        map[string]bool{"plan": true, "default": true, "accept-edits": true, "auto": true},
+}
+
+// maxConfigValueBytes bounds a config option value a view may send (agy's ids are short).
+const maxConfigValueBytes = 256
 
 // acpLine is a JSON-RPC 2.0 message as the proxy writes it.
 type acpLine struct {
@@ -444,9 +508,12 @@ func newAcpProto(spec agentSpec, dataDir string) *acpProto {
 	if r, err := filepath.EvalSymlinks(dir); err == nil {
 		dir = r
 	}
-	p := &acpProto{dir: dir, dataDir: dataDir, asked: map[string]acpAsk{}, pending: map[string]acpPending{}}
+	p := &acpProto{table: acpTableFor(spec.Harness), dir: dir, dataDir: dataDir, asked: map[string]acpAsk{}, pending: map[string]acpPending{}}
 	if agySessionIDRE.MatchString(spec.SessionID) { // a restore or resume: the session is known at launch
 		p.session = spec.SessionID
+	}
+	if p.table.background {
+		p.grok = newGrokState()
 	}
 	return p
 }
@@ -546,11 +613,26 @@ type acpImpl struct {
 
 var errCapability = refusal(acpErrCapability, "the cockpit offers agy no file system, terminal or terminal sign-in, and only form questions")
 
-// checkInitialize reads an initialize and builds what is forwarded. It refuses one that offers agy
-// the client's file system, a terminal, a sign-in in a terminal, or any capability but form
-// questions: the cockpit offers none of them, so agy keeps file and command work to itself and
-// never asks a view (which may be on another machine) to read or run anything.
+// capabilityRefusal is errCapability in the harness's own words: grok is offered no capability at all.
+func (t *acpTable) capabilityRefusal() *acpRefusal {
+	if !t.noForms {
+		return errCapability
+	}
+	return refusal(acpErrCapability, "the cockpit offers "+t.label()+" no file system, terminal, terminal sign-in or questions")
+}
+
+// checkInitialize is checkInitializeFor agy's row (agy's own checks, as before the tables).
 func checkInitialize(raw json.RawMessage) ([]byte, *acpRefusal) {
+	return checkInitializeFor(acpAgyTable, raw)
+}
+
+// checkInitializeFor reads an initialize and builds what is forwarded. It refuses one that offers
+// the harness the client's file system, a terminal, a sign-in in a terminal, or any capability but
+// form questions (none at all for a noForms row): the cockpit offers none of them, so the harness
+// keeps file and command work to itself and never asks a view (which may be on another machine) to
+// read or run anything.
+func checkInitializeFor(t *acpTable, raw json.RawMessage) ([]byte, *acpRefusal) {
+	errCapability := t.capabilityRefusal()
 	obj, ok := acpObjectOf(raw, "protocolVersion", "clientCapabilities", "clientInfo")
 	if !ok {
 		return nil, errParams
@@ -578,6 +660,9 @@ func checkInitialize(raw json.RawMessage) ([]byte, *acpRefusal) {
 		}
 	}
 	if el := caps["elicitation"]; truthy(el) {
+		if t.noForms {
+			return nil, errCapability
+		}
 		e, ok := acpObjectOf(el, "form")
 		if !ok {
 			return nil, errCapability
@@ -678,7 +763,7 @@ func (p *acpProto) fromClient(attach uint64, line []byte, ring *frameRing) (forw
 	}
 	if p.gone {
 		if m.HasMethod && m.ID != nil {
-			reply(acpError(m.ID, acpErrHelper, "agy exited"))
+			reply(acpError(m.ID, acpErrHelper, p.table.label()+" exited"))
 		}
 		return nil, replies // a notification or an answer: there is no agy to take it
 	}
@@ -692,7 +777,14 @@ func (p *acpProto) fromClient(attach uint64, line []byte, ring *frameRing) (forw
 			reply(answer)
 		}
 		return fwd, replies
-	case m.Method == "session/cancel":
+	case m.Method == "session/cancel" && p.table.forwarded[m.Method]:
+		if p.table.cancelMeta {
+			cancel := p.grokCancelLocked(m.Params)
+			if cancel != nil {
+				p.grokCancelSentLocked(ring)
+			}
+			return cancel, nil
+		}
 		obj, ok := acpObjectOf(m.Params, "sessionId")
 		if !ok || p.boundSessionLocked(obj) != nil {
 			return nil, nil // a notification: nothing to answer
@@ -714,6 +806,9 @@ func (p *acpProto) fromClient(attach uint64, line []byte, ring *frameRing) (forw
 		if !ok || (m.Result == nil) == (m.Error == nil) || (pr.outside && pr.shownTo != attach) || !acpExactValue(outcome) {
 			return nil, nil
 		}
+		if p.grok != nil && !p.grokAnswerAllowedLocked(pr, m.Result) {
+			return nil, nil // an option outside the approval rule: never sent, the request still waits
+		}
 		p.dropPending(key)
 		if !pr.outside { // every view that saw it in the ring learns it is settled
 			_, _ = ring.append(acpNotification(acpRequestAnswered, map[string]any{"id": pr.id, "attach": attach}))
@@ -727,7 +822,7 @@ func (p *acpProto) fromClient(attach uint64, line []byte, ring *frameRing) (forw
 // (a cached initialize), why it is refused, or none of them (an initialize that waits for the one
 // in flight). Holds p.mu.
 func (p *acpProto) requestLocked(attach uint64, m acpIn, ring *frameRing) (fwd, answer []byte, refused *acpRefusal) {
-	if !acpForwarded[m.Method] || m.Method == "session/cancel" {
+	if !p.table.forwarded[m.Method] || m.Method == "session/cancel" {
 		return nil, nil, refusal(acpErrNotForwarded, "the helper does not forward this method")
 	}
 	var params []byte
@@ -735,7 +830,7 @@ func (p *acpProto) requestLocked(attach uint64, m acpIn, ring *frameRing) (fwd, 
 	var promptContent json.RawMessage
 	switch m.Method {
 	case "initialize":
-		fwd, r := checkInitialize(m.Params)
+		fwd, r := checkInitializeFor(p.table, m.Params)
 		if r != nil {
 			return nil, nil, r
 		}
@@ -762,7 +857,7 @@ func (p *acpProto) requestLocked(attach uint64, m acpIn, ring *frameRing) (fwd, 
 			break
 		}
 		switch {
-		case len(p.prompts) > 0:
+		case len(p.prompts) > 0 || p.grokTurnLocked():
 			return nil, nil, refusal(acpErrBusy, "a prompt is running: session/load would cancel it")
 		case p.loadInFlight || p.newInFlight:
 			return nil, nil, refusal(acpErrBusy, "a session request is already in flight")
@@ -796,7 +891,7 @@ func (p *acpProto) requestLocked(attach uint64, m acpIn, ring *frameRing) (fwd, 
 			return nil, nil, r
 		}
 		mode, ok := jsonString(obj["modeId"])
-		if !ok || !acpModes[mode] {
+		if !ok || !p.table.modes[mode] {
 			return nil, nil, refusal(acpErrParams, "the cockpit does not offer this mode")
 		}
 		params, _ = json.Marshal(map[string]string{"sessionId": p.session, "modeId": mode})
@@ -809,7 +904,7 @@ func (p *acpProto) requestLocked(attach uint64, m acpIn, ring *frameRing) (fwd, 
 			return nil, nil, r
 		}
 		id, ok := jsonString(obj["configId"])
-		if !ok || !acpConfigIDs[id] {
+		if !ok || !p.table.configIDs[id] {
 			return nil, nil, refusal(acpErrParams, "the cockpit does not set this option")
 		}
 		value, ok := jsonString(obj["value"])
@@ -817,6 +912,18 @@ func (p *acpProto) requestLocked(attach uint64, m acpIn, ring *frameRing) (fwd, 
 			return nil, nil, errParams
 		}
 		params, _ = json.Marshal(map[string]string{"sessionId": p.session, "configId": id, "value": value})
+	default:
+		// A harness's own request (grok's `_x.ai/` extensions): only a name of the row's
+		// extensions, with exactly its keys, the bound session rebuilt.
+		keys, ok := p.table.extensions[m.Method]
+		if !ok {
+			return nil, nil, refusal(acpErrNotForwarded, "the helper does not forward this method")
+		}
+		built, r := p.extensionParamsLocked(m.Method, keys, m.Params)
+		if r != nil {
+			return nil, nil, r
+		}
+		params = built
 	}
 	if len(p.asked) >= maxAsked {
 		return nil, nil, refusal(acpErrHelper, "too many requests are waiting for an answer")
@@ -854,7 +961,7 @@ func (p *acpProto) requestLocked(attach uint64, m acpIn, ring *frameRing) (fwd, 
 func (p *acpProto) fromServer(line []byte, ring *frameRing, current uint64) (directs []directMsg, toServer [][]byte) {
 	m, ok := acpDecode(line)
 	if !ok {
-		_, _ = ring.append(acpBadLine) // never the line itself: a view would read it another way
+		_, _ = ring.append(p.badLine()) // never the line itself: a view would read it another way
 		return nil, nil
 	}
 	p.mu.Lock()
@@ -865,14 +972,26 @@ func (p *acpProto) fromServer(line []byte, ring *frameRing, current uint64) (dir
 		if strings.HasPrefix(m.Method, acpCockpitPrefix) {
 			return nil, [][]byte{append(acpError(m.ID, acpErrNotForwarded, "method not found"), '\n')}
 		}
+		if p.table.agentRequests != nil && !p.table.agentRequests[m.Method] {
+			// A request no view answers (an unknown `_x.ai/` request, a plan request): answered at
+			// once, so a turn never hangs on it.
+			return nil, [][]byte{acpDecline(m.Method, m.ID)}
+		}
 		_, dup := p.pending[key]
-		if len(p.prompts) > 0 {
+		child := ""
+		if p.grok != nil {
+			var decline bool
+			if child, decline = p.grokRequestSessionLocked(m.Params); decline {
+				return nil, [][]byte{acpDecline(m.Method, m.ID)}
+			}
+		}
+		if len(p.prompts) > 0 || child != "" {
 			if !dup && len(p.pending) >= maxPending { // it could never be replayed: declined, not left waiting
 				return nil, [][]byte{acpDecline(m.Method, m.ID)}
 			}
 			seq, _ := ring.append(line)
 			if seq != 0 && !dup {
-				p.addPending(key, acpPending{seq: seq, line: append([]byte(nil), line...), id: m.ID, method: m.Method})
+				p.addPending(key, acpPending{seq: seq, line: append([]byte(nil), line...), id: m.ID, method: m.Method, child: child, options: p.grokOptionsLocked(m.Method, m.Params)})
 			}
 			return nil, nil
 		}
@@ -880,11 +999,14 @@ func (p *acpProto) fromServer(line []byte, ring *frameRing, current uint64) (dir
 		if current == 0 || dup || len(p.pending) >= maxPending {
 			return nil, [][]byte{acpDecline(m.Method, m.ID)}
 		}
-		p.addPending(key, acpPending{line: append([]byte(nil), line...), id: m.ID, method: m.Method, outside: true, shownTo: current})
+		p.addPending(key, acpPending{line: append([]byte(nil), line...), id: m.ID, method: m.Method, outside: true, shownTo: current, options: p.grokOptionsLocked(m.Method, m.Params)})
 		return []directMsg{{attach: current, after: ring.nextSeq() - 1, line: append([]byte(nil), line...)}}, nil
 	case m.HasMethod:
 		if strings.HasPrefix(m.Method, acpCockpitPrefix) {
 			return nil, nil // a frame only the proxy may write
+		}
+		if p.grok != nil {
+			return p.grokNotificationLocked(m.Method, m.Params, line, ring, current)
 		}
 		if m.Method == "session/update" {
 			p.trackUpdateLocked(m.Params)
@@ -892,14 +1014,26 @@ func (p *acpProto) fromServer(line []byte, ring *frameRing, current uint64) (dir
 		_, _ = ring.append(line)
 		return nil, nil
 	case m.ID != nil:
-		return p.answerLocked(acpIDKey(m.ID), m.Result, m.Error, ring), nil
+		directs := p.answerLocked(acpIDKey(m.ID), m.Result, m.Error, ring)
+		out := p.outbox
+		p.outbox = nil
+		return directs, out
 	case m.HasID && (m.Result == nil) != (m.Error == nil):
 		// An answer with a null id (agy could not read a line), rebuilt: only its outcome is kept.
 		_, _ = ring.append(acpRespond(json.RawMessage("null"), m.Result, m.Error))
 		return nil, nil
 	}
-	_, _ = ring.append(acpBadLine) // neither a message nor an answer: nothing a view may read
+	_, _ = ring.append(p.badLine()) // neither a message nor an answer: nothing a view may read
 	return nil, nil
+}
+
+// badLine is acpBadLine in the harness's own name.
+func (p *acpProto) badLine() []byte {
+	if p.table.label() == "agy" {
+		return acpBadLine
+	}
+	b, _ := json.Marshal(map[string]string{"type": "broker_error", "error": p.table.label() + " wrote a line that is not a JSON-RPC message"})
+	return b
 }
 
 // trackUpdateLocked keeps the session-ready payload current with agy's mode and config-option
@@ -1007,6 +1141,12 @@ func (p *acpProto) answerLocked(key string, result, errv json.RawMessage, ring *
 	}
 	delete(p.asked, key)
 	failed := errv != nil || result == nil
+	if p.grok != nil {
+		p.grokAnswerLocked(key, who, result, failed, ring)
+		if who.own {
+			return nil
+		}
+	}
 	switch who.method {
 	case "initialize":
 		if key == p.initID && p.initInFlight {
@@ -1031,8 +1171,8 @@ func (p *acpProto) answerLocked(key string, result, errv json.RawMessage, ring *
 				sid, _ = jsonString(r["sessionId"])
 			}
 			if !agySessionIDRE.MatchString(sid) {
-				// The cockpit accepts only agy's UUID form; the view is told, and nothing is bound.
-				return []directMsg{{attach: who.attach, after: ring.nextSeq() - 1, line: acpError(who.id, acpErrSession, "agy answered with a session id the cockpit does not accept")}}
+				// The cockpit accepts only the UUID form (agy's, grok's); the view is told, and nothing is bound.
+				return []directMsg{{attach: who.attach, after: ring.nextSeq() - 1, line: acpError(who.id, acpErrSession, p.table.label()+" answered with a session id the cockpit does not accept")}}
 			}
 			p.session = sid
 			p.readyLocked(sid, who, result, ring)
@@ -1047,6 +1187,9 @@ func (p *acpProto) answerLocked(key string, result, errv json.RawMessage, ring *
 			_, _ = ring.append(acpNotification(acpLoadFailed, frame))
 		} else {
 			p.readyLocked(who.session, who, result, ring)
+			if p.grok != nil {
+				p.grokTrueUpLocked() // what the load replayed is not what runs: grok's own lists say
+			}
 		}
 	case "session/set_config_option":
 		// agy answers the whole config (P): the state line reports it, as a config_option_update does.
@@ -1078,7 +1221,9 @@ func (p *acpProto) answerLocked(key string, result, errv json.RawMessage, ring *
 		_, _ = ring.append(acpNotification(acpPromptEnded, frame))
 		if len(p.prompts) == 0 { // the turn is over: what agy asked during it is settled with it
 			for _, k := range append([]string(nil), p.pendingKeys...) {
-				if !p.pending[k].outside {
+				// grok: a request of a subagent still running belongs to that subagent's run, not to
+				// the turn that ended; it waits until the subagent ends.
+				if r := p.pending[k]; !r.outside && !(r.child != "" && p.grok.childRunning(r.child)) {
 					p.dropPending(k)
 				}
 			}
@@ -1121,7 +1266,10 @@ func (p *acpProto) agyExited(ring *frameRing) []directMsg {
 		return keys[i] < keys[j]
 	})
 	p.gone = true
-	e := acpErrorObject(acpErrHelper, "agy exited")
+	if p.grok != nil {
+		p.grok.exited()
+	}
+	e := acpErrorObject(acpErrHelper, p.table.label()+" exited")
 	var out []directMsg
 	for _, k := range keys {
 		out = append(out, p.answerLocked(k, nil, e, ring)...)
@@ -1192,7 +1340,11 @@ func (p *acpProto) stateLine(attach uint64, ring *frameRing) []byte {
 	pending := make([]map[string]any, 0, len(p.pendingKeys))
 	for _, k := range p.pendingKeys {
 		if r := p.pending[k]; !r.outside {
-			pending = append(pending, map[string]any{"id": r.id, "method": r.method, "seq": r.seq})
+			e := map[string]any{"id": r.id, "method": r.method, "seq": r.seq}
+			if r.child != "" { // grok: a running subagent's request says whose it is
+				e["child"] = r.child
+			}
+			pending = append(pending, e)
 		}
 	}
 	params := map[string]any{
@@ -1204,13 +1356,16 @@ func (p *acpProto) stateLine(attach uint64, ring *frameRing) []byte {
 		"loadInFlight": p.loadInFlight,
 		"newInFlight":  p.newInFlight,
 		"ready":        json.RawMessage("null"),
-		"configIds":    acpConfigIDList,
+		"configIds":    p.table.configIDList,
 	}
 	if p.ready != nil {
 		params["ready"] = p.ready
 	}
 	if p.dataDir != "" {
 		params["dataDir"] = p.dataDir
+	}
+	if p.grok != nil {
+		p.grokStateLocked(params)
 	}
 	return acpNotification(acpSessionState, params)
 }
@@ -1237,10 +1392,31 @@ func (p *acpProto) promptOpen() bool {
 	return len(p.prompts) > 0
 }
 
-// cancelLines are the session/cancel notifications for every session with an open prompt.
+// stopPending reports whether a stop still waits for the proxy's cancel: an open prompt, and for
+// grok Stop all's kill not yet answered.
+func (p *acpProto) stopPending() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.prompts) > 0 || (p.grok != nil && p.grok.killKey != "" && !p.gone)
+}
+
+// busy reports whether the harness is working although it may write nothing: an open prompt, and for
+// grok a turn it started by itself or background work it reported running. The broker's idle rule
+// counts it as activity, up to its own bound.
+func (p *acpProto) busy() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.prompts) > 0 || (p.grok != nil && !p.gone && p.grok.busy())
+}
+
+// cancelLines are the session/cancel notifications for every session with an open prompt (agy); for
+// grok, Stop all whatever is open (grokStopAllLocked).
 func (p *acpProto) cancelLines() [][]byte {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.grok != nil {
+		return p.grokStopAllLocked()
+	}
 	seen := map[string]bool{}
 	var out [][]byte
 	for _, pr := range p.prompts {

@@ -150,6 +150,20 @@ describe('attaching images', () => {
     expect(box(r).value).toBe('/rename shots');
   });
 
+  it('refuses images with a typed /restart, keeping both', async () => {
+    api.agent.pickImages.mockResolvedValue({ images: [pngImage()], refused: [] });
+    const r = await mount([session({ images: true }), IDLE]);
+    fireEvent.click(attachButton(r)!);
+    await flush();
+    fireEvent.change(box(r), { target: { value: '/restart' } });
+    fireEvent.click(r.getByRole('button', { name: 'Send' }));
+    await flush();
+    expect(r.getByRole('alert')).toHaveTextContent('Images go with a message, not a command');
+    expect(api.agent.reload).not.toHaveBeenCalled();
+    expect(chips(r)).toHaveLength(1);
+    expect(box(r).value).toBe('/restart');
+  });
+
   it('refuses images with a Codex /review, which takes no input', async () => {
     api.agent.pickImages.mockResolvedValue({ images: [pngImage()], refused: [] });
     const r = await mount([session({ images: true, review: true }), IDLE]);

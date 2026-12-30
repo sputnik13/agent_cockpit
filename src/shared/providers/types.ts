@@ -82,11 +82,15 @@ export interface ResumeExpectation {
   cwd: string;
   /** Pi: the session's recorded tool level, read by main (the window never stores it). */
   toolAccess?: HarnessTerminalSpec['toolAccess'];
+  /** A remote host only: the harness executable as that host resolved it now (a local resume runs by bare name). */
+  exe?: string;
+  /** The PATH for it, as resolved on a remote host now. */
+  path?: string;
 }
 
 /**
  * What a project's terminal backend can do for a harness session as a terminal window. `open`: the backend can
- * run the harness TUI in a window (cockpit-mux, local projects). `resume`: a recovered window
+ * run the harness TUI in a window (cockpit-mux; a remote host's only when its daemon has `pane.respawn`). `resume`: a recovered window
  * can be started again (the mux daemon has `pane.respawn`). Both false hides every harness-terminal affordance.
  */
 export interface HarnessTerminalSupport {
@@ -211,6 +215,8 @@ export interface MuxTopologyPane {
 	  kind: MuxPaneKind;
 	  /** The app's reference to an agent pane's session host; null for a terminal pane. */
 	  hostRef: string | null;
+  /** Set for a pane whose stored spec names a grok session: never a typing target for a hand-off. */
+  vendor?: 'grok';
 }
 
 export interface MuxTopologyLayoutNode {
@@ -447,8 +453,9 @@ export interface WorkspaceProvider {
   /**
    * A new terminal window in `cwd` (an absolute directory on the provider's host), created with no view attached:
    * main makes it for `windows:create` and the view that mounts for `id` attaches it with `openTerminal`.
+   * `harness` (guarded by the caller) runs that harness session in it; refused where no harness window can run.
    */
-  createMuxWindow(id: string, cwd: string): Promise<TerminalHandle>;
+  createMuxWindow(id: string, cwd: string, harness?: HarnessTerminalSpec): Promise<TerminalHandle>;
   /** Whether this project's terminal backend can run a harness in a terminal window, and resume one. */
   harnessTerminalSupport(): Promise<HarnessTerminalSupport>;
   /** The harness session a terminal window was started for; null for a plain terminal or an unknown one. */

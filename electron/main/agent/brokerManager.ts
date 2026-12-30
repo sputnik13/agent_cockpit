@@ -75,8 +75,10 @@ import {
 import { isPiSessionId, PI_MIN_VERSION } from '@shared/agent/pi';
 import { CLAUDE_MIN_VERSION } from '@shared/agent/claude';
 import { AGY_FALLBACK_LEVEL, AGY_OFFERED_MODES, isAgyLevel, isAgySessionId, type AgyLevel } from '@shared/agent/agy';
-import { restartBlockedText, restartBlocker } from '@shared/agent/restartGate';
+import { restartBlockedText, restartBlocker, restartCommandBlockedText } from '@shared/agent/restartGate';
+import { GROK_FALLBACK_LEVEL, isGrokLevel, isGrokSessionId } from '@shared/agent/grok';
 import { agyStartDecision } from './host/agy/singleWriter';
+import { grokStartDecision } from './host/grok/singleWriter';
 import type { AgentImage } from '@shared/agent/images';
 import type { AgentSessionAction } from '@shared/agent/sessionActions';
 import { memoryPermissionRecord, parseStartPermissions, sessionRecordKey, type PermissionRecord } from './permissionRecord';
@@ -87,7 +89,7 @@ import { conversationMark, ForkFailed, forkSource } from './fork';
 import { CLAUDE_SDK_NAME, CLAUDE_SDK_REQUIRED } from '@shared/agent/claudeSdk';
 import type { HarnessAdapter } from './host/adapter';
 import { parseHarnessStatus, type ParsedHarnessStatus } from '@shared/agent/harnessStatus';
-import { isNoSuchBroker, type BrokerClient, type BrokerListing, type BrokerSpec, type BrokerStopRecord } from './host/broker';
+import { STOP_REASON_BACKGROUND_BOUND, isNoSuchBroker, type BrokerClient, type BrokerListing, type BrokerSpec, type BrokerStopRecord } from './host/broker';
 import { BROKER_ID_RE } from './host/broker/profile';
 import { BrokerHost, type ViewConnection } from './host/brokerHost';
 import { LOCAL_HOST_ID } from '@shared/hosts';
@@ -187,6 +189,14 @@ export interface BrokerManagerDeps {
   idleMinutes?: () => number;
   /** A host's name as the Hosts list shows it, for a refusal that names the host (null: unknown, "this host"). */
   hostName?: (hostId: string) => string | null;
+  /**
+   * The harness sessions terminal panes hold where a native grok session of this presence would run (this computer's
+   * daemon and, for a remote presence, that host's too), of ANY project, with the grok terminal opens starting now.
+   * Rejects when it cannot be read: a native grok start, restart or restore of an earlier session is then refused
+   * (one writer per grok session, both ways). Absent: nothing can hold one in a terminal pane (a build with no
+   * terminal, tests).
+   */
+  grokTerminals?: (projectId: string, hostId: string) => Promise<Array<{ harness: string; sessionId: string }>>;
   warn?: (message: string) => void;
   retryMs?: number;
   slowRetryMs?: number;
@@ -269,6 +279,8 @@ interface Session extends PaneRef {
   view: AgentView;
   connection: ViewConnection | null;
   host: BrokerHost | null;
+  /** grok: the child session ids (a subagent's own session) the attached view's adapter was told of; absent with no view. */
+  children?: () => readonly string[];
   /** The newest sequence number seen from the view. */
   seen: number;
   /** How many views in a row ended soon after opening. */
@@ -362,8 +374,15 @@ export const movedText = (harness: HarnessId, root: string, resumed: boolean): s
 export const cdUnanswered = (harness: HarnessId, root: string): string =>
   `${HARNESS_LABELS[harness]} was asked to move to ${root} and did not answer, so whether it moved is not known. ` +
   `Type /cd ${root} again to finish the move (asking again is safe).`;
+/** The notice the view after a typed `/restart` shows. */
+export const RESTART_NOTICE_CODE = 'restart';
+/** What that notice says: the harness was started again in this tab, and whether it resumed the conversation. */
+export const restartedText = (harness: HarnessId, resumed: boolean): string =>
+  resumed
+    ? `${HARNESS_LABELS[harness]} was restarted and resumed this conversation.`
+    : `${HARNESS_LABELS[harness]} was restarted. This session had no conversation yet, so it started a new one.`;
 /** A `/cd` whose move the harness made, and whose broker could not be stopped to restart it there. */
-export const cdNotRestarted = (harness: HarnessId, root: string, why: string): string =>
+export const cdNotRestarted =(harness: HarnessId, root: string, why: string): string =>
   `${HARNESS_LABELS[harness]} moved to ${root} but could not be restarted there (${why}). ` +
   `Type /cd ${root} again to finish the move.`;
 
@@ -390,10 +409,47 @@ export function viewPermissions(view: AgentView, harness: HarnessId): StartPermi
       // Never from a view: the view shows Skip permissions from the live process's flag and adopts a stricter mode
       // agy reported, neither of which the user chose. The record is what a restart, a restore or a reattach uses.
       return null;
+    case 'grok':
+      // Never from a view: the level is the grok process's (its start environment). The record is what a start reads.
+      return null;
     default:
       return unknownHarness(harness);
   }
 }
+
+/** A resume or restore of a grok session names a session id grok makes (a lowercase UUID), never anything else. */
+const NOT_GROK_SESSION = 'not a grok session id';
+/** A helper older than the grok harness refuses it by name (`parseAgentSpec`). */
+const OLD_HELPER_GROK = /harness "grok" is not supported/;
+export const GROK_HELPER_TOO_OLD = "This host's helper is older than this app and cannot run Grok. Reconnect the project to update it.";
+/** A grok session another agent tab runs on the host (any project): never a second writer. */
+export const GROK_HELD_ELSEWHERE_TAB = 'this grok conversation is running in another tab; use that tab, or close it first';
+/** A grok session a terminal tab holds (any project on the host): the native pane never opens it beside that pane. */
+export const GROK_IN_TERMINAL = 'this grok conversation is open in a terminal tab; use that tab, or close it first';
+export const GROK_TERMINALS_UNREADABLE =
+  'grok was not started: the cockpit could not check whether a terminal tab holds this conversation, and a second grok on it would be a second writer';
+/**
+ * A start refused only for now, which says nothing about the session itself: a grok terminal tab holds it, or the
+ * terminal tabs could not be read. A restore that meets one writes nothing (no `halted`, no try counted), so a later
+ * connect starts the tab once the terminal tab is closed or the read works again.
+ */
+export const isHeldForNow = (err: unknown): boolean => {
+  const text = errorText(err);
+  // Main's own two messages as `grokDecision` throws them (the second with its cause behind it), nothing looser.
+  return text === GROK_IN_TERMINAL || text.startsWith(GROK_TERMINALS_UNREADABLE);
+};
+export const GROK_SESSIONS_UNREADABLE =
+  "grok was not started: grok's list of this directory's sessions could not be read, so the session could not be checked. Try again.";
+/** The helper ended a grok session whose background work outlived its hard bound with no tab attached. */
+export const GROK_BOUND_CODE = 'grok-background-bound';
+export const grokBoundText = (stoppedAt: string): string =>
+  `grok was stopped with background work still running (${stoppedAt}): no tab was attached to it for the longest time ` +
+  'the cockpit lets a session run on unattended. Its background commands and subagents ended with it.';
+/** A grok stop that had to SIGKILL grok (the helper's stop record). */
+export const GROK_STOP_KILLED_CODE = 'grok-stop-killed';
+export const grokStopKilled = (stoppedAt: string): string =>
+  `grok did not stop in time and was killed (${stoppedAt}): a command it was running may still be running on this host. ` +
+  'Check for it before you go on.';
 
 /** The notice code, and text, of an agy stop that had to SIGKILL agy (the helper's stop record). */
 export const AGY_STOP_KILLED_CODE = 'agy-stop-killed';
@@ -417,6 +473,10 @@ const errorText = (err: unknown): string => (err instanceof Error ? err.message 
 /** A second restart or start-again of one agent id while the first is in flight. */
 const START_IN_FLIGHT = 'this agent session is already being started';
 export const isStartInFlight = (err: unknown): boolean => errorText(err) === START_IN_FLIGHT;
+/** A setting or model change while main stops and starts the session (a restart, `/cd`, a level change). */
+export const SETTING_WHILE_RESTARTING = 'this agent session is being restarted: change it once it has started again';
+/** A close while main stops and starts the session: the start would bring it back with no tab. */
+export const CLOSE_WHILE_RESTARTING = 'this agent session is being restarted; close it once it has started again';
 /** What a restoring session's link says to a view that does not know `restoring`. */
 const RESTORING_DETAIL = 'it is being started again';
 /**
@@ -451,6 +511,13 @@ export function launchIdentity(
       // the launch flag `--dangerously-skip-permissions`, which the helper adds for `allowBypass`.
       if (resume !== undefined && !isAgySessionId(resume)) throw new Error(NOT_AGY_SESSION);
       return { sessionId: resume ?? `${PENDING_PREFIX}${randomUUID()}`, resume: false, allowBypass: permissions.agyLevel === 'skip-permissions' };
+    case 'grok':
+      // As agy: grok makes its session id at `session/new`, so a new session launches `pending-` until then, and a
+      // restore or a resume names the recorded id at once (the one-writer lookup sees the holder before
+      // `session/load` is answered). Never `resume`, never a bypass flag (the helper refuses both for grok): every
+      // start is Ask, set by the helper in grok's environment.
+      if (resume !== undefined && !isGrokSessionId(resume)) throw new Error(NOT_GROK_SESSION);
+      return { sessionId: resume ?? `${PENDING_PREFIX}${randomUUID()}`, resume: false, allowBypass: false };
     default:
       return unknownHarness(harness);
   }
@@ -532,6 +599,27 @@ export class BrokerAgentManager {
   private sessionListener: ((ref: PaneRef, sessionId: string) => void) | null = null;
   /** Agent ids with a restart or a start-again in flight: a second one for the same id is refused. */
   private readonly starting = new Set<string>();
+  /** The work holding each of those (`exclusive`): an isolated run's quit waits for it before it stops what it started. */
+  private readonly holds = new Map<string, Promise<unknown>>();
+  /**
+   * By session key: a stop-and-start (`relaunchAt`) from its stop until its start settled. The old view's end in that
+   * window is main's own stop, never the harness ending (`viewEnded` reads nothing from it: read as an end it would
+   * report the session ended, or halt its tab, when the helper lists the stopped broker exited or gone). An attach then
+   * is left to the relaunch's own attach at its end: a view opened in that window would find the stopped broker still
+   * listed (it goes away a moment after the stop) and attach to it, or find nothing and report the session ended.
+   */
+  private readonly relaunching = new Map<string, { projectId: string; hostId: string }>();
+  /**
+   * Relaunches whose presence ended (or the app is quitting) while they ran (`detachProject`, `detachAll`): their end
+   * attaches no view, since nothing of that presence may be held any more.
+   */
+  private readonly abandoned = new Set<string>();
+  /**
+   * By session key: the setting and model changes sent and not answered yet. A stop-and-start waits for them before it
+   * reads what the session runs with, and refuses new ones while it holds the agent (`starting`), so no change made
+   * in that window is applied to the old process and then lost, or overwritten by older values, in the new one.
+   */
+  private readonly changesInFlight = new Map<string, Set<Promise<unknown>>>();
   /** The last start of each Pi or agy session id (`oneStart`). */
   private readonly piStarts = new Map<string, Promise<void>>();
   /** Resumes in flight from `start`, by `harness sessionId` (any project): the archive/delete gate refuses those. */
@@ -698,6 +786,7 @@ export class BrokerAgentManager {
   ): { permissions: StartPermissions; strict: boolean } {
     if (harness === 'pi') return this.piPermissions(session.agentId);
     if (harness === 'agy') return this.agyPermissions(session.agentId);
+    if (harness === 'grok') return this.grokPermissions(session.agentId);
     const known = (session.view ? viewPermissions(session.view, harness) : null) ?? recordOf(harness, this.record.get(session.agentId));
     if (known) return { permissions: known, strict: false };
     switch (harness) {
@@ -708,6 +797,20 @@ export class BrokerAgentManager {
       default:
         return unknownHarness(harness);
     }
+  }
+
+  /**
+   * The level every grok start uses: the session's own record. No record is Ask; a record that cannot be read, or
+   * holds no grok level (another harness's entry under this agent id), is Ask too (`strict`: the fallback was taken;
+   * grok's view tells nothing for it while Ask is the one level on offer, since nothing differs from what a readable
+   * record would have given). So this never returns another level, and another harness's value is never read as
+   * grok's.
+   */
+  grokPermissions(agentId: string): { permissions: StartPermissions; strict: boolean } {
+    const entry = this.record.inspect(agentId);
+    if (entry.state === 'none') return { permissions: { grokLevel: GROK_FALLBACK_LEVEL }, strict: false };
+    if (entry.state === 'valid' && isGrokLevel(entry.permissions.grokLevel)) return { permissions: { grokLevel: entry.permissions.grokLevel }, strict: false };
+    return { permissions: { grokLevel: GROK_FALLBACK_LEVEL }, strict: true };
   }
 
   /**
@@ -866,14 +969,14 @@ export class BrokerAgentManager {
     };
     if (o.model !== undefined) {
       const model = o.model;
-      await apply('model', (v) => v.models.some((m) => m.id === model), () => this.setModel(ref, model));
+      await apply('model', (v) => v.models.some((m) => m.id === model), () => this.applyModel(ref, model));
     }
     if (o.effort !== undefined) {
       const effort = o.effort;
       await apply(
         'effort',
         (v) => v.settings.some((x) => x.id === setting && x.choices.some((c) => c.id === effort)),
-        () => this.setSetting(ref, setting, effort),
+        () => this.applySetting(ref, setting, effort),
       );
     }
     return unapplied;
@@ -920,7 +1023,7 @@ export class BrokerAgentManager {
       let error: string | null = ready ? null : 'the session does not offer it';
       if (ready) {
         try {
-          const reply = await this.setSetting(ref, setting, effort);
+          const reply = await this.applySetting(ref, setting, effort);
           if (!reply.ok) error = reply.error ?? 'refused';
         } catch (err) {
           error = errorText(err);
@@ -941,6 +1044,7 @@ export class BrokerAgentManager {
     }
     if (req.harness === 'pi' && req.resume !== undefined && !isPiSessionId(req.resume)) throw new Error('not a Pi session id');
     if (req.harness === 'agy' && req.resume !== undefined && !isAgySessionId(req.resume)) throw new Error(NOT_AGY_SESSION);
+    if (req.harness === 'grok' && req.resume !== undefined && !isGrokSessionId(req.resume)) throw new Error(NOT_GROK_SESSION);
     await this.checkDirectory(at, req.root);
     return this.oneStart(at, req.harness, req.resume, async () => {
       const holder = req.resume ? await this.liveHolder(at, req.harness, req.root, req.resume) : null;
@@ -974,7 +1078,10 @@ export class BrokerAgentManager {
       const permissions =
         req.harness === 'agy' && req.resume !== undefined
           ? { agyLevel: AGY_FALLBACK_LEVEL }
-          : (chosen ?? own?.permissions ?? this.defaults(req.harness));
+          : req.harness === 'grok' && req.resume !== undefined
+            ? // A grok resume under this new agent id starts at Ask too, whatever a stored default says.
+              { grokLevel: GROK_FALLBACK_LEVEL }
+            : (chosen ?? own?.permissions ?? this.defaults(req.harness));
       const { permissions: _p, model, effort, projectId: _project, hostId: _host, ...launch } = req;
       const ref = { ...at, agentId };
       // Told by the new session's first view (a recorded level that was not restored, or a record that was not read).
@@ -1055,9 +1162,12 @@ export class BrokerAgentManager {
       // agy: the listing is the only guard against a second writer, which loses a turn silently (decision U4). No
       // listing refuses the start, retryable; Claude, Codex and Pi start as before.
       if (harness === 'agy') return this.agyHolder(at, err instanceof Error ? err : new Error(errorText(err)), root, resume);
+      // grok: the same fail-closed rule (`grokStartDecision`).
+      if (harness === 'grok') return this.grokHolder(at, err instanceof Error ? err : new Error(errorText(err)), root, resume);
       return null;
     }
     if (harness === 'agy') return this.agyHolder(at, listed, root, resume);
+    if (harness === 'grok') return this.grokHolder(at, listed, root, resume);
     const found = listed.find(
       (b) =>
         b.harness === harness &&
@@ -1079,6 +1189,69 @@ export class BrokerAgentManager {
     const found = listed.find((b) => b.id === decision.id);
     if (!found || !BROKER_ID_RE.test(found.id)) throw new Error('the Antigravity session that holds this conversation has an id the cockpit does not accept');
     return { agentId: found.id, owner: this.ownerOf(found, this.hostOf(at)) };
+  }
+
+  /**
+   * {@link liveHolder} for grok, a session id the renderer named (an earlier-session pick): the one-writer decision
+   * with grok's own list of the directory read (`picked`), so an id grok does not list there (a subagent's child
+   * session, another directory's session, an id grok would silently start anew) is refused, never launched.
+   */
+  private async grokHolder(at: Presence, listed: BrokerListing[] | Error, root: string, resume: string): Promise<{ agentId: string; owner: string | null } | null> {
+    const decision = await this.grokDecision(at, listed, root, resume, { picked: true });
+    if (decision.kind === 'launch' || listed instanceof Error) return null;
+    const found = listed.find((b) => b.id === decision.id);
+    if (!found || !BROKER_ID_RE.test(found.id)) throw new Error('the grok session that holds this conversation has an id the cockpit does not accept');
+    return { agentId: found.id, owner: this.ownerOf(found, this.hostOf(at)) };
+  }
+
+  /**
+   * What a grok start, restart or restore of the session `sessionId` does: launch, or attach to the broker that
+   * holds it (`grokStartDecision`, per HOST). Thrown, with nothing started: no listing; a terminal pane that holds
+   * the session (`deps.grokTerminals`, any project; unreadable refuses too); a holder in another directory; a
+   * subagent's child session whose parent does not run here; and, for a `picked` id, one grok's own list for the
+   * directory does not hold (or a list that cannot be read). grok's list is asked only when no broker holds the
+   * session, and only in a directory the caller has consent for (it starts grok there for a moment).
+   */
+  private async grokDecision(
+    at: Presence,
+    listing: readonly BrokerListing[] | Error,
+    root: string,
+    sessionId: string,
+    opts: { picked: boolean },
+  ): Promise<{ kind: 'attach'; id: string } | { kind: 'launch' }> {
+    const host = this.hostOf(at);
+    // The child sessions the host's attached grok views named, each with the broker that holds its parent.
+    const children = new Map<string, string>();
+    for (const s of this.sessions.values()) {
+      if (s.hostId !== host || s.harness !== 'grok' || !s.children) continue;
+      for (const child of s.children()) children.set(child, s.agentId);
+    }
+    const settle = (d: ReturnType<typeof grokStartDecision>): { kind: 'attach'; id: string } | { kind: 'launch' } => {
+      if (d.kind === 'refuse') throw new Error(d.message);
+      return d;
+    };
+    const first = settle(grokStartDecision(listing, { root, sessionId, children }));
+    if (first.kind === 'attach') return first;
+    // No broker holds it: a terminal pane may (the other half of the one-writer rule).
+    if (this.deps.grokTerminals) {
+      let panes: Array<{ harness: string; sessionId: string }>;
+      try {
+        panes = await this.deps.grokTerminals(at.projectId, host);
+      } catch (err) {
+        // With why: some causes (a daemon that keeps no specs, panes from before it did) do not pass by trying again.
+        const why = errorText(err);
+        throw new Error(why ? `${GROK_TERMINALS_UNREADABLE} (${why})` : GROK_TERMINALS_UNREADABLE);
+      }
+      if (panes.some((t) => t.harness === 'grok' && t.sessionId === sessionId)) throw new Error(GROK_IN_TERMINAL);
+    }
+    if (!opts.picked) return first;
+    let ids: Set<string>;
+    try {
+      ids = new Set((await this.clientOf(at).threads('grok', root)).map((x) => x.id));
+    } catch {
+      throw new Error(GROK_SESSIONS_UNREADABLE);
+    }
+    return settle(grokStartDecision(listing, { root, sessionId, children, listed: ids }));
   }
 
   /** The project's sessions in the helper (live, or whose binary ended), oldest first: one tab each. */
@@ -1164,6 +1337,8 @@ export class BrokerAgentManager {
     const cur = this.sessions.get(k);
     if (cur && cur.projectId !== ref.projectId) throw new Error('this agent session belongs to another project');
     if (cur && (cur.connection || cur.looping)) return;
+    // Being stopped and started again: the relaunch attaches when its start settled (see `relaunching`).
+    if (!cur && this.relaunching.has(k)) return;
     if (cur) this.detach(ref);
     const session: Session = {
       key: k,
@@ -1216,7 +1391,14 @@ export class BrokerAgentManager {
     return this.issue(ref, { op: 'interrupt' });
   }
 
+  /** The user's model pick: refused while main stops and starts the session (`assertNoRelaunch`). */
   async setModel(ref: PaneRef, model: string): Promise<AgentReply> {
+    this.assertNoRelaunch(ref);
+    return this.inFlight(ref, this.applyModel(ref, model));
+  }
+
+  /** A model change main makes itself (a start's options), or the user's once `setModel` let it through. */
+  private async applyModel(ref: PaneRef, model: string): Promise<AgentReply> {
     const reply = await this.issue(ref, { op: 'model', model });
     if (reply.ok) this.keepEffortFor(ref);
     return reply;
@@ -1286,7 +1468,41 @@ export class BrokerAgentManager {
     return this.issue(ref, action === 'set' ? { op: 'goal', action, objective: objective ?? '' } : { op: 'goal', action });
   }
 
+  /**
+   * The user's setting pick: refused while main stops and starts the session (a restart, `/cd`, a level change): the
+   * old process would take it and the new one start without it, or with an older value over it.
+   */
   async setSetting(ref: PaneRef, setting: string, value: string): Promise<AgentReply> {
+    this.assertNoRelaunch(ref);
+    return this.inFlight(ref, this.applySetting(ref, setting, value));
+  }
+
+  private assertNoRelaunch(ref: PaneRef): void {
+    if (this.starting.has(this.keyOf(ref))) throw new Error(SETTING_WHILE_RESTARTING);
+  }
+
+  /** Track a change until it is answered (`changesInFlight`). */
+  private inFlight<T>(ref: PaneRef, change: Promise<T>): Promise<T> {
+    const k = this.keyOf(ref);
+    const set = this.changesInFlight.get(k) ?? new Set<Promise<unknown>>();
+    this.changesInFlight.set(k, set);
+    set.add(change);
+    const done = (): void => {
+      set.delete(change);
+      if (set.size === 0 && this.changesInFlight.get(k) === set) this.changesInFlight.delete(k);
+    };
+    change.then(done, done);
+    return change;
+  }
+
+  /** Until every change sent to the session before now is answered (whatever the answer). */
+  private async changesSettled(ref: PaneRef): Promise<void> {
+    const set = this.changesInFlight.get(this.keyOf(ref));
+    if (set && set.size > 0) await Promise.allSettled([...set]);
+  }
+
+  /** A setting change main makes itself (a start's options, an effort set again), or the user's once let through. */
+  private async applySetting(ref: PaneRef, setting: string, value: string): Promise<AgentReply> {
     const reply = await this.issue(ref, { op: 'setting', setting, value });
     // A permission change the session took (main's confirm and consent gate ran before this) is
     // what a later reattach resumes with.
@@ -1298,7 +1514,7 @@ export class BrokerAgentManager {
     if (reply.ok && session?.harness && PERMISSION_SETTING_IDS.includes(setting)) {
       // agy: the record is the level the user picked (an adopted stricter mode never replaces it).
       const base =
-        session.harness === 'agy'
+        session.harness === 'agy' || session.harness === 'grok'
           ? {}
           : (viewPermissions(session.view, session.harness) ?? recordOf(session.harness, this.record.get(ref.agentId)) ?? this.defaults(session.harness));
       const next = parseStartPermissions({
@@ -1307,6 +1523,7 @@ export class BrokerAgentManager {
         // A Codex preset (or the current custom value) sets all three at once.
         ...(setting === PERMISSION_SETTING.codex ? (codexPermissionsOfChoice(value) ?? {}) : {}),
         ...(setting === PERMISSION_SETTING.agy && session.harness === 'agy' ? { agyLevel: value } : {}),
+        ...(setting === PERMISSION_SETTING.grok && session.harness === 'grok' ? { grokLevel: value } : {}),
       });
       if (next && recordOf(session.harness, next)) this.record.set(ref.agentId, next);
     }
@@ -1338,6 +1555,7 @@ export class BrokerAgentManager {
     const talked = conversed(session.view);
     await this.exclusive(ref, () =>
       this.oneStart(ref, 'pi', sessionId, async () => {
+        await this.changesSettled(ref);
         const root = authorize ? await authorize('pi', known) : known;
         await this.relaunchAt(
           ref,
@@ -1386,6 +1604,7 @@ export class BrokerAgentManager {
     const level: AgyLevel = value;
     await this.exclusive(ref, () =>
       this.oneStart(ref, 'agy', sessionId, async () => {
+        await this.changesSettled(ref);
         const root = authorize ? await authorize('agy', known) : known;
         await this.relaunchAt(
           ref,
@@ -1441,10 +1660,10 @@ export class BrokerAgentManager {
     const sessionId = session.view.session?.sessionId;
     const ran = resumesWithoutTurn(harness) || this.talked(session) || this.recalledConversed(session);
     const resume = ran && sessionId && resumable(sessionId) ? sessionId : undefined;
-    const { permissions, strict } = this.restorePermissions(session, harness);
     const k = session.key;
     return this.exclusive(ref, () =>
       this.oneStart(ref, harness, resume, async () => {
+        await this.changesSettled(ref);
         const root = await authorize(harness, target);
         if (root === from && !this.relocations.has(k)) return { root, changed: false };
         const moved = (): void => this.remember(() => this.deps.memory?.moved?.(ref, root));
@@ -1453,7 +1672,11 @@ export class BrokerAgentManager {
           ref,
           harness,
           root,
-          { permissions, ...(strict ? { strictFallback: true } : {}), ...(resume ? { resume, conversed: true } : {}) },
+          // What the session runs with when it is stopped: read after the stop, never before the awaits.
+          () => {
+            const { permissions, strict } = this.restorePermissions(this.held(ref) ?? session, harness);
+            return { permissions, ...(strict ? { strictFallback: true } : {}), ...(resume ? { resume, conversed: true } : {}) };
+          },
           {
             beforeStop: async () => {
               if (!relocates) return;
@@ -1485,6 +1708,85 @@ export class BrokerAgentManager {
         return { root, changed: true };
       }),
     );
+  }
+
+  /**
+   * A typed `/restart` (docs/design/agent-pane-controls.md "Restart in place"): the running harness is stopped and
+   * started again in the same tab, under the same agent id, in the same directory, resuming the same conversation, so
+   * a new config, MCP server, plugin or binary takes effect. Nothing is sent to the harness. The steps of a `/cd` to
+   * the directory the session is in, by the rule of a restarting setting change (`restartBlocker`: refused while a
+   * restore, a request, the view's own start, a turn, background work or a queue would be cut, before consent and
+   * again right before the stop). In order: (1) `authorize` checks the directory's consent for the harness again (a
+   * refusal changes nothing); (2) what can fail without changing anything (the directory, the Codex trust decision,
+   * the helper, another writer of an agy or grok session); (3) the broker is stopped and main waits until the helper
+   * lists it gone (one writer); (4) it is started again with the session's own permissions (`restorePermissions`),
+   * resuming the session when it has a conversation (else a new session in the same tab; a fork with no turn of its
+   * own is forked again from its source, as Restart does), and the effort it took is set again (`reapplyEffort`).
+   * Whatever fails after (3) leaves the tab ended with its Restart. Resolves with whether it resumed a conversation.
+   */
+  async reload(ref: PaneRef, authorize: (harness: HarnessId, root: string) => Promise<string>): Promise<{ resumed: boolean }> {
+    const session = this.of(ref);
+    const harness = session.harness;
+    if (!harness) throw new Error('this agent session is not attached');
+    this.assertReloadable(ref, harness);
+    const k = session.key;
+    const sessionId = session.view.session?.sessionId;
+    const ran = resumesWithoutTurn(harness) || this.talked(session) || this.recalledConversed(session);
+    const resume = ran && sessionId && resumable(sessionId) ? sessionId : undefined;
+    const forked = this.forks.get(k);
+    // A fork with no turn of its own has no transcript yet: it is forked again from its source (as Restart does).
+    const refork = !ran && forked ? forked.source : undefined;
+    // A `/cd` whose move the binary confirmed and whose restart is owed: the conversation is in the new directory.
+    const known = this.movedRoot(k) || session.root;
+    return this.exclusive(ref, () =>
+      this.oneStart(ref, harness, resume, async () => {
+        // A change sent before the restart was asked for is answered first; later ones are refused (`setSetting`).
+        await this.changesSettled(ref);
+        const root = await authorize(harness, known);
+        if (refork && forked) this.checkRefork(forked, await this.clientOf(ref).list());
+        // agy and grok refuse nothing: another tab's broker (or, for grok, a terminal tab) on the session is a second writer.
+        if (harness === 'agy' && resume) await this.refuseAgyHeldElsewhere(ref, root, resume);
+        if (harness === 'grok' && resume) await this.refuseGrokHeldElsewhere(ref, root, resume);
+        const notice = { level: 'info' as const, code: RESTART_NOTICE_CODE, text: restartedText(harness, resume !== undefined) };
+        await this.relaunchAt(
+          ref,
+          harness,
+          root,
+          // What the session runs with when it is stopped: read after the stop, never before the awaits.
+          () => {
+            const { permissions, strict } = this.restorePermissions(this.held(ref) ?? session, harness);
+            return {
+              permissions,
+              ...(strict ? { strictFallback: true } : {}),
+              ...(resume ? { resume, conversed: true } : {}),
+              ...(refork ? { fork: refork } : {}),
+            };
+          },
+          {
+            // A turn, a request or a queued message may have begun during the awaits: checked again right before the stop.
+            beforeKill: () => this.assertReloadable(ref, harness),
+            // A notice the stop left (agy or grok killed) says more: it is the one the new view tells.
+            beforeStart: () => {
+              if (!this.stopNotices.has(k)) this.stopNotices.set(k, notice);
+            },
+          },
+        ).catch((err: unknown) => {
+          // A start that failed tells nothing of a restart: the tab shows it ended, with its Restart.
+          if (this.stopNotices.get(k) === notice) this.stopNotices.delete(k);
+          throw err;
+        });
+        if (refork && forked) forked.started = false;
+        this.reapplyEffort(ref, harness);
+        return { resumed: resume !== undefined };
+      }),
+    );
+  }
+
+  /** A typed `/restart` is refused, with why, while anything is under way that the stop would cut (`restartBlocker`). */
+  private assertReloadable(ref: PaneRef, harness: HarnessId): void {
+    const s = this.held(ref);
+    const blocker = s ? restartBlocker(s.view, s.link, this.isRestoring(ref)) : 'not-attached';
+    if (blocker) throw new Error(restartCommandBlockedText(HARNESS_LABELS[harness], blocker));
   }
 
   /** The session is attached and idle, with nothing waiting or queued: what a `/cd` needs, before and right before the stop. */
@@ -1528,7 +1830,8 @@ export class BrokerAgentManager {
     ref: PaneRef,
     harness: HarnessId,
     root: string,
-    o: Omit<LaunchOptions, 'harness' | 'root' | 'title'>,
+    /** The start's options, or how to read them at the stop (what the session runs with then). */
+    o: Omit<LaunchOptions, 'harness' | 'root' | 'title'> | (() => Omit<LaunchOptions, 'harness' | 'root' | 'title'>),
     steps: {
       beforeStop?: () => Promise<void>;
       beforeKill?: () => void;
@@ -1542,6 +1845,10 @@ export class BrokerAgentManager {
     const listed = await this.clientOf(ref).list();
     const title = listed.find((b) => b.id === ref.agentId)?.title ?? '';
     await steps.beforeStop?.();
+    const k = this.keyOf(ref);
+    // From the stop until the start settled the session is main's to stop and start (`relaunching`): its old view's
+    // end is not the harness ending, and no other view is opened; only the one attach below.
+    this.relaunching.set(k, { projectId: ref.projectId, hostId: this.hostOf(ref) });
     try {
       for (let attempt = 1; ; attempt++) {
         try {
@@ -1552,12 +1859,17 @@ export class BrokerAgentManager {
           await new Promise<void>((r) => setTimeout(r, this.deps.retryMs ?? RETRY_MS).unref?.());
         }
       }
+      // Read once the old process is stopped: no change can reach it after this.
+      const opts = typeof o === 'function' ? o() : o;
       this.detachStopped(ref);
       await this.waitGone(ref);
       steps.beforeStart?.();
-      await this.startPrepared(ref, prepared, { harness, root, title, ...o });
+      await this.startPrepared(ref, prepared, { harness, root, title, ...opts });
     } finally {
-      this.attach(ref);
+      this.relaunching.delete(k);
+      // Its presence ended meanwhile: nothing of it is held again (the broker, if it started, is restored on the
+      // presence's next connect like any other).
+      if (!this.abandoned.delete(k)) this.attach(ref);
     }
   }
 
@@ -1584,6 +1896,21 @@ export class BrokerAgentManager {
   /** Stop one running subagent of the session (its subagent item). */
   stopSubagent(ref: PaneRef, itemId: string): Promise<AgentReply> {
     return this.issue(ref, { op: 'subagent-stop', itemId });
+  }
+
+  /** Stop one background command of the session (its running row). */
+  stopBackgroundTask(ref: PaneRef, itemId: string): Promise<AgentReply> {
+    return this.issue(ref, { op: 'task-stop', itemId });
+  }
+
+  /** Stop the running turn and all background work of the session. */
+  stopBackground(ref: PaneRef): Promise<AgentReply> {
+    return this.issue(ref, { op: 'background-stop' });
+  }
+
+  /** Take back a Send now the harness has not read yet. */
+  withdrawSendNow(ref: PaneRef, sendId: string): Promise<AgentReply> {
+    return this.issue(ref, { op: 'send-now-withdraw', sendId });
   }
 
   /** The user's own `!command`, confirmed and checked by the IPC handler (`agent:shell`); the host checks it again. */
@@ -1749,6 +2076,13 @@ export class BrokerAgentManager {
     if (!BROKER_ID_RE.test(ref.agentId)) throw new Error('invalid agentId');
     // A start in flight would bring the session back with no tab: closing waits until it settled.
     if (this.isRestoring(ref)) throw new Error('this agent session is being started again; close it once it has started');
+    // A restart, `/cd` or level change holds the agent: its start would bring the closed tab back running.
+    if (this.starting.has(this.keyOf(ref))) throw new Error(CLOSE_WHILE_RESTARTING);
+    // And none begins while the close runs (`exclusive`: it is refused as already under way).
+    await this.exclusive(ref, () => this.closeNow(ref));
+  }
+
+  private async closeNow(ref: PaneRef): Promise<void> {
     const session = this.held(ref);
     if (session?.connection) {
       this.deps.ends?.expectEnd(ref);
@@ -1766,8 +2100,8 @@ export class BrokerAgentManager {
     } else {
       await this.stopInHelper(ref);
     }
-    // A close's stop that had to kill agy: no tab is left to tell, so it is logged (`noteKilledStop`, once).
-    if (session?.harness === 'agy') await this.noteKilledStop(ref, this.clientOf(ref));
+    // A close's stop that had to kill agy or grok: no tab is left to tell, so it is logged (`noteKilledStop`, once).
+    if (session?.harness === 'agy' || session?.harness === 'grok') await this.noteKilledStop(ref, this.clientOf(ref));
     this.stopNotices.delete(this.keyOf(ref));
     this.relocations.delete(this.keyOf(ref));
     this.own.delete(this.keyOf(ref));
@@ -1810,6 +2144,8 @@ export class BrokerAgentManager {
    */
   moveView(ref: PaneRef, toProjectId: string): void {
     this.detach(ref);
+    // A relaunch under way attaches no view under the old project at its end: the new project attaches its own.
+    if (this.relaunching.has(this.keyOf(ref))) this.abandoned.add(this.keyOf(ref));
     this.statusListener?.({ projectId: ref.projectId, agentId: ref.agentId, attention: null });
     const k = this.keyOf(ref);
     const mine = this.own.get(k);
@@ -1825,11 +2161,15 @@ export class BrokerAgentManager {
     for (const [k, session] of [...this.sessions]) {
       if (session.projectId === projectId && (!onHost || onHost(session.hostId))) this.drop(k);
     }
+    for (const [k, r] of this.relaunching) {
+      if (r.projectId === projectId && (!onHost || onHost(r.hostId))) this.abandoned.add(k);
+    }
   }
 
   /** App quit or crash: detach only. */
   detachAll(): void {
     for (const k of [...this.sessions.keys()]) this.drop(k);
+    for (const k of this.relaunching.keys()) this.abandoned.add(k);
   }
 
   /** Whether this run started sessions it has not closed. */
@@ -1839,6 +2179,8 @@ export class BrokerAgentManager {
 
   /** An isolated run's quit: stop the sessions this run started, and no other. */
   async stopAllOwn(): Promise<void> {
+    // A restart, `/cd` or level change under way would start a broker after the stops below: it settles first.
+    await Promise.allSettled([...this.holds.values()]);
     const refs = [...this.own.values()];
     this.own.clear();
     await Promise.all(
@@ -1894,6 +2236,10 @@ export class BrokerAgentManager {
       await this.oneStart(ref, harness, resume, async () => {
         // agy refuses nothing: a broker of another tab (any project on the host) that holds the session is a second writer.
         if (harness === 'agy' && resume) await this.refuseAgyHeldElsewhere(ref, root, resume);
+        // So does grok, and a terminal tab that holds the session is a second writer too.
+        if (harness === 'grok' && resume) await this.refuseGrokHeldElsewhere(ref, root, resume);
+        // A grok broker the helper ended by its own rule left a record: its next view says so.
+        if (harness === 'grok') await this.noteKilledStop(ref, prepared.client);
         if (found) await this.stopInHelper(ref);
         this.detachStopped(ref);
         await this.startPrepared(ref, prepared, {
@@ -1941,6 +2287,7 @@ export class BrokerAgentManager {
       }
       const elsewhere =
         kept.harness !== 'agy' &&
+        kept.harness !== 'grok' &&
         listed.some(
           (b) =>
             b.id !== ref.agentId &&
@@ -1964,10 +2311,26 @@ export class BrokerAgentManager {
         if (decision.kind === 'attach') return 'elsewhere';
         if (decision.kind === 'refuse') throw new Error(decision.message);
       }
+      if (kept.harness === 'grok') {
+        // grok's own fail-closed decision, as a start and a restart make it: a broker of another tab that holds the
+        // session (any project, in the directory it resolves to now) runs it there; one in another directory, and a
+        // terminal tab that holds it, refuse (thrown: the tab stays, nothing starts). The tab's own session is not
+        // looked up in grok's list (`picked` false): main recorded it from grok itself.
+        const decision = await this.grokDecision(
+          ref,
+          listed.filter((b) => b.id !== ref.agentId),
+          root,
+          kept.sessionId,
+          { picked: false },
+        );
+        if (decision.kind === 'attach') return 'elsewhere';
+      }
       await this.checkDirectory(ref, root);
       const { permissions, strict } = this.restorePermissions({ view: null, agentId: ref.agentId }, kept.harness);
       // A restore never asks for (or downloads) the Claude Agent SDK: refused while it is missing, nothing written.
       const prepared = await this.prepareLaunch(ref, kept.harness, root, 'background');
+      // A grok broker the helper ended by its own rule (background work past its bound) left a record: told on the tab.
+      if (kept.harness === 'grok') await this.noteKilledStop(ref, prepared.client);
       if (found) await this.stopInHelper(ref);
       this.detachStopped(ref);
       await this.startPrepared(ref, prepared, {
@@ -1998,15 +2361,30 @@ export class BrokerAgentManager {
     if (decision.kind === 'attach') throw new Error(HELD_ELSEWHERE_TAB);
   }
 
+  /** {@link refuseAgyHeldElsewhere} for grok: another tab's broker, or a terminal tab, that holds the session refuses the restart. */
+  private async refuseGrokHeldElsewhere(ref: PaneRef, root: string, sessionId: string): Promise<void> {
+    let listed: BrokerListing[] | Error;
+    try {
+      listed = (await this.clientOf(ref).list()).filter((b) => b.id !== ref.agentId);
+    } catch (err) {
+      listed = err instanceof Error ? err : new Error(errorText(err));
+    }
+    const decision = await this.grokDecision(ref, listed, root, sessionId, { picked: false });
+    if (decision.kind === 'attach') throw new Error(GROK_HELD_ELSEWHERE_TAB);
+  }
+
   /** One restart or start-again per agent id at a time: a second is refused, never queued behind the first. */
   private async exclusive<T>(ref: PaneRef, work: () => Promise<T>): Promise<T> {
     const k = this.keyOf(ref);
     if (this.starting.has(k)) throw new Error(START_IN_FLIGHT);
     this.starting.add(k);
+    const running = work();
+    this.holds.set(k, running);
     try {
-      return await work();
+      return await running;
     } finally {
       this.starting.delete(k);
+      if (this.holds.get(k) === running) this.holds.delete(k);
     }
   }
 
@@ -2090,6 +2468,7 @@ export class BrokerAgentManager {
       case 'claude':
       case 'pi':
       case 'agy':
+      case 'grok':
         return { client, plan: null };
       default:
         return unknownHarness(harness);
@@ -2164,6 +2543,7 @@ export class BrokerAgentManager {
             : null;
       if (refused) throw new Error(refused);
       if (o.harness === 'agy' && OLD_HELPER_AGY.test(errorText(err))) throw new Error(AGY_HELPER_TOO_OLD);
+      if (o.harness === 'grok' && OLD_HELPER_GROK.test(errorText(err))) throw new Error(GROK_HELPER_TOO_OLD);
       if (o.fork && OLD_HELPER_FORK.test(errorText(err))) {
         throw new Error("This host's helper is older than this app and cannot fork a Claude session. Reconnect the project to update it.");
       }
@@ -2182,8 +2562,8 @@ export class BrokerAgentManager {
     // An agy agent id's record is written when the id is new (a new session: its Preferences level; a resume from
     // `start`: Ask), then only by the user's picks (`setSetting`, `setAgyLevel`, which writes it before this start): a
     // restart or a restore of an agent id main has reads it and never writes it, so an unreadable entry keeps reading
-    // as Ask with its notice.
-    if (o.harness !== 'pi' && (o.harness !== 'agy' || o.newAgent === true)) this.record.set(agentId, o.permissions);
+    // as Ask with its notice. A grok agent id's record follows agy's rule.
+    if (o.harness !== 'pi' && ((o.harness !== 'agy' && o.harness !== 'grok') || o.newAgent === true)) this.record.set(agentId, o.permissions);
     this.remember(() =>
       this.deps.memory?.started(
         ref,
@@ -2296,7 +2676,7 @@ export class BrokerAgentManager {
         throw err;
       }
     }
-    if (found.harness === 'agy') await this.noteKilledStop(ref, client);
+    if (found.harness === 'agy' || found.harness === 'grok') await this.noteKilledStop(ref, client);
   }
 
   /**
@@ -2315,12 +2695,26 @@ export class BrokerAgentManager {
       return;
     }
     for (const r of records) {
-      if (r.id !== ref.agentId || r.harness !== 'agy') continue;
+      if (r.id !== ref.agentId) continue;
+      // grok: the helper's own stop of a session whose background work outlived its bound with no tab attached
+      // (`reason`), else a kill as agy's. Another harness's record, and a reason this build does not know, are skipped.
+      const bound = r.harness === 'grok' && r.reason === STOP_REASON_BACKGROUND_BOUND;
+      if (!bound && !(r.killed && (r.harness === 'agy' || r.harness === 'grok'))) continue;
       const seen = `${r.id} ${r.stoppedAt}`;
       if (this.shownStops.has(seen)) continue;
       this.shownStops.add(seen);
-      this.deps.warn?.(`agy session ${r.id} did not stop in time and was killed (${r.stoppedAt})`);
-      this.stopNotices.set(this.keyOf(ref), { level: 'warn', code: AGY_STOP_KILLED_CODE, text: agyStopKilled(r.stoppedAt) });
+      if (bound) {
+        this.deps.warn?.(`grok session ${r.id} was stopped by the helper with background work still running (${r.stoppedAt})`);
+        this.stopNotices.set(this.keyOf(ref), { level: 'warn', code: GROK_BOUND_CODE, text: grokBoundText(r.stoppedAt) });
+        continue;
+      }
+      this.deps.warn?.(`${r.harness} session ${r.id} did not stop in time and was killed (${r.stoppedAt})`);
+      this.stopNotices.set(
+        this.keyOf(ref),
+        r.harness === 'grok'
+          ? { level: 'warn', code: GROK_STOP_KILLED_CODE, text: grokStopKilled(r.stoppedAt) }
+          : { level: 'warn', code: AGY_STOP_KILLED_CODE, text: agyStopKilled(r.stoppedAt) },
+      );
     }
   }
 
@@ -2427,7 +2821,8 @@ export class BrokerAgentManager {
     // The first attach of a session started here sees everything; a restore starts at the tail. An agy view always
     // attaches from the ring's start: the turn state and the un-asked-action detection need every tool call's start
     // (a tail attach would miss one), and the session-state line says what of it is history (P2's hand-off).
-    const from = prepared || harness === 'agy' ? 0 : Math.max(0, found.nextSeq - 1);
+    // A grok view does the same, for the same rule.
+    const from = prepared || harness === 'agy' || harness === 'grok' ? 0 : Math.max(0, found.nextSeq - 1);
     // What the harness was started with that its view must know.
     let launched: { override?: Prepared['override']; allowBypass?: boolean; conversed?: boolean; fork?: string; agyUsage?: AgyUsageSource };
     switch (harness) {
@@ -2460,13 +2855,18 @@ export class BrokerAgentManager {
         // even when its record is gone or unreadable (AT24). A helper that lists no flag ran agy without it.
         launched = { allowBypass: found.allowBypass === true, agyUsage: (now) => this.agyLimits(session, now) };
         break;
+      case 'grok':
+        // Nothing of the launch is the view's to know: every grok process runs at Ask (the helper's environment), and
+        // the proxy's state line says what the session is.
+        launched = {};
+        break;
       default:
         return unknownHarness(harness);
     }
     // A view of a fork that has not run yet shows the fork (its source's history), never the new session's own. agy
     // is never resumed by `resume`: the broker names its session (`sessionId`), which the adapter loads.
     const resume =
-      harness === 'agy' ? undefined : prepared ? prepared.resume : fork ? undefined : resumable(found.sessionId) ? found.sessionId : undefined;
+      harness === 'agy' || harness === 'grok' ? undefined : prepared ? prepared.resume : fork ? undefined : resumable(found.sessionId) ? found.sessionId : undefined;
     // A launch from this run: what it was started with. Otherwise a reattach: see restorePermissions.
     const restored = prepared ? null : this.restorePermissions(session, harness);
     const permissions = prepared ? prepared.permissions : restored!.permissions;
@@ -2512,6 +2912,8 @@ export class BrokerAgentManager {
     }
     this.prepared.delete(session.agentId);
     session.host = host;
+    if (adapter.childSessions) session.children = () => adapter.childSessions!();
+    else delete session.children;
     session.openedAt = Date.now();
     this.opened(session, result.connection);
     await host.start();
@@ -2560,11 +2962,14 @@ export class BrokerAgentManager {
       known = false; // the helper could not be asked: that says nothing about the session
     }
     if (!this.current(session) || session.host !== host) return;
+    // Main is stopping it to start it again (`relaunching`): the end is that stop's, and the relaunch attaches again.
+    if (this.relaunching.has(session.key)) return;
     // agy answered this view's load -32002 (it no longer has this conversation on this host): the tab is halted, never
     // started again by itself. The one exception to "the harness ended comes only from the helper's answer": it is
     // agy's own answer to the load, typed by the adapter (`sessionGone`, never an error's text), and it counts only when
-    // the helper could be asked now (a view that ended with the helper unreachable says nothing).
-    if (known && harnessGone && session.harness === 'agy') this.told(session, 'ended');
+    // the helper could be asked now (a view that ended with the helper unreachable says nothing). grok's -32002 to its
+    // own load is the same typed signal; a load refused because another grok process holds the session is not it.
+    if (known && harnessGone && (session.harness === 'agy' || session.harness === 'grok')) this.told(session, 'ended');
     if (known && !found) {
       this.release(session);
       return this.notRunning(session);
@@ -2695,6 +3100,7 @@ function refusesNothing(harness: HarnessId): boolean {
   switch (harness) {
     case 'pi':
     case 'agy':
+    case 'grok':
       return true;
     case 'claude':
     case 'codex':
@@ -2721,6 +3127,8 @@ function recordOf(harness: HarnessId | null, p: StartPermissions | undefined): S
       return p.toolAccess !== undefined ? p : undefined;
     case 'agy':
       return p.agyLevel !== undefined ? p : undefined;
+    case 'grok':
+      return undefined;
     default:
       return unknownHarness(harness);
   }

@@ -91,6 +91,33 @@ describe('inspect: what a Pi start reads', () => {
     expect(parseStartPermissions({ permissionMode: 'default' })).toEqual({ permissionMode: 'default' });
     expect(parseStartPermissions({ permissionMode: 'skip-permissions' })).toBeUndefined();
   });
+
+  // GT20: a grok entry has its own key, read only as a grok level; no other harness's entry reads as one.
+  it('reads `{ grokLevel }` only as a grok level, and never mixes it with another key (GT20)', () => {
+    expect(parseStartPermissions({ grokLevel: 'ask' })).toEqual({ grokLevel: 'ask' });
+    // A level grok is not offered (another harness's name for "do not ask" included) is no record.
+    for (const level of ['auto', 'default', 'always-approve', 'bypassPermissions', 'skip-permissions', 'Ask', '']) {
+      expect(parseStartPermissions({ grokLevel: level })).toBeUndefined();
+    }
+    expect(parseStartPermissions({ grokLevel: 'ask', agyLevel: 'default' })).toBeUndefined();
+    expect(parseStartPermissions({ grokLevel: 'ask', permissionMode: 'default' })).toBeUndefined();
+    expect(parseStartPermissions({ grokLevel: 'ask', toolAccess: 'tools-read-only' })).toBeUndefined();
+    // Another harness's entry is still that harness's, with no grok key in it.
+    expect(parseStartPermissions({ agyLevel: 'auto' })).toEqual({ agyLevel: 'auto' });
+    expect(parseStartPermissions({ agyLevel: 'ask' })).toBeUndefined();
+  });
+
+  it('a grok entry is kept across app runs and leaves with its session', () => {
+    dir = mkdtempSync(join(tmpdir(), 'perm-grok-'));
+    const path = join(dir, 'agent-permissions.json');
+    filePermissionRecord(() => path).set('g1', { grokLevel: 'ask' });
+    // The stored form is the one key, so an older build (which knows no `grokLevel`) reads the entry as no record.
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ g1: { grokLevel: 'ask' } });
+    const second = filePermissionRecord(() => path);
+    expect(second.inspect('g1')).toEqual({ state: 'valid', permissions: { grokLevel: 'ask' } });
+    second.delete('g1');
+    expect(filePermissionRecord(() => path).inspect('g1')).toEqual({ state: 'none' });
+  });
 });
 
 describe('the record by harness session (what a resume of an earlier conversation starts with)', () => {

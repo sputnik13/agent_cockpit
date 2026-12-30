@@ -31,6 +31,8 @@ import { RemoteProvider } from './index';
 import { fakeHelperLauncher, noopEnvLauncher } from './fakeHostHelper';
 import { fakeWireFactory, type FakeHostWire } from './fakeHostWire';
 import { fakeMuxDaemon, type FakeMuxDaemon } from './fakeMuxDaemon';
+import { fakeMuxSocketDaemon } from '../local/fakeMuxSocketDaemon';
+import { MUX_STORE_MARKER } from './muxHolders';
 import { HostConnectionManager, type HostMuxLauncher } from './hostConnection';
 import { HostLinkPool } from './hostLink';
 import { HostMuxBridge, type HostMuxView } from './hostMux';
@@ -560,5 +562,102 @@ describe('a view of the shared bridge', () => {
     await bridge.view('a', () => true).open();
     expect(d.openChannels()).toBe(1);
     bridge.close();
+  });
+});
+
+describe('the holder read of a host does not use the bridge', () => {
+  /** Every wire of the host answers the read: the probe by `state`, the channel with a daemon holding one session. */
+  function holding(state: { probe: { code: number; stdout?: string; stderr?: string }; onProbe?: () => void }) {
+    const held = fakeMuxSocketDaemon();
+    held.put({
+      projectId: 'elsewhere',
+      paneId: 'pane-h',
+      key: 'h',
+      spec: new TextEncoder().encode(JSON.stringify({ v: 1, harness: 'claude', sessionId: 'sess-held', cwd: '/srv/x' })),
+      exited: false,
+      kind: 'terminal',
+    });
+    const asked: string[] = [];
+    for (const wire of wires) {
+      const exec = wire.exec.bind(wire);
+      const execStream = wire.execStream.bind(wire);
+      wire.exec = async (command, opts) => {
+        const result = await exec(command, opts);
+        if (!command.includes(MUX_STORE_MARKER)) return result;
+        asked.push(command);
+        state.onProbe?.();
+        return { stdout: '', stderr: '', ...state.probe };
+      };
+      wire.execStream = async (command = '') => {
+        const stream = await execStream(command);
+        return command.startsWith('sh -c') && command.includes('bridge') ? held.channel() : stream;
+      };
+    }
+    return { held, asked };
+  }
+  const nothingAnswers = {
+    code: 1,
+    stdout: `${MUX_STORE_MARKER}\n`,
+    stderr: 'cockpit-mux: connect mux socket: dial unix /h/mux.sock: connect: no such file or directory\n',
+  };
+
+  it('reads for a connected project that never opened the bridge, and opens none', async () => {
+    setup();
+    const [a] = await connected('a');
+    holding({ probe: { code: 0 } });
+    await expect(a!.harnessWindowSessions()).resolves.toEqual([
+      { harness: 'claude', sessionId: 'sess-held', projectId: 'elsewhere', paneId: 'pane-h' },
+    ]);
+    await expect(a!.harnessWindowsStopped()).resolves.toBe(false);
+    expect(launches).toEqual([]);
+    expect(daemon().requests).toEqual([]);
+    expect(hosts.hostFor(SPECS['a']!).muxBridge().userCount()).toBe(0);
+  });
+
+  it('says a stopped daemon with a store, holding nothing', async () => {
+    setup();
+    const [a] = await connected('a');
+    holding({ probe: nothingAnswers });
+    await expect(a!.harnessWindowSessions()).resolves.toEqual([]);
+    await expect(a!.harnessWindowsStopped()).resolves.toBe(true);
+    expect(launches).toEqual([]);
+  });
+
+  it('refuses for a project that is not connected, whatever another project of the host does, asking nothing', async () => {
+    setup();
+    await connected('a');
+    const b = provider('b');
+    const { asked } = holding({ probe: { code: 0 } });
+    await expect(b.harnessWindowSessions()).rejects.toThrow(/not connected/);
+    await expect(b.harnessWindowsStopped()).rejects.toThrow(/not connected/);
+    expect(asked).toEqual([]);
+  });
+
+  it('refuses when the host is not up, asking nothing', async () => {
+    setup();
+    await connected('a');
+    const host = hosts.hostFor(SPECS['a']!);
+    const { asked } = holding({ probe: nothingAnswers });
+    await host.disconnect();
+    await expect(host.harnessWindows()).rejects.toThrow(/^the host .* is not connected$/);
+    await expect(host.muxStoppedWithStore()).rejects.toThrow(/^the host .* is not connected$/);
+    expect(asked).toEqual([]);
+  });
+
+  it.each([
+    ['went down', false],
+    ['reconnected', true],
+  ])('refuses an answer when the host %s under the read', async (_name, reconnect) => {
+    setup();
+    await connected('a');
+    const host = hosts.hostFor(SPECS['a']!);
+    // The host's own transport answers "nothing runs" after the connection it was asked on is gone.
+    const transport = (host as unknown as { transport: RemoteTransport }).transport;
+    vi.spyOn(transport, 'exec').mockImplementationOnce(async () => {
+      await host.disconnect();
+      if (reconnect) await host.ensure();
+      return { stdout: '', stderr: '', ...nothingAnswers };
+    });
+    await expect(host.harnessWindows()).rejects.toThrow(/connection to .* changed/);
   });
 });

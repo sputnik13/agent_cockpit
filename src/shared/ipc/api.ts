@@ -454,7 +454,8 @@ export interface RendererApi {
     /** Native directory chooser; null when cancelled. */
     chooseDir(defaultPath?: string): Promise<string | null>;
     /** Which harnesses can be offered for a local project, with why not. */
-    availability(projectId: string, hostId?: string): Promise<AgentAvailability>;
+    /** On a remote host grok answers `pending` unless `grok` asks to wait for that host's answer. */
+    availability(projectId: string, hostId?: string, grok?: boolean): Promise<AgentAvailability>;
     /**
      * Install Anthropic's Claude Agent SDK into the app's profile (Install / Retry). Main asks in its own dialog unless
      * the user already agreed for this version; answers the state afterwards (never throws for a decline or a failed
@@ -526,6 +527,12 @@ export interface RendererApi {
     attach(ref: AgentPaneRef): Promise<void>;
     /** Restart the session, resuming it; main stops a host still listening and starts the new one. */
     restart(ref: AgentPaneRef): Promise<void>;
+    /**
+     * A typed `/restart` of a running session: main stops the harness and starts it again in the same tab, resuming
+     * the same conversation (a new session when it had none). Rejects with why when anything would be cut (a turn, a
+     * request, background work, a queue) or the directory is no longer approved; nothing changes then.
+     */
+    reload(ref: AgentPaneRef): Promise<{ resumed: boolean }>;
     /** The tab was closed: end the session for good (the only call that does), then detach. */
     close(ref: AgentPaneRef): Promise<void>;
     /**
@@ -623,6 +630,12 @@ export interface RendererApi {
     fork(ref: AgentPaneRef, title?: string): Promise<{ agentId: string; harness: HarnessId; cwd: string; title: string }>;
     /** Stop one running subagent (its subagent item id), where the session reports `capabilities.stopSubagent`. */
     stopSubagent(ref: AgentPaneRef, itemId: string): Promise<void>;
+    /** Stop one background command (its running row's item id), where the session reports `capabilities.stopBackground`. */
+    stopTask(ref: AgentPaneRef, itemId: string): Promise<void>;
+    /** Stop the running turn, every subagent and every background command (`capabilities.stopBackground`). */
+    stopBackground(ref: AgentPaneRef): Promise<void>;
+    /** Withdraw a Send now not read yet, where the session reports `capabilities.withdrawSendNow`. */
+    withdrawSendNow(ref: AgentPaneRef, sendId: string): Promise<void>;
     /**
      * Run the user's own `!command` (where the session reports `capabilities.shell` with no refusal), after the pane's
      * confirm: the harness runs it without a sandbox, as a turn of its own. `excludeFromContext` only where

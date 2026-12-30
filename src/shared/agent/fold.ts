@@ -55,6 +55,8 @@ export interface AgentView {
   settings: AgentSetting[];
   /** Messages waiting for the current turn to end, in order. */
   queue: AgentQueuedMessage[];
+  /** Send now messages the harness has not read yet (empty: none, or a harness or older host that reports none). */
+  sendNow: AgentQueuedMessage[];
   /** The thread's goal, or null (none, or a harness or older host that reports none). */
   goal: AgentGoal | null;
   /** The session's name as the harness last reported it, or null (none, or a harness or older host that reports none). */
@@ -87,6 +89,7 @@ export const emptyAgentView = (epoch = ''): AgentView => ({
   currentModel: null,
   settings: [],
   queue: [],
+  sendNow: [],
   goal: null,
   sessionName: null,
   extensionStatus: null,
@@ -157,6 +160,7 @@ export function foldAgentEvent(view: AgentView, entry: AgentLogEntry, caps: View
       if (event.state === 'ended') {
         next.pending = [];
         next.queue = [];
+        next.sendNow = [];
         next.extensionStatus = null;
       }
       break;
@@ -260,6 +264,9 @@ export function foldAgentEvent(view: AgentView, entry: AgentLogEntry, caps: View
       break;
     case 'queue':
       next.queue = event.items;
+      break;
+    case 'send-now':
+      next.sendNow = event.items;
       break;
     case 'goal':
       next.goal = event.goal;

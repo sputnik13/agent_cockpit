@@ -8,6 +8,8 @@ import { ClaudeAdapter } from './claude/adapter';
 import { CodexAdapter } from './codex/adapter';
 import { PiAdapter } from './pi/adapter';
 import { AgyAdapter } from './agy/adapter';
+import { GrokAdapter } from './grok/adapter';
+import { grokChoices } from './grok/choices';
 
 export function adapterFor(harness: HarnessId): HarnessAdapter {
   switch (harness) {
@@ -19,6 +21,9 @@ export function adapterFor(harness: HarnessId): HarnessAdapter {
       return new PiAdapter();
     case 'agy':
       return new AgyAdapter();
+    case 'grok':
+      // Its model pick is kept in the profile's own file, apart from agy's.
+      return new GrokAdapter({ choices: grokChoices() });
     default:
       return unknownHarness(harness);
   }

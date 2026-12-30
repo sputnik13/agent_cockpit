@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -22,8 +24,9 @@ import (
 // directory is: the session directory a real directory of this user (never a link), each file
 // `<timestamp>_<uuid>.jsonl`, a regular file of this user (never a link, opened without following
 // one and without blocking, the same regular file that was checked), whose first line is a Pi session header with the uuid of
-// its name and this directory as its cwd. Each file is read only at its edges (threadEdge bytes
-// at each end), the newest maxThreadScan files at most. The app resumes one with `--session-id`.
+// its name and this directory as its cwd. A file is read whole, a line at a time, since Pi takes the
+// last session name anywhere in it; the newest maxThreadScan files at most. The app resumes one
+// with `--session-id`.
 
 var piSessionFileRE = regexp.MustCompile(`^[^/]+_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$`)
 
@@ -124,7 +127,7 @@ func piThreads(root string, dirs []string) ([]threadInfo, error) {
 	return list, nil
 }
 
-// piThreadOf reads one session file's edges after the checks piThreads names. The title is the
+// piThreadOf reads one session file after the checks piThreads names. The title is the
 // last session name the file records (a later empty one clears it), else the first user message.
 func piThreadOf(pf piFile, dirs []string) (threadInfo, bool) {
 	lst, err := os.Lstat(pf.path)
@@ -141,66 +144,82 @@ func piThreadOf(pf piFile, dirs []string) (threadInfo, bool) {
 	if err != nil || !st.Mode().IsRegular() || !os.SameFile(st, lst) {
 		return threadInfo{}, false
 	}
-	hl, tl, err := readFileEdges(f, st.Size())
-	if err != nil || len(hl) == 0 {
-		return threadInfo{}, false
-	}
+	// Only what the file held when it was checked: a session being written must not be chased.
+	r := bufio.NewReaderSize(io.LimitReader(f, st.Size()), piLineMax)
 	var h struct {
 		Type string `json:"type"`
 		ID   string `json:"id"`
 		Cwd  string `json:"cwd"`
 	}
-	if json.Unmarshal(bytes.TrimSpace(hl[0]), &h) != nil || h.Type != "session" || h.ID != pf.id {
+	hl, ok := piLine(r)
+	if !ok || json.Unmarshal(bytes.TrimSpace(hl), &h) != nil || h.Type != "session" || h.ID != pf.id {
 		return threadInfo{}, false
 	}
 	if !slices.Contains(dirs, h.Cwd) {
 		return threadInfo{}, false
 	}
-	type entry struct {
-		Type    string  `json:"type"`
-		Name    *string `json:"name"`
-		Message *struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		} `json:"message"`
-	}
-	parse := func(lines [][]byte) []entry {
-		var out []entry
-		for _, l := range lines {
-			var e entry
-			if len(bytes.TrimSpace(l)) > 0 && json.Unmarshal(l, &e) == nil {
-				out = append(out, e)
-			}
+	name, first := "", ""
+	for line, ok := piLine(r); ok; line, ok = piLine(r) {
+		// Most lines are neither: only the two kinds a title comes from are parsed.
+		if !bytes.Contains(line, []byte(`"session_info"`)) && (first != "" || !bytes.Contains(line, []byte(`"user"`))) {
+			continue
 		}
-		return out
-	}
-	head, tail := parse(hl[1:]), parse(tl)
-	title, named := "", false
-	for _, set := range [][]entry{tail, head} {
-		for i := len(set) - 1; i >= 0 && !named; i-- {
-			if set[i].Type == "session_info" {
-				named = true
-				if set[i].Name != nil {
-					title = strings.TrimSpace(*set[i].Name)
-				}
+		var e struct {
+			Type    string  `json:"type"`
+			Name    *string `json:"name"`
+			Message *struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(bytes.TrimSpace(line), &e) != nil {
+			continue
+		}
+		switch {
+		case e.Type == "session_info":
+			name = ""
+			if e.Name != nil {
+				name = strings.TrimSpace(*e.Name)
 			}
+		case first == "" && e.Type == "message" && e.Message != nil && e.Message.Role == "user":
+			first = piMessageText(e.Message.Content)
 		}
 	}
+	title := name
 	if title == "" {
-		for _, e := range head {
-			if e.Type == "message" && e.Message != nil && e.Message.Role == "user" {
-				if t := piMessageText(e.Message.Content); t != "" {
-					title = t
-					break
-				}
-			}
-		}
+		title = first
 	}
 	title = clipRunes(oneLine(title), maxTitleRunes)
 	if title == "" {
 		return threadInfo{}, false
 	}
 	return threadInfo{ID: pf.id, Title: title, UpdatedAt: pf.mtime}, true
+}
+
+// piLineMax bounds one line of a session file held in memory; a longer one (a large tool result or
+// image) is skipped.
+const piLineMax = 1 << 20
+
+// piLine is the next line that fits piLineMax, and false at the end of the file or on a read error.
+func piLine(r *bufio.Reader) ([]byte, bool) {
+	long := false
+	for {
+		line, err := r.ReadSlice('\n')
+		switch {
+		case errors.Is(err, bufio.ErrBufferFull):
+			long = true
+		case long:
+			// The tail of a line that was too long.
+			if err != nil {
+				return nil, false
+			}
+			long = false
+		case err == nil, errors.Is(err, io.EOF) && len(line) > 0:
+			return line, true
+		default:
+			return nil, false
+		}
+	}
 }
 
 // piMessageText is a Pi message's text: a string, or its text blocks joined by a space.

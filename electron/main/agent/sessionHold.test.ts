@@ -368,6 +368,24 @@ describe("the archive/delete gate counts every project's cockpit-mux harness win
     await expect(act(FREE, 'delete')).resolves.toBe('done');
   });
 
+  it('counts a grok window as a grok session: it holds no Claude one, and the gate still reads the rest', async () => {
+    const exe = '/opt/grok/bin/grok';
+    await p2.open({ key: 'g1', cols: 80, rows: 24, harness: { harness: 'grok', cwd: '/w/app-wt', resume: FREE, exe } });
+    await p2.newWindow('g1', 'cl', undefined, { harness: 'claude', cwd: '/w/app-wt', resume: LIVE });
+    expect(await terminals()).toEqual(
+      expect.arrayContaining([
+        { harness: 'grok', sessionId: FREE },
+        { harness: 'claude', sessionId: LIVE },
+      ]),
+    );
+    const { list, act } = rigWithTerminals();
+    // The grok window names the same id as a listed Claude session: it is another harness's, so that one stays free.
+    expect(await actionsOf(list, FREE)).toEqual(['archive', 'delete']);
+    expect(await actionsOf(list, LIVE)).toBeNull();
+    await expect(act(LIVE, 'delete')).rejects.toThrow(SESSION_HELD_MESSAGE);
+    await expect(act(FREE, 'delete')).resolves.toBe('done');
+  });
+
   it('counts a new Claude window by the id it was started with, and the harness it names only', async () => {
     await p2.open({ key: 'h2', cols: 80, rows: 24, harness: { harness: 'claude', cwd: '/w/app-wt', newSessionId: REMEMBERED } });
     expect(await terminals()).toEqual([{ harness: 'claude', sessionId: REMEMBERED }]);

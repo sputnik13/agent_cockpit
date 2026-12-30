@@ -6,8 +6,14 @@
 import { describe, expect, it } from 'vitest';
 import { emptyAgentView } from '@shared/agent/fold';
 import { ASK_PERMISSIONS, DEFAULT_AGENT_PERMISSIONS, startPermissionsFor } from '@shared/agent/permissions';
-import { AGY_NO_TERMINAL, harnessHasTerminalView, harnessTerminalTail } from '@shared/agent/terminalCommand';
-import { HARNESS_IDS, resumesWithoutTurn, unknownHarness, type HarnessId } from '@shared/agent/types';
+import { AGY_NO_TERMINAL, harnessHasTerminalView, harnessSwitchesViews, harnessTerminalTail } from '@shared/agent/terminalCommand';
+import {
+  HARNESS_IDS,
+  NATIVE_HARNESS_IDS,
+  resumesWithoutTurn,
+  unknownHarness,
+  type HarnessId,
+} from '@shared/agent/types';
 import { emptyAgentConsent, normalizeSettings } from '@shared/settings';
 import { adapterFor } from './host/adapters';
 import { launchIdentity, viewPermissions } from './brokerManager';
@@ -20,8 +26,8 @@ describe('exhaustive harness handling (PT15)', () => {
     expect(() => unknownHarness(UNKNOWN as never)).toThrow(refused);
   });
 
-  it('every known harness has an adapter; an unknown one is refused', () => {
-    for (const h of HARNESS_IDS) expect(adapterFor(h).harness).toBe(h);
+  it('every native harness has an adapter; an unknown one is refused', () => {
+    for (const h of NATIVE_HARNESS_IDS) expect(adapterFor(h).harness).toBe(h);
     expect(() => adapterFor(UNKNOWN)).toThrow(refused);
   });
 
@@ -75,5 +81,34 @@ describe('exhaustive harness handling (PT15)', () => {
     for (const h of HARNESS_IDS) if (h !== 'agy') expect(harnessHasTerminalView(h)).toBe(true);
     expect(() => harnessTerminalTail({ harness: 'agy', cwd: '/tmp' })).toThrow(AGY_NO_TERMINAL);
     expect(() => harnessHasTerminalView(UNKNOWN)).toThrow(refused);
+  });
+
+  // GT27 (docs/proposals/_active_grok-harness.md): grok is a native harness id at every exhaustive site, with its own rules.
+  it('grok is handled at every exhaustive site, with its own rules', () => {
+    expect(HARNESS_IDS).toContain('grok');
+    expect(NATIVE_HARNESS_IDS).toEqual(HARNESS_IDS);
+    expect(adapterFor('grok').harness).toBe('grok');
+    expect(resumesWithoutTurn('grok')).toBe(true);
+    // One level, Ask, whatever is stored: a stored default never names another, and none is written for grok.
+    expect(startPermissionsFor('grok', DEFAULT_AGENT_PERMISSIONS)).toEqual({ grokLevel: 'ask' });
+    expect(startPermissionsFor('grok', ASK_PERMISSIONS)).toEqual({ grokLevel: 'ask' });
+    expect('grok' in DEFAULT_AGENT_PERMISSIONS).toBe(false);
+    expect('grok' in ASK_PERMISSIONS).toBe(false);
+    // The view never stands for the record.
+    expect(viewPermissions(emptyAgentView(), 'grok')).toBeNull();
+    // A new session is pending until grok names it; an earlier one is named by the broker's session id, never the
+    // helper's `resume` field (which it refuses for grok), and never with a bypass.
+    const fresh = launchIdentity('grok', undefined, { grokLevel: 'ask' });
+    expect(fresh.sessionId).toMatch(/^pending-/);
+    expect(fresh).toMatchObject({ resume: false, allowBypass: false });
+    const earlier = '0b5f0d3e-0000-4000-8000-000000000000';
+    expect(launchIdentity('grok', earlier, { grokLevel: 'ask' })).toEqual({ sessionId: earlier, resume: false, allowBypass: false });
+    expect(() => launchIdentity('grok', 'thread-1', { grokLevel: 'ask' })).toThrow(/not a grok session id/);
+    // It keeps its terminal pane, and has no switch between the two views.
+    expect(harnessHasTerminalView('grok')).toBe(true);
+    expect(harnessSwitchesViews('grok')).toBe(false);
+    expect(harnessSwitchesViews('agy')).toBe(false);
+    for (const h of ['claude', 'codex', 'pi'] as const) expect(harnessSwitchesViews(h)).toBe(true);
+    expect(() => harnessSwitchesViews(UNKNOWN)).toThrow(refused);
   });
 });

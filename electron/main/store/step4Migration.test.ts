@@ -72,6 +72,7 @@ import { autoDefaultMarkerOn, migrateAgentPermissionDefaults } from '../agent/pe
 import { createPermissionDefaultsNotice } from '../agent/permissionDefaultsNotice';
 import { SESSION_RECORD_LIMIT, filePermissionRecord, sessionRecordKey } from '../agent/permissionRecord';
 import { fileEffortRecord } from '../agent/effortRecord';
+import { fileAgyChoices } from '../agent/host/agy/choices';
 import {
   CONFIG_VARIANTS,
   FIXTURE_FILES,
@@ -314,6 +315,30 @@ const MOVED = { agentId: 'agent-mv', from: 'p-local-1', to: 'p-local-2' } as con
  */
 const AWAY = { projectId: 'p-local-1', agentId: 'agent-x1', hostId: 'h-build', cwd: '/home/dev/away', sessionId: 'thr-0000x1aa', title: 'Away Codex' } as const;
 
+/**
+ * A native grok tab the new build opened on its project folder's host before an older build runs: a window record
+ * with harness `grok`, its entry in the version-2 file and in the older builds' file, a `{ grokLevel }` permission
+ * record and its model pick by grok session id (`grok-session-choices.json`). An older build that does not know grok
+ * lists it under no project, starts nothing for it and deletes none of it; the new build then still has the tab.
+ * Must match the constant of the same name in scripts/compat/oldBuild.compat.ts.
+ */
+const GROK = { projectId: 'p-local-1', agentId: 'agent-g1', sessionId: '5f0c1e2a-0000-4000-8000-00000000a001', title: 'Fresh Grok', model: 'grok-compat-model' } as const;
+const GROK_CHOICES_FILE = 'grok-session-choices.json';
+const grokChoicesIn = (dir: string) => fileAgyChoices(() => join(dir, GROK_CHOICES_FILE));
+const agentLevels = (dir: string) => filePermissionRecord(() => join(dir, 'agent-permissions.json'));
+
+function openGrokTab(dir: string, db: DB, manifest: FixtureManifest): void {
+  const memory = agentMemory(dir, db, manifest.profileA);
+  const root = homeRoot(manifest.projects.find((p) => p.id === GROK.projectId)!);
+  memory.openTab(GROK.projectId, GROK.agentId, { harness: 'grok', cwd: root, sessionId: GROK.sessionId, title: GROK.title });
+  expect(getWindowOn(db, GROK.agentId)).toMatchObject({ projectId: GROK.projectId, kind: 'agent', hostId: 'local', harness: 'grok' });
+  // On its project folder's host, so mirrored for the older builds like any other tab there.
+  expect(oldFileSectionsWith(dir, GROK.agentId)).toEqual([`${manifest.profileA}/${GROK.projectId}`]);
+  agentLevels(dir).set(GROK.agentId, { grokLevel: 'ask' });
+  grokChoicesIn(dir).set(GROK.sessionId, { model: GROK.model });
+  expect(existsSync(join(dir, GROK_CHOICES_FILE))).toBe(true);
+}
+
 /** Every project section, of every profile, of the older builds' file that holds an entry of `agentId`. */
 function oldFileSectionsWith(dir: string, agentId: string): string[] {
   const raw = JSON.parse(readFileSync(join(dir, 'agent-pane-resume.json'), 'utf8')) as { profiles?: Record<string, Record<string, Record<string, unknown>>> };
@@ -379,6 +404,8 @@ interface OldBuildReport {
    * own store over a copy of the profile (`<run>/v<vintage>/v2-reader`); absent for a build without that store.
    */
   v2Reader?: V2ReaderReport;
+  /** Whether that build knows `grok` as a harness id (absent when simulated). */
+  grok?: { knows: boolean };
 }
 
 interface V2ReaderReport {
@@ -394,6 +421,11 @@ interface V2ReaderReport {
   record: Record<string, unknown> | null;
   /** That build really rewrote the version-2 file (a tab it opened for the same project is in it). */
   wrote: boolean;
+  /**
+   * The native grok tab (`GROK`) through that build's own store: whether it lists it, its entry in the version-2 file
+   * after that build rewrote the file, its window record, and what that build's `agentWindowInfo` hands its renderer.
+   */
+  grok?: { knows: boolean; listed: boolean; entry: Record<string, unknown> | null; record: Record<string, unknown> | null; info: { harness?: unknown } | null };
 }
 
 /** The fixture's panel pin on a host other than its project folder's (`useNewTables`). */
@@ -440,6 +472,8 @@ interface Before {
   sessionLevels: string | null;
   /** The new build's record of each agent id's effort, as it left the file. */
   efforts: string | null;
+  /** The new build's record of each grok session's model pick, as it left the file. */
+  grokChoices: string | null;
 }
 
 /**
@@ -483,6 +517,7 @@ function snapshotBefore(dir: string): Before {
       files: fileShas(dir),
       sessionLevels: sha(join(dir, SESSION_LEVELS_FILE)),
       efforts: sha(join(dir, EFFORTS_FILE)),
+      grokChoices: sha(join(dir, GROK_CHOICES_FILE)),
     };
   });
 }
@@ -501,6 +536,12 @@ function assertAfterOlderBuild(dir: string, before: Before, old: OldBuildReport,
   expect(before.efforts).not.toBeNull();
   expect(sha(join(dir, EFFORTS_FILE))).toBe(before.efforts);
   for (const { agentId, effort } of EFFORTS) expect(effortRecord(dir).get(agentId)).toBe(effort);
+  // The native grok tab's own files: the model pick by session id is a file only this build writes (byte for byte),
+  // and its permission record still reads as grok's Ask.
+  expect(before.grokChoices).not.toBeNull();
+  expect(sha(join(dir, GROK_CHOICES_FILE))).toBe(before.grokChoices);
+  expect(grokChoicesIn(dir).get(GROK.sessionId)).toMatchObject({ model: GROK.model });
+  expect(agentLevels(dir).inspect(GROK.agentId)).toEqual({ state: 'valid', permissions: { grokLevel: 'ask' } });
 
   const backupsBefore = existsSync(join(dir, 'backups')) ? readdirSync(join(dir, 'backups')).sort() : [];
   startNewBuild(dir, (db) => {
@@ -635,6 +676,17 @@ function assertAfterOlderBuild(dir: string, before: Before, old: OldBuildReport,
       }
     }
 
+    // The native grok tab: its record and its entry are what the new build wrote, whatever the older build did to its
+    // own file, so the tab is still the project's and a restore resumes it. An older build that does not know grok as
+    // a harness listed it under no project (it restores, restarts and starts nothing for it).
+    expect(getWindowOn(db, GROK.agentId)).toMatchObject({ projectId: GROK.projectId, kind: 'agent', hostId: 'local', harness: 'grok' });
+    expect(memory.entry(GROK.projectId, GROK.agentId)).toMatchObject({ harness: 'grok', sessionId: GROK.sessionId, tab: true, title: GROK.title });
+    expect(memory.tabs(GROK.projectId).map((t) => t.agentId)).toContain(GROK.agentId);
+    expect(planRestore(memory.tabs(GROK.projectId), []).find((step) => step.agentId === GROK.agentId)?.kind).toBe('resume');
+    if (old.grok && !old.grok.knows && reported) {
+      for (const [id, tabs] of Object.entries(reported)) expect(tabs, `an older build without grok lists the grok tab under ${id}`).not.toContain(GROK.agentId);
+    }
+
     // The agent on another host than its project's folder: the older build listed it under no project (it restores
     // and starts nothing for it), its file gained no entry of it, and the record and the entry are where and what
     // the new build wrote, so the new build still resumes it on THAT host.
@@ -674,6 +726,13 @@ function assertV2Reader(copy: string, before: Before, report: V2ReaderReport, pr
   const recordBefore = (before.newTables.agent_cockpit_windows as Array<{ id: string }>).find((r) => r.id === AWAY.agentId);
   expect(recordBefore).toBeDefined();
   expect(report.record).toEqual(recordBefore);
+  // The native grok tab: that build kept its entry (rewriting the file) and its record row for row. A build that does
+  // not know grok lists it under no project and hands its renderer a window of no known harness.
+  expect(report.grok, 'the version-2 reader reported the grok tab').toBeDefined();
+  expect(report.grok!.entry).toMatchObject({ projectId: GROK.projectId, harness: 'grok', sessionId: GROK.sessionId, tab: true, title: GROK.title });
+  expect(report.grok!.record).toEqual((before.newTables.agent_cockpit_windows as Array<{ id: string }>).find((r) => r.id === GROK.agentId));
+  expect(report.grok!.listed).toBe(report.grok!.knows);
+  if (!report.grok!.knows) expect(report.grok!.info).toMatchObject({ harness: null });
   withDb(join(copy, 'store.db'), (db) => {
     const memory = agentMemory(copy, db, profile);
     memory.open();
@@ -857,6 +916,7 @@ describeHermetic('step 4 persisted data (hermetic fixtures)', () => {
         importAgentMemory(dir, db, manifest);
         openFreshTabs(dir, db, manifest);
         openAwayTab(dir, db, manifest);
+        openGrokTab(dir, db, manifest);
         keepSessionLevels(dir);
       });
       const before = snapshotBefore(dir);
@@ -995,6 +1055,7 @@ describe.runIf(PHASE === 'migrate')('compat: the new build migrates each older-c
         importAgentMemory(dir, db, manifest);
         openFreshTabs(dir, db, manifest);
         openAwayTab(dir, db, manifest);
+        openGrokTab(dir, db, manifest);
         keepSessionLevels(dir);
       });
       writeFileSync(join(dirname(dir), 'before.json'), JSON.stringify(snapshotBefore(dir), null, 2) + '\n');

@@ -3,6 +3,7 @@
  * docs/ARCHITECTURE.md "Moving Windows Between Projects"). Main owns the records (`agent_cockpit_windows`); the renderer never writes
  * one. The table is the membership; the strip's order stays in the renderer (`agent-cockpit:tabs:<projectId>`).
  */
+import type { HarnessTerminalSpec } from './agent/terminalCommand';
 import type { HarnessId } from './agent/types';
 import type { Location } from './hostProject/keys';
 import type { ConnectionStatus } from './providers/types';
@@ -86,6 +87,12 @@ export interface WindowCreateRequest {
    * offline card's Reconnect). The answer then carries neither `terminalId` nor `window`.
    */
   connectOnly?: true;
+  /**
+   * A terminal request only: run this harness session in the new window instead of a shell, in `directory` (the
+   * New agent dialog's "Open in terminal"). Main guards it and adds a Pi tool level itself. The answer is
+   * `agent-consent-required` when the folder is not approved for the harness.
+   */
+  harnessTerminal?: Omit<HarnessTerminalSpec, 'cwd' | 'toolAccess'>;
 }
 
 /** Why main refused a `windows:create` (each has a sentence for the user in `message`). */

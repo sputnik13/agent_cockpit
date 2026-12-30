@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { THINKING_SETTING, type AgentEvent, type AgentSetting } from '@shared/agent/types';
 import { AGY_GOAL_REFUSAL, type AgyLevel } from '@shared/agent/agy';
 import { AcpClient } from '../acp/client';
+import { acpTableFor } from '../acp/protocol';
 import { OLD_HELPER_CONFIG_MESSAGE } from './adapter';
 import { memoryAgyChoices, type AgyChoiceStore } from './choices';
 import { flush, of, startAgy } from './agyRig';
@@ -141,7 +142,7 @@ describe('model and thinking pickers (AT-A1-2)', () => {
 
   it('the client never writes set_config_option for `mode` or any other id, nor with another key', async () => {
     const t = new FakeAcpProxy({ state: false });
-    const client = new AcpClient(t, 'n', { notification: () => {}, request: () => {}, record: () => {}, gap: () => {}, exit: () => {} });
+    const client = new AcpClient(t, 'n', { notification: () => {}, request: () => {}, record: () => {}, gap: () => {}, exit: () => {} }, undefined, acpTableFor('agy'));
     for (const params of [
       { sessionId: FAKE_SESSION, configId: 'mode', value: 'auto' },
       { sessionId: FAKE_SESSION, configId: 'autoReview', value: 'on' },

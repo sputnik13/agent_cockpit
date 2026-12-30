@@ -56,6 +56,7 @@ type brokerConfig struct {
 	Dir          string // the broker's own directory, created here (it must not exist); its parent must be a private directory
 	Spec         agentSpec
 	Binary       string // the resolved harness binary; never taken from the host
+	BinaryReal   string // grok: the binary's real path, recorded in the meta ("" for the others)
 	Env          []string
 	RingMax      int
 	Idle         time.Duration // reap an unattached, quiet broker after this long
@@ -81,6 +82,7 @@ type brokerMeta struct {
 	TrustLevel  string    `json:"trustLevel,omitempty"`
 	AllowBypass bool      `json:"allowBypass,omitempty"`
 	DataDir     string    `json:"dataDir,omitempty"` // agy: its data directory on this host, for the environment it started with
+	Binary      string    `json:"binary,omitempty"`  // grok: the real path of the binary it started (a self-update shows as a change)
 	StartedAt   time.Time `json:"startedAt"`
 }
 
@@ -108,8 +110,14 @@ type broker struct {
 	exited   bool // the binary has ended and its output has been read
 	reaped   bool // the leader has been waited for: its group id is no longer ours
 	stopping bool // stop has begun: no client line reaches the binary any more
-	code     int
-	activity time.Time
+	// stopReason is why the broker stops by itself, recorded for a later view (grok's bound); "" for
+	// every other stop.
+	stopReason string
+	code       int
+	activity   time.Time
+	// leftAt is when the last view detached (the start, before any view): grok's hard bound (OQ13)
+	// counts from it, never from grok's output, which a running subagent keeps writing.
+	leftAt   time.Time
 	stopped  chan struct{}
 	finished chan struct{} // closed once the binary is gone and the directory removed
 	stopOnce sync.Once
@@ -168,7 +176,7 @@ func startBroker(cfg brokerConfig) (b *broker, err error) {
 	if _, err = rand.Read(keyRaw); err != nil {
 		return nil, err
 	}
-	b = &broker{cfg: cfg, key: hex.EncodeToString(keyRaw), activity: time.Now(), stopped: make(chan struct{}), finished: make(chan struct{}), done: make(chan struct{}), inq: make(chan []byte, 64)}
+	b = &broker{cfg: cfg, key: hex.EncodeToString(keyRaw), activity: time.Now(), leftAt: time.Now(), stopped: make(chan struct{}), finished: make(chan struct{}), done: make(chan struct{}), inq: make(chan []byte, 64)}
 	switch cfg.Spec.Harness {
 	case "codex":
 		b.proto = newCodexProto()
@@ -180,6 +188,10 @@ func startBroker(cfg brokerConfig) (b *broker, err error) {
 		b.piDirect = true
 	case "agy":
 		b.acp = newAcpProto(cfg.Spec, agyDataDir(cfg.Env))
+	case "grok":
+		// The ACP proxy with grok's row (acpGrokTable): the table decides what passes, and grok's
+		// own bookkeeping (background work, child sessions, turns grok starts by itself).
+		b.acp = newAcpProto(cfg.Spec, "")
 	default:
 		return nil, fmt.Errorf("agent spec: harness %q is not supported", cfg.Spec.Harness)
 	}
@@ -255,6 +267,9 @@ func startBroker(cfg brokerConfig) (b *broker, err error) {
 	}
 	if b.acp != nil {
 		meta.DataDir = b.acp.dataDir
+	}
+	if cfg.Spec.Harness == "grok" {
+		meta.Binary = cfg.BinaryReal
 	}
 	b.meta, b.metaPath = meta, filepath.Join(cfg.Dir, brokerMetaName)
 	if err = writeMeta(filepath.Join(cfg.Dir, brokerMetaName), meta); err != nil {
@@ -651,6 +666,7 @@ func (b *broker) attach(conn net.Conn, r *bufio.Reader, from uint64) {
 			b.current = nil
 			b.curID, b.curOut = 0, nil
 			b.activity = time.Now()
+			b.leftAt = b.activity
 		}
 		if b.acp != nil { // what agy asked outside a prompt was shown to this view alone
 			for _, l := range b.acp.detached(attachID) {
@@ -836,7 +852,18 @@ func (b *broker) reap() {
 			b.mu.Lock()
 			quiet := time.Since(b.activity)
 			idle := !b.cfg.NoIdle && b.current == nil && quiet >= b.cfg.Idle
-			if idle && b.acp != nil && b.acp.promptOpen() {
+			if b.cfg.Spec.Harness == "grok" {
+				// grok (OQ13): with no view the broker keeps grok, and its background work, for the
+				// idle period after the last view left, and no longer. The bound is hard: it counts
+				// from the detach, never from grok's output (a subagent writing every second would
+				// otherwise keep it alive for ever). An empty set ends it at the same moment, since
+				// the set became empty no earlier than the view left. stop sends Stop all first, and
+				// a stop with work still running records why.
+				idle = !b.cfg.NoIdle && b.current == nil && time.Since(b.leftAt) >= b.cfg.Idle
+				if idle && b.acp != nil && b.acp.busy() {
+					b.stopReason = stopReasonBackgroundBound
+				}
+			} else if idle && b.acp != nil && b.acp.busy() {
 				// agy writes nothing while a command runs: an open prompt is activity, up to the
 				// separate bound. stop then cancels the prompt before it ends the binary.
 				idle = quiet >= b.cfg.OpenPromptMaxIdle
@@ -869,19 +896,25 @@ func (b *broker) stop() {
 			_ = syscall.Kill(-pid, syscall.SIGTERM)
 		}
 		b.mu.Unlock()
+		killed := false
 		select {
 		case <-b.done:
 		case <-time.After(b.cfg.StopWait):
 			b.mu.Lock()
-			killed := !b.reaped && pid > 0
+			killed = !b.reaped && pid > 0
 			if killed {
 				_ = syscall.Kill(-pid, syscall.SIGKILL)
 			}
 			b.mu.Unlock()
 			<-b.done
-			if killed && b.acp != nil {
-				b.recordKilledStop()
-			}
+		}
+		b.mu.Lock()
+		reason := b.stopReason
+		b.mu.Unlock()
+		// A stop that had to SIGKILL the binary, and grok stopped at its bound with background work
+		// running, are told by a record.
+		if b.acp != nil && (killed || reason != "") {
+			b.recordStop(killed, reason)
 		}
 		b.in.Close()
 		b.ring.close()
@@ -913,7 +946,7 @@ func (b *broker) cancelOpenPrompts() {
 		return
 	}
 	deadline := time.Now().Add(b.cfg.StopWait)
-	for b.acp.promptOpen() && time.Now().Before(deadline) {
+	for b.acp.stopPending() && time.Now().Before(deadline) {
 		select {
 		case <-b.done:
 			return
@@ -925,22 +958,32 @@ func (b *broker) cancelOpenPrompts() {
 // stopRecord is what a broker leaves in its root when its stop had to SIGKILL the binary; agent-list
 // reports it (stopRecords) and agent-collect removes it after stopRecordKeep.
 type stopRecord struct {
-	ID          string    `json:"id"`
-	Harness     string    `json:"harness"`
-	ProjectID   string    `json:"projectId"`
-	ProfileHash string    `json:"profileHash"`
-	SessionID   string    `json:"sessionId"`
-	Killed      bool      `json:"killed"`
-	StoppedAt   time.Time `json:"stoppedAt"`
+	ID          string `json:"id"`
+	Harness     string `json:"harness"`
+	ProjectID   string `json:"projectId"`
+	ProfileHash string `json:"profileHash"`
+	SessionID   string `json:"sessionId"`
+	Killed      bool   `json:"killed"`
+	// Why a stop the broker made itself is recorded although nothing was killed (grok:
+	// stopReasonBackgroundBound). Absent from every record before it; a reader that knows only
+	// killed records skips one with killed false.
+	Reason    string    `json:"reason,omitempty"`
+	StoppedAt time.Time `json:"stoppedAt"`
 }
 
-// recordKilledStop writes this broker's stop record (replacing an older one of the same id). The
-// record is the only trace: a broker's own stderr is a file agent-start unlinks once it started.
-func (b *broker) recordKilledStop() {
+// stopReasonBackgroundBound: grok's broker had no view and background work running for its whole
+// bound (OQ13), and stopped grok after Stop all.
+const stopReasonBackgroundBound = "background-bound"
+
+// recordStop writes this broker's stop record (replacing an older one of the same id): killed when
+// its stop had to SIGKILL the binary, and why when the broker stopped by itself for a reason a later
+// view must be told. The record is the only trace: a broker's own stderr is a file agent-start
+// unlinks once it started.
+func (b *broker) recordStop(killed bool, reason string) {
 	b.metaMu.Lock()
 	m := b.meta
 	b.metaMu.Unlock()
-	rec := stopRecord{ID: m.ID, Harness: m.Harness, ProjectID: m.ProjectID, ProfileHash: m.ProfileHash, SessionID: m.SessionID, Killed: true, StoppedAt: time.Now().UTC()}
+	rec := stopRecord{ID: m.ID, Harness: m.Harness, ProjectID: m.ProjectID, ProfileHash: m.ProfileHash, SessionID: m.SessionID, Killed: killed, Reason: reason, StoppedAt: time.Now().UTC()}
 	path := filepath.Join(filepath.Dir(b.cfg.Dir), m.ID+stopRecordSuffix)
 	_ = writePrivateJSON(path, rec)
 }
@@ -998,7 +1041,7 @@ func runAgentBroker(args []string, stdin io.Reader, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "agent-broker:", err)
 		return 1
 	}
-	bin, err := exec.LookPath(spec.Harness)
+	bin, real, err := harnessBinary(spec.Harness)
 	if err != nil {
 		fmt.Fprintln(stderr, "agent-broker:", err)
 		return 1
@@ -1013,7 +1056,7 @@ func runAgentBroker(args []string, stdin io.Reader, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "agent-broker:", err)
 		return 2
 	}
-	b, err := startBroker(brokerConfig{Dir: filepath.Join(root, id), Spec: spec, Binary: bin, Env: env, Idle: idle, NoIdle: never})
+	b, err := startBroker(brokerConfig{Dir: filepath.Join(root, id), Spec: spec, Binary: bin, BinaryReal: real, Env: env, Idle: idle, NoIdle: never})
 	if err != nil {
 		fmt.Fprintln(stderr, "agent-broker:", err)
 		return 1

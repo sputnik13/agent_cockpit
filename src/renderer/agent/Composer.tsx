@@ -58,6 +58,7 @@ export function Composer({
   settings,
   onSetting,
   restartBlocker = null,
+  settingsLocked = null,
   usage,
   usageShown,
   limits,
@@ -100,6 +101,8 @@ export function Composer({
    * (agy's Skip permissions, Pi's tools) is shown disabled with the reason meanwhile.
    */
   restartBlocker?: RestartBlocker | null;
+  /** Why the model and setting pickers take no change now (main is restarting the session), or null. */
+  settingsLocked?: string | null;
   usage: AgentView['usage'];
   /** Which parts of the usage meter the harness config asks for (both when it has none for this harness). */
   usageShown?: UsageShown;
@@ -249,7 +252,7 @@ export function Composer({
               {...(images ? { onPaste } : {})}
             />
             <div className="flex min-w-0 items-center gap-2 px-2 pb-2">
-              {models.length > 0 ? <ModelPicker models={models} current={currentModel} harness={name} onPick={onModel} /> : null}
+              {models.length > 0 ? <ModelPicker models={models} current={currentModel} harness={name} onPick={onModel} locked={settingsLocked} /> : null}
               {settings.map((st) => {
                 const tone = st.choices.find((c) => c.id === st.current)?.tone;
                 return (
@@ -271,6 +274,7 @@ export function Composer({
                       setting={st}
                       harness={name}
                       blocker={restartBlocker}
+                      locked={settingsLocked}
                       onPick={(value, confirmed) => onSetting(st.id, value, confirmed || undefined)}
                     />
                   </span>

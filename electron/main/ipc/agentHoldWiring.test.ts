@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Channels } from '@shared/ipc/channels';
 import { SESSION_HELD_MESSAGE } from '@shared/agent/sessionActions';
-import { MUX_STOPPED_CAVEAT, TERMINAL_STANDING_CAVEAT } from '../agent/ipc';
+import { HOST_MUX_STOPPED_CAVEAT, MUX_STOPPED_CAVEAT, TERMINAL_STANDING_CAVEAT } from '../agent/ipc';
 
 const h = vi.hoisted(() => {
   const state = {
@@ -25,6 +25,7 @@ const h = vi.hoisted(() => {
     /** What the real tab memory would answer: p3's remembered agent holds sess-0001. */
     held: vi.fn(() => [{ harness: 'claude', sessionId: 'sess-00000001' }]),
     localAction: vi.fn(async () => undefined),
+    hostAction: vi.fn(async () => undefined),
     showMessageBox: vi.fn(async (..._a: unknown[]) => ({ response: 0, checkboxChecked: false })),
   };
   class RemoteProvider {}
@@ -95,6 +96,9 @@ vi.mock('../agent', async (importOriginal) => {
       if (key === 'brokerSessions') return async () => [];
       if (key === 'resumeStarting') return () => false;
       if (key === 'markCockpit') return async (_p: string, _h: string, sessions: unknown[]) => sessions;
+      // A remote project's host: its earlier sessions and the action on one.
+      if (key === 'hostSessions') return async () => [{ id: 'sess-00000004', title: 'on the host', updatedAt: 1, actions: ['archive', 'delete'] }];
+      if (key === 'hostSessionAction') return h.hostAction;
       const v = Reflect.get(target, key);
       return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v;
     },
@@ -143,6 +147,7 @@ beforeEach(async () => {
   h.handlers.clear();
   h.held.mockClear();
   h.localAction.mockClear();
+  h.hostAction.mockClear();
   vi.spyOn(console, 'info').mockImplementation(() => undefined);
   registerIpc(() => null, { open: () => undefined, take: () => null });
 });
@@ -224,5 +229,46 @@ describe('earlier-session actions are gated on the real remembered sessions of t
     };
     expect(sessions.find((s) => s.id === 'sess-00000002')?.actionsUnavailable).toMatch(/open when the terminal multiplexer was updated/);
     expect(h.localAction).not.toHaveBeenCalled();
+  });
+});
+
+describe("a remote project's session is also gated on its host's harness windows", () => {
+  const req = { projectId: 'r9', harness: 'codex', cwd: '/srv/app', sessionId: 'sess-00000004', action: 'archive', archived: false };
+  const remote = (held: () => Promise<Array<{ harness: string; sessionId: string }>>): void => {
+    h.sessions.set('r9', Object.assign(new h.RemoteProvider(), { kind: 'remote', harnessWindowSessions: held, harnessWindowsStopped: async () => true }));
+  };
+  afterEach(() => {
+    h.sessions.delete('r9');
+  });
+
+  it('refuses what a window on the host runs, and everything when the host cannot be read', async () => {
+    remote(async () => [{ harness: 'codex', sessionId: 'sess-00000004' }]);
+    await expect(call(Channels.agentSessionAction, req)).rejects.toThrow(SESSION_HELD_MESSAGE);
+    remote(async () => {
+      throw new Error('the terminal tabs on me@host:22 could not be read: timed out');
+    });
+    await expect(call(Channels.agentSessionAction, req)).rejects.toThrow(/me@host:22 could not be read.*nothing was changed/);
+    const { sessions } = (await call(Channels.agentListSessions, { projectId: 'r9', harness: 'codex', cwd: '/srv/app' })) as {
+      sessions: Array<{ actions?: string[]; actionsUnavailable?: string }>;
+    };
+    expect(sessions[0]!.actions).toBeUndefined();
+    expect(sessions[0]!.actionsUnavailable).toMatch(/me@host:22 could not be read/);
+    expect(h.hostAction).not.toHaveBeenCalled();
+    remote(async () => []);
+    await expect(call(Channels.agentSessionAction, req)).resolves.toEqual({ ok: true });
+    expect(h.hostAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('never answers for a host it cannot read with this computer alone', async () => {
+    h.sessions.set('r9', { kind: 'remote' });
+    await expect(call(Channels.agentSessionAction, req)).rejects.toThrow(/not connected to that host.*nothing was changed/);
+    expect(h.hostAction).not.toHaveBeenCalled();
+  });
+
+  it("the delete dialog names the host's stopped daemon", async () => {
+    remote(async () => []);
+    await expect(call(Channels.agentSessionAction, { ...req, action: 'delete' })).resolves.toEqual({ ok: true, cancelled: true });
+    const options = h.showMessageBox.mock.calls.at(-1)!.at(-1) as { detail?: string };
+    expect(options.detail).toContain(HOST_MUX_STOPPED_CAVEAT);
   });
 });

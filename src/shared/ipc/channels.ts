@@ -198,6 +198,7 @@ export const Channels = {
   agentList: 'agent:list',
   agentAttach: 'agent:attach',
   agentRestart: 'agent:restart',
+  agentReload: 'agent:reload',
   agentClose: 'agent:close',
   agentSend: 'agent:send',
   agentQueueCancel: 'agent:queue-cancel',
@@ -241,6 +242,12 @@ export const Channels = {
   agentFork: 'agent:fork',
   /** Stop one running subagent of a session. */
   agentSubagentStop: 'agent:subagent-stop',
+  /** Stop one background command of a session. */
+  agentTaskStop: 'agent:task-stop',
+  /** Stop the running turn and all background work of a session. */
+  agentBackgroundStop: 'agent:background-stop',
+  /** Withdraw a Send now the harness has not read yet. */
+  agentSendNowWithdraw: 'agent:send-now-withdraw',
   /**
    * The user's own `!command`, run by the harness without a sandbox: only with `confirmed: true` (the pane's confirm),
    * a command `checkShellCommand` accepts and a directory consented for the harness (checked in main).
@@ -903,6 +910,7 @@ export interface IpcContract {
   [Channels.agentList]: { request: { projectId: string }; response: { hosts: AgentHostInfo[] } };
   [Channels.agentAttach]: { request: AgentPaneRef; response: { ok: true } };
   [Channels.agentRestart]: { request: AgentPaneRef; response: { ok: true } };
+  [Channels.agentReload]: { request: AgentPaneRef; response: { resumed: boolean } };
   [Channels.agentClose]: { request: AgentPaneRef; response: { ok: true } };
   [Channels.agentSend]: { request: AgentPaneRef & { text: string; images?: AgentImage[] }; response: { note?: string } };
   [Channels.agentQueueCancel]: { request: AgentPaneRef & { queueId: string }; response: { text: string; images?: AgentImage[] } };
@@ -941,7 +949,7 @@ export interface IpcContract {
     response: { note?: string };
   };
   [Channels.agentDecline]: { request: AgentPaneRef & { requestId: string }; response: { note?: string } };
-  [Channels.agentAvailability]: { request: { projectId: string }; response: { availability: AgentAvailability } };
+  [Channels.agentAvailability]: { request: { projectId: string; hostId?: string; grok?: boolean }; response: { availability: AgentAvailability } };
   [Channels.agentClaudeSdkInstall]: { request: Record<string, never>; response: { state: ClaudeSdkState } };
   [Channels.agentListSessions]: {
     /** `archived`: only the archived sessions (an older main ignores it). */
@@ -969,6 +977,9 @@ export interface IpcContract {
   [Channels.agentPickImages]: { request: void; response: { images: AgentImage[]; refused: string[] } };
   [Channels.agentFork]: { request: AgentPaneRef & { title?: string }; response: { agentId: string; harness: HarnessId; cwd: string; title: string } };
   [Channels.agentSubagentStop]: { request: AgentPaneRef & { itemId: string }; response: { note?: string } };
+  [Channels.agentTaskStop]: { request: AgentPaneRef & { itemId: string }; response: { note?: string } };
+  [Channels.agentBackgroundStop]: { request: AgentPaneRef; response: { note?: string } };
+  [Channels.agentSendNowWithdraw]: { request: AgentPaneRef & { sendId: string }; response: { note?: string } };
   [Channels.agentShell]: { request: AgentPaneRef & { command: string; excludeFromContext?: boolean; confirmed: true }; response: { note?: string } };
   [Channels.agentChangeDirectory]: { request: AgentPaneRef & { path: string }; response: AgentChangeDirectoryResult };
   [Channels.agentFiles]: { request: AgentPaneRef & { query: string }; response: MentionSearch };

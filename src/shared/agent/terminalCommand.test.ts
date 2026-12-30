@@ -1,10 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  SESSION_ID_RE,
-  encodeResumeSpec,
-  harnessTerminalTail,
-  parseResumeSpec,
-} from './terminalCommand';
+import { SESSION_ID_RE, encodeResumeSpec, harnessTerminalTail, parseResumeSpec, GROK_SPEC_TOO_LARGE, unusableExe, cleanHostPath, MAX_HOST_PATH_LENGTH } from './terminalCommand';
 
 const UUID = '01a26c9d-ae60-71a3-9155-e81e6ededac8';
 
@@ -102,5 +97,47 @@ describe('the stored resume spec', () => {
     expect(parseResumeSpec(new TextEncoder().encode('not json'))).toBeNull();
     expect(parseResumeSpec(undefined)).toBeNull();
     expect(parseResumeSpec(new Uint8Array())).toBeNull();
+  });
+});
+
+describe('a harness terminal on a remote host names its executable (T19)', () => {
+  const uuid = '01a26c9d-ae60-71a3-9155-e81e6ededac8';
+
+  it('puts the path where the bare name was, and nothing else changes', () => {
+    for (const spec of [
+      { harness: 'claude', cwd: '/w', resume: uuid },
+      { harness: 'claude', cwd: '/w', newSessionId: uuid },
+      { harness: 'codex', cwd: '/w', resume: uuid },
+      { harness: 'codex', cwd: '/w' },
+      { harness: 'pi', cwd: '/w', resume: uuid, toolAccess: 'tools-read-only' },
+      { harness: 'pi', cwd: '/w', newSessionId: uuid, toolAccess: 'tools-configured' },
+    ] as const) {
+      const [name, ...rest] = harnessTerminalTail(spec);
+      expect(name).toBe(spec.harness);
+      expect(harnessTerminalTail({ ...spec, exe: '/opt/h/bin/x' })).toEqual(['/opt/h/bin/x', ...rest]);
+    }
+  });
+
+  it('refuses a path a pane could not start, naming the harness', () => {
+    for (const exe of ['claude', 'bin/claude', '/a=b/claude', '/a\nb/claude', `/${'x'.repeat(1024)}`, '']) {
+      expect(() => harnessTerminalTail({ harness: 'claude', cwd: '/w', resume: uuid, exe }), exe).toThrow(unusableExe('claude'));
+    }
+  });
+
+  it('refuses a stored spec over the daemon limit before any pane exists', () => {
+    const cwd = `/${'d'.repeat(4096)}`;
+    expect(() => harnessTerminalTail({ harness: 'codex', cwd, resume: uuid, exe: '/opt/codex' })).toThrow(GROK_SPEC_TOO_LARGE);
+  });
+});
+
+describe("a remote host's PATH for a harness pane", () => {
+  it('keeps absolute entries only', () => {
+    expect(cleanHostPath('/a/bin::.:rel/bin:/usr/bin:~/x')).toBe('/a/bin:/usr/bin');
+  });
+
+  it('is none for anything else', () => {
+    for (const raw of [undefined, null, 1, ['/a'], '', 'rel:.', '/a:\n/b', '/a\u0000', '/a\u007f', `/${'x'.repeat(MAX_HOST_PATH_LENGTH)}`]) {
+      expect(cleanHostPath(raw), String(raw).slice(0, 20)).toBeUndefined();
+    }
   });
 });

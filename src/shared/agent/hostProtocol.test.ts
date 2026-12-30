@@ -40,6 +40,13 @@ describe('parseCommand', () => {
   it('rebuilds a subagent stop from its item id only', () => {
     expect(parseCommand({ id: 7, op: 'subagent-stop', itemId: 'a', taskId: 't' })).toEqual({ id: 7, op: 'subagent-stop', itemId: 'a' });
     expect(parseCommand({ id: 7, op: 'subagent-stop' })).toBeNull();
+    expect(parseCommand({ id: 8, op: 'task-stop', itemId: 'a', taskId: 't' })).toEqual({ id: 8, op: 'task-stop', itemId: 'a' });
+    expect(parseCommand({ id: 8, op: 'task-stop' })).toBeNull();
+    expect(parseCommand({ id: 8, op: 'task-stop', itemId: '' })).toBeNull();
+    expect(parseCommand({ id: 9, op: 'background-stop', itemId: 'a' })).toEqual({ id: 9, op: 'background-stop' });
+    expect(parseCommand({ id: 10, op: 'send-now-withdraw', sendId: 's', text: 'x' })).toEqual({ id: 10, op: 'send-now-withdraw', sendId: 's' });
+    expect(parseCommand({ id: 10, op: 'send-now-withdraw' })).toBeNull();
+    expect(parseCommand({ id: 10, op: 'send-now-withdraw', sendId: 7 })).toBeNull();
     expect(parseCommand({ id: 8, op: 'files', query: 'src/ap' })).toEqual({ id: 8, op: 'files', query: 'src/ap' });
     expect(parseCommand({ id: 8, op: 'files', query: '' })).toEqual({ id: 8, op: 'files', query: '' });
     expect(parseCommand({ id: 8, op: 'files', query: 'a'.repeat(201) })).toBeNull();

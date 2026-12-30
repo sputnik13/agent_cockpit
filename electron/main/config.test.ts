@@ -147,7 +147,7 @@ describe('settings file round trip across the Preferences redesign', () => {
   // The agy keys an old file lacks: read as no agy approval and, with no agy level stored, Ask (a value that is not
   // stored never reads as the shipped Auto); nothing is written for them at load.
   const AGY_KEYS = {
-    agentConsent: { ...OLD_FILE.agentConsent, agy: [] },
+    agentConsent: { ...OLD_FILE.agentConsent, agy: [], grok: [] },
     agentPermissions: { ...OLD_FILE.agentPermissions, agy: { agyLevel: 'default' } },
   };
 
@@ -571,7 +571,7 @@ describe('the settings of the removed backends: no effect, gone after the next s
       deterministicSessionNames: true,
       fontSize: 15,
       followTerminalCwd: true,
-      agentConsent: { claude: ['/work/app'], codex: ['/work/b'], pi: [], agy: [] },
+      agentConsent: { claude: ['/work/app'], codex: ['/work/b'], pi: [], agy: [], grok: [] },
     };
     const contents = `${JSON.stringify(initial, null, 2)}\n`;
     writeFileSync(file, contents);

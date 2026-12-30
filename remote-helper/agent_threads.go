@@ -56,14 +56,15 @@ func threadsRoot(cmd, dir string, stderr io.Writer) (string, bool) {
 // not have, so a Claude session here offers none; Pi has no such operation at all.
 var threadActions = map[string][]string{"codex": {"archive", "unarchive", "delete"}}
 
-// runAgentThreads is `helper agent-threads <claude|codex|pi|agy> <absolute cwd> [archived]`;
+// runAgentThreads is `helper agent-threads <claude|codex|pi|agy|grok> <absolute cwd> [archived]`;
 // `archived` (Codex only) lists the archived threads instead of the others. agy's list is a short
 // `agy acp` asked for `session/list` (agent_agy_oneshot.go); agy has no archive or delete over ACP,
-// so its sessions offer no action.
+// so its sessions offer no action. grok's is the same over a short `grok agent stdio`
+// (agent_grok_oneshot.go), with no action either.
 func runAgentThreads(args []string, out, stderr io.Writer) int {
 	archived := len(args) == 3 && args[2] == "archived"
-	if (len(args) != 2 && !archived) || (args[0] != "claude" && args[0] != "codex" && args[0] != "pi" && args[0] != "agy") || (archived && args[0] != "codex") {
-		fmt.Fprintln(stderr, "usage: agent-threads <claude|codex|pi|agy> <absolute directory> [archived]")
+	if (len(args) != 2 && !archived) || (args[0] != "claude" && args[0] != "codex" && args[0] != "pi" && args[0] != "agy" && args[0] != "grok") || (archived && args[0] != "codex") {
+		fmt.Fprintln(stderr, "usage: agent-threads <claude|codex|pi|agy|grok> <absolute directory> [archived]")
 		return 2
 	}
 	root, ok := threadsRoot("agent-threads", args[1], stderr)
@@ -81,6 +82,8 @@ func runAgentThreads(args []string, out, stderr io.Writer) int {
 		list, err = piThreads(root, []string{args[1], root})
 	case "agy":
 		list, err = agyThreads(root, []string{args[1], root})
+	case "grok":
+		list, err = grokThreads(root, []string{args[1], root})
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "agent-threads:", err)

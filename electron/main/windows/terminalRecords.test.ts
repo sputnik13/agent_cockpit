@@ -160,6 +160,95 @@ describeDb('TerminalRecorder', () => {
     expect(recorder.records('p1')).toEqual([]);
   });
 
+  describe('a terminal that exited on its own', () => {
+    const two = () => snapshot([{ id: 'w1', panes: [pane('k1')] }, { id: 'w2', panes: [pane('k2')] }]);
+    const refs = () => recorder.records('p1').map((r) => r.backendRef);
+
+    it('removes the record of the window the listing no longer shows, once, and only that one', () => {
+      recorder.listed(SCOPE, two());
+      changed.length = 0;
+      recorder.exited(SCOPE, 'k1', snapshot([{ id: 'w2', panes: [pane('k2')] }]));
+      recorder.exited(SCOPE, 'k1', snapshot([{ id: 'w2', panes: [pane('k2')] }]));
+      recorder.closed(SCOPE, ['k1']); // a user close that raced the exit
+      expect(refs()).toEqual(['k2']);
+      expect(changed).toEqual(['p1']);
+    });
+
+    it('never touches a window on another host with the same pane key', () => {
+      specs.set('p1\0h-third', SPEC);
+      recorder.listed('p1\0h-third', snapshot([{ id: 'w1', panes: [pane('k1')] }]));
+      recorder.listed(SCOPE, two());
+      recorder.exited(SCOPE, 'k1', snapshot([{ id: 'w2', panes: [pane('k2')] }]));
+      expect(recorder.records('p1', 'h-third').map((r) => r.backendRef)).toEqual(['k1']);
+      expect(recorder.records('p1', 'h-other').map((r) => r.backendRef)).toEqual(['k2']);
+    });
+
+    it('is harmless after a user close of the window', () => {
+      recorder.listed(SCOPE, two());
+      recorder.closed(SCOPE, ['k1']);
+      changed.length = 0;
+      recorder.exited(SCOPE, 'k1', snapshot([{ id: 'w2', panes: [pane('k2')] }]));
+      expect(refs()).toEqual(['k2']);
+      expect(changed).toEqual([]);
+    });
+
+    it('keeps a window the listing still shows, whether by the exited key or by a live sibling pane', () => {
+      recorder.listed(SCOPE, snapshot([{ id: 'w1', panes: [pane('k1'), pane('k1b')] }]));
+      recorder.exited(SCOPE, 'k1', snapshot([{ id: 'w1', panes: [pane('k1')] }]));
+      expect(refs()).toEqual(['k1']);
+      recorder.exited(SCOPE, 'k1', snapshot([{ id: 'w1', panes: [pane('k1b')] }]));
+      expect(refs()).toEqual(['k1b']); // the record followed the window
+    });
+
+    it('finds the window by any pane seen in it, and by a sibling the last listing did not see exit', () => {
+      recorder.listed(SCOPE, snapshot([{ id: 'w1', panes: [pane('k1'), pane('k1b')] }]));
+      // An agent-only remainder is still that window.
+      recorder.listed(SCOPE, snapshot([{ id: 'w1', panes: [pane('k1'), pane('agent:a', 'agent')] }]));
+      recorder.exited(SCOPE, 'k1', snapshot([{ id: 'w1', panes: [pane('agent:a', 'agent')] }]));
+      expect(refs()).toEqual(['k1']);
+      recorder.exited(SCOPE, 'k1b', snapshot([]));
+      expect(refs()).toEqual([]);
+    });
+
+    it('a listing answered late never records the ended window again', () => {
+      recorder.listed(SCOPE, snapshot([{ id: 'w1', panes: [pane('k1'), pane('k1b')] }]));
+      recorder.exited(SCOPE, 'k1', snapshot([]));
+      recorder.listed(SCOPE, snapshot([{ id: 'w1', panes: [pane('k1b')] }]));
+      expect(refs()).toEqual([]);
+    });
+
+    it('leaves a record marked closed, and an agent record, as they are', () => {
+      insertWindowOn(db, { id: 'agent-1', projectId: 'p1', kind: 'agent', hostId: 'h-other', conn: { user: 'me', host: 'other', port: 22 }, directory: '/work', backendRef: 'k1', harness: 'claude' });
+      recorder.listed(SCOPE, two());
+      connected.clear();
+      recorder.forget('p1', recorder.records('p1')[0]!.id);
+      changed.length = 0;
+      recorder.exited(SCOPE, 'k1', snapshot([]));
+      expect(listWindowsOn(db).records.map((r) => r.id)).toContain('agent-1');
+      expect(refs()).toEqual(['k1', 'k2']);
+      expect(changed).toEqual([]);
+    });
+
+    it('does nothing for a home scope, whose moved-in record stays', () => {
+      recorder.movedIn('p1', 'local', null, '/w', 'k9');
+      changed.length = 0;
+      recorder.exited('p1', 'k9', snapshot([]));
+      expect(recorder.records('p1').map((r) => r.backendRef)).toEqual(['k9']);
+      expect(changed).toEqual([]);
+    });
+
+    it('a failed delete is logged, never thrown', () => {
+      const warn = vi.fn();
+      recorder = new TerminalRecorder({ db: () => db, specOf: (x) => specs.get(x), scopeConnected: () => true, changed: (p) => changed.push(p), warn });
+      recorder.listed(SCOPE, two());
+      db.exec("CREATE TRIGGER fail_delete BEFORE DELETE ON agent_cockpit_windows BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
+      changed.length = 0;
+      expect(() => recorder.exited(SCOPE, 'k1', snapshot([]))).not.toThrow();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('disk I/O'));
+      expect(changed).toEqual([]);
+    });
+  });
+
   it('forget marks a record closed only while its host cannot destroy the window, and it is never recorded again', () => {
     recorder.listed(SCOPE, snapshot([{ id: 'w1', panes: [pane('k1')] }, { id: 'w2', panes: [pane('k2')] }]));
     const [first, second] = recorder.records('p1');

@@ -852,6 +852,33 @@ this record if its package is not taken up. Values per colour scheme are in
 - **Filter chip:** a fully rounded toggle, 22px high, with a label and a
   count; on = accent border, accent wash and strong text.
 
+### Mixed windows and vendor panes (proposed, not implemented)
+
+Introduced by [ui-mixed-windows-and-vendor-panes.md](ui-mixed-windows-and-vendor-panes.md). No code
+implements these; each is removed from this record if its design is not taken up. They add no colour
+role: every one uses the existing text, accent, warning and danger roles, and each state has a word or
+a shape beside its colour.
+
+- **Roster:** a row of 12px pane glyphs at the start of a tab whose window has more than one pane, at
+  most three, then "+n"; the active pane's glyph at full strength, the others dimmed.
+- **Framed harness glyph:** a harness mark inside a terminal frame, for a pane that runs the vendor's
+  own terminal program.
+- **Kind chip:** the word "TUI" in the small chip shape; a label in a tab, a button in a pane bar.
+- **Terminal UI pane bar:** one row over a terminal pane, the agent header's height, type size and
+  tones, with the kind, the session id and an approvals chip.
+- **Session id chip:** the first four and last four characters in the monospace face, the whole id in
+  the tooltip, click to copy.
+- **Background ring:** the running ring drawn dashed and still, for "idle with background work".
+- **Permission shields:** the shield glyph with a question mark (unverified, warning tone), struck
+  through (acts without asking, danger tone, with the `unsafe` badge) or with a check (verified).
+- **Turn divider:** a hairline across the transcript with a short centred caption in the muted text
+  role, saying who started a turn.
+- **Speaker label on a notice row:** a small label in the muted text role ("Cockpit", or the harness
+  and "notice") at the start of the existing notice row.
+- **About this pane:** a popover of the shared anatomy with two short lists and one closing sentence.
+- **Row Stop:** a quiet 22px button at the end of an active row of the subagents area, reading
+  "Stopping…" while it waits; the Stop all confirm replaces the area's header in place.
+
 ## Typography & Spacing (existing, reused as-is)
 
 Implementation: the `.agent-cockpit-markdown` rules in
@@ -866,4 +893,5 @@ without altering these base rules.
 - [docs/design/ui-rendered-markdown-diff.md](ui-rendered-markdown-diff.md) — the design record that introduced the diff roles/patterns above.
 - [docs/design/ui-subagents-area.md](ui-subagents-area.md) — the design record that introduced the agent-pane subagents-area patterns.
 - [docs/design/ui-host-project-model.md](ui-host-project-model.md) — the design record that introduces the host, location and inbox patterns (the inbox is built; the rest is proposed).
+- [docs/design/ui-mixed-windows-and-vendor-panes.md](ui-mixed-windows-and-vendor-panes.md) — the design record that proposes the mixed-window and vendor-pane patterns (not implemented).
 - [docs/design/ui-ux-revamp.md](ui-ux-revamp.md) — the design record that introduced the revamp foundations, the shared states and the dialog and menu anatomy (implemented) and proposes the colour schemes and remaining patterns.

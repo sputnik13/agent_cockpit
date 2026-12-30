@@ -1,4 +1,5 @@
 import { AGY_CONSENT_TEXT } from '@shared/agent/agy';
+import { GROK_CONSENT_TEXT } from '@shared/agent/grok';
 import { HARNESS_LABELS, type HarnessId } from '@shared/agent/types';
 
 /**
@@ -29,6 +30,14 @@ export function ConsentDisclosure({ harness }: { harness: HarnessId }): JSX.Elem
     return (
       <p className="text-xs text-dim" data-consent-disclosure>
         {AGY_CONSENT_TEXT}
+      </p>
+    );
+  }
+  // One approval covers grok's agent tab and its terminal UI, so one text is shown and says what holds in each.
+  if (harness === 'grok') {
+    return (
+      <p className="text-xs text-dim" data-consent-disclosure>
+        {GROK_CONSENT_TEXT.join(' ')}
       </p>
     );
   }

@@ -17,7 +17,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { HarnessId } from '@shared/agent/types';
-import { harnessHasTerminalView } from '@shared/agent/terminalCommand';
+import { harnessSwitchesViews } from '@shared/agent/terminalCommand';
 import { useProjectsStore, usePresenceStore } from '../providerClient';
 import { Button, ConfirmDialog, PanelHeaderActions, cn, showToast, usePanelHeaderSlot } from '../ui';
 import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
@@ -58,13 +58,15 @@ import {
   selectTerminalWindows,
   useTerminalWindowsStore,
 } from '../windows/terminalWindowsStore';
-import { recordOfTab, windowIdOfRecord } from '../windows/offHomeTabs';
+import { offHomeTabId, recordOfTab, windowIdOfRecord } from '../windows/offHomeTabs';
 import { presenceScopeId, showsOfflineCard } from '../presence/presence';
 import { folderForPresence, reconnectPresence } from '../presence/reconnect';
 import { WaitingTabBody } from '../windows/WaitingTabBody';
 import { useActiveTabPlaceStore } from '../presence/activeTabPlaceStore';
 import { selectWaitingTabs, useWaitingTabsStore, waitingTabOf } from '../windows/waitingTabsStore';
 import { OfflineCard } from '../windows/OfflineCard';
+import { useWindowPresence } from '../windows/endedWindow';
+import { EndedWindowBody } from '../windows/EndedWindowBody';
 import { NewTerminalDialog } from '../windows/NewTerminalDialog';
 import type { HostChoice, HostFolder } from '../folders/HostFolderControl';
 import { MoveToProjectDialog } from '../windows/MoveToProjectDialog';
@@ -88,12 +90,15 @@ import {
   type HandoffResult,
 } from './handoff';
 import { typeAtPrompt } from './terminalInput';
+import { isVendorTab } from './vendorPane';
 import { useHarnessTabsStore } from './harnessTabsStore';
 import { HarnessTerminalBar } from './HarnessTerminalBar';
 import {
   agentTabBusy,
   harnessSpec,
   openHarnessTerminalTab,
+  openHarnessTerminalOnHost,
+  useOffHomeHarnessRecognition,
   postToggleNotice,
   takeToggleNotice,
   useTogglingSessions,
@@ -283,7 +288,9 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
       // A window on another host: connected, the daemon ends it at once like any mux tab; connecting or
       // reconnecting, the close is refused with the reason (`closeOffHome`); down (disconnected, failed, never
       // connected), only main's record can go and the window may keep running on the host, so the user is asked first.
+      // One running a harness asks as below.
       if (tab.offline) setClosing({ id, label: tab.label, kind: 'forget' });
+      else if (useHarnessTabsStore.getState().byProject[projectId]?.[id]) setClosing({ id, label: tab.label, kind: 'harness' });
       else reportClose(strip.close(id));
       return;
     }
@@ -331,6 +338,20 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
   const offHomeRecords = useTerminalWindowsStore(selectTerminalWindows(projectId));
   const openedScopes = useTerminalWindowsStore(selectOpenedScopes(projectId));
   const offHomeScopes = useMemo(() => scopesOf(offHomeRecords, openedScopes), [offHomeRecords, openedScopes]);
+  // The mux ⌘W of a window on another host asks too: its body is addressed by the presence's scope.
+  useEffect(() => {
+    const offs = offHomeScopes.map(({ scopeId }) =>
+      registerUnifiedClose(scopeId, (windowId) => {
+        const snapshot = muxSliceOf(useMuxTopologyStore.getState(), scopeId).snapshot;
+        const record = offHomeRecords.find((w) => w.scopeId === scopeId && windowIdOfRecord(snapshot, w) === windowId);
+        const id = record ? offHomeTabId(record) : null;
+        if (!id || !useHarnessTabsStore.getState().byProject[projectId]?.[id]) return false;
+        requestCloseRef.current(id);
+        return true;
+      }),
+    );
+    return () => offs.forEach((off) => off());
+  }, [projectId, offHomeScopes, offHomeRecords]);
   const offHomeActive = activeTab?.key.kind === 'terminal' && activeTab.key.backend === 'host' ? activeTab : null;
   const offHomeRecord = offHomeActive ? recordOfTab(offHomeRecords, offHomeActive.id) : null;
   // A terminal that waits for its host (memory only): its tab is in the same namespace and has no record.
@@ -350,6 +371,8 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
   const activeStatus = usePresenceStore((st) => st.statuses[activeScopeId] ?? null);
   const activeCard = showsOfflineCard({ projectFolder: activeScopeId === projectId, status: activeStatus });
   const offHomeLive = !!offHomeRecord && activeStatus?.state === 'connected';
+  // A window its host no longer lists: the attachment's body would show another one, so it is not shown.
+  const offHomeWindow = useWindowPresence(projectId, offHomeRecord, offHomeLive);
   const activeHostName = useHostsStore(
     (st) => st.hosts.find((h) => h.hostId === activeHostId)?.name ?? (activeHostId === LOCAL_HOST_ID ? LOCAL_HOST_NAME : 'That host'),
   );
@@ -458,7 +481,19 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
       : strip.tabs.find((t) => t.type === 'terminal' && t.backend !== 'host');
 
   // ---- Two views of one session (workspace/twoViews.ts) ----
-  const support = useHarnessTerminalSupport(projectId, rootPath !== null);
+  // A remote project folder's host is asked once it is connected (its daemon says whether it can run one).
+  const support = useHarnessTerminalSupport(projectId, rootPath !== null || (projectPath !== null && homeState === 'connected'));
+  // A window on another host is asked of its own presence: whether it resumes, and what it runs.
+  const offHomeSupport = useHarnessTerminalSupport(offHomeRecord?.scopeId ?? projectId, offHomeLive);
+  const offHomeWindows = useMemo(
+    () =>
+      strip.tabs.flatMap((t) => {
+        const record = t.key.kind === 'terminal' && t.key.backend === 'host' ? recordOfTab(offHomeRecords, t.id) : null;
+        return record?.backendRef ? [{ tabId: t.id, scopeId: record.scopeId, paneKey: record.backendRef }] : [];
+      }),
+    [strip.tabs, offHomeRecords],
+  );
+  useOffHomeHarnessRecognition(projectId, offHomeWindows);
   const twoViewsHost = useMemo(
     () => ({
       projectId,
@@ -477,11 +512,15 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
     [strip.tabs],
   );
   useMuxHarnessRecognition(projectId, muxWindows, support.open);
-  // A mux harness window is created next to an existing window of the daemon; with none (every tab was closed) the
-  // create has nothing to start from, so the two-views toggle could only fail and is not offered until one exists.
-  const muxHasNoSource = muxWindows.length === 0;
   const tuiLink = termActive ? (links?.[termActive.id] ?? null) : null;
-  const resumeKey = useResumablePaneKey(projectId, activeWindowId, !!tuiLink, support.resume);
+  const offHomeWindowId = offHomeRecord && offHomeTopology ? windowIdOfRecord(offHomeTopology, offHomeRecord) : null;
+  const resumeScope = offHomeRecord?.scopeId ?? projectId;
+  const resumeKey = useResumablePaneKey(
+    resumeScope,
+    offHomeRecord ? offHomeWindowId : activeWindowId,
+    !!tuiLink,
+    offHomeRecord ? offHomeSupport.resume : support.resume,
+  );
   // A switch that ended while another project was on screen reports its failure when the user is back.
   useEffect(() => {
     const notice = takeToggleNotice(projectId);
@@ -639,11 +678,19 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
     /** A terminal tab that is open on its host now: its presence connected and listed (a waiting tab never is). */
     const usable = (t: StripTab): boolean =>
       t.type === 'terminal' && !t.waiting && (t.backend === 'host' ? !!t.scopeId && !t.offline : stripRef.current.termReady);
+    /** A tab whose typing target would be a grok pane. */
+    const runsVendor = (t: StripTab): boolean => {
+      if (t.key.kind !== 'terminal') return false;
+      const record =
+        t.key.backend === 'host' ? recordOfTab(selectTerminalWindows(projectId)(useTerminalWindowsStore.getState()), t.id) : null;
+      if (t.key.backend === 'host' && !record?.backendRef) return false;
+      return isVendorTab(projectId, t.key, record?.backendRef ? { scopeId: record.scopeId, paneKey: record.backendRef } : undefined);
+    };
     const terminalTabs = (source?: { agentId: string } | null) => {
       const hostId = sourceHostOf(source);
       if (hostId === null) return [];
       return stripRef.current.tabs
-        .filter((t) => usable(t) && hostOfTab(t) === hostId)
+        .filter((t) => usable(t) && hostOfTab(t) === hostId && !runsVendor(t))
         .map((t) => ({ id: t.id, label: t.label, active: t.id === stripRef.current.activeId }));
     };
     const terminalHostNote = (source?: { agentId: string } | null): string | null => {
@@ -1261,10 +1308,13 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
         <HarnessTerminalBar
           link={tuiLink}
           busy={(!!tuiLink.sessionId && toggling.has(tuiLink.sessionId)) || (!!resumeKey && toggling.has(resumeKey))}
-          onSwitchToNative={() => runSwitch(() => switchToNative(twoViewsHost, termActive.id))}
+          // The switch back was built for a project folder on this computer (its roll-back included).
+          {...(rootPath !== null && !offHomeActive
+            ? { onSwitchToNative: () => runSwitch(() => switchToNative(twoViewsHost, termActive.id)) }
+            : {})}
           {...(resumeKey
             ? {
-                onResume: () => runSwitch(() => resumeHarnessWindow(projectId, resumeKey)),
+                onResume: () => runSwitch(() => resumeHarnessWindow(resumeScope, resumeKey, projectId)),
               }
             : {})}
         />
@@ -1285,15 +1335,16 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
             is the shown tab. The scope id never reaches the DOM (it holds a NUL). */}
         {offHomeScopes.map((scope) => {
           const shown = offHomeRecord?.scopeId === scope.scopeId;
+          const gone = shown && offHomeWindow !== 'shown';
           return (
             <div
               key={scope.scopeId}
               role="tabpanel"
               aria-labelledby={shown && offHomeActive ? stripTabDomId(offHomeActive.id) : undefined}
-              className={cn('absolute inset-0', !shown && 'hidden')}
+              className={cn('absolute inset-0', (!shown || gone) && 'hidden')}
               data-terminal-scope={scope.hostId}
             >
-              <ScopedTerminalPanel scopeId={scope.scopeId} active={shown && offHomeLive} />
+              <ScopedTerminalPanel scopeId={scope.scopeId} active={shown && offHomeLive && !gone} />
             </div>
           );
         })}
@@ -1328,6 +1379,10 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
                 )
               }
             />
+          </div>
+        ) : offHomeActive && offHomeWindow !== 'shown' ? (
+          <div className="absolute inset-0 z-10 bg-bg">
+            <EndedWindowBody phase={offHomeWindow} hostName={activeHostName} onClose={() => requestClose(offHomeActive.id)} />
           </div>
         ) : null}
         {/* One body per agent placed in a split, mounted once and shown wherever its pane is in the pane tree. An
@@ -1406,8 +1461,8 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
                   agentId={tab.agentId}
                   active={active}
                   // The harness terminal view opens in the project folder's own terminal body: a session on another
-                  // host has the native view only.
-                  {...(support.open && !tab.hostId && tab.harness && harnessHasTerminalView(tab.harness) && !muxHasNoSource
+                  // host, or of a remote project folder, has the native view only.
+                  {...(rootPath !== null && support.open && !tab.hostId && tab.harness && harnessSwitchesViews(tab.harness)
                     ? {
                         twoViews: {
                           onSwitch: () => requestSwitchToTui(tab.agentId),
@@ -1445,6 +1500,17 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
           tabFolder={here}
           projectFolders={projectFolders}
           {...(support.open ? { onOpenInTerminal: openInTerminal } : {})}
+          // Another host is asked at the create: main checks its daemon, approval and executable.
+          onOpenInTerminalOnHost={(harness, hostId, cwd, sessionId, title) =>
+            openHarnessTerminalOnHost(
+              projectId,
+              hostId,
+              harnessSpec(harness, cwd, sessionId),
+              title,
+              () => projectRef.current === projectId,
+              showCreatedTab,
+            )
+          }
         />
       ) : null}
       <MoveToProjectDialog

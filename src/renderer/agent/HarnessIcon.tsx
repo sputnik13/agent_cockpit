@@ -16,6 +16,7 @@ const HARNESS_MARKS: Record<HarnessId, string | null> = {
   codex: codexMark,
   pi: null,
   agy: antigravityMark,
+  grok: null,
 };
 
 export function HarnessIcon({

@@ -26,7 +26,7 @@ vi.mock('electron', () => ({
   BrowserWindow: { fromWebContents: native.fromWebContents },
 }));
 
-import { MUX_STOPPED_CAVEAT, registerAgentIpc, TERMINAL_STANDING_CAVEAT } from './ipc';
+import { HOST_MUX_STOPPED_CAVEAT, MUX_STOPPED_CAVEAT, registerAgentIpc, TERMINAL_STANDING_CAVEAT } from './ipc';
 import { ForkFailed } from './fork';
 import { checkFolder } from '../windows/folderCheck';
 import { localFolderReads } from '../windows/hostFolders';
@@ -97,6 +97,9 @@ const manager = {
   })),
   otherHolders: vi.fn(async () => 0),
   stopSubagent: vi.fn(async (_ref: unknown, itemId: string) => (itemId === 'a' ? { ok: true } : { ok: false, error: 'Could not stop the subagent: gone' })),
+  stopBackgroundTask: vi.fn(async (_ref: unknown, itemId: string) => (itemId === 'a' ? { ok: true } : { ok: false, error: 'Could not stop the background command: gone' })),
+  stopBackground: vi.fn(async (_ref: unknown) => ({ ok: true })),
+  withdrawSendNow: vi.fn(async (_ref: unknown, sendId: string) => (sendId === 's' ? { ok: true } : { ok: false, error: 'Could not withdraw the message: read' })),
   searchFiles: vi.fn(async (_ref: unknown, query: string) =>
     query === 'no'
       ? { ok: false, error: 'This session cannot search its files for a mention' }
@@ -135,6 +138,11 @@ const manager = {
   restart: vi.fn(async (_ref: unknown, authorize?: (h: string, r: string) => Promise<string>) => {
     restarts.push({ harness: restartMetaHarness, root: await authorize!(restartMetaHarness, restartMetaRoot) });
   }),
+  /** A typed `/restart`: the manager authorizes the session's own directory, as the real one does inside its start lock. */
+  reload: vi.fn(async (_ref: unknown, authorize: (h: string, r: string) => Promise<string>) => {
+    restarts.push({ harness: restartMetaHarness, root: await authorize(restartMetaHarness, restartMetaRoot) });
+    return { resumed: true };
+  }),
 };
 const panes = {
   bind: vi.fn(async () => undefined),
@@ -159,6 +167,11 @@ const confirmSessionDelete = vi.fn(async (_h: string, _s: { id: string; title: s
 /** Every cockpit-mux harness window of the profile (any project), and what the delete dialog must say. */
 const terminalSessions = vi.fn(async (): Promise<Array<{ harness: string; sessionId: string }>> => []);
 const terminalCaveats = vi.fn(async () => ({ muxStopped: true }));
+/** The same of a remote session's host. */
+const hostTerminalSessions = vi.fn(async (_p: string, _h?: string): Promise<Array<{ harness: string; sessionId: string }>> => []);
+const hostMuxStopped = vi.fn(async (_p: string, _h?: string) => false);
+/** Whether grok is on a remote presence's host (main asks that host; never this machine's probe). */
+const hostGrok = vi.fn(async (_p: string, _h?: string): Promise<{ available: boolean; reason?: string }> => ({ available: false, reason: 'grok was not found on the host' }));
 const connected = new Set<string>(['p1']);
 const live = new Set<string>(['p1', 'r1']);
 /** A host's directories: only these exist there. */
@@ -195,6 +208,7 @@ beforeEach(() => {
   folderUsedFails = false;
   manager.startWith.mockClear();
   manager.startChoices.mockClear();
+  manager.reload.mockClear();
   restarts.length = 0;
   restartMetaHarness = 'claude';
   manager.start.mockClear();
@@ -208,6 +222,10 @@ beforeEach(() => {
   confirmSessionDelete.mockClear();
   terminalSessions.mockClear();
   terminalCaveats.mockClear();
+  hostTerminalSessions.mockReset();
+  hostTerminalSessions.mockResolvedValue([]);
+  hostMuxStopped.mockReset();
+  hostMuxStopped.mockResolvedValue(false);
   manager.brokerSessions.mockClear();
   manager.markCockpit.mockClear();
   listed.length = 0;
@@ -236,6 +254,9 @@ function ipcDeps(): Parameters<typeof registerAgentIpc>[0] {
     heldSessions,
     terminalSessions,
     terminalCaveats,
+    hostTerminalSessions,
+    hostMuxStopped,
+    hostGrok,
     confirmSessionDelete,
     assertLiveProject: (id: string) => {
       if (!live.has(id)) throw new Error(`no live session for project ${id}`);
@@ -421,6 +442,14 @@ describe('agent calls on a host other than the project folder’s', () => {
   const startOn = (over: Record<string, unknown> = {}): Promise<unknown> =>
     call(Channels.agentStart, { projectId: 'p1', hostId: 'h-b', cwd: '/srv/b', harness: 'claude', title: 't', ...over });
 
+  it("a session on another host is checked against THAT host's harness windows", async () => {
+    hostTerminalSessions.mockResolvedValue([{ harness: 'codex', sessionId: 'thread-0001' }]);
+    await expect(
+      call(Channels.agentSessionAction, { projectId: 'p1', hostId: 'h-b', harness: 'codex', cwd: '/srv/b', sessionId: 'thread-0001', action: 'archive', archived: false }),
+    ).rejects.toThrow(/open in a tab/);
+    expect(hostTerminalSessions).toHaveBeenCalledWith('p1', 'h-b');
+  });
+
   it('T-CH3: a start there is refused without that host’s approval and spawns nothing; the approval is recorded under that host’s prefix only', async () => {
     const err = await startOn().catch((e: unknown) => e);
     expect(isConsentRequired(err)).toBe(true);
@@ -449,6 +478,26 @@ describe('agent calls on a host other than the project folder’s', () => {
     // A folder that does not exist on that host is refused by its own resolve, before anything starts.
     manager.startWith.mockClear();
     await expect(startOn({ cwd: '/srv/missing' })).rejects.toThrow();
+    expect(manager.startWith).not.toHaveBeenCalled();
+  });
+
+  // GT25 (docs/proposals/_active_grok-harness.md): a grok agent on another host is that presence's in every step.
+  it('GT25: a grok start there needs THAT host’s grok approval and goes to that presence; no other host or harness approves it', async () => {
+    const grokOn = (over: Record<string, unknown> = {}): Promise<unknown> => startOn({ harness: 'grok', ...over });
+    // This computer's grok approval of the same path, and that host's approval for another harness, count for nothing.
+    await call(Channels.agentConsentRecord, { harness: 'claude', dir: '/srv/b', projectId: 'p1', hostId: 'h-b' });
+    expect(isConsentRequired(await grokOn().catch((e: unknown) => e))).toBe(true);
+    expect(manager.startWith).not.toHaveBeenCalled();
+    await call(Channels.agentConsentRecord, { harness: 'grok', dir: '/srv/b', projectId: 'p1', hostId: 'h-b' });
+    expect(settings.agentConsent.grok).toEqual(['remote:me@host-b:22:/srv/b']);
+    await expect(grokOn()).resolves.toEqual({ agentId: 'agent-1' });
+    expect(manager.startWith.mock.calls[0]![0]).toEqual({ projectId: 'p1', hostId: 'h-b', harness: 'grok', root: '/srv/b', title: 't' });
+    expect(panes.bind).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'agent-1', hostId: 'h-b' }, undefined, expect.objectContaining({ harness: 'grok', cwd: '/srv/b' }));
+    // Every step after the first liveness check asked that presence, never the project folder's.
+    expect(asked.filter((a) => a.startsWith('consent ') && a.endsWith(' home'))).toEqual([]);
+    // A host with no live presence is refused before consent is read.
+    manager.startWith.mockClear();
+    await expect(grokOn({ hostId: 'h-c' })).rejects.toThrow(/agent-host-not-available|not available|no live/);
     expect(manager.startWith).not.toHaveBeenCalled();
   });
 
@@ -501,6 +550,12 @@ describe('agent calls on a host other than the project folder’s', () => {
     expect(asked).toEqual(['live p1 h-b', 'consent p1 h-b']);
     await call(Channels.agentAttach, { projectId: 'p1', agentId: 'a-away' });
     expect(manager.attach).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'a-away', hostId: 'h-b' });
+    // A typed /restart goes the same way: the record's host, that host's approval.
+    asked = [];
+    await call(Channels.agentReload, { projectId: 'p1', agentId: 'a-away' });
+    expect(manager.reload.mock.calls[0]![0]).toEqual({ projectId: 'p1', agentId: 'a-away', hostId: 'h-b' });
+    expect(asked).toEqual(['live p1 h-b', 'consent p1 h-b', 'live p1 h-b']);
+    restarts.length = 0;
     // Naming the record's own host changes nothing.
     manager.restart.mockClear();
     await call(Channels.agentRestart, { projectId: 'p1', agentId: 'a-away', hostId: 'h-b' });
@@ -516,11 +571,13 @@ describe('agent calls on a host other than the project folder’s', () => {
       { projectId: 'p1', agentId: 'a1', hostId: 'h-b' },
     ]) {
       await expect(call(Channels.agentRestart, req)).rejects.toThrow(/agent-host-not-available/);
+      await expect(call(Channels.agentReload, req)).rejects.toThrow(/agent-host-not-available/);
       await expect(call(Channels.agentAttach, req)).rejects.toThrow(/agent-host-not-available/);
       await expect(call(Channels.agentSend, { ...req, text: 'hi' })).rejects.toThrow(/agent-host-not-available/);
       await expect(call(Channels.agentClose, req)).rejects.toThrow(/agent-host-not-available/);
     }
     expect(manager.restart).not.toHaveBeenCalled();
+    expect(manager.reload).toHaveBeenCalledTimes(1);
     expect(manager.attach).not.toHaveBeenCalled();
     expect(manager.send).not.toHaveBeenCalled();
     expect(panes.close).not.toHaveBeenCalled();
@@ -964,6 +1021,28 @@ describe('agent:restart consent re-check in main', () => {
   });
 });
 
+describe('agent:reload (a typed /restart): consent checked again in main, on the host main records', () => {
+  it('refuses once the approval was removed, and restarts in the resolved path with the session\'s own harness', async () => {
+    const real = join(base, 'real');
+    mkdirSync(real);
+    const link = join(base, 'link');
+    symlinkSync(real, link);
+    restartMetaRoot = link;
+    restartMetaHarness = 'codex';
+    await recordConsent(store, 'claude', real);
+    // Only another harness approved there: refused, nothing restarted.
+    expect(isConsentRequired(await call(Channels.agentReload, { projectId: 'p1', agentId: 'a1' }).catch((e: unknown) => e))).toBe(true);
+    expect(restarts).toEqual([]);
+    await recordConsent(store, 'codex', real);
+    await expect(call(Channels.agentReload, { projectId: 'p1', agentId: 'a1' })).resolves.toEqual({ resumed: true });
+    expect(restarts).toEqual([{ harness: 'codex', root: real }]);
+    expect(manager.reload.mock.calls[0]![0]).toEqual({ projectId: 'p1', agentId: 'a1' });
+    settings = normalizeSettings({ ...settings, agentConsent: { claude: [], codex: [] } });
+    expect(isConsentRequired(await call(Channels.agentReload, { projectId: 'p1', agentId: 'a1' }).catch((e: unknown) => e))).toBe(true);
+    expect(restarts).toHaveLength(1);
+  });
+});
+
 describe('agent:status-watch', () => {
   it('starts the feed for a local project and returns the snapshot', async () => {
     await expect(call(Channels.agentStatusWatch, { projectId: 'p1' })).resolves.toEqual({
@@ -1024,10 +1103,19 @@ describe('a remote project (its host)', () => {
     expect(restarts.at(-1)).toEqual({ harness: 'claude', root: '/srv/app' });
   });
 
-  it('does not probe this machine for a host', async () => {
+  it('does not probe this machine for a host, and never waits for grok there unless asked for it', async () => {
+    hostGrok.mockClear();
+    const others = { claude: { available: true }, codex: { available: true }, pi: { available: true }, agy: { available: true } };
     await expect(call(Channels.agentAvailability, { projectId: 'r1' })).resolves.toEqual({
-      availability: { claude: { available: true }, codex: { available: true }, pi: { available: true }, agy: { available: true } },
+      availability: { ...others, grok: { available: false, reason: 'checking…', pending: true } },
     });
+    expect(hostGrok).not.toHaveBeenCalled();
+    await expect(call(Channels.agentAvailability, { projectId: 'r1', grok: true })).resolves.toEqual({
+      availability: { ...others, grok: { available: false, reason: 'grok was not found on the host' } },
+    });
+    expect(hostGrok).toHaveBeenCalledWith('r1', undefined);
+    hostGrok.mockResolvedValueOnce({ available: true });
+    await expect(call(Channels.agentAvailability, { projectId: 'r1', grok: true })).resolves.toMatchObject({ availability: { grok: { available: true } } });
   });
 
   it('answers the harness status config for a live project and logs a notice once', async () => {
@@ -1148,6 +1236,93 @@ describe('a remote project (its host)', () => {
     expect(unknown).toContain(TERMINAL_STANDING_CAVEAT);
     expect(unknown).toContain(MUX_STOPPED_CAVEAT);
     expect(manager.hostSessionAction).not.toHaveBeenCalled();
+  });
+
+  describe("the harness windows of the session's host", () => {
+    const thread = { id: 'thread-0001', title: 'T', updatedAt: 5, actions: ['archive', 'delete'] as Array<'archive' | 'delete'> };
+    const req = { projectId: 'r1', harness: 'codex', cwd: '/srv/app', sessionId: 'thread-0001', archived: false, action: 'archive' };
+    const held = [{ harness: 'codex', sessionId: 'thread-0001' }];
+    const listed = async (): Promise<{ actions?: string[]; actionsUnavailable?: string }> => {
+      manager.hostSessions.mockResolvedValueOnce([thread]);
+      const res = (await call(Channels.agentListSessions, { projectId: 'r1', harness: 'codex', cwd: '/srv/app' })) as {
+        sessions: Array<{ actions?: string[]; actionsUnavailable?: string }>;
+      };
+      return res.sessions[0]!;
+    };
+
+    it('a session one of them runs offers no action and every action on it is refused', async () => {
+      hostTerminalSessions.mockResolvedValue(held);
+      expect((await listed()).actions).toBeUndefined();
+      for (const action of ['archive', 'unarchive', 'delete']) {
+        await expect(call(Channels.agentSessionAction, { ...req, action })).rejects.toThrow(/open in a tab/);
+      }
+      expect(manager.hostSessionAction).not.toHaveBeenCalled();
+      expect(hostTerminalSessions).toHaveBeenCalledWith('r1', undefined);
+    });
+
+    it('a grok window there neither holds a Codex session of the same id nor hides the Codex window beside it', async () => {
+      const grok = { harness: 'grok', sessionId: 'thread-0001' };
+      hostTerminalSessions.mockResolvedValue([grok]);
+      expect((await listed()).actions).toEqual(['archive', 'delete']);
+      await expect(call(Channels.agentSessionAction, req)).resolves.toEqual({ ok: true });
+      hostTerminalSessions.mockResolvedValue([grok, ...held]);
+      await expect(call(Channels.agentSessionAction, req)).rejects.toThrow(/open in a tab/);
+      expect(manager.hostSessionAction).toHaveBeenCalledTimes(1);
+    });
+
+    it("this computer's daemon still counts for it too", async () => {
+      terminalSessions.mockResolvedValueOnce(held);
+      await expect(call(Channels.agentSessionAction, req)).rejects.toThrow(/open in a tab/);
+      expect(manager.hostSessionAction).not.toHaveBeenCalled();
+    });
+
+    it('a host that cannot be read refuses every action, and the list says why', async () => {
+      hostTerminalSessions.mockRejectedValue(new Error('the terminal tabs on me@host:22 could not be read: timed out'));
+      const row = await listed();
+      expect(row.actions).toBeUndefined();
+      expect(row.actionsUnavailable).toMatch(/me@host:22 could not be read/);
+      await expect(call(Channels.agentSessionAction, req)).rejects.toThrow(/me@host:22 could not be read.*nothing was changed/);
+      expect(manager.hostSessionAction).not.toHaveBeenCalled();
+    });
+
+    it('a free session is acted on', async () => {
+      expect((await listed()).actions).toEqual(['archive', 'delete']);
+      await expect(call(Channels.agentSessionAction, req)).resolves.toEqual({ ok: true });
+      expect(manager.hostSessionAction).toHaveBeenCalledTimes(1);
+    });
+
+    it('a session on this computer never asks a host', async () => {
+      hostTerminalSessions.mockRejectedValue(new Error('no host'));
+      await expect(
+        call(Channels.agentSessionAction, { projectId: 'p1', harness: 'claude', cwd: base, sessionId: 'sess-00000009', action: 'archive', archived: false }),
+      ).resolves.toEqual({ ok: true });
+      expect(hostTerminalSessions).not.toHaveBeenCalled();
+      expect(hostMuxStopped).not.toHaveBeenCalled();
+    });
+
+    it("the delete dialog says when the host's daemon is stopped or cannot be asked", async () => {
+      native.showMessageBox.mockClear();
+      handlers.clear();
+      const { confirmSessionDelete: _injected, ...production } = ipcDeps();
+      registerAgentIpc(production);
+      const detail = async (): Promise<string> => {
+        manager.hostSessions.mockResolvedValueOnce([thread]);
+        native.showMessageBox.mockResolvedValueOnce({ response: 0, checkboxChecked: false });
+        await expect(call(Channels.agentSessionAction, { ...req, action: 'delete' })).resolves.toEqual({ ok: true, cancelled: true });
+        return (native.showMessageBox.mock.calls.at(-1)![0] as Electron.MessageBoxOptions).detail ?? '';
+      };
+      terminalCaveats.mockResolvedValue({ muxStopped: false });
+      try {
+        expect(await detail()).not.toContain(HOST_MUX_STOPPED_CAVEAT);
+        hostMuxStopped.mockResolvedValueOnce(true);
+        expect(await detail()).toContain(HOST_MUX_STOPPED_CAVEAT);
+        hostMuxStopped.mockRejectedValueOnce(new Error('timed out'));
+        expect(await detail()).toContain(HOST_MUX_STOPPED_CAVEAT);
+        expect(hostMuxStopped).toHaveBeenCalledWith('r1', undefined);
+      } finally {
+        terminalCaveats.mockResolvedValue({ muxStopped: true });
+      }
+    });
   });
 
   it('refuses every action when the terminal windows cannot be read, and counts one of any project', async () => {
@@ -1819,6 +1994,30 @@ describe('agent:fork and agent:subagent-stop', () => {
     expect(manager.stopSubagent).toHaveBeenCalledTimes(2);
   });
 
+  it('stops background work and withdraws a Send now by the pane it names, and nothing without a pane or a row id (GT46)', async () => {
+    await expect(call(Channels.agentTaskStop, { ...ref, itemId: 'a' })).resolves.toEqual({});
+    await expect(call(Channels.agentBackgroundStop, ref)).resolves.toEqual({});
+    await expect(call(Channels.agentSendNowWithdraw, { ...ref, sendId: 's' })).resolves.toEqual({});
+    expect(manager.stopBackgroundTask).toHaveBeenLastCalledWith(ref, 'a');
+    expect(manager.stopBackground).toHaveBeenLastCalledWith(ref);
+    expect(manager.withdrawSendNow).toHaveBeenLastCalledWith(ref, 's');
+    await expect(call(Channels.agentTaskStop, { ...ref, itemId: 'b' })).rejects.toThrow('Could not stop the background command: gone');
+    await expect(call(Channels.agentSendNowWithdraw, { ...ref, sendId: 'z' })).rejects.toThrow('Could not withdraw the message: read');
+    for (const [channel, extra] of [
+      [Channels.agentTaskStop, { itemId: 'a' }],
+      [Channels.agentBackgroundStop, {}],
+      [Channels.agentSendNowWithdraw, { sendId: 's' }],
+    ] as const) {
+      await expect(call(channel, { agentId: 'a1', ...extra })).rejects.toThrow(/projectId/);
+      await expect(call(channel, { projectId: 'p1', ...extra })).rejects.toThrow(/agentId/);
+    }
+    await expect(call(Channels.agentTaskStop, ref)).rejects.toThrow(/itemId/);
+    await expect(call(Channels.agentSendNowWithdraw, ref)).rejects.toThrow(/sendId/);
+    expect(manager.stopBackgroundTask).toHaveBeenCalledTimes(2);
+    expect(manager.stopBackground).toHaveBeenCalledTimes(1);
+    expect(manager.withdrawSendNow).toHaveBeenCalledTimes(2);
+  });
+
   it('searches the session for an @ mention and passes on only paths inside it; a refusal rejects', async () => {
     await expect(call(Channels.agentFiles, { ...ref, query: 'a' })).resolves.toEqual({ files: [{ path: 'src/a.ts', dir: false }], truncated: true });
     expect(manager.searchFiles).toHaveBeenLastCalledWith(ref, 'a');
@@ -1923,6 +2122,34 @@ describe('agent:rewind', () => {
     } finally {
       manager.snapshot.mockReset();
       manager.snapshot.mockImplementation(() => ({ harness: 'claude', cwd: snapshotCwd }));
+    }
+  });
+
+  it("a remote session's rewind counts its host's harness windows, refuses when they cannot be read, and says a stopped daemon", async () => {
+    const remote = { projectId: 'r1', agentId: 'a1' };
+    await recordConsent(store, 'claude', '/srv/app', hostScope);
+    manager.rewind.mockClear();
+    native.showMessageBox.mockClear();
+    manager.snapshot.mockReturnValue({ ...rewindable(), cwd: '/srv/app' } as never);
+    manager.rewind.mockImplementation(async () => ({ ok: true, rewind: { kind: 'files', files: ['/srv/app/a.ts'] } }));
+    try {
+      const rewind = (): Promise<unknown> => call(Channels.agentRewind, { ...remote, point: 'P1' });
+      hostTerminalSessions.mockResolvedValueOnce([{ harness: 'claude', sessionId: 'S' }]);
+      await expect(rewind()).rejects.toThrow(/A terminal tab runs this session/);
+      hostTerminalSessions.mockRejectedValueOnce(new Error('timed out'));
+      await expect(rewind()).rejects.toThrow(/Could not check whether another tab holds this session/);
+      expect(native.showMessageBox).not.toHaveBeenCalled();
+      expect(manager.rewind).not.toHaveBeenCalled();
+      // Free: it goes on to the dialog, which names the host's stopped daemon. A grok window is not this session.
+      hostTerminalSessions.mockResolvedValueOnce([{ harness: 'grok', sessionId: 'S' }]);
+      hostMuxStopped.mockResolvedValueOnce(true);
+      native.showMessageBox.mockResolvedValueOnce({ response: 0, checkboxChecked: false });
+      await expect(rewind()).resolves.toMatchObject({ status: 'cancelled' });
+      expect((native.showMessageBox.mock.calls[0]!.at(-1) as Electron.MessageBoxOptions).detail).toContain(HOST_MUX_STOPPED_CAVEAT);
+    } finally {
+      manager.snapshot.mockReset();
+      manager.snapshot.mockImplementation(() => ({ harness: 'claude', cwd: snapshotCwd }));
+      manager.rewind.mockReset();
     }
   });
 
@@ -2108,7 +2335,7 @@ describe('agent:change-directory (/cd)', () => {
 });
 
 describe("Anthropic's Claude Agent SDK: availability and Install", () => {
-  const all = { codex: { available: true }, pi: { available: true }, agy: { available: true } };
+  const all = { codex: { available: true }, pi: { available: true }, agy: { available: true }, grok: { available: false, reason: 'checking…', pending: true } };
 
   it('a presence on another host reports Claude unavailable with the SDK state while it is not installed', async () => {
     let state: ClaudeSdkState = { status: 'missing' };
@@ -2136,5 +2363,68 @@ describe("Anthropic's Claude Agent SDK: availability and Install", () => {
 
   it('development (no SDK dependency): Install answers installed and nothing is asked', async () => {
     await expect(call(Channels.agentClaudeSdkInstall, {})).resolves.toEqual({ state: { status: 'installed' } });
+  });
+});
+
+describe('grok in the agent calls', () => {
+  const thread = [{ id: '01a26c9d-ae60-71a3-9155-e81e6ededac8', title: 'a\u202e title', updatedAt: 5, actions: ['delete' as const] }];
+  let dir: string;
+  beforeEach(() => {
+    dir = join(base, 'grok-proj');
+    mkdirSync(dir);
+  });
+
+  // GT7 (docs/proposals/_active_grok-harness.md): a native grok start answers to the same gate as every harness.
+  it('a native start is refused without the directory’s approval before anything spawns, and starts in the RESOLVED path with it (GT7)', async () => {
+    const link = join(base, 'grok-link');
+    symlinkSync(dir, link);
+    const req = { projectId: 'p1', cwd: link, harness: 'grok', title: 't' };
+    expect(isConsentRequired(await call(Channels.agentStart, req).catch((e: unknown) => e))).toBe(true);
+    // Another harness's approval of the directory is not grok's.
+    await recordConsent(store, 'claude', dir);
+    expect(isConsentRequired(await call(Channels.agentStart, req).catch((e: unknown) => e))).toBe(true);
+    expect(manager.startWith).not.toHaveBeenCalled();
+    await recordConsent(store, 'grok', dir);
+    await expect(call(Channels.agentStart, req)).resolves.toEqual({ agentId: 'agent-1' });
+    // No level is taken from the request: grok's is the manager's (Ask).
+    expect(manager.startWith.mock.calls[0]![0]).toEqual({ projectId: 'p1', harness: 'grok', root: dir, title: 't' });
+  });
+
+  it('a start that names an approval is refused before consent is read: grok offers none (GT7)', async () => {
+    await recordConsent(store, 'grok', dir);
+    for (const approval of ['claude:bypassPermissions', 'agy:auto', 'grok:always-approve']) {
+      await expect(call(Channels.agentStart, { projectId: 'p1', cwd: dir, harness: 'grok', title: 't', approval, approvalConfirmed: true })).rejects.toThrow();
+    }
+    expect(manager.startWith).not.toHaveBeenCalled();
+  });
+
+  it('an earlier session is named only by a grok session id; the directory still needs the approval (GT7)', async () => {
+    const resume = thread[0]!.id;
+    expect(isConsentRequired(await call(Channels.agentStart, { projectId: 'p1', cwd: dir, harness: 'grok', title: 't', resume }).catch((e: unknown) => e))).toBe(true);
+    expect(manager.startWith).not.toHaveBeenCalled();
+    await recordConsent(store, 'grok', dir);
+    await call(Channels.agentStart, { projectId: 'p1', cwd: dir, harness: 'grok', title: 't', resume });
+    expect(manager.startWith.mock.calls[0]![0]).toEqual({ projectId: 'p1', harness: 'grok', root: dir, title: 't', resume });
+  });
+
+  it('lists only for an approved directory, with no action and plain titles; the list failing is an error (T9)', async () => {
+    manager.hostSessions.mockResolvedValue(thread);
+    try {
+      const req = { projectId: 'p1', harness: 'grok', cwd: dir };
+      await expect(call(Channels.agentListSessions, req)).resolves.toEqual({ sessions: [] });
+      expect(manager.hostSessions).not.toHaveBeenCalled();
+      await recordConsent(store, 'grok', dir);
+      const found = (await call(Channels.agentListSessions, req)) as { sessions: Array<Record<string, unknown>> };
+      expect(found.sessions).toMatchObject([{ id: thread[0]!.id, title: 'a title', updatedAt: 5 }]);
+      expect(found.sessions[0]).not.toHaveProperty('actions');
+      await expect(call(Channels.agentListSessions, { ...req, archived: true })).resolves.toEqual({ sessions: [] });
+      await expect(call(Channels.agentSessionAction, { ...req, sessionId: thread[0]!.id, action: 'delete' })).rejects.toThrow(
+        'cannot be archived or deleted',
+      );
+      manager.hostSessions.mockRejectedValue(new Error('agent-threads: timed out'));
+      await expect(call(Channels.agentListSessions, req)).rejects.toThrow('timed out');
+    } finally {
+      manager.hostSessions.mockImplementation(async () => [{ id: 'host-1', title: 'on the host', updatedAt: 5 }]);
+    }
   });
 });

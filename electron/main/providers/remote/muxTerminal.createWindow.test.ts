@@ -7,6 +7,7 @@
  * creating it again.
  */
 import { describe, expect, it, vi } from 'vitest';
+import { encodeResumeSpec } from '@shared/agent/terminalCommand';
 import { buildCallbackEnvironment } from '@shared/callback/env';
 import { RemoteMuxTerminalManager } from './muxTerminal';
 
@@ -112,6 +113,47 @@ describe('RemoteMuxTerminalManager.createWindow', () => {
     await manager.createWindow('t-new', '/work/api');
     expect(d.calls('window.new')).toEqual([]);
     expect(d.calls('session.create')).toEqual([expect.objectContaining({ cwd: '/work/api', key: 't-new' })]);
+  });
+
+  describe('a harness window (Open in terminal with no window to open one next to)', () => {
+    const spec = { harness: 'claude' as const, cwd: '/real/api', resume: 'sess-12345' };
+    const expected = {
+      command: '/usr/bin/env',
+      args: ['BYOBU_DISABLE=1', 'claude', '--resume', 'sess-12345'],
+      cwd: '/real/api',
+      key: 't-new',
+      resume_spec: encodeResumeSpec(spec),
+    };
+
+    it('with no session is session.create with the harness argv, its stored spec and its directory', async () => {
+      const d = daemon([]);
+      const manager = new RemoteMuxTerminalManager(d.connection, '/workspace');
+      await expect(manager.createWindow('t-new', '/typed/api', spec)).resolves.toEqual({ id: 't-new' });
+      expect(d.calls('window.new')).toEqual([]);
+      expect(d.calls('session.create')).toEqual([expected]);
+    });
+
+    it('with a session is a window.new of it, sent the same way', async () => {
+      const d = daemon([shell]);
+      const manager = new RemoteMuxTerminalManager(d.connection, '/workspace');
+      await manager.createWindow('t-new', '/typed/api', spec);
+      expect(d.calls('session.create')).toEqual([]);
+      expect(d.calls('window.new')).toEqual([{ session_id: 'session-1', ...expected }]);
+      // A split of it starts where the harness runs.
+      await manager.open({ key: 't-new', cols: 80, rows: 24 });
+      await manager.split('t-new', 't-split', 'horizontal');
+      expect(d.calls('pane.split')).toEqual([expect.objectContaining({ cwd: '/real/api' })]);
+      manager.close('t-new');
+      manager.close('t-split');
+    });
+
+    it('a spec that names no usable directory or session creates nothing', async () => {
+      const d = daemon([]);
+      const manager = new RemoteMuxTerminalManager(d.connection, '/workspace');
+      await expect(manager.createWindow('t-a', '/w', { ...spec, cwd: 'relative' })).rejects.toThrow(/absolute directory/);
+      await expect(manager.createWindow('t-b', '/w', { ...spec, resume: 'bad id' })).rejects.toThrow(/invalid session id/);
+      expect(d.creates()).toEqual([]);
+    });
   });
 
   it('two creates at once on a project with no terminal make ONE session: the second is a window of the first', async () => {

@@ -128,11 +128,14 @@ export function ModelPicker({
   current,
   harness,
   onPick,
+  locked = null,
 }: {
   models: AgentModel[];
   current: string | null;
   harness: string;
   onPick: (id: string) => void;
+  /** Why no change can be made now (the session is being restarted), or null. */
+  locked?: string | null;
 }): JSX.Element {
   const value = models.find((m) => m.id === current)?.label ?? current ?? 'not reported';
   return (
@@ -140,7 +143,16 @@ export function ModelPicker({
       returnFocus
       label="Model for this session"
       items={modelMenuEntries(models, current, harness, onPick)}
-      trigger={<PickerButton name="Model" value={value} shield={false} title="Model for this session" data-agent-model="" />}
+      trigger={
+        <PickerButton
+          name="Model"
+          value={value}
+          shield={false}
+          title={locked ?? 'Model for this session'}
+          disabled={locked !== null}
+          data-agent-model=""
+        />
+      }
     />
   );
 }
@@ -150,12 +162,15 @@ export function SettingPicker({
   harness,
   onPick,
   blocker = null,
+  locked = null,
 }: {
   setting: AgentSetting;
   harness: string;
   onPick: (value: string, confirmed: boolean) => void;
   /** What keeps the session from being restarted now (`restartBlocker`), or null. */
   blocker?: RestartBlocker | null;
+  /** Why no change can be made now (the session is being restarted), or null. */
+  locked?: string | null;
 }): JSX.Element {
   const value = setting.choices.find((c) => c.id === setting.current)?.label ?? setting.current;
   const title = setting.note ? `${setting.label} for this session: ${setting.note}` : `${setting.label} for this session`;
@@ -169,7 +184,8 @@ export function SettingPicker({
           name={setting.label}
           value={value}
           shield={PERMISSION_IDS.includes(setting.id)}
-          title={title}
+          title={locked ?? title}
+          disabled={locked !== null}
           data-agent-setting={setting.id}
         />
       }

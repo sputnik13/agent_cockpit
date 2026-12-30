@@ -20,7 +20,7 @@ afterAll(() => {
 describe('harness probe and listing without a host process', () => {
   it('reports every harness, unavailable when its binary is missing, and does not hang', async () => {
     const found = await probeHarnesses();
-    expect(Object.keys(found).sort()).toEqual(['agy', 'claude', 'codex', 'pi']);
+    expect(Object.keys(found).sort()).toEqual(['agy', 'claude', 'codex', 'grok', 'pi']);
     expect(found.codex.available).toBe(false);
   });
 

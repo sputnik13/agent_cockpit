@@ -29,7 +29,7 @@ import { useProjectsStore, usePresenceStore } from '../providerClient';
 import { terminalScopeId } from '@shared/hostProject/scope';
 import { localProject, seedProjects } from '../testing/locationFixtures';
 import type { HostChoice } from '../folders/HostFolderControl';
-import { AGENT_DIALOG_STORAGE_KEY, AgentLauncher } from './AgentLauncher';
+import { AGENT_DIALOG_STORAGE_KEY, AgentLauncher, GROK_APPROVAL_LINE, GROK_APPROVAL_NOTE, GROK_TERMINAL_LINE } from './AgentLauncher';
 import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
 import { useSettingsStore } from '../settings';
 import { useToastStore } from '../ui/Toast';
@@ -292,6 +292,7 @@ describe('AgentLauncher: the session picker’s terminal path (HT-C1)', () => {
     await screen.findByText('Fix the parser');
     fireEvent.click(screen.getByRole('radio', { name: /Fix the parser/ }));
     expect(screen.getByRole('button', { name: 'Open in terminal' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Open in terminal' })).toHaveAttribute('title', expect.stringMatching(/own view switch/));
     fireEvent.click(screen.getByRole('radio', { name: /Add resume/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Open in terminal' }));
     expect(await screen.findByText('window.new refused')).toBeInTheDocument();
@@ -1143,6 +1144,66 @@ describe('New agent dialog: the host (any listed host the project is connected t
     expect(wait).not.toHaveBeenCalled();
   });
 
+  it('Open in terminal for another host goes to that host, never to the project folder’s terminals', async () => {
+    const here = vi.fn().mockResolvedValue(undefined);
+    const there = vi.fn().mockResolvedValue(undefined);
+    show({ initialHost: 'h2', initialDirectory: '/srv/app', onOpenInTerminal: here, onOpenInTerminalOnHost: there });
+    const button = await screen.findByRole('button', { name: 'Open in terminal' });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    await waitFor(() => expect(there).toHaveBeenCalledWith('codex', 'h2', '/srv/app', null, 'Codex'));
+    expect(here).not.toHaveBeenCalled();
+    expect(api.agent.startSession).not.toHaveBeenCalled();
+  });
+
+  it('shows the others at once while that host’s grok is still being asked, then takes its answer', async () => {
+    let answer!: () => void;
+    const pending = { available: false, reason: 'checking…', pending: true };
+    api.agent.availability.mockImplementation((_p: string, _h?: string, grok?: boolean) => {
+      const found = { claude: { available: true }, codex: { available: true }, grok: pending };
+      return grok ? new Promise((r) => (answer = () => r({ ...found, grok: { available: true } }))) : Promise.resolve(found);
+    });
+    window.localStorage.setItem(AGENT_DIALOG_STORAGE_KEY, JSON.stringify({ harness: 'grok' }));
+    show({ initialHost: 'h2', initialDirectory: '/srv/app' });
+    await waitFor(() => expect(screen.getByRole('radio', { name: 'Claude' })).toBeEnabled());
+    expect(screen.getByRole('radio', { name: /Grok/ })).toBeDisabled();
+    expect(screen.getByRole('radio', { name: /Grok/ })).toBeChecked();
+    await waitFor(() => expect(api.agent.availability).toHaveBeenCalledWith('p1', 'h2', true));
+    await act(async () => answer());
+    expect(screen.getByRole('radio', { name: 'Grok' })).toBeEnabled();
+    expect(screen.getByRole('radio', { name: 'Grok' })).toBeChecked();
+  });
+
+  it('moves off grok when that host turns out not to have it', async () => {
+    api.agent.availability.mockImplementation((_p: string, _h?: string, grok?: boolean) =>
+      Promise.resolve({
+        claude: { available: true },
+        codex: { available: true },
+        grok: grok ? { available: false, reason: 'grok was not found on build-box' } : { available: false, reason: 'checking…', pending: true },
+      }),
+    );
+    window.localStorage.setItem(AGENT_DIALOG_STORAGE_KEY, JSON.stringify({ harness: 'grok' }));
+    show({ initialHost: 'h2', initialDirectory: '/srv/app' });
+    await waitFor(() => expect(screen.getByRole('radio', { name: 'Claude' })).toBeChecked());
+    expect(screen.getByText('(grok was not found on build-box)')).toBeInTheDocument();
+  });
+
+  it('Open in terminal is shown disabled, with why, while the chosen host is not connected', async () => {
+    const there = vi.fn().mockResolvedValue(undefined);
+    presence('disconnected');
+    show({
+      initialHost: 'h2',
+      initialDirectory: '/srv/app',
+      onOpenInTerminalOnHost: there,
+      hosts: [HOSTS[0]!, { ...HOSTS[1]!, state: 'disconnected' }],
+    });
+    const button = await screen.findByRole('button', { name: 'Open in terminal' });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute('title', `${HOSTS[1]!.name} is not connected: connect it first`);
+    fireEvent.click(button);
+    expect(there).not.toHaveBeenCalled();
+  });
+
   it('choosing another host drops what was chosen for the last one (its session, approval, model and effort are its own)', async () => {
     api.agent.startChoices.mockImplementation(async (_p: string, _h: string, hostId?: string) =>
       hostId === 'h2' ? { models: [], efforts: [] } : { models: [{ id: 'm-here', label: 'Here' }], efforts: [] },
@@ -1244,5 +1305,151 @@ describe("New agent dialog: Anthropic's Claude Agent SDK not installed", () => {
     await screen.findByText(/not enough disk space/);
     expect(screen.getByRole('radio', { name: 'Claude' })).toBeDisabled();
     expect(api.agent.availability).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AgentLauncher: Grok, native by Start and in its terminal UI by Open in terminal (GT7, T29, T10)', () => {
+  const GROK: AgentSessionInfo = { id: '01a26c9d-ae60-71a3-9155-e81e6ededac8', title: 'Grok work', updatedAt: NOW - 3_600_000 };
+  const BARE: AgentSessionInfo = { id: '0b6f4d2e-1a3c-4e5f-8a9b-0c1d2e3f4a5b', title: '0b6f4d2e-1a3c-4e5f-8a9b-0c1d2e3f4a5b', updatedAt: NOW - 3_600_000 };
+  const onOpen = vi.fn();
+  beforeEach(() => {
+    onOpen.mockReset().mockResolvedValue(undefined);
+    api.agent.availability.mockResolvedValue({ claude: { available: true }, grok: { available: true } });
+    api.agent.listSessions.mockResolvedValue([GROK, BARE]);
+    window.localStorage.setItem(AGENT_DIALOG_STORAGE_KEY, JSON.stringify({ harness: 'grok' }));
+  });
+  const openGrok = async (shown: Record<string, string> = {}): Promise<void> => {
+    render(<AgentLauncher projectId="p1" onCreated={created} shownSessions={shown} onShow={() => {}} onOpenInTerminal={onOpen} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Agent (experimental)' }));
+    await screen.findByText('Grok work');
+  };
+  const terminalButton = () => screen.getByRole('button', { name: 'Open in terminal' });
+
+  it('Start is the native start: the options are offered, the approval is the one fixed level, and the terminal is the other way in', async () => {
+    await openGrok();
+    expect(screen.getByRole('radio', { name: 'Grok' })).toBeChecked();
+    const start = screen.getByRole('button', { name: 'Start' });
+    await waitFor(() => expect(start).toBeEnabled());
+    await waitFor(() => expect(terminalButton()).toBeEnabled());
+    // Model and effort are asked like any harness's; grok has one approval level, said and not picked.
+    expect(api.agent.startChoices).toHaveBeenCalledWith('p1', 'grok');
+    expect(document.querySelector('[data-agent-options]')).not.toBeNull();
+    expect(document.querySelector('[data-agent-approval-fixed]')).toHaveTextContent(GROK_APPROVAL_LINE);
+    // Ask is not a promise about grok's own rules: said before the start, as the pane says it after.
+    expect(document.querySelector('[data-agent-grok-approval-note]')).toHaveTextContent(GROK_APPROVAL_NOTE);
+    expect(GROK_APPROVAL_NOTE).toMatch(/own permission rules .* can allow an action before it asks.*session is stopped/);
+    expect(screen.queryByRole('combobox', { name: 'Approval' })).toBeNull();
+    const note = document.querySelector('[data-agent-grok-note]')!;
+    expect(note).toHaveTextContent(GROK_TERMINAL_LINE);
+    fireEvent.click(start);
+    await waitFor(() =>
+      expect(api.agent.startSession).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'local', cwd: '/repo', harness: 'grok', title: 'Grok' }),
+    );
+    expect(onOpen).not.toHaveBeenCalled();
+    // No approval is ever sent for grok: its level is main's.
+    expect(api.agent.startSession.mock.calls[0]![0]).not.toHaveProperty('approval');
+  });
+
+  it('↵ starts the native session and opens no terminal', async () => {
+    await openGrok();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Start' })).toBeEnabled());
+    fireEvent.keyDown(screen.getByRole('radio', { name: 'Grok' }), { key: 'Enter' });
+    await waitFor(() => expect(api.agent.startSession).toHaveBeenCalledWith(expect.objectContaining({ harness: 'grok', cwd: '/repo' })));
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it('Start resumes the picked session natively, named by its title, or by the harness when it has none', async () => {
+    await openGrok();
+    fireEvent.click(screen.getByRole('radio', { name: /Grok work/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    await waitFor(() =>
+      expect(api.agent.startSession).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'local', cwd: '/repo', harness: 'grok', resume: GROK.id, title: 'Grok work' }),
+    );
+    cleanup();
+    api.agent.startSession.mockClear();
+    await openGrok();
+    fireEvent.click(screen.getByRole('radio', { name: new RegExp(BARE.id) }));
+    fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+    await waitFor(() =>
+      expect(api.agent.startSession).toHaveBeenCalledWith({ projectId: 'p1', hostId: 'local', cwd: '/repo', harness: 'grok', resume: BARE.id, title: 'Grok' }),
+    );
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it('Open in terminal opens the terminal, starts nothing native, and remembers grok only after it opened', async () => {
+    window.localStorage.setItem(AGENT_DIALOG_STORAGE_KEY, JSON.stringify({ harness: 'claude' }));
+    let finish: () => void = () => {};
+    onOpen.mockImplementation(() => new Promise<void>((r) => (finish = r)));
+    render(<AgentLauncher projectId="p1" onCreated={created} onOpenInTerminal={onOpen} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Agent (experimental)' }));
+    await screen.findByRole('radio', { name: 'Grok' });
+    await waitFor(() => expect(screen.getByRole('radio', { name: 'Grok' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('radio', { name: 'Grok' }));
+    await screen.findByText('Grok work');
+    await waitFor(() => expect(terminalButton()).toBeEnabled());
+    fireEvent.click(terminalButton());
+    await waitFor(() => expect(onOpen).toHaveBeenCalledExactlyOnceWith('grok', '/repo', null, 'Grok'));
+    expect(window.localStorage.getItem(AGENT_DIALOG_STORAGE_KEY)).toContain('claude');
+    await act(async () => finish());
+    expect(window.localStorage.getItem(AGENT_DIALOG_STORAGE_KEY)).toContain('grok');
+    expect(api.agent.startSession).not.toHaveBeenCalled();
+  });
+
+  it('Open in terminal opens the picked session, named by its title, or by the harness when it has none', async () => {
+    await openGrok();
+    expect(screen.queryByRole('button', { name: 'Show archived' })).toBeNull();
+    fireEvent.click(screen.getByRole('radio', { name: /Grok work/ }));
+    fireEvent.click(terminalButton());
+    await waitFor(() => expect(onOpen).toHaveBeenCalledWith('grok', '/repo', GROK.id, 'Grok work'));
+    cleanup();
+    await openGrok();
+    fireEvent.click(screen.getByRole('radio', { name: new RegExp(BARE.id) }));
+    fireEvent.click(terminalButton());
+    await waitFor(() => expect(onOpen).toHaveBeenCalledWith('grok', '/repo', BARE.id, 'Grok'));
+  });
+
+  it('offers Show, and no second open, for a session a tab holds', async () => {
+    await openGrok({ [GROK.id]: 'term:mux:e:w1' });
+    fireEvent.click(screen.getByRole('radio', { name: /Grok work/ }));
+    expect(screen.getByRole('button', { name: 'Show' })).toBeInTheDocument();
+    expect(terminalButton()).toBeDisabled();
+    // A grok tab has no view switch: the hint never points at one.
+    expect(terminalButton().getAttribute('title')).toMatch(/show it there/);
+    expect(terminalButton().getAttribute('title')).not.toMatch(/switch/);
+    fireEvent.keyDown(screen.getByRole('radio', { name: /Grok work/ }), { key: 'Enter' });
+    await act(async () => {});
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it('shows the terminal-UI disclosure for an unapproved folder, records it first, and lists nothing before', async () => {
+    api.agent.consentCheck.mockResolvedValue({ consented: false, path: '/repo' });
+    render(<AgentLauncher projectId="p1" onCreated={created} onOpenInTerminal={onOpen} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Agent (experimental)' }));
+    await waitFor(() => expect(document.querySelector('[data-consent-disclosure]')).toHaveTextContent('no sandbox'));
+    expect(document.querySelector('[data-consent-disclosure]')).toHaveTextContent('are kept by grok');
+    await waitFor(() => expect(terminalButton()).toBeEnabled());
+    // Past the listing's debounce.
+    await act(() => new Promise((r) => setTimeout(r, 400)));
+    expect(api.agent.listSessions).not.toHaveBeenCalled();
+    fireEvent.click(terminalButton());
+    await waitFor(() => expect(onOpen).toHaveBeenCalled());
+    expect(api.agent.consentRecord).toHaveBeenCalledWith('grok', '/repo', 'p1');
+  });
+
+  it('says the list could not be read, rather than showing none (T9)', async () => {
+    api.agent.listSessions.mockRejectedValue(new Error('timed out'));
+    render(<AgentLauncher projectId="p1" onCreated={created} onOpenInTerminal={onOpen} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Agent (experimental)' }));
+    expect(await screen.findByText(/Could not list grok's earlier sessions: timed out/)).toBeInTheDocument();
+    expect(screen.queryByText('No earlier sessions in this directory.')).toBeNull();
+  });
+
+  it('says why where the backend cannot run a harness window; the native Start is still there', async () => {
+    render(<AgentLauncher projectId="p1" onCreated={created} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Agent (experimental)' }));
+    await screen.findByText('Grok work');
+    expect(screen.queryByRole('button', { name: 'Open in terminal' })).toBeNull();
+    expect(document.querySelector('[data-agent-grok-note]')).toHaveTextContent('cannot run a harness in a terminal tab');
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Start' })).toBeEnabled());
   });
 });

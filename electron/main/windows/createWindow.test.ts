@@ -7,6 +7,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { AGENT_CONSENT_REQUIRED } from '@shared/agent/types';
 import { createWindow, parseWindowCreate, type CreateWindowDeps } from './createWindow';
+import * as gate from '../ipc/harnessTerminal';
 
 const HOME = { hostId: 'h-home', root: '/srv/repo' };
 
@@ -19,6 +20,7 @@ function deps(over: Partial<CreateWindowDeps> = {}) {
     realDirectory: vi.fn(async (_scope: string, dir: string) => (dir.startsWith('/missing') ? null : dir.replace('/link', '/real'))),
     consentedRoot: vi.fn(async (_scope: string, _harness, dir: string) => dir),
     createTerminal: vi.fn(async (_scope: string, _dir: string) => ({ terminalId: 't1' })),
+    harnessSpec: vi.fn(async (_scope: string, request: unknown) => request as never),
     ...over,
   };
   return d;
@@ -197,6 +199,64 @@ describe('windows:create', () => {
     });
   });
 
+  describe('a harness terminal (Open in terminal)', () => {
+    const harness = (over: Record<string, unknown> = {}) =>
+      terminal({ hostId: 'h-home', directory: '/link/w', harnessTerminal: { harness: 'claude', resume: 'sess-1' }, ...over });
+
+    it('is gated on the resolved directory before anything is created, and created with what the gate answered', async () => {
+      const order: string[] = [];
+      const d = deps({
+        harnessSpec: vi.fn(async () => {
+          order.push('gate');
+          return { harness: 'claude' as const, cwd: '/approved/w', resume: 'sess-1' };
+        }),
+        createTerminal: vi.fn(async () => {
+          order.push('create');
+          return { terminalId: 't1' };
+        }),
+      });
+      expect(await createWindow(d, harness())).toMatchObject({ ok: true, terminalId: 't1' });
+      expect(d.harnessSpec).toHaveBeenCalledWith('p', { harness: 'claude', resume: 'sess-1', cwd: '/real/w' });
+      expect(d.createTerminal).toHaveBeenCalledWith('p', '/approved/w', { harness: 'claude', cwd: '/approved/w', resume: 'sess-1' });
+      expect(order).toEqual(['gate', 'create']);
+    });
+
+    it("the gate's refusal creates nothing and says why", async () => {
+      const d = deps({ harnessSpec: vi.fn(async () => Promise.reject(new Error('this project cannot run a harness'))) });
+      expect(await createWindow(d, harness())).toMatchObject({
+        ok: false,
+        reason: 'failed',
+        message: expect.stringContaining('this project cannot run a harness'),
+      });
+      const unapproved = deps({ harnessSpec: vi.fn(async () => Promise.reject(new Error(`${AGENT_CONSENT_REQUIRED}: not approved`))) });
+      expect(await createWindow(unapproved, harness())).toMatchObject({
+        ok: false,
+        reason: 'agent-consent-required',
+        message: expect.stringContaining(AGENT_CONSENT_REQUIRED),
+      });
+      expect(d.createTerminal).not.toHaveBeenCalled();
+      expect(unapproved.createTerminal).not.toHaveBeenCalled();
+    });
+
+    it('a plain terminal asks no gate', async () => {
+      const d = deps();
+      await createWindow(d, terminal());
+      expect(d.harnessSpec).not.toHaveBeenCalled();
+    });
+
+    it('only a terminal request that makes a window takes one', () => {
+      const session = { harness: 'claude' };
+      for (const raw of [
+        { ...terminal(), kind: 'agent', harness: 'claude', harnessTerminal: session },
+        terminal({ harnessTerminal: session, connectOnly: true }),
+        terminal({ harnessTerminal: 'claude' }),
+        terminal({ harnessTerminal: null }),
+      ]) {
+        expect(parseWindowCreate(raw), JSON.stringify(raw)).toMatchObject({ ok: false, reason: 'invalid' });
+      }
+    });
+  });
+
   it('checks the shape at the boundary', () => {
     const bad: unknown[] = [
       null,
@@ -216,5 +276,46 @@ describe('windows:create', () => {
     ];
     for (const raw of bad) expect(parseWindowCreate(raw), JSON.stringify(raw)).toMatchObject({ ok: false, reason: 'invalid' });
     expect(parseWindowCreate({ ...terminal(), kind: 'agent', harness: 'codex', resume: 'abc-DEF_123' })).toMatchObject({ resume: 'abc-DEF_123' });
+  });
+});
+
+describe('windows:create and grok', () => {
+  // GT7: a grok agent window answers to the same gate as every harness's (the approval, for grok, on that host).
+  it('a grok agent window needs grok’s approval of the real path, like any agent window (GT7)', async () => {
+    const d = deps();
+    expect(await createWindow(d, { projectId: 'p', hostId: 'h-home', kind: 'agent', harness: 'grok', directory: '/link/a' })).toEqual({
+      ok: true,
+      kind: 'agent',
+      hostId: 'h-home',
+      scopeId: 'p',
+      directory: '/real/a',
+    });
+    expect(d.consentedRoot).toHaveBeenCalledWith('p', 'grok', '/real/a');
+    const refusing = deps({
+      consentedRoot: vi.fn(async () => Promise.reject(new Error(`${AGENT_CONSENT_REQUIRED}: Grok is not approved`))),
+    });
+    expect(await createWindow(refusing, { projectId: 'p', hostId: 'h-home', kind: 'agent', harness: 'grok', directory: '/link/a' })).toMatchObject({
+      ok: false,
+      reason: 'agent-consent-required',
+    });
+  });
+
+  // The gate claims an earlier grok session for this open; the claim ends with the create, whichever way it went.
+  it.each(['made', 'refused'])('releases the claim on the session when the window is %s', async (outcome) => {
+    const released = vi.spyOn(gate, 'releaseHarnessSpec');
+    const spec = { harness: 'grok' as const, cwd: '/real', exe: '/x/grok', resume: 'id' };
+    const d = deps({
+      harnessSpec: vi.fn(async () => spec),
+      createTerminal: vi.fn(async () => {
+        expect(released).not.toHaveBeenCalled();
+        if (outcome === 'refused') throw new Error('no');
+        return { terminalId: 't1' };
+      }),
+    });
+    await createWindow(d, terminal({ harnessTerminal: { harness: 'grok' } }));
+    expect(released).toHaveBeenCalledExactlyOnceWith(spec);
+    // The folder handed on is the spec's real path, never the request's (T28).
+    expect(d.createTerminal).toHaveBeenCalledWith('p\0h-other', '/real', spec);
+    released.mockRestore();
   });
 });

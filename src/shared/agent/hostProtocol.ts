@@ -74,6 +74,15 @@ export type CommandFrame = { id: number } & (
   | { op: 'files'; query: string }
   /** Stop one running subagent (`itemId`: its subagent item), where the session reports `capabilities.stopSubagent`. */
   | { op: 'subagent-stop'; itemId: string }
+  /** Stop one background command (`itemId`: its running row), where the session reports `capabilities.stopBackground`. */
+  | { op: 'task-stop'; itemId: string }
+  /** Stop all background work and the running turn (`capabilities.stopBackground`). */
+  | { op: 'background-stop' }
+  /**
+   * Withdraw a Send now not read yet (`sendId`: its id in the `send-now` event), where the session reports
+   * `capabilities.withdrawSendNow`.
+   */
+  | { op: 'send-now-withdraw'; sendId: string }
   /**
    * Run the user's own shell command (`capabilities.shell`; only while no turn runs). Main sends it only after the
    * user confirmed it and the directory's consent was checked; `excludeFromContext` only where the session reports it.
@@ -200,6 +209,12 @@ export function parseCommand(v: unknown): CommandFrame | null {
       return isId(v['model']) ? { id, op, model: v['model'] as string } : null;
     case 'subagent-stop':
       return isId(v['itemId']) ? { id, op, itemId: v['itemId'] as string } : null;
+    case 'task-stop':
+      return isId(v['itemId']) ? { id, op, itemId: v['itemId'] as string } : null;
+    case 'background-stop':
+      return { id, op };
+    case 'send-now-withdraw':
+      return isId(v['sendId']) ? { id, op, sendId: v['sendId'] as string } : null;
     case 'shell': {
       const checked = checkShellCommand(v['command']);
       const exclude = v['excludeFromContext'];

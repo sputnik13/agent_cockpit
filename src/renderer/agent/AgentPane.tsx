@@ -15,13 +15,15 @@ import { selectDraft, useDraftStore } from './draftStore';
 import { ArrowDownIcon, CircleIcon, LockIcon, SpinGlyph } from '../ui/icons';
 import { ConsentDisclosure } from './ConsentDisclosure';
 import { PendingStack } from './PendingCards';
+import { BackgroundRow } from './BackgroundRow';
 import { QueuedMessages } from './QueuedMessages';
+import { SentNowMessages } from './SentNowMessages';
 import { AttachedImages } from './ImageAttachments';
 import { addImageFiles, addImages, imageFilesOf } from './imageInput';
 import type { AgentImage } from '@shared/agent/images';
 import { GoalRow } from './GoalRow';
 import { goalResumeRefusal } from '@shared/agent/goal';
-import { restartBlocker } from '@shared/agent/restartGate';
+import { restartBlocker, settingChangeRestarts } from '@shared/agent/restartGate';
 import { ExtensionStatusRow } from './ExtensionStatusRow';
 import { useHarnessSessionName } from './useHarnessSessionName';
 import { parseThreadCommand, type ThreadCommand } from './threadCommands';
@@ -29,6 +31,7 @@ import { parseModelCommand } from './modelCommand';
 import { parseThinkingCommand } from './thinkingCommand';
 import { parseShellCommand } from './shellCommand';
 import { parseCdCommand } from './cdCommand';
+import { parseRestartCommand, withRestartCommand } from './restartCommand';
 import { ShellConfirm } from './ShellConfirm';
 import { SessionHeader, SetupPanel } from './SessionHeader';
 import { SubagentsArea, type SubagentsFocusAsk } from './SubagentsArea';
@@ -45,6 +48,9 @@ import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
 import { isMacPlatform, matchSubagentsShortcut, subagentsAriaShortcut, subagentsShortcutLabel } from '../workspace/tabShortcuts';
 import { AgentRenameRefused, renameAgentTab } from './renameAgentTab';
 import { ipcErrorText } from '../providerClient/ipcError';
+
+/** Why the pickers take no change while main stops and starts the session (main refuses one then too). */
+const SETTINGS_LOCKED_TEXT = 'The agent is being restarted: change this once it has started again';
 
 /** The rail's width in a wide pane: about a third of it, within bounds. Also the conversation's inset. */
 const RAIL_INSET = '@5xl:pr-[clamp(22rem,33.333%,32rem)]';
@@ -402,7 +408,8 @@ export function AgentPane({
   };
   const name = slice?.harness ? HARNESS_LABELS[slice.harness] : 'Agent';
 
-  const matches = dismissed || !live ? [] : matchCommands(view?.commands ?? [], draft);
+  // The pane's own `/restart` is in every native pane's list, in place of any `restart` the session lists.
+  const matches = dismissed || !live ? [] : matchCommands(withRestartCommand(view?.commands ?? []), draft);
   /** `@` file mentions, where the session reports it can search its directory (an older host does not: plain `@`). */
   const mentions = useFileMentions({
     target: ref,
@@ -496,7 +503,7 @@ export function AgentPane({
    * runs itself are run as with a plain send.
    */
   const submit = (now: boolean): void => {
-    if (!canSend || moving !== null) return;
+    if (!canSend || moving !== null || restarting) return;
     const text = draft;
     // `!command` where the session runs one (Codex, Pi): asked first, never sent as a message. Elsewhere it is text.
     const shell = parseShellCommand(text, view?.session?.capabilities, name, busy);
@@ -511,6 +518,26 @@ export function AgentPane({
       }
       setSendError(null);
       setShellAsk({ command: shell.command, excludeFromContext: shell.excludeFromContext, text });
+      return;
+    }
+    // `/restart`: the pane's own restart in place (main stops the harness and starts it again in this tab, resuming
+    // this conversation), never a message, whatever the session lists under that name. Refused with why while
+    // something would be cut, by the rule main checks again; the text stays in the box.
+    const reload = parseRestartCommand(text, view, link, slice?.restoring === true, name);
+    if (reload?.kind === 'refused') {
+      setSendError(reload.text);
+      return;
+    }
+    if (reload) {
+      if (images.length > 0) {
+        setSendError('Images go with a message, not a command: remove them to run the command');
+        return;
+      }
+      edit('');
+      setSendError(null);
+      setNote(null);
+      setCommandNote(null);
+      restartInPlace(text);
       return;
     }
     // `/cd <directory>`: the pane's own move (main restarts the harness there, resuming), never a message. A session
@@ -788,6 +815,28 @@ export function AgentPane({
       .finally(() => setRestarting(false));
   };
 
+  /**
+   * A typed `/restart` (docs/design/agent-pane-controls.md "Restart in place"): main checks the restart rule and the
+   * directory's approval again, stops the harness and starts it again in this tab resuming this conversation; the new
+   * view says so in the transcript. A refusal changes nothing and puts the typed text back in the message box.
+   */
+  const restartInPlace = (text: string): void => {
+    if (restarting) return;
+    setRestarting(true);
+    setCommandNote(`Restarting ${name}…`);
+    void agentCockpit.agent
+      .reload(ref)
+      .then(
+        () => setCommandNote(null),
+        (err: unknown) => {
+          setCommandNote(null);
+          useDraftStore.getState().append(projectId, agentId, text);
+          failed(err);
+        },
+      )
+      .finally(() => setRestarting(false));
+  };
+
   /** Fork into a new tab (main checks consent and takes the directory and session from this one); it is selected. */
   const fork = (): void => {
     if (forking) return;
@@ -988,6 +1037,21 @@ export function AgentPane({
     }
     return false;
   };
+  /** Background work the pane can stop, from the transcript's own running rows (drawn with the composer, so only live). */
+  const stoppable = session?.capabilities.stopBackground === true ? entries : [];
+  const background = stoppable.flatMap((e) => (e.type === 'item' && e.item.status === 'running' && e.item.meta?.['background'] === true ? [e.item] : []));
+  const backgroundRow = (
+    <BackgroundRow
+      commands={background.filter((i) => i.kind === 'command')}
+      subagents={background.filter((i) => i.kind === 'subagent').length}
+      onStop={(itemId) => agentCockpit.agent.stopTask(ref, itemId)}
+      onStopAll={() => agentCockpit.agent.stopBackground(ref)}
+    />
+  );
+  const sentNow =
+    session?.capabilities.withdrawSendNow === true ? (
+      <SentNowMessages items={view?.sendNow ?? []} onWithdraw={(id) => agentCockpit.agent.withdrawSendNow(ref, id)} />
+    ) : null;
   const queued = (
     <QueuedMessages
       items={queue}
@@ -1327,9 +1391,18 @@ export function AgentPane({
             onModel={(id) => void agentCockpit.agent.setModel(ref, id).catch(failed)}
             settings={view?.settings ?? []}
             restartBlocker={view ? restartBlocker(view, link, slice?.restoring === true) : 'not-attached'}
-            onSetting={(id, value, confirmed) =>
-              void (confirmed ? agentCockpit.agent.setSetting(ref, id, value, true) : agentCockpit.agent.setSetting(ref, id, value)).catch(failed)
-            }
+            settingsLocked={restarting || moving !== null ? SETTINGS_LOCKED_TEXT : null}
+            onSetting={(id, value, confirmed) => {
+              // A pick that restarts the harness (agy's Skip permissions, Pi's tools) holds the pickers until it ran.
+              const current = view?.settings.find((st) => st.id === id)?.current ?? '';
+              const restarts = settingChangeRestarts(id, current, value);
+              if (restarts) setRestarting(true);
+              void (confirmed ? agentCockpit.agent.setSetting(ref, id, value, true) : agentCockpit.agent.setSetting(ref, id, value))
+                .catch(failed)
+                .finally(() => {
+                  if (restarts) setRestarting(false);
+                });
+            }}
             usage={view?.usage ?? null}
             usageShown={usageShown}
             {...(view?.session?.capabilities.fileMentions === true && live
@@ -1353,7 +1426,13 @@ export function AgentPane({
                 <ExtensionStatusRow status={view?.extensionStatus} />
               </>
             }
-            queued={queued}
+            queued={
+              <>
+                {backgroundRow}
+                {sentNow}
+                {queued}
+              </>
+            }
             {...(steers && busy ? { sendNowHint: nowKeyLabel } : {})}
             shellHint={!!view?.session?.capabilities.shell && !view.session.capabilities.shell.refusal}
             {...(cdAsk && slice?.harness

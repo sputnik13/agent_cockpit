@@ -52,6 +52,9 @@ import { isOrphanAgentPane } from '../agent/orphanAgentPanes';
 import { mayTakeFocusAutomatically } from '../globalArea/areaFocus';
 import { isOffHomeScope, projectOfScope } from '../windows/scopes';
 import { CloseIcon, RefreshIcon } from '../ui/icons';
+import { LOCAL_HOST_ID } from '@shared/hostProject/keys';
+import { createTerminalAt } from '../windows/createTerminal';
+import { useNavigationStore } from '../workspace/navigationStore';
 
 export { orderedMuxWindows };
 
@@ -118,6 +121,18 @@ if (typeof window !== 'undefined') {
     if (d.kind === 'terminal')
       settleMuxRootKey(d.projectId, d.key, { message: `The terminal could not be started: ${d.message}`, logged: d.logged });
   });
+}
+
+/**
+ * A harness window in a project with no window to start from: asked of main, on the project folder's host. Resolves
+ * to the new pane key (also when the project changed meanwhile, so the caller can end it); rejects with main's reason.
+ */
+async function createHarnessWindowByMain(projectId: string, harness: HarnessTerminalSpec): Promise<string> {
+  const { cwd, toolAccess: _mainSetsIt, ...session } = harness;
+  const hostId = useNavigationStore.getState().scopes[projectId]?.home?.hostId ?? LOCAL_HOST_ID;
+  const outcome = await createTerminalAt(projectId, hostId, cwd, () => isShownScope(projectId), session);
+  if (!outcome.ok) throw new Error(outcome.message);
+  return outcome.created.terminalId;
 }
 
 /**
@@ -708,10 +723,12 @@ function MuxTerminalPanel({
     if (!activeId) return Promise.resolve(null);
     const sourceId = currentMuxSource();
     if (!sourceId) {
-      // No window to start from. When the project has none at all (the last one was closed), a plain create starts
-      // a root shell, the way the first look at a project does. A harness window needs an existing window to start
-      // from: with none it is refused here, and the two-views toggle is not offered then (TerminalWorkspace).
-      if (harness || snapshotHasTerminal(interactiveTopology(latestMuxTopology(activeId)))) return Promise.resolve(null);
+      // No window to open one next to (a fresh project, agent tabs only, the last terminal closed): main creates the
+      // harness window itself (`windows:create`, which guards it and rejects with why).
+      if (harness) return createHarnessWindowByMain(activeId, harness);
+      // When the project has no window at all (the last one was closed), a plain create starts a root shell, the way
+      // the first look at a project does.
+      if (snapshotHasTerminal(interactiveTopology(latestMuxTopology(activeId)))) return Promise.resolve(null);
       return Promise.resolve(startMuxRoot(directory));
     }
     const key = reserveMuxKey(activeId);
@@ -1125,11 +1142,11 @@ function MuxTerminalPanel({
           createMuxSplit(result.action.direction);
           break;
         case 'window.close': {
-          // A harness window asks first, exactly like closing its strip tab (the workspace owns that dialog). Only the
-          // home body asks: the workspace's tabs are matched by daemon window id, and an attachment's daemon numbers
-          // its windows on its own, so its window-2 is not the home's window-2. An attachment closes its own.
+          // A harness window asks first, exactly like closing its strip tab (the workspace owns that dialog). The ask
+          // is by terminal scope: every daemon numbers its windows on its own, so an attachment's window-2 is not the
+          // home's window-2.
           const target = activeWindowRef.current;
-          if (!(target && !scopeId && closeUnifiedHarnessTerminal(projectOfScope(activeId), target.windowId))) closeMuxWindow();
+          if (!(target && closeUnifiedHarnessTerminal(activeId, target.windowId))) closeMuxWindow();
           break;
         }
         case 'pane.zoom.toggle':

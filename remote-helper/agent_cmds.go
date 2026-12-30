@@ -117,7 +117,7 @@ func runAgentStart(args []string, stdin io.Reader, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "agent-start:", refusal)
 		return 1
 	}
-	if _, err = exec.LookPath(spec.Harness); err != nil {
+	if _, _, err = harnessBinary(spec.Harness); err != nil {
 		fmt.Fprintln(stderr, "agent-start:", err)
 		return 1
 	}
@@ -224,6 +224,7 @@ type listedBroker struct {
 	ExitCode    int       `json:"exitCode"`
 	NextSeq     uint64    `json:"nextSeq"`
 	DataDir     string    `json:"dataDir,omitempty"` // agy: its data directory on this host; absent from an older helper
+	Binary      string    `json:"binary,omitempty"`  // grok: the real path of the binary it started; absent for the others
 }
 
 // runAgentList is `helper agent-list --profile <hash>`: one JSON object with this
@@ -245,7 +246,7 @@ func runAgentList(args []string, out, stderr io.Writer) int {
 				continue
 			}
 			list = append(list, listedBroker{
-				ID: b.Meta.ID, SessionID: b.Meta.SessionID, ProjectID: b.Meta.ProjectID, Root: b.Meta.ProjectRoot, Title: b.Meta.Title, TrustKeys: b.Meta.TrustKeys, TrustLevel: b.Meta.TrustLevel, AllowBypass: b.Meta.AllowBypass, DataDir: b.Meta.DataDir, Harness: b.Meta.Harness,
+				ID: b.Meta.ID, SessionID: b.Meta.SessionID, ProjectID: b.Meta.ProjectID, Root: b.Meta.ProjectRoot, Title: b.Meta.Title, TrustKeys: b.Meta.TrustKeys, TrustLevel: b.Meta.TrustLevel, AllowBypass: b.Meta.AllowBypass, DataDir: b.Meta.DataDir, Binary: b.Meta.Binary, Harness: b.Meta.Harness,
 				StartedAt: b.Meta.StartedAt, Pid: b.Meta.Pid, Live: b.Live, Reachable: b.Reachable,
 				Attached: b.Reply.Attached, Exited: b.Reply.Exited, ExitCode: b.Reply.ExitCode, NextSeq: b.Reply.NextSeq,
 			})

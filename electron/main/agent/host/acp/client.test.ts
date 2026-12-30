@@ -2,7 +2,7 @@
 /** The ACP client's one write site: the allowlist, its ids, and answers only to what agy asked (AT32, AT33). */
 import { describe, expect, it, vi } from 'vitest';
 import { AcpClient, AcpTimeoutError, type AcpHandlers } from './client';
-import { ACP_CLIENT_NOTIFICATIONS, ACP_CLIENT_REQUESTS, AcpError, boundedName } from './protocol';
+import { ACP_CLIENT_NOTIFICATIONS, ACP_CLIENT_REQUESTS, AcpError, acpTableFor, boundedName } from './protocol';
 import { brokerAcpTransport, type AcpLine, type AcpTransport, type AcpViewEnd } from './transport';
 import type { AttachHandlers, BrokerClient } from '../broker';
 
@@ -34,7 +34,7 @@ class Wire implements AcpTransport {
 function make(timeoutMs?: number): { w: Wire; c: AcpClient; h: { [K in keyof AcpHandlers]: ReturnType<typeof vi.fn> } } {
   const w = new Wire();
   const h = { notification: vi.fn(), request: vi.fn(), record: vi.fn(), gap: vi.fn(), exit: vi.fn() };
-  const c = new AcpClient(w, 'n0nce', h as unknown as AcpHandlers, timeoutMs);
+  const c = new AcpClient(w, 'n0nce', h as unknown as AcpHandlers, timeoutMs, acpTableFor('agy'));
   return { w, c, h };
 }
 

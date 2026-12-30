@@ -15,6 +15,7 @@ import {
   HARNESS_IDS,
   HARNESS_LABELS,
   type AgentAvailability,
+  type HarnessAvailability,
   type AgentPushEvent,
   type AgentReply,
   type AgentSessionInfo,
@@ -109,6 +110,15 @@ export interface AgentIpcDeps {
   terminalSessions: () => Promise<Array<{ harness: string; sessionId: string }>>;
   /** Which terminal tabs main did not read may hold the session (the delete dialog says so). */
   terminalCaveats: () => Promise<TerminalCaveats>;
+  /**
+   * The harness windows of the cockpit-mux daemon on the host of a REMOTE presence (asked only when `isRemote`).
+   * Rejects when not known; a daemon that does not run holds nothing.
+   */
+  hostTerminalSessions: (projectId: string, hostId?: string) => Promise<Array<{ harness: string; sessionId: string }>>;
+  /** That host's daemon is stopped with its store kept. */
+  hostMuxStopped: (projectId: string, hostId?: string) => Promise<boolean>;
+  /** Whether grok is on the host of a remote presence. Never rejects. */
+  hostGrok: (projectId: string, hostId?: string) => Promise<HarnessAvailability>;
   /** Main's confirm of an earlier session's delete (default: `confirmDeleteDialog`, a native dialog naming it). */
   confirmSessionDelete?: (harness: HarnessId, session: AgentSessionInfo, cwd: string) => Promise<boolean>;
   /** Main's confirm of a rewind (default: `confirmRewindDialog`, a native dialog saying what changes). */
@@ -148,6 +158,12 @@ export const TERMINAL_STANDING_CAVEAT =
 /** The caveat while no cockpit-mux daemon answers but its store is kept: a harness in one of its windows may run. */
 export const MUX_STOPPED_CAVEAT =
   'The cockpit-mux daemon is not running, so its terminal tabs were not checked: a session started in one may still be running, and the tab may offer to resume it.';
+
+/**
+ * The same for a remote session's host: no daemon answers there but its store is kept, or that could not be asked.
+ */
+export const HOST_MUX_STOPPED_CAVEAT =
+  'The cockpit-mux daemon on the session\u2019s host is not running, or could not be asked, so the terminal tabs there were not checked: a session started in one may still be running, and the tab may offer to resume it.';
 
 /** The dialog's terminal caveats: the standing one, and the stopped-daemon one when it applies or cannot be decided. */
 async function caveatLines(caveats: () => Promise<TerminalCaveats>): Promise<string[]> {
@@ -342,7 +358,7 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
     return { entries: await listConsent(deps.consentStore) };
   });
 
-  ipcMain.handle(Channels.agentAvailability, async (_e, req: { projectId?: string; hostId?: unknown }) => {
+  ipcMain.handle(Channels.agentAvailability, async (_e, req: { projectId?: string; hostId?: unknown; grok?: unknown }) => {
     const projectId = str(req?.projectId, 'projectId');
     const host = hostOf(projectId, req?.hostId);
     deps.assertLiveProject(projectId, host);
@@ -352,6 +368,10 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
       const availability = Object.fromEntries(HARNESS_IDS.map((h) => [h, { available: true }])) as AgentAvailability;
       const sdk = deps.claudeSdk?.state();
       if (sdk && sdk.status !== 'installed') availability.claude = { available: false, reason: claudeSdkReason(sdk), sdk };
+      // Grok has no adapter whose start would report it missing: its host is asked (`agent-which`, nothing run).
+      // That can take a while, so it is asked for on its own: the other harnesses never wait for it.
+      availability.grok =
+        req.grok === true ? await deps.hostGrok(projectId, host) : { available: false, reason: 'checking…', pending: true };
       return { availability };
     }
     return { availability: await deps.probe() };
@@ -381,10 +401,25 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
   // The earlier sessions and what each offers: sessionActions.ts (main gates the actions, never the renderer).
   // Every read below goes to the helper of the presence the request names (`host`): a session held on host-b is
   // found by asking host-b's helper, never the project folder's.
-  const holdOn = (host: string | undefined) => ({
+  /**
+   * The harness windows that hold sessions for a gate: this computer's daemon, and for a session on a remote host
+   * that host's too. Either read failing fails the gate.
+   */
+  const terminalsOn = async (projectId: string, host: string | undefined) => {
+    const local = await deps.terminalSessions();
+    if (!deps.isRemote(projectId, host)) return local;
+    return [...local, ...(await deps.hostTerminalSessions(projectId, host))];
+  };
+  const terminalCaveatsOn = async (projectId: string, host: string | undefined): Promise<string[]> => {
+    const lines = await caveatLines(deps.terminalCaveats);
+    if (!deps.isRemote(projectId, host)) return lines;
+    const stopped = await deps.hostMuxStopped(projectId, host).catch(() => true);
+    return stopped ? [...lines, HOST_MUX_STOPPED_CAVEAT] : lines;
+  };
+  const holdOn = (projectId: string, host: string | undefined) => ({
     brokers: (projectId: string) => onHost(host, () => manager.brokerSessions(projectId), (h) => manager.brokerSessions(projectId, h)),
     remembered: () => deps.heldSessions(),
-    terminals: () => deps.terminalSessions(),
+    terminals: () => terminalsOn(projectId, host),
     starting: (harness: HarnessId, sessionId: string) => manager.resumeStarting(harness, sessionId),
   });
   const listLocal = (h: HarnessId, dir: string, opts: { archived: boolean }) => deps.listSessions(h, dir, opts);
@@ -406,7 +441,7 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
           listLocal,
           listHost: listHostOn(host),
           markCockpit: (id, h, found) => onHost(host, () => manager.markCockpit(id, h, found), (at) => manager.markCockpit(id, h, found, at)),
-          ...holdOn(host),
+          ...holdOn(projectId, host),
           consentStore: deps.consentStore,
           consentScope: (id) => deps.consentScope(id, host),
         },
@@ -440,12 +475,12 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
           isRemote: (id) => deps.isRemote(id, host),
           listLocal,
           listHost: listHostOn(host),
-          ...holdOn(host),
+          ...holdOn(projectId, host),
           // On the window that asked (else the app's window).
           confirmDelete:
             deps.confirmSessionDelete ??
             (async (h, session, dir) =>
-              confirmDeleteDialog(senderWindow(e) ?? deps.getWindow(), h, session, dir, await caveatLines(deps.terminalCaveats))),
+              confirmDeleteDialog(senderWindow(e) ?? deps.getWindow(), h, session, dir, await terminalCaveatsOn(projectId, host))),
           actLocal: deps.sessionAction,
           actHost: (id, r) => onHost(host, () => manager.hostSessionAction(id, r), (at) => manager.hostSessionAction(id, r, at)),
         },
@@ -598,6 +633,29 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
       consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId, ref.hostId)),
     );
     return { ok: true as const };
+  });
+
+  /**
+   * A typed `/restart` of a running session (`BrokerAgentManager.reload`): the harness is stopped and started again in
+   * the same tab, on the host main's record names, resuming the conversation. Consent is checked again on that host,
+   * as for any start, before anything stops.
+   */
+  ipcMain.handle(Channels.agentReload, async (_e, req: Partial<PaneRef>) => {
+    const ref = paneRef(req);
+    deps.assertLiveProject(ref.projectId, ref.hostId);
+    const { resumed } = await manager.reload(ref, async (harness, root) => {
+      const resolved = await consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId, ref.hostId));
+      // The session may have gone while the directory was checked.
+      deps.assertLiveProject(ref.projectId, ref.hostId);
+      return resolved;
+    });
+    const scope = projectLogScope(ref.projectId);
+    logger.info('agent session restarted in place', {
+      context: 'agent',
+      event: 'agent.session.reloaded',
+      ...(scope ? { scope: { ...scope, window: ref.agentId, windowKind: 'agent' as const } } : {}),
+    });
+    return { resumed };
   });
 
   /** A person closed the tab: the only request that ends a session for good. */
@@ -831,6 +889,18 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
     return replied(manager.stopSubagent(ref, str(req?.itemId, 'itemId')));
   });
 
+  ipcMain.handle(Channels.agentTaskStop, (_e, req: Partial<PaneRef> & { itemId?: string }) => {
+    const ref = paneRef(req);
+    return replied(manager.stopBackgroundTask(ref, str(req?.itemId, 'itemId')));
+  });
+
+  ipcMain.handle(Channels.agentBackgroundStop, (_e, req: Partial<PaneRef>) => replied(manager.stopBackground(paneRef(req))));
+
+  ipcMain.handle(Channels.agentSendNowWithdraw, (_e, req: Partial<PaneRef> & { sendId?: string }) => {
+    const ref = paneRef(req);
+    return replied(manager.withdrawSendNow(ref, str(req?.sendId, 'sendId')));
+  });
+
   /**
    * The user's own `!command` (docs/design/agent-pane-controls.md "Shell escape"): the harness runs it with no sandbox
    * and full access, so only after the pane's confirm, as one plain line, in a directory the user approved for the
@@ -943,8 +1013,8 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
       otherHolders: (r, harness, sessionId) => manager.otherHolders(r, harness, sessionId),
       remembered: () => deps.heldSessions(),
       starting: (harness, sessionId) => manager.resumeStarting(harness, sessionId),
-      terminals: () => deps.terminalSessions(),
-      caveats: () => caveatLines(deps.terminalCaveats),
+      terminals: () => terminalsOn(ref.projectId, ref.hostId),
+      caveats: () => terminalCaveatsOn(ref.projectId, ref.hostId),
       remote: deps.isRemote(ref.projectId, ref.hostId),
       confirm: deps.confirmRewind ?? ((text) => confirmRewindDialog(senderWindow(e) ?? deps.getWindow(), text)),
     });

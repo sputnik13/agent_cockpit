@@ -509,7 +509,11 @@ export function useUnifiedStrip(
       : existing.filter((k) => k.startsWith('agent:'));
     useTerminalTabLabelsStore.getState().retain(projectId, [...keepTerminal, ...keepAgent]);
     // A harness terminal tab that is gone takes its link with it (a switch in flight re-adds its own).
-    if (pruneTerminals) useHarnessTabsStore.getState().retain(projectId, termIds);
+    // A window on another host keeps its link: its id is its record's, never reused.
+    if (pruneTerminals) {
+      const links = Object.keys(useHarnessTabsStore.getState().byProject[projectId] ?? {});
+      useHarnessTabsStore.getState().retain(projectId, [...termIds, ...links.filter(isOffHomeTabId)]);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `termIdsKey` is the content of `termIds`
   }, [projectId, termAuthoritative, termIdsKey, agentAuthoritative, agentSlice, recorded]);
 

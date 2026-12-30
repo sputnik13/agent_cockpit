@@ -204,7 +204,7 @@ func TestAgentThreadsPiRefusesALinkedSessionDirectoryAndToleratesNone(t *testing
 	}
 }
 
-func TestAgentThreadsPiReadsALargeSessionAtItsEdgesAndHonoursTheSessionDirVariable(t *testing.T) {
+func TestAgentThreadsPiReadsALargeSessionAndHonoursTheSessionDirVariable(t *testing.T) {
 	cwd := realPathOf(t.TempDir())
 	piHome(t, cwd)
 	own := t.TempDir()
@@ -218,6 +218,36 @@ func TestAgentThreadsPiReadsALargeSessionAtItsEdgesAndHonoursTheSessionDirVariab
 	r, code, errs := threadsOf(t, "pi", cwd)
 	if code != 0 || len(r.Sessions) != 1 || r.Sessions[0].Title != "At the end" {
 		t.Fatalf("code %d %s %+v", code, errs, r.Sessions)
+	}
+}
+
+// Pi takes the last session name anywhere in a file, so the list must too.
+func TestAgentThreadsPiTitlesASessionByItsLastNameWhereverItIs(t *testing.T) {
+	cwd := realPathOf(t.TempDir())
+	dir := piHome(t, cwd)
+	pad := piEntry("p", "a", "assistant", strings.Repeat("x", 2*threadEdge))
+	tooLong := piEntry("l", "a", "assistant", strings.Repeat("x", 2*piLineMax))
+	named := func(name string) string {
+		return `{"type":"session_info","id":"n","parentId":"a","name":"` + name + `"}`
+	}
+	for name, c := range map[string]struct {
+		entries []string
+		title   string
+	}{
+		"a name set between the two ends":          {[]string{piEntry("a", "", "user", "first words"), pad, named("middle"), pad}, "middle"},
+		"a later name replaces an earlier one":     {[]string{piEntry("a", "", "user", "first words"), named("old"), pad, named("new"), pad}, "new"},
+		"a cleared name falls back to the message": {[]string{piEntry("a", "", "user", "first words"), named("old"), pad, named(""), pad}, "first words"},
+		"a name after a line too long to read":     {[]string{piEntry("a", "", "user", "first words"), tooLong, named("after")}, "after"},
+		"a first message past the head":            {[]string{pad, piEntry("a", "p", "user", "late words")}, "late words"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := piSessionFile(t, dir, cwd, piID1, c.entries)
+			defer os.Remove(path)
+			r, code, errs := threadsOf(t, "pi", cwd)
+			if code != 0 || len(r.Sessions) != 1 || r.Sessions[0].Title != c.title {
+				t.Fatalf("code %d %s %+v", code, errs, r.Sessions)
+			}
+		})
 	}
 }
 

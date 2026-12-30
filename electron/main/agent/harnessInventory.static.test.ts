@@ -4,7 +4,7 @@
  * harness-versus-cockpit mapping cannot drift in shape from what it claims ("Keeping this current" there):
  *
  * - under "### Matrix" every `|` block is a well-formed table (a header, a delimiter row, rows), every table has
- *   exactly the columns Capability, Claude, Codex, Pi, agy, Notes, and the tables and their rows are exactly
+ *   exactly the columns Capability, Claude, Codex, Pi, agy, Grok, Notes, and the tables and their rows are exactly
  *   {@link MATRIX} (so a table deleted, split by a blank line, renamed, or a row added, dropped, renamed, moved or
  *   repeated fails; a deliberate change edits MATRIX with the document), every row having one cell per column;
  * - every harness cell is `<status> <mark>` from the closed sets below, and those sets are exactly the ones the
@@ -12,7 +12,7 @@
  * - a `decided-against` cell's row links its rationale;
  * - every link to an anchor of the document in the section resolves to one of its headings;
  * - every table row that names a version-floor constant states the constant's value in the code, and both the
- *   "Version floors" table and the "Version basis" table name all four.
+ *   "Version floors" table and the "Version basis" table name all five.
  *
  * It does not see whether a cell is still true of the code: that is the rule in the document and in CLAUDE.md.
  * Each rule is also run against a broken copy of the document below, so a rule that stops checking fails here.
@@ -22,6 +22,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { AGY_MIN_VERSION } from '@shared/agent/agy';
 import { CLAUDE_MIN_VERSION } from '@shared/agent/claude';
+import { GROK_MIN_VERSION } from '@shared/agent/grok';
 import { PI_MIN_VERSION } from '@shared/agent/pi';
 import { CODEX_MIN_VERSION } from './host/codex/protocol';
 
@@ -31,7 +32,7 @@ const DOC = readFileSync(
 );
 
 const SECTION = 'At a glance';
-const HEADER = ['Capability', 'Claude', 'Codex', 'Pi', 'agy', 'Notes'];
+const HEADER = ['Capability', 'Claude', 'Codex', 'Pi', 'agy', 'Grok', 'Notes'];
 const STATUSES = ['control', 'pane', 'typed', 'plumbing', 'gap', 'n/a', 'decided-against'];
 const MARKS = ['T', 'F', 'P', 'L', '-'];
 const FLOORS: Record<string, string> = {
@@ -39,6 +40,7 @@ const FLOORS: Record<string, string> = {
   CODEX_MIN_VERSION,
   PI_MIN_VERSION,
   AGY_MIN_VERSION,
+  GROK_MIN_VERSION,
 };
 
 /**
@@ -52,6 +54,7 @@ const MATRIX: readonly (readonly [string, readonly string[]])[] = [
       'Start a new session',
       'Resume an earlier session',
       'Restart, restore after reconnect',
+      'Restart in place (`/restart`)',
       'List earlier sessions',
       'History on resume',
       'Fork into a new tab',
@@ -321,14 +324,14 @@ function matrixProblems(doc: string): string[] {
         problems.push(`"${at}" has ${row.length} cells, expected ${HEADER.length}`);
         continue;
       }
-      for (let i = 1; i <= 4; i++) {
+      for (let i = 1; i <= HEADER.length - 2; i++) {
         const cell = row[i]!;
         const m = /^(\S+) (\S+)$/.exec(cell);
         if (!m || !STATUSES.includes(m[1]!) || !MARKS.includes(m[2]!)) {
           problems.push(
             `"${at}", ${HEADER[i]}: "${cell}" is not "<status> <mark>" of the closed sets`,
           );
-        } else if (m[1] === 'decided-against' && !/\]\([^)]+\)/.test(row[5]!)) {
+        } else if (m[1] === 'decided-against' && !/\]\([^)]+\)/.test(row[HEADER.length - 1]!)) {
           problems.push(
             `"${at}", ${HEADER[i]}: decided-against with no link to its rationale in Notes`,
           );
@@ -381,9 +384,9 @@ describe('agent-harness-inventory.md "At a glance"', () => {
     expect(matrixProblems(DOC)).toEqual([]);
   });
 
-  it('pins the matrix: 9 tables, 70 capability families, each with a cell for all four harnesses', () => {
+  it('pins the matrix: 9 tables, 71 capability families, each with a cell for all five harnesses', () => {
     expect(MATRIX).toHaveLength(9);
-    expect(MATRIX.flatMap(([, rows]) => rows)).toHaveLength(70);
+    expect(MATRIX.flatMap(([, rows]) => rows)).toHaveLength(71);
   });
 
   describe('each rule fails on a broken copy', () => {
@@ -422,8 +425,8 @@ describe('agent-harness-inventory.md "At a glance"', () => {
     });
     it('a missing harness column', () => {
       const doc = DOC.replace(
+        '| Capability | Claude | Codex | Pi | agy | Grok | Notes |\n| --- | --- | --- | --- | --- | --- | --- |\n| Start a new session',
         '| Capability | Claude | Codex | Pi | agy | Notes |\n| --- | --- | --- | --- | --- | --- |\n| Start a new session',
-        '| Capability | Claude | Codex | Pi | Notes |\n| --- | --- | --- | --- | --- |\n| Start a new session',
       );
       expect(doc).not.toBe(DOC);
       fails(doc, /has the columns/);
@@ -431,10 +434,10 @@ describe('agent-harness-inventory.md "At a glance"', () => {
     it('a row missing a cell', () => {
       fails(
         broken(
+          '| Interrupt | control T | control T | control F | control F | control F | |',
           '| Interrupt | control T | control T | control F | control F | |',
-          '| Interrupt | control T | control T | control F | |',
         ),
-        /has 5 cells, expected 6/,
+        /has 6 cells, expected 7/,
       );
     });
     it('a row with no capability name', () => {
@@ -473,8 +476,8 @@ describe('agent-harness-inventory.md "At a glance"', () => {
     });
     it('a matrix table with a column dropped and a bad cell', () => {
       const doc = broken(
-        '**MCP**\n\n| Capability | Claude | Codex | Pi | agy | Notes |\n| --- | --- | --- | --- | --- | --- |',
-        '**MCP**\n\n| Feature | Claude | Codex | Pi | Notes |\n| --- | --- | --- | --- | --- |',
+        '**MCP**\n\n| Capability | Claude | Codex | Pi | agy | Grok | Notes |\n| --- | --- | --- | --- | --- | --- | --- |',
+        '**MCP**\n\n| Feature | Claude | Codex | Pi | agy | Notes |\n| --- | --- | --- | --- | --- | --- |',
       ).replace('| MCP sign-in | n/a - |', '| MCP sign-in | bogus - |');
       fails(doc, /has the columns/);
     });
@@ -490,8 +493,8 @@ describe('agent-harness-inventory.md "At a glance"', () => {
     it('a stray row after a table, past a blank line', () => {
       fails(
         broken(
-          '| Errors, retries, refusals | pane T | pane T | pane T | pane T | notices in the transcript |\n',
-          '| Errors, retries, refusals | pane T | pane T | pane T | pane T | notices in the transcript |\n\n| Stray | control T | control T | control T | control T | |\n',
+          '| Errors, retries, refusals | pane T | pane T | pane T | pane T | pane T | notices in the transcript |\n',
+          '| Errors, retries, refusals | pane T | pane T | pane T | pane T | pane T | notices in the transcript |\n\n| Stray | control T | control T | control T | control T | control T | |\n',
         ),
         /a `\|` block that is not a table: \| Stray/,
       );
@@ -499,8 +502,8 @@ describe('agent-harness-inventory.md "At a glance"', () => {
     it('a junk short row inside a table', () => {
       fails(
         broken(
-          '| Interrupt | control T | control T | control F | control F | |\n',
-          '| Interrupt | control T | control T | control F | control F | |\n| Junk | |\n',
+          '| Interrupt | control T | control T | control F | control F | control F | |\n',
+          '| Interrupt | control T | control T | control F | control F | control F | |\n| Junk | |\n',
         ),
         /"Junk" has 2 cells/,
       );
@@ -508,8 +511,8 @@ describe('agent-harness-inventory.md "At a glance"', () => {
     it('a duplicate capability name', () => {
       fails(
         broken(
-          '| Interrupt | control T | control T | control F | control F | |\n',
-          '| Interrupt | control T | control T | control F | control F | |\n| Interrupt | control T | control T | control F | control F | |\n',
+          '| Interrupt | control T | control T | control F | control F | control F | |\n',
+          '| Interrupt | control T | control T | control F | control F | control F | |\n| Interrupt | control T | control T | control F | control F | control F | |\n',
         ),
         /"Interrupt" is listed twice/,
       );
@@ -532,6 +535,11 @@ describe('agent-harness-inventory.md "At a glance"', () => {
     });
     it('a floors table that leaves a harness out', () => {
       fails(broken(/\n\| `AGY_MIN_VERSION` \| [^\n]+/, ''), /does not name AGY_MIN_VERSION/);
+      fails(broken(/\n\| `GROK_MIN_VERSION` \| [^\n]+/, ''), /does not name GROK_MIN_VERSION/);
+      fails(
+        broken(/\n\| Cockpit Grok floor `GROK_MIN_VERSION` [^\n]*/, ''),
+        /Version basis table does not name `GROK_MIN_VERSION`/,
+      );
     });
   });
 });

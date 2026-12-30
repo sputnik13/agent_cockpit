@@ -302,6 +302,9 @@ function appRun(): void {
     sessionAction: async () => undefined,
     heldSessions: () => facts.heldSessions(),
     terminalSessions: async () => [],
+    hostTerminalSessions: async () => [],
+    hostMuxStopped: async () => false,
+    hostGrok: async () => ({ available: false, reason: "grok was not found on that host" }),
     terminalCaveats: async () => ({ muxStopped: false }),
     assertLiveProject: (projectId, hostId) => {
       if (!up.has(`${projectId} ${hostId ?? HOME}`)) throw new Error('no live session');
@@ -449,6 +452,37 @@ describeAll('agents on a host other than the project folder’s (IPC to a real h
     // The restart resumed the conversation on that host.
     expect(fakeLog(dir).some((l) => l.includes('"method":"thread/resume"') && l.includes('thread-1'))).toBe(true);
     expect(recordHost(agentId)).toBe(AWAY);
+    await call(Channels.agentClose, { projectId: P, agentId });
+  });
+
+  it('T-CH3: a typed /restart there is checked against that host’s approval and restarts the live session on that host only', async () => {
+    const dir = dirOn(rootB);
+    await approve('codex', dir, AWAY);
+    const { agentId } = await startOn(AWAY, dir);
+    const ref = { projectId: P, agentId };
+    await until(() => idle(ref), 'up');
+    await call(Channels.agentSend, { projectId: P, agentId, text: 'hello' });
+    await until(() => count(dir, 'turn/start') === 1 && idle(ref), 'a turn (the session has a conversation)');
+    const before = (await clientB.list()).find((b) => b.id === agentId)!;
+    // That host's approval withdrawn (this computer's of the same path counts for nothing): refused, nothing stopped.
+    settings = normalizeSettings({ ...settings, agentConsent: DEFAULT_SETTINGS.agentConsent });
+    await approve('codex', dir);
+    helperAsked = [];
+    expect(isConsentRequired(await call(Channels.agentReload, { projectId: P, agentId }).catch((e: unknown) => e))).toBe(true);
+    expect((await clientB.list()).find((b) => b.id === agentId)).toMatchObject({ pid: before.pid, live: true });
+    expect(helperAsked.filter((h) => h.startsWith('start:'))).toEqual([]);
+    await approve('codex', dir, AWAY);
+    helperAsked = [];
+    await expect(call(Channels.agentReload, { projectId: P, agentId })).resolves.toEqual({ resumed: true });
+    await until(() => idle(ref), 'up again');
+    const now = (await clientB.list()).find((b) => b.id === agentId && b.live && !b.exited)!;
+    expect(now.pid).not.toBe(before.pid);
+    expect(await idsOn(clientB)).toEqual([agentId]);
+    expect(await idsOn(clientA)).toEqual([]);
+    expect(helperAsked.every((h) => h === AWAY || h === `start:${AWAY}`)).toBe(true);
+    expect(fakeLog(dir).some((l) => l.includes('"method":"thread/resume"') && l.includes('thread-1'))).toBe(true);
+    expect(recordHost(agentId)).toBe(AWAY);
+    expect(facts.on(AWAY).get(P, agentId)).toMatchObject({ cwd: dir, sessionId: 'thread-1' });
     await call(Channels.agentClose, { projectId: P, agentId });
   });
 

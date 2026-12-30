@@ -2,8 +2,17 @@
  * Which harnesses are available, and a harness's prior sessions for a directory. Both are reads
  * with no session: the adapters answer in the app's own process (no host process is involved).
  */
-import { HARNESS_IDS, HARNESS_LABELS, type AgentAvailability, type AgentSessionInfo, type HarnessId } from '@shared/agent/types';
+import {
+  HARNESS_LABELS,
+  NATIVE_HARNESS_IDS,
+  type AgentAvailability,
+  type AgentSessionInfo,
+  type HarnessAvailability,
+  type HarnessId,
+} from '@shared/agent/types';
+import { GROK_EXE_UNUSABLE, isLaunchableExe } from '@shared/agent/terminalCommand';
 import { SESSION_ACTIONS, withActions, type AgentSessionAction } from '@shared/agent/sessionActions';
+import { findGrokExe, GROK_NOT_FOUND } from './grokExe';
 import { adapterFor } from './host/adapters';
 
 const TIMEOUT_MS = 20_000;
@@ -52,13 +61,27 @@ export async function localSessionAction(
   await adapter.sessionAction(root, id, action, archived);
 }
 
+const UNFINISHED = { available: false as const, reason: 'the availability check did not finish' };
+
+/**
+ * Grok's availability is the executable rule, with no binary run (its adapter's probe runs nothing either: grok's
+ * version is checked by a session's own start). It never rejects, so a failure here leaves the other harnesses'
+ * answer as it is.
+ */
+async function probeGrok(): Promise<HarnessAvailability> {
+  try {
+    const exe = await findGrokExe();
+    if (exe === null) return { available: false, reason: GROK_NOT_FOUND };
+    return isLaunchableExe(exe) ? { available: true } : { available: false, reason: GROK_EXE_UNUSABLE };
+  } catch {
+    return UNFINISHED;
+  }
+}
+
 /** Which harnesses are available. A harness that does not answer in time is unavailable. */
 export async function probeHarnesses(): Promise<AgentAvailability> {
   const entries = await Promise.all(
-    HARNESS_IDS.map(async (id) => [
-      id,
-      await within(adapterFor(id).probe(), { available: false as const, reason: 'the availability check did not finish' }),
-    ]),
+    NATIVE_HARNESS_IDS.map(async (id) => [id, await within(id === 'grok' ? probeGrok() : adapterFor(id).probe(), UNFINISHED)]),
   );
   return Object.fromEntries(entries) as AgentAvailability;
 }

@@ -18,8 +18,12 @@
  *   (the window's first terminal pane at the last listing) is known. So if, between the last listing of one run
  *   and the first of the next, the window's recorded pane closes, the window is recorded again as a new record and
  *   the old one stays as a tab whose window the host no longer lists (the user can forget it then).
- * - A record is DELETED only by a confirmed user close of its window ({@link TerminalRecorder.closed}, after the
- *   daemon destroyed it). {@link TerminalRecorder.forget} only marks it `closed_at`, and only when the host is known
+ * - A record is DELETED by a confirmed user close of its window ({@link TerminalRecorder.closed}, after the daemon
+ *   destroyed it), or when a terminal of it on another host EXITED on its own and a complete listing taken after the
+ *   exit shows no window of it ({@link TerminalRecorder.exited}; its pane keys are then never recorded again, so a
+ *   listing answered late cannot bring the tab back). A daemon crash or a lost connection is no exit. A pane that
+ *   exited while nothing was attached to it reports no exit until something attaches, and its record stays.
+ *   {@link TerminalRecorder.forget} only marks it `closed_at`, and only when the host is known
  *   to be unable to destroy the window (the attachment is not connected, or a complete listing since it connected no
  *   longer shows it); a closed-marked record is never recorded again or rewritten by a later listing that still shows
  *   the window, and is not offered as a tab.
@@ -96,6 +100,9 @@ const DIRECTORY_HINTS_MAX = 256;
 /** How many pane keys seen in a recorded window are remembered (beyond it the oldest is dropped). */
 const PANE_ALIASES_MAX = 4096;
 
+/** How many pane keys of exited windows are remembered so a late listing does not record them again. */
+const EXITED_KEYS_MAX = 1024;
+
 /** Why a forget was refused, or that it marked the record closed. */
 export type ForgetOutcome = 'closed' | 'host-can-destroy' | 'unknown' | 'not-found';
 
@@ -109,6 +116,8 @@ export class TerminalRecorder {
   private readonly aliases = new Map<string, string>();
   /** The records the latest listing of each scope showed (what its host can destroy now). */
   private readonly present = new Map<string, Set<string>>();
+  /** The pane keys of windows that ended on their own, by `scopeId NUL paneKey`: never recorded again. */
+  private readonly ended = new Set<string>();
   /** The folder of each pane a move just took out of its project, by `hostId NUL paneKey`, until it is moved in. */
   private readonly movedFolders = new Map<string, string>();
 
@@ -201,6 +210,8 @@ export class TerminalRecorder {
           const ref = terminalWindowRef(window);
           if (ref === null) continue;
           const keys = window.panes.map((p) => p.key);
+          // A listing answered before the exit that removed this window's record but read after it.
+          if (keys.some((k) => this.ended.has(`${scopeId}\0${k}`))) continue;
           const match = this.matchOf(scopeId, keys, byRef, byId);
           // One window that cannot be written is skipped (and reported); the others are still recorded.
           try {
@@ -277,6 +288,42 @@ export class TerminalRecorder {
       }
       this.aliases.set(at, recordId);
     }
+  }
+
+  /**
+   * The terminal with pane key `paneKey` of scope `scopeId` exited on its own (not a daemon crash, not a lost
+   * connection), and `snapshot` is a complete listing of that scope taken after it. The record of its window leaves
+   * when the listing shows no window matching it by `backendRef` or by any pane key seen in it: a split window with a
+   * live pane keeps its record (which follows the window, as on any listing). A closed-marked record is left as it
+   * is, and a home scope has nothing to remove. Harmless to repeat, and beside a user close of the same window.
+   */
+  exited(scopeId: string, paneKey: string, snapshot: MuxTopologySnapshot): void {
+    const scope = parseTerminalScopeId(scopeId);
+    if (!scope || scope.hostId === null) return;
+    this.listed(scopeId, snapshot);
+    try {
+      const recordId = this.aliases.get(`${scopeId}\0${paneKey}`);
+      const record = this.records(scope.projectId, scope.hostId).find((r) => r.backendRef === paneKey || r.id === recordId);
+      if (!record || record.closedAt !== null) return;
+      const prefix = `${scopeId}\0`;
+      const keys = new Set([paneKey, ...(record.backendRef !== null ? [record.backendRef] : [])]);
+      for (const [at, id] of this.aliases) if (id === record.id) keys.add(at.slice(prefix.length));
+      const shown = snapshot.sessions.some((s) => s.windows.some((w) => w.panes.some((p) => keys.has(p.key))));
+      if (shown || !deleteWindowOn(this.deps.db(), record.id)) return;
+      this.present.get(scopeId)?.delete(record.id);
+      for (const key of keys) {
+        this.aliases.delete(`${prefix}${key}`);
+        if (this.ended.size >= EXITED_KEYS_MAX) {
+          const oldest = this.ended.values().next().value;
+          if (oldest !== undefined) this.ended.delete(oldest);
+        }
+        this.ended.add(`${prefix}${key}`);
+      }
+    } catch (err) {
+      this.deps.warn?.(`exited terminal window record not removed: ${errorText(err)}`);
+      return;
+    }
+    this.deps.changed(scope.projectId);
   }
 
   /**

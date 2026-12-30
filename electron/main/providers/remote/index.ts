@@ -19,7 +19,9 @@ import type {
   TerminalDataHandler,
   TerminalExitHandler,
   TerminalHandle,
+  HarnessTerminalInfo,
   HarnessTerminalSupport,
+  ResumeExpectation,
   TerminalOpenOptions,
   WatchHandler,
   WatchSubscription,
@@ -123,7 +125,11 @@ function connectFailureDetail(err: unknown): string {
   return phase && phase !== 'connect' ? `[${phase}] ${msg}` : msg;
 }
 
-const HARNESS_TERMINAL_LOCAL_ONLY = 'a harness terminal window is available for local projects only';
+/**
+ * A harness window on this host runs only the executable main resolved there (`guardHarnessSpec`, `agent-which`):
+ * the pane starts with the daemon's environment, and a bare name is never run.
+ */
+const HARNESS_NEEDS_HOST_PATH = 'the harness was not started: its path on this host is not known';
 
 export class RemoteProvider extends ProviderBase<HostMuxView> implements WorkspaceProvider {
   readonly kind: ProjectKind = 'remote';
@@ -171,6 +177,18 @@ export class RemoteProvider extends ProviderBase<HostMuxView> implements Workspa
    */
   locationSftp(hostKey: string): LocationSftp | null {
     return this.phase === 'ready' && this.host.isUp() && this.host.key === hostKey ? this.transport : null;
+  }
+
+  /** The harness windows of this host's running daemon (every project's); rejects unless this project is connected. */
+  async harnessWindowSessions(): Promise<Array<{ harness: string; sessionId: string; projectId: string; paneId: string }>> {
+    if (this.phase !== 'ready') throw new Error(`the project is not connected to ${this.agentHostKey()}`);
+    return this.host.harnessWindows();
+  }
+
+  /** No daemon answers on this host but its store is kept; rejects unless this project is connected. */
+  async harnessWindowsStopped(): Promise<boolean> {
+    if (this.phase !== 'ready') throw new Error(`the project is not connected to ${this.agentHostKey()}`);
+    return this.host.muxStoppedWithStore();
   }
 
   /** Names this host in a stored record (consent), the same for every project on it. */
@@ -454,8 +472,12 @@ export class RemoteProvider extends ProviderBase<HostMuxView> implements Workspa
   // Terminal — the host's cockpit-mux daemon over the raw MessagePack bridge; the pass-throughs shared with local are
   // in ProviderBase.
   async openTerminal(opts: TerminalOpenOptions): Promise<TerminalHandle> {
-    if (opts.harness) throw new Error(HARNESS_TERMINAL_LOCAL_ONLY);
+    if (opts.harness && opts.harness.exe === undefined) throw new Error(HARNESS_NEEDS_HOST_PATH);
     return this.muxTerminalManager().open({ ...opts, cwd: opts.cwd ?? this.spec.remotePath });
+  }
+  override async createMuxWindow(id: string, cwd: string, harness?: HarnessTerminalSpec): Promise<TerminalHandle> {
+    if (harness && harness.exe === undefined) throw new Error(HARNESS_NEEDS_HOST_PATH);
+    return super.createMuxWindow(id, cwd, ...(harness ? [harness] : []));
   }
   async newMuxWindow(
     sourceId: string,
@@ -463,18 +485,30 @@ export class RemoteProvider extends ProviderBase<HostMuxView> implements Workspa
     cwd?: string,
     harness?: HarnessTerminalSpec,
   ): Promise<TerminalHandle> {
-    if (harness) throw new Error(HARNESS_TERMINAL_LOCAL_ONLY);
-    return this.muxTerminalManager().newWindow(sourceId, id, cwd);
+    if (harness && harness.exe === undefined) throw new Error(HARNESS_NEEDS_HOST_PATH);
+    return this.muxTerminalManager().newWindow(sourceId, id, cwd, ...(harness ? [harness] : []));
   }
-  // Agent sessions are local-only, so a remote project never offers a harness window.
+  /**
+   * A harness window is offered only where this host's daemon has `pane.respawn`: a daemon older than that does not
+   * keep a pane's spec either, so a session in its window would be held by nothing the gates can read.
+   */
   async harnessTerminalSupport(): Promise<HarnessTerminalSupport> {
-    return { open: false, resume: false };
+    if (this.phase !== 'ready') return { open: false, resume: false };
+    const respawn = await this.muxTerminalManager().canRespawn().catch(() => null);
+    if (respawn === null) return { open: false, resume: false, resumeUnknown: true };
+    return { open: respawn, resume: respawn };
   }
-  async harnessTerminalInfo(): Promise<null> {
-    return null;
+  async harnessTerminalInfo(id: string): Promise<HarnessTerminalInfo | null> {
+    // Not "a plain terminal": a caller that could not ask must be able to ask again.
+    if (this.phase !== 'ready') throw new Error(`the project is not connected to ${this.agentHostKey()}`);
+    const info = await this.muxTerminalManager().harnessInfo(id);
+    return info
+      ? { harness: info.harness, sessionId: info.resume ?? '', cwd: info.cwd, recovered: info.recovered }
+      : null;
   }
-  async resumeHarnessTerminal(): Promise<void> {
-    throw new Error(HARNESS_TERMINAL_LOCAL_ONLY);
+  async resumeHarnessTerminal(id: string, expected?: ResumeExpectation): Promise<void> {
+    if (expected?.exe === undefined) throw new Error(HARNESS_NEEDS_HOST_PATH);
+    await this.muxTerminalManager().resumeHarness(id, expected);
   }
   // Not shared with local: here a subscription goes through the manager, creating it on demand (LocalProvider's is a
   // no-op for a terminal it does not hold).

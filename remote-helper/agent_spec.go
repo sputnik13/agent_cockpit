@@ -92,6 +92,11 @@ var (
 	// until session/new has answered. Checked against fixtures/agy-broker-argv.json.
 	agySessionIDRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	agyLaunchIDRE  = regexp.MustCompile(`^(pending-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	// grokSessionIDRE is grok's own session id (a lowercase UUID grok makes at session/new [P0]);
+	// grokLaunchIDRE adds the `pending-` id main launches a new session under until session/new has
+	// answered, as for agy. Checked against fixtures/grok-broker-argv.json on both sides.
+	grokSessionIDRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	grokLaunchIDRE  = regexp.MustCompile(`^(pending-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
 // launchPermissionMode mirrors LAUNCH_PERMISSION_MODE in the Claude adapter's mapper: every
@@ -192,6 +197,21 @@ func (s agentSpec) validate() error {
 		}
 		if !agyLaunchIDRE.MatchString(s.SessionID) {
 			return fmt.Errorf("agent spec: an agy session id must be a lowercase uuid, or pending- and one")
+		}
+	case "grok":
+		if len(s.TrustKeys) > 0 || s.TrustLevel != "" {
+			return fmt.Errorf("agent spec: trust settings belong to codex")
+		}
+		// Every grok start is Ask (GROK_AUTO_PERMISSION_MODE=false): no level is sent, and no flag
+		// that loosens it exists in the spec. Auto is not offered (OQ4).
+		if s.AllowBypass {
+			return fmt.Errorf("agent spec: grok has no bypass level")
+		}
+		if s.Resume {
+			return fmt.Errorf("agent spec: grok loads its session over its protocol, not by argument")
+		}
+		if !grokLaunchIDRE.MatchString(s.SessionID) {
+			return fmt.Errorf("agent spec: a grok session id must be a lowercase uuid, or pending- and one")
 		}
 	default:
 		return fmt.Errorf("agent spec: harness %q is not supported", s.Harness)
@@ -343,6 +363,8 @@ func brokerArgv(s agentSpec) ([]string, error) {
 		return piArgv(s), nil
 	case "agy":
 		return agyArgv(s), nil
+	case "grok":
+		return grokArgv(s), nil
 	}
 	return nil, fmt.Errorf("agent spec: harness %q is not supported", s.Harness)
 }
@@ -358,6 +380,8 @@ func harnessEnv(s agentSpec, base []string) ([]string, error) {
 		return piEnv(base), nil
 	case "agy":
 		return agyEnv(base), nil
+	case "grok":
+		return grokEnv(base), nil
 	}
 	return nil, fmt.Errorf("agent spec: harness %q is not supported", s.Harness)
 }

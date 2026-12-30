@@ -15,6 +15,7 @@ const inventory = (rows: unknown[], unreadProjectIds: string[] = []) => ({ sessi
 
 import { useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { typeAtPrompt } from './terminalInput';
+import { isVendorTab } from './vendorPane';
 import type { TabKey } from './workspaceTabsStore';
 import { muxPane, muxSession, muxSnapshot, muxWindow } from '../testing/muxFixtures';
 
@@ -320,5 +321,48 @@ describe('typeAtPrompt, a terminal in another presence of the project (its windo
     h.termPeek.mockReturnValue({ renderer: r });
     expect(await typeAtPrompt('p1', tab, 'ls', vi.fn(), { scopeId: SCOPE, paneKey: 'kz' })).toMatchObject({ ok: false, reason: 'tab-gone' });
     expect(r.paste).not.toHaveBeenCalled();
+  });
+});
+
+describe('a grok pane is never a typing target (T14)', () => {
+  const seed = (vendorPane: 'active' | 'other'): void => {
+    const pane = (paneId: string, key: string, vendor: boolean) => muxPane({ paneId, key, ...(vendor ? { vendor: 'grok' as const } : {}) });
+    const snapshot = muxSnapshot({
+      sessions: [
+        muxSession({
+          windows: [
+            muxWindow({
+              windowId: 'w1',
+              activePaneId: 'pane-b',
+              panes: [pane('pane-a', 'ka', vendorPane === 'other'), pane('pane-b', 'kb', vendorPane === 'active')],
+            }),
+          ],
+        }),
+      ],
+    });
+    useMuxTopologyStore.setState({ byProject: { p1: { loaded: true, snapshot }, 'p1\u0000h2': { loaded: true, snapshot } } } as never);
+    h.muxList.mockResolvedValue(inventory(['ka', 'kb'].map((k) => ({ projectId: 'p1', key: k, broadcast: false, broadcastScope: 'window' }))));
+    h.muxAll.mockResolvedValue(['ka', 'kb'].map((k) => ({ projectId: 'p1', key: k, broadcast: false, scopeId: 'p1\u0000h2' })));
+  };
+  const away = { scopeId: 'p1\u0000h2', paneKey: 'kb' };
+  const host = { kind: 'terminal', backend: 'host', epoch: 'h2', id: 'rec-1' } as unknown as TabKey & { kind: 'terminal' };
+
+  it('refuses the active grok pane, in the project folder and in another presence, and hides its tab', async () => {
+    seed('active');
+    const r = renderer();
+    h.termPeek.mockReturnValue({ renderer: r });
+    for (const result of [await typeAtPrompt('p1', key('mux', 'w1'), 'ls', vi.fn()), await typeAtPrompt('p1', host, 'ls', vi.fn(), away)]) {
+      expect(result).toMatchObject({ ok: false, reason: 'refused', message: expect.stringContaining('Grok') });
+    }
+    expect(r.paste).not.toHaveBeenCalled();
+    expect(isVendorTab('p1', key('mux', 'w1'))).toBe(true);
+    expect(isVendorTab('p1', host, away)).toBe(true);
+  });
+
+  it('types into the shell beside it', async () => {
+    seed('other');
+    h.termPeek.mockReturnValue({ renderer: renderer() });
+    expect(await typeAtPrompt('p1', key('mux', 'w1'), 'ls', vi.fn())).toEqual({ ok: true });
+    expect(isVendorTab('p1', key('mux', 'w1'))).toBe(false);
   });
 });

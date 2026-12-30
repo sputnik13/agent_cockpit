@@ -67,6 +67,13 @@ describe('main creates a terminal window', () => {
     expect(s.provider.createMuxWindow).toHaveBeenCalledWith('t-new', '/work/api');
   });
 
+  it('hands a harness spec to the provider with the window', async () => {
+    const s = setup();
+    const spec = { harness: 'codex' as const, cwd: '/work/api' };
+    await s.create(HOME, '/work/api', spec);
+    expect(s.provider.createMuxWindow).toHaveBeenCalledWith('t-new', '/work/api', spec);
+  });
+
   it("waits for a local project's callback socket before the pane exists", async () => {
     const s = setup();
     await s.create(HOME, '/work/api');
@@ -122,6 +129,23 @@ describe('main creates a terminal window', () => {
     };
     const s = setup({ windowsOf: () => [other, { ...other, id: 'w-2', backendRef: 't-new', scopeId: 'p1\0host-3' }], recorder: { created: vi.fn(), listed: vi.fn() } }, 'remote');
     await expect(s.create(AWAY, '/srv/app')).resolves.toEqual({ terminalId: 't-new' });
+  });
+
+  it('notes no recent folder for a Claude, Codex or Pi window on a remote host, and notes a grok one', async () => {
+    for (const [scope, kind, noted] of [
+      [HOME, 'local', ['claude', 'codex', 'pi', 'grok']],
+      [HOME, 'remote', ['grok']],
+      [AWAY, 'local', ['grok']],
+      [AWAY, 'remote', ['grok']],
+    ] as const) {
+      for (const harness of ['claude', 'codex', 'pi', 'grok'] as const) {
+        const s = setup({}, kind);
+        await s.create(scope, '/work/api', { harness, cwd: '/work/api' });
+        expect(s.deps.folderUsed, `${harness} ${kind} ${JSON.stringify(scope)}`).toHaveBeenCalledTimes(
+          (noted as readonly string[]).includes(harness) ? 1 : 0,
+        );
+      }
+    }
   });
 
   it('a recent folder that cannot be saved never fails the create', async () => {

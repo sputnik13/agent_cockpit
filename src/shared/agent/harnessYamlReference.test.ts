@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { parseHarnessStatus, type HarnessStatusConfig } from './harnessStatus';
 import { configuredLimits, statusSectionFor, usageShownFor, type UsageShown } from './limitItems';
-import { HARNESS_IDS, type HarnessId } from './types';
+import { NATIVE_HARNESS_IDS, type NativeHarnessId } from './types';
 
 const page = readFileSync(join(__dirname, '../../../docs/reference/harness-yaml.md'), 'utf8');
 
@@ -25,27 +25,29 @@ function blocks(heading: string, lang: string): string[] {
 const s = (lines: string[][], colors = true) => ({ colors, separator: ' | ', lines });
 /** agy draws the context and never a cost, with or without a section naming `context-used` (it reports none). */
 const AGY_DEFAULT: UsageShown = { context: true, cost: false };
+/** grok draws neither part and reads no section: its adapter reports no usage (the meter is a later decision, GP9). */
+const GROK_NONE: UsageShown = { context: false, cost: false };
 const all = { fiveHour: { used: 10 }, sevenDay: { used: 20 } };
 
 interface Case {
   heading: string;
   config: HarnessStatusConfig;
-  usage: Record<HarnessId, UsageShown>;
-  limits: Record<HarnessId, string[]>;
+  usage: Record<NativeHarnessId, UsageShown>;
+  limits: Record<NativeHarnessId, string[]>;
 }
 
 const CASES: Case[] = [
   {
     heading: 'Example 1: minimal',
     config: {},
-    usage: { claude: { context: true, cost: true }, codex: { context: true, cost: true }, pi: { context: true, cost: false }, agy: AGY_DEFAULT },
-    limits: { claude: [], codex: [], pi: [], agy: [] },
+    usage: { claude: { context: true, cost: true }, codex: { context: true, cost: true }, pi: { context: true, cost: false }, agy: AGY_DEFAULT, grok: GROK_NONE },
+    limits: { claude: [], codex: [], pi: [], agy: [], grok: [] },
   },
   {
     heading: 'Example 2: Claude only',
     config: { claude: s([['five-hour-limit', 'weekly-limit'], ['context-used', 'cost']]) },
-    usage: { claude: { context: true, cost: true }, codex: { context: true, cost: true }, pi: { context: true, cost: false }, agy: AGY_DEFAULT },
-    limits: { claude: ['five-hour-limit', 'weekly-limit'], codex: [], pi: [], agy: [] },
+    usage: { claude: { context: true, cost: true }, codex: { context: true, cost: true }, pi: { context: true, cost: false }, agy: AGY_DEFAULT, grok: GROK_NONE },
+    limits: { claude: ['five-hour-limit', 'weekly-limit'], codex: [], pi: [], agy: [], grok: [] },
   },
   {
     heading: 'Example 3: all three harnesses',
@@ -54,20 +56,20 @@ const CASES: Case[] = [
       codex: s([['model-with-reasoning', 'permission-mode'], ['weekly-limit', 'five-hour-limit', 'context-used']], false),
       pi: s([['context-used', 'cost']]),
     },
-    usage: { claude: { context: true, cost: true }, codex: { context: true, cost: false }, pi: { context: true, cost: true }, agy: AGY_DEFAULT },
-    limits: { claude: ['five-hour-limit', 'weekly-limit'], codex: ['weekly-limit', 'five-hour-limit'], pi: [], agy: [] },
+    usage: { claude: { context: true, cost: true }, codex: { context: true, cost: false }, pi: { context: true, cost: true }, agy: AGY_DEFAULT, grok: GROK_NONE },
+    limits: { claude: ['five-hour-limit', 'weekly-limit'], codex: ['weekly-limit', 'five-hour-limit'], pi: [], agy: [], grok: [] },
   },
   {
     heading: 'Example 4: hiding the cost',
     config: { claude: s([['context-used']]), codex: s([['context-used']]), pi: s([['context-used']]) },
-    usage: { claude: { context: true, cost: false }, codex: { context: true, cost: false }, pi: { context: true, cost: false }, agy: AGY_DEFAULT },
-    limits: { claude: [], codex: [], pi: [], agy: [] },
+    usage: { claude: { context: true, cost: false }, codex: { context: true, cost: false }, pi: { context: true, cost: false }, agy: AGY_DEFAULT, grok: GROK_NONE },
+    limits: { claude: [], codex: [], pi: [], agy: [], grok: [] },
   },
   {
     heading: "Example 5: Antigravity's plan limits",
     config: { agy: s([['five-hour-limit', 'weekly-limit', 'context-used']]) },
-    usage: { claude: { context: true, cost: true }, codex: { context: true, cost: true }, pi: { context: true, cost: false }, agy: AGY_DEFAULT },
-    limits: { claude: [], codex: [], pi: [], agy: ['five-hour-limit', 'weekly-limit'] },
+    usage: { claude: { context: true, cost: true }, codex: { context: true, cost: true }, pi: { context: true, cost: false }, agy: AGY_DEFAULT, grok: GROK_NONE },
+    limits: { claude: [], codex: [], pi: [], agy: ['five-hour-limit', 'weekly-limit'], grok: [] },
   },
 ];
 
@@ -78,7 +80,7 @@ describe('docs/reference/harness-yaml.md examples, through the real parser', () 
     const parsed = parseHarnessStatus(yaml!);
     expect(parsed.notices).toEqual([]);
     expect(parsed.config).toEqual(config);
-    for (const harness of HARNESS_IDS) {
+    for (const harness of NATIVE_HARNESS_IDS) {
       const section = statusSectionFor(parsed.config, harness);
       expect(usageShownFor(harness, section)).toEqual(usage[harness]);
       // Pi reports no plan limits; Claude, Codex and agy are given both windows here.

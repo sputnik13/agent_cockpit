@@ -35,6 +35,10 @@ func TestMain(m *testing.M) {
 		runAgyStub()
 		os.Exit(0)
 	}
+	if os.Getenv("AC_TEST_STUB") == "grok" {
+		runGrokStub()
+		os.Exit(0)
+	}
 	if os.Getenv(asMainEnv) == "1" {
 		main()
 		os.Exit(0)

@@ -1,7 +1,7 @@
 /**
  * The New agent dialog (⇧⌘T, "New agent…"; docs/design/unified-tabs.md "Creating a tab",
  * docs/design/agent-pane-controls.md "Start options"): the one way to start an agent session with a choice. Fields:
- * the harness (the one used last is preselected; Alt+1..4 choose), the host and folder (the shared Host and Folder
+ * the harness (the one used last is preselected; Alt+1..5 choose), the host and folder (the shared Host and Folder
  * controls; the active tab's folder by default), the session (new, or an earlier one of that folder, each with its
  * archive and delete), and the model, approval and effort the session starts with. Every field has a default, so ↵
  * starts and Esc cancels and starts nothing.
@@ -15,6 +15,9 @@
  *   (`agent:consent-record`), then starts. Nothing here writes an approval itself.
  * - Model, approval and effort apply to the started session only. Nothing is stored but the harness used last
  *   (this window's `localStorage`, under a versioned key), and nothing is written to a harness's own configuration.
+ * - Grok has both: Start opens its native pane (always at Ask), "Open in terminal" runs Grok's own terminal UI in a
+ *   terminal tab. A conversation is in one of the two at a time: main refuses the other while one holds it, and no
+ *   switch between them is offered.
  */
 import { claudeSdkStateText, withoutSdkCode } from '@shared/agent/claudeSdk';
 import { ClaudeSdkAction } from './ClaudeSdkAction';
@@ -29,7 +32,7 @@ import {
   type HarnessId,
 } from '@shared/agent/types';
 import { AGY_LIST_CAVEAT, AGY_NO_SESSION_ACTIONS, offersArchivedList, type AgentSessionAction } from '@shared/agent/sessionActions';
-import { harnessHasTerminalView } from '@shared/agent/terminalCommand';
+import { harnessHasTerminalView, harnessSwitchesViews } from '@shared/agent/terminalCommand';
 import {
   NO_START_CHOICES,
   approvalChoicesFor,
@@ -102,6 +105,7 @@ function offersSessionList(harness: HarnessId): boolean {
     case 'codex':
     case 'pi':
     case 'agy':
+    case 'grok':
       return true;
     default:
       return unknownHarness(harness);
@@ -110,10 +114,21 @@ function offersSessionList(harness: HarnessId): boolean {
 
 /** Whether a harness's earlier sessions are read only for a directory approved for it (main refuses otherwise). */
 function listNeedsConsent(harness: HarnessId): boolean {
-  return harness === 'pi' || harness === 'agy';
+  return harness === 'pi' || harness === 'agy' || harness === 'grok';
 }
 
 const NO_FOLDERS: readonly HostFolder[] = Object.freeze([]);
+
+export const GROK_TERMINAL_LINE =
+  "Open in terminal runs Grok's own terminal UI instead: model, approvals and effort are set inside it, and the cockpit passes only the folder and the session to continue. A conversation open in one of the two is not opened in the other.";
+/** What the Approval cell says for grok: the one level its native session runs at. */
+export const GROK_APPROVAL_LINE = 'Ask (Grok asks before it edits or runs a command)';
+/**
+ * Said under it, as the pane's own Permissions note does: Ask is what the cockpit sets, not a promise about grok's
+ * own rules. (Under the options and not in the cell, which is a third of the dialog wide.)
+ */
+export const GROK_APPROVAL_NOTE =
+  "Grok's own permission rules on the host can allow an action before it asks. The session is stopped if an open tab sees one run.";
 
 /** A control the user types text into (the folder field, a filter): never a radio, a checkbox or a button. */
 function isTextEntry(target: EventTarget): boolean {
@@ -144,6 +159,7 @@ export function AgentLauncher({
   controlled,
   initialDirectory,
   onOpenInTerminal,
+  onOpenInTerminalOnHost,
   tabFolder = null,
   projectFolders = NO_FOLDERS,
   hosts,
@@ -172,9 +188,11 @@ export function AgentLauncher({
   projectFolders?: readonly HostFolder[];
   /**
    * The session picker's terminal path: run the chosen session (or a new one) as the harness TUI in a terminal tab
-   * instead of the native view. Given only where the terminal backend can run a harness window.
+   * instead of the native view. Given only where the project folder's terminal backend can run a harness window.
    */
   onOpenInTerminal?: (harness: HarnessId, cwd: string, sessionId: string | null, title: string) => Promise<void>;
+  /** The same on another connected host than the project folder's (main checks that host at the create). */
+  onOpenInTerminalOnHost?: (harness: HarnessId, hostId: string, cwd: string, sessionId: string | null, title: string) => Promise<void>;
   /** Directory the dialog opens on (the launching tab's); default: the active worktree or project root. */
   initialDirectory?: string | null;
   projectId: string;
@@ -283,8 +301,23 @@ export function AgentLauncher({
     (away ? agentCockpit.agent.availability(projectId, away) : agentCockpit.agent.availability(projectId)).then(
       (found) => {
         if (!live) return;
+        const choose = (all: AgentAvailability): void =>
+          setHarness((cur) =>
+            all[cur]?.available || all[cur]?.pending ? cur : (HARNESS_IDS.find((id) => all[id]?.available) ?? cur),
+          );
         setAvailability(found);
-        setHarness((cur) => (found[cur]?.available ? cur : (HARNESS_IDS.find((id) => found[id]?.available) ?? cur)));
+        choose(found);
+        if (!found.grok?.pending) return;
+        // A remote host's grok is asked for on its own, so it never holds up the others.
+        const answered = (grok: AgentAvailability['grok']): void => {
+          if (!live) return;
+          setAvailability({ ...found, grok });
+          choose({ ...found, grok });
+        };
+        agentCockpit.agent.availability(projectId, away, true).then(
+          (full) => answered(full.grok),
+          (err: unknown) => answered({ available: false, reason: ipcErrorText(err) }),
+        );
       },
       (err: unknown) => {
         if (live) setError(ipcErrorText(err));
@@ -329,8 +362,10 @@ export function AgentLauncher({
         (err: unknown) => {
           if (!live) return;
           setSessions([]);
-          // An older host's helper cannot list the archived sessions (or agy's): say so rather than show an empty list.
+          // An older host's helper cannot list the archived sessions (or agy's), and grok's list may be unreadable:
+          // say so rather than show an empty list.
           if (archivedView || harness === 'agy') setListError(ipcErrorText(err));
+          else if (harness === 'grok') setListError(`Could not list grok's earlier sessions: ${ipcErrorText(err)}`);
         },
       );
     }, 300);
@@ -482,6 +517,22 @@ export function AgentLauncher({
       () => undefined,
     );
 
+  const grok = harness === 'grok';
+  /** The harness terminal view opens in the project folder's own terminal body. */
+  // The path of the chosen host: the project folder's terminal body, or a window main creates on another host.
+  const openPath = away
+    ? onOpenInTerminalOnHost && ((h: HarnessId, cwd: string, id: string | null, title: string) => onOpenInTerminalOnHost(h, away, cwd, id, title))
+    : onOpenInTerminal;
+  const canOpenInTerminal = !!openPath && !waits && harnessHasTerminalView(harness);
+  /** A host that is down has no terminal UI to wait in: the button is shown, disabled, with why. */
+  const hostDown = waits && harnessHasTerminalView(harness);
+  const downReason = `${chosenHostName} is not connected: connect it first`;
+  const heldTab = resume !== null ? shownSessions[resume] : undefined;
+
+  /** The tab's name for an earlier session. A grok session with no title is listed by its id: its tab is named for the harness. */
+  const titleOf = (earlier: AgentSessionInfo | undefined): string =>
+    earlier && !(grok && earlier.title === earlier.id) ? earlier.title : HARNESS_LABELS[harness];
+
   const start = (): void => {
     const chosen = folder;
     if (!chosen || busy || acting || !usable) return;
@@ -501,7 +552,7 @@ export function AgentLauncher({
     setBusy(true);
     setError(null);
     const earlier = resume ? sessions?.find((s) => s.id === resume) : undefined;
-    const title = earlier?.title ?? HARNESS_LABELS[harness];
+    const title = titleOf(earlier);
     const request: AgentStartRequest = {
       projectId,
       // The host is named whenever it is known; main refuses one it does not list or the project is not connected to.
@@ -555,14 +606,19 @@ export function AgentLauncher({
   const openInTerminal = (): void => {
     const chosen = folder;
     // Its button is disabled while busy or while an earlier-session action runs.
-    if (!chosen || busy || !usable || !folderOk || !onOpenInTerminal) return;
+    if (!chosen || busy || !usable || !folderOk || !openPath || !canOpenInTerminal) return;
+    if (grok && (acting || !!heldTab)) return;
     setBusy(true);
     setError(null);
     const earlier = resume ? sessions?.find((s) => s.id === resume) : undefined;
-    const title = earlier?.title ?? HARNESS_LABELS[harness];
+    const title = titleOf(earlier);
     (consentFor(harness, chosen) === true ? Promise.resolve() : recordConsent(chosen))
-      .then(() => onOpenInTerminal(harness, chosen, resume, title))
-      .then(() => setOpen(false))
+      .then(() => openPath(harness, chosen, resume, title))
+      .then(() => {
+        // A grok terminal is a session of its own (never a view of a native one), so grok is the harness used last.
+        if (grok) rememberHarness(harness);
+        setOpen(false);
+      })
       .catch((err: unknown) => {
         if (isConsentRequired(err)) setChecked({ harness, dir: chosen, host: hostKey, consented: false });
         setError(ipcErrorText(err));
@@ -572,7 +628,6 @@ export function AgentLauncher({
 
   const isMac = isMacPlatform();
   const label = HARNESS_LABELS[harness];
-  const heldTab = resume !== null ? shownSessions[resume] : undefined;
   // The Preferences default is one of the choices, marked; a stored Codex pair that is no preset is listed as itself.
   const defaultLabel = defaultApprovalLabel(harness, defaults);
   const approvalOptions = [
@@ -586,6 +641,13 @@ export function AgentLauncher({
   const approvalChoice = approvals.find((c) => c.id === shownApproval);
   const modelOptions = [{ value: DEFAULT_CHOICE, label: 'Default' }, ...choices.models.map((m) => ({ value: m.id, label: m.label }))];
   const effortOptions = [{ value: DEFAULT_CHOICE, label: 'Default' }, ...choices.efforts.map((e) => ({ value: e.id, label: e.label }))];
+  /** Why "Open in terminal" cannot be offered for grok here, or null. */
+  const grokBlocked =
+    !grok || canOpenInTerminal
+      ? null
+      : waits
+        ? `${downReason}.`
+        : 'This project cannot run a harness in a terminal tab.';
   const startTitle = heldTab
     ? 'This session is already open in a tab: show it instead'
     : needsConfirm
@@ -644,14 +706,18 @@ export function AgentLauncher({
             <Button variant="default" disabled={busy} onClick={() => setOpen(false)}>
               Cancel
             </Button>
-            {/* The harness terminal view opens in the project folder's own terminal body. */}
-            {onOpenInTerminal && !away && !waits && harnessHasTerminalView(harness) ? (
+            {canOpenInTerminal || hostDown ? (
               <Button
                 variant="default"
-                disabled={busy || acting || !folder || !usable || !folderOk || !!heldTab}
+                disabled={hostDown || busy || acting || !folder || !usable || !folderOk || !!heldTab}
                 title={
-                  heldTab
-                    ? 'This session is open in a tab: show it, or use that tab’s own view switch'
+                  hostDown
+                    ? downReason
+                    : heldTab
+                    ? harnessSwitchesViews(harness)
+                      ? 'This session is open in a tab: show it, or use that tab’s own view switch'
+                      : // A grok tab has no view switch: the session stays in the view it was opened in.
+                        'This session is open in a tab: show it there. It opens in a terminal only once that tab is closed'
                     : 'Run the harness’s own terminal UI in a terminal tab'
                 }
                 onClick={openInTerminal}
@@ -856,7 +922,11 @@ export function AgentLauncher({
             </div>
             <div className="flex min-w-0 flex-col gap-[4px]">
               <span className="text-[12px] font-medium text-fg">Approval</span>
-              {approvals.length === 0 ? (
+              {grok ? (
+                <span className="flex min-h-[28px] items-center text-dim" data-agent-approval-fixed>
+                  {GROK_APPROVAL_LINE}
+                </span>
+              ) : approvals.length === 0 ? (
                 <span className="flex min-h-[28px] items-center text-dim" data-agent-approval-fixed>
                   {label} has no approval step
                 </span>
@@ -891,6 +961,17 @@ export function AgentLauncher({
             <div className="-mt-[6px] text-dim" data-agent-options-note>
               The session starts with {label}’s own model and effort. A specific one is offered here once a {label} session
               has run on this host; until then, pick it in the pane.
+            </div>
+          ) : null}
+          {grok && !waits ? (
+            <div className="-mt-[6px] text-dim" data-agent-grok-approval-note>
+              {GROK_APPROVAL_NOTE}
+            </div>
+          ) : null}
+          {grok ? (
+            <div className="-mt-[6px] text-dim" data-agent-grok-note>
+              <div>{GROK_TERMINAL_LINE}</div>
+              {grokBlocked ? <div className="mt-[4px] text-warn">{grokBlocked}</div> : null}
             </div>
           ) : null}
           {sessionKeeps && chosenApproval === null ? (

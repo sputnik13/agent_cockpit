@@ -399,3 +399,15 @@ describe('mux TerminalTabsSource with agent panes (MAP14 strip half, MAP15)', ()
     expect(after.rebase!('term:session:e1:window-1')).toBeNull();
   });
 });
+
+describe('a window whose first pane runs grok (T15)', () => {
+  it('is labelled Grok until the user names it, and a rename changes the tab only', async () => {
+    connect('a');
+    const snap = muxSnap('e1', 1, ['w1']);
+    for (const pane of snap.sessions[0]!.windows[0]!.panes) pane.vendor = 'grok';
+    useMuxTopologyStore.getState().commit('a', snap);
+    expect(muxTabsSource('a').list().tabs[0]!.label).toBe('Grok');
+    await muxTabsSource('a').rename('w1', 'build');
+    expect(muxTabsSource('a').list().tabs[0]!.label).toBe('build');
+  });
+});

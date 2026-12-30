@@ -17,6 +17,9 @@
  *    carries it: the pane key on the project folder's host, the window record on another host. The renderer shows
  *    the tab from that answer; it creates nothing itself and waits for no listing. A create the host refuses is
  *    `failed` with its reason. `connectOnly` stops after step 4 (the offline card's Reconnect): no window is made.
+ *    A request with `harnessTerminal` runs that harness session in the window instead of a shell ("Open in
+ *    terminal"): the harness terminal gate (`guardHarnessSpec`: a backend that can run one, the directory approved,
+ *    the Pi tool level from main, none for agy) runs BEFORE anything is created; its refusal creates nothing.
  *
  * An agent window is started with `agent:start`, which checks consent again.
  *
@@ -25,6 +28,8 @@
  * window is then refused, the project is made name-only again (`nameOnly.unlocate`); an agent that only waits for its
  * approval keeps the project located (its pending tab asks in that project).
  */
+import { releaseHarnessSpec } from '../ipc/harnessTerminal';
+import type { HarnessTerminalSpec } from '@shared/agent/terminalCommand';
 import { HARNESS_IDS, isConsentRequired, type HarnessId } from '@shared/agent/types';
 import type { Location } from '@shared/hostProject/keys';
 import type { TerminalWindowInfo, WindowCreateRefusal, WindowCreateRequest, WindowCreateResult } from '@shared/windows';
@@ -46,7 +51,16 @@ export interface CreateWindowDeps {
    * Create a terminal window in `directory` (a real path) through the scope's provider and answer with it: its pane
    * key, and on a host other than the project folder's its window record. Rejects when the host refused the create.
    */
-  createTerminal: (scopeId: string, directory: string) => Promise<{ terminalId: string; window?: TerminalWindowInfo }>;
+  createTerminal: (
+    scopeId: string,
+    directory: string,
+    harness?: HarnessTerminalSpec,
+  ) => Promise<{ terminalId: string; window?: TerminalWindowInfo }>;
+  /**
+   * The gate in front of a harness terminal window on the scope's host: the spec to run, in the approved real path.
+   * Throws the reason (AGENT_CONSENT_REQUIRED when the directory is not approved).
+   */
+  harnessSpec: (scopeId: string, request: unknown) => Promise<HarnessTerminalSpec>;
   /** Name-only projects, located by their first window. Absent: such a project is refused as unknown. */
   nameOnly?: {
     is: (projectId: string) => boolean;
@@ -99,6 +113,14 @@ export function parseWindowCreate(raw: unknown): WindowCreateRequest | WindowCre
     }
   } else if (r['harness'] !== undefined || r['resume'] !== undefined) {
     return refuse('invalid', 'A terminal window takes no harness or session.');
+  }
+  if (r['harnessTerminal'] !== undefined) {
+    const spec = r['harnessTerminal'];
+    if (kind !== 'terminal' || !spec || typeof spec !== 'object' || (r['connectOnly'] !== undefined && r['connectOnly'] !== false)) {
+      return refuse('invalid', 'Only a terminal request that makes a window can run a harness.');
+    }
+    // Its fields are checked by the gate (`harnessSpec`); the directory is always the request's.
+    req.harnessTerminal = spec as NonNullable<WindowCreateRequest['harnessTerminal']>;
   }
   if (r['connectOnly'] !== undefined && r['connectOnly'] !== false) {
     if (r['connectOnly'] !== true || kind !== 'terminal') return refuse('invalid', 'Only a terminal request can connect without a window.');
@@ -159,9 +181,17 @@ async function createAt(deps: CreateWindowDeps, req: WindowCreateRequest): Promi
   const accepted = { ok: true as const, kind: req.kind, hostId: req.hostId, scopeId, directory };
   if (req.kind !== 'terminal' || req.connectOnly) return accepted;
   try {
-    const made = await deps.createTerminal(scopeId, directory);
+    // Before anything is created: a harness window passes the same gate as every other way of opening one.
+    const harness = req.harnessTerminal ? await deps.harnessSpec(scopeId, { ...req.harnessTerminal, cwd: directory }) : undefined;
+    let made: Awaited<ReturnType<CreateWindowDeps['createTerminal']>>;
+    try {
+      made = await deps.createTerminal(scopeId, harness?.cwd ?? directory, ...(harness ? [harness] : []));
+    } finally {
+      releaseHarnessSpec(harness);
+    }
     return { ...accepted, terminalId: made.terminalId, ...(made.window ? { window: made.window } : {}) };
   } catch (err) {
+    if (isConsentRequired(err)) return refuse('agent-consent-required', errorText(err));
     return refuse('failed', `The terminal could not be opened on ${host}: ${errorText(err)}`);
   }
 }

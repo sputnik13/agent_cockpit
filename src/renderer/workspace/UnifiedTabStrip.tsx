@@ -20,7 +20,7 @@
  */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { DropdownMenu, IconButton, MovableActions, PointMenu, cn, type MenuEntry } from '../ui';
-import { HARNESS_IDS, HARNESS_LABELS, type HarnessId } from '@shared/agent/types';
+import { NATIVE_HARNESS_IDS, HARNESS_LABELS, type HarnessId } from '@shared/agent/types';
 import { HarnessIcon } from '../agent/HarnessIcon';
 import { ChevronDownIcon, CloseIcon, PlusIcon, TerminalIcon } from '../ui/icons';
 import type { StripTab } from './useUnifiedStrip';
@@ -579,8 +579,8 @@ export function UnifiedTabStrip({
             ...(onCreateAgentBeside
               ? [
                   { type: 'separator' as const },
-                  // One entry per harness, in `HARNESS_IDS` order: an id added there gets its entry with no edit here.
-                  ...HARNESS_IDS.map(
+                  // One entry per harness, in `NATIVE_HARNESS_IDS` order: an id added there gets its entry with no edit here.
+                  ...NATIVE_HARNESS_IDS.map(
                     (harness): MenuEntry => ({
                       label: `${newSessionLabel(harness)} beside this pane`,
                       onSelect: () => onCreateAgentBeside(harness),

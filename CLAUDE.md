@@ -482,10 +482,41 @@ cycle's START goes only to attached, unlatched views, but its END (`onReattached
 to every view its start went to, latched since or not: a Settings shutdown latches every view while a reattach
 is in flight, and filtering the end by the latch strands every project `reconnecting` on a working bridge. It
 reattaches after a `session.stolen` (`reattachAfterSteal`): the daemon closes the whole client connection it
-stole from, so a shared bridge that stopped there would freeze every project on the host. **Regression check:**
+stole from, so a shared bridge that stopped there would freeze every project on the host. The gates' read of every
+project's harness windows is NOT a bridge request (see "The holder read of another host's mux daemon"). **Regression check:**
 `npx vitest run electron/main/providers/remote/hostMux.test.ts
 electron/main/providers/remote/muxResident.test.ts` (each rule mutation-verified). Design:
 docs/ARCHITECTURE.md "Remote mux bridge per host".
+
+## The holder read of another host's mux daemon: a one-off channel that only ever finds a running daemon
+
+**Invariant:** the archive, delete and rewind gates of a session on another host read that host's harness windows
+(`HostConnection.harnessWindows` → `providers/remote/muxHolders.ts`, the local reader `muxHarnessPanes` over it) on the
+host's own transport: a `sh` probe, then one `cockpit-mux … bridge` channel, closed after the read. It names no
+project, does not use or open `HostMuxBridge`, and NEVER provisions, starts, upgrades or restarts a daemon: only the
+stable link `~/.agent-cockpit/cockpit-mux` is run, and only as `bridge` (which dials the socket and nothing else).
+"Nothing held" is concluded only from the command having run there: no mux home (a directory is called absent only
+below a searchable one), or the binary's own `connect mux socket: … no such file or directory | connection refused`
+line with exit 1 (a refused one retried three times), and, for either, only when the mux home's `host-name` is absent
+or equals `uname -n` (the launcher's stale-socket rule, see "Remote mux daemon start": a `$HOME` shared between
+machines refuses a connect from here while the other machine's daemon holds sessions). The probe is one line
+(`;`-joined, so a csh-family login shell passes it to `sh`) and its paths come from `MUX_REMOTE_HOME`. Everything
+else rejects: another machine's name, a `host-name` or `uname` that cannot be read, host or project not connected, a
+connection that changed meanwhile, a channel or transport failure, a timeout, any other exit, a mux home with no
+binary, an unreadable answer, a pane with no id, spec support not proven.
+
+**Why:** a connected remote session does not imply an open bridge (an agent tab alone mounts no terminal body), so a
+read through the bridge refused ordinary archives, deletes and rewinds; and listing sessions must not change what
+runs on a host.
+
+**Do NOT** route this read through the bridge or `RemoteMuxLauncher.launch`, read an exit code or an exec failure
+alone as "no daemon", match the dial line loosely, fall back to this computer's daemon for a remote session
+(`hostWindows` in `agent/index.ts` throws), or drop this computer's read for a remote session (the gates take both).
+**Regression check:** `npx vitest run electron/main/providers/remote/muxHolders.test.ts
+electron/main/providers/remote/hostMux.test.ts electron/main/agent/ipc.test.ts
+electron/main/ipc/agentHoldWiring.test.ts` (each rule mutation-verified) and, with a real daemon binary,
+`COCKPIT_MUX_HOLDERS_LIVE=<cockpit-mux/dist file> npx vitest run electron/main/providers/remote/muxHolders.test.ts`.
+Design: docs/ARCHITECTURE.md "Holder read of another host's mux daemon".
 
 ## Panel focus: visual focus and keyboard focus are separate, routed via one seam
 
@@ -1061,13 +1092,13 @@ until the terminal is shown. Design: docs/design/unified-tabs.md "Panel and bodi
 
 ## Agent consent is enforced in main (`agentConsent`, `consentedRoot`)
 
-**Invariant:** the approval to start a harness in a directory is `agentConsent: {claude, codex, pi, agy}` of
+**Invariant:** the approval to start a harness in a directory is `agentConsent: {claude, codex, pi, agy, grok}` of
 REAL paths in `userData/config.json` (a remote directory resolved on its own host and stored under
 `remote:user@host:port:`, so it never matches a local path or another host's; the scope is that of the host the
 SESSION runs on, which for an agent on another host than the project folder's is that presence's, see "Agents by
 presence"), written ONLY by `electron/main/agent/consent.ts` (the
 `agent:consent-*` IPC). `settings:set` strips the key from every renderer patch (`withoutConsent`).
-`agent:start`, `agent:restart`, `agent:change-directory` (`/cd`, a restart in the new directory), every harness
+`agent:start`, `agent:restart`, `agent:reload` (a typed `/restart`), `agent:change-directory` (`/cd`, a restart in the new directory), every harness
 terminal window (`guardHarnessSpec`) and Resume of a recovered harness window call `consentedRoot`: `realpath` once, check, and start the harness in the
 RESOLVED path; refusal is `agent-consent-required` before anything spawns. Nothing is written to a
 harness's own config or trust list.
@@ -1115,6 +1146,10 @@ route ⌘T, `+` or a create dialog through a mounted body again (the terminal so
 stays only for a hand-off's new terminal of an agent on the project folder's host, a harness terminal window and
 a project with no folder, all at the home; main keeps the folder there too, in its terminal-open and new-window
 handlers; a hand-off's new terminal for an agent on another host goes through `windows:create` on that host),
+refuse a harness window that has no source window (main creates it: `windows:create` with `harnessTerminal`,
+`guardHarnessSpec` run BEFORE anything is created, `createWindow` sending the harness argv and `resume_spec`; a
+harness window needs a source window only for `terminal:new-window`, and a remote provider refuses either without
+the executable main resolved on its host),
 write a window record for a home terminal, name a tab after its directory (the folder hint,
 `workspace/tabHints.ts`, shows it only where it tells two tabs on one host apart), let the dialog remember a
 default or store a model or approval choice (the dialog remembers only the harness used last,
@@ -1127,7 +1162,7 @@ electron/main/providers/remote/muxTerminal.createWindow.test.ts electron/main/ag
 src/shared/agent/startOptions.test.ts src/renderer/windows/createTerminal.test.ts
 src/renderer/windows/NewTerminalDialog.test.tsx src/renderer/folders src/renderer/workspace/tabHints.test.ts
 src/renderer/agent/AgentLauncher.test.tsx src/renderer/workspace/terminalWorkspace.test.tsx
-src/renderer/workspace/offHomeWorkspace.test.tsx`, the "a start with the dialog's options" block of
+src/renderer/workspace/offHomeWorkspace.test.tsx src/renderer/terminal/muxPanelActions.test.tsx`, the "a start with the dialog's options" block of
 `electron/main/agent/brokerManager.test.ts` and "a start that names permissions" in
 `electron/main/agent/piManager.test.ts` (each rule mutation-verified). Not closed: a view that starts opening
 the project's first terminal after a create finished its wait still makes its own session. Design: docs/design/unified-tabs.md
@@ -1242,6 +1277,8 @@ remembered session whose broker is gone is started again under its **own agent i
   same attention, so a hook behind the dedupe never resets `tries` and a working session is refused after three
   idle ends.
 - **Consent refusal writes nothing** (no `halted`, no consent); a failed start writes `halted` and is not retried.
+  A grok start refused only for now (`isHeldForNow`: a terminal tab holds the session, or the terminal tabs could not
+  be read) writes nothing either and is asked again at the next connect.
 - **Entries leave only by a close** (or when nothing can resume them): `MuxAgentPanes.reconcile` must not prune a
   `tab` entry that has neither pane nor session; that is exactly the case being restored; the window record
   leaves with its entry, never on its own.
@@ -1273,8 +1310,8 @@ the wiring checklist, the old-host compatibility rules, and the no-quota SDK pro
 **Keep the harness matrix current:** a change that adds, removes or changes a harness capability the cockpit
 offers (an adapter capability flag in `capabilities()` or `HarnessCapabilities`, a start option, a pane control or a
 typed command the pane runs or lists, a version floor `CLAUDE_MIN_VERSION`/`CODEX_MIN_VERSION`/`PI_MIN_VERSION`/
-`AGY_MIN_VERSION`, or a protocol allowlist: `PI_COMMANDS`, `ACP_CLIENT_REQUESTS` with the helper's `acpForwarded` and
-`acpConfigIDs`, Claude's `SETTINGS_COMMANDS` and `NEVER_OFFERED`) MUST update, in the same change, its cell in "At a
+`AGY_MIN_VERSION`/`GROK_MIN_VERSION`, or a protocol allowlist: `PI_COMMANDS`, `ACP_CLIENT_REQUESTS` with the helper's `acpAgyTable.forwarded` and
+`acpAgyTable.configIDs` (agy's row of the per-harness tables, `ACP_TABLES.agy`; a harness with no row is refused everything), grok's row (`GROK_TABLE` with the helper's `acpGrokTable`), Claude's `SETTINGS_COMMANDS` and `NEVER_OFFERED`) MUST update, in the same change, its cell in "At a
 glance" of [docs/design/agent-harness-inventory.md](docs/design/agent-harness-inventory.md), its per-harness section
 row, its cross-harness comparison row and the gaps list; move the matrix's as-of date when rows are re-verified. The
 same rule is in that document's "Keeping this current". **Regression check:** `npx vitest run
@@ -1481,8 +1518,9 @@ rewind per pane at a time. Main checks its own view (attached, idle, nothing pen
 row), consent and holders, then the host op `rewind` `preview`, then its own native dialog (`confirmRewindDialog`,
 Cancel the default and the dismiss), then all checks again, then `apply` with the preview as `expect`. Holders: any
 project's live broker, another view, a starting resume, a remembered tab of the session under ANOTHER agent id, and a
-cockpit-mux terminal tab started on it (`terminalSessions`, any project; unreadable refuses); the dialog carries the
-delete dialog's terminal-tab caveats (`caveatLines`), since self-reached sessions are not seen.
+cockpit-mux terminal tab started on it (`terminalsOn`, any project: this computer's daemon, and for a remote session
+the host's too; either unreadable refuses); the dialog carries the delete dialog's terminal-tab caveats
+(`terminalCaveatsOn`), since self-reached sessions are not seen.
 `agentWindowFacts.heldSessions()` lists a home-host tab twice (the store and its legacy mirror), so tabs are told
 apart by agent id, never counted (an entry with no agent id counts as another tab; unreadable refuses). Claude files
 must lie inside the consented root (this machine: through real paths; something at a path with no real path, such as
@@ -1518,7 +1556,9 @@ action on a session held anywhere in the profile, never only by the acting proje
 helper lists (`brokerSessions`), every remembered agent not closed of every project on every host
 (`agentWindowFacts.heldSessions`, wired as `agentHeldSessions`), every harness window of the local cockpit-mux daemon
 of every project (`muxHarnessSessions`, wired as `agentTerminalSessions`: the window's `resume_spec`, live or
-recovered, until its tab closes), and a resume starting (`resumeStarting`). Per project is wrong: Claude's SDK lists
+recovered, until its tab closes) and, for a session on a remote host, of the daemon running on THAT host as well
+(`agentHostTerminalSessions`; see "The holder read of another host's mux daemon"), and a resume starting
+(`resumeStarting`). Per project is wrong: Claude's SDK lists
 and deletes, with `{dir}`, the sessions of every git worktree of the directory's repository (probed).
 
 **Fail closed:** everything is refused when the helper cannot list, `heldSessions` throws, or the daemon answers but
@@ -1531,8 +1571,8 @@ prove it keeps specs (an empty `pane.respawn` refused "command is required"; "un
 store cannot read still counts when it names a harness and a session. The list says why (`actionsUnavailable`). A delete happens only after main's own native dialog (`confirmDeleteDialog`: Cancel the
 default and the dismiss, only "Delete permanently" deletes), then holders are checked again; the renderer has no
 `confirmed` flag. The dialog names what main cannot see (`TERMINAL_STANDING_CAVEAT` always, `MUX_STOPPED_CAVEAT`
-when `terminalCaveats` finds the daemon stopped with a store left behind; the gate asks only the mux daemon and
-starts no process). Codex acts only on a thread `thread/list` returns for the directory; Pi's list is read only for a
+when `terminalCaveats` finds the daemon stopped with a store left behind, `HOST_MUX_STOPPED_CAVEAT` for the same on a
+remote session's host, or when that cannot be asked; the gate asks only mux daemons and starts no daemon). Codex acts only on a thread `thread/list` returns for the directory; Pi's list is read only for a
 directory `consentedRoot` accepts. Do not let the gate start a daemon or read its `state.db`, skip the upgrade
 marker, or hand off without it.
 
@@ -1542,7 +1582,8 @@ electron/main/agent/terminalHolds.test.ts electron/main/providers/local/muxHarne
 src/renderer/agent/AgentLauncher.test.tsx
 electron/main/agent/host/codex electron/main/agent/host/claude/history.test.ts` and
 `cd remote-helper && go test -run 'Pi|Thread' ./...` (terminal-window rules over the real reader and a Unix-socket
-fake daemon, `providers/local/fakeMuxSocketDaemon.ts`; each rule mutation-verified). Design (every caveat, the
+fake daemon, `providers/local/fakeMuxSocketDaemon.ts`; each rule mutation-verified; a remote session's host read has
+its own entry). Design (every caveat, the
 residuals and why each source counts): docs/design/agent-pane-controls.md "Earlier sessions: archive, delete and
 Pi's list".
 
@@ -1713,11 +1754,21 @@ touch of the project, including on leaving focus, touches it), a host address ed
 `attach` returns only once it is `connected` (a connect in flight is waited for, never evicted; an attachment's
 wait ends when the session is closed or evicted, so a connect that never settles holds nothing). A host listed
 only for other projects' windows refuses an address edit (its address lives in their records). The Settings mux
-shutdown holds and latches attachments like home sessions. A harness terminal off the
-home answers to the same gate as at home (`guardHarnessSpec`: a backend that can run one, which a remote host's
-never is, and the directory approved on the computer the window runs on). A mux terminal record of an attachment is ONE record per window (matched by any of its pane
+shutdown holds and latches attachments like home sessions. A harness terminal on a remote host (a remote project
+folder or an attachment) answers to the same gate (`guardHarnessSpec`) with everything taken from THAT host: a daemon
+that can respawn a pane, the approval recorded in its `remote:user@host:port:` scope, the executable found there by the
+helper's `agent-which` (never a bare name, never this computer's path), the `PATH` it answers as one trampoline operand
+(absolute entries only, set by main, never stored; without it a `#!/usr/bin/env node` harness fails), Pi's level and grok's holder reads and list.
+`harnessHostFor`/`grokOpenDeps` (`agent/index.ts`) take them from exactly that provider; a remote backend given no
+host checks is refused, a remote provider refuses a spec with no `exe`, and an older helper fails closed. A window on
+this computer keeps its bare-name spec. A mux terminal record of an attachment is ONE record per window (matched by any of its pane
 keys, `backend_ref` follows the window), added on a listing, DELETED only after the daemon destroyed the window
-on a user close; `windows:forget-terminal` only marks it `closed_at`, only when the host is KNOWN unable to
+on a user close, or when a terminal of it on an attachment reports an exit with `signal === null` (a shell exit, or the daemon answering that the
+pane is not found; never a 'daemon-crash' signal or a lost connection) and a complete listing taken then, with the attachment still connected, shows no window of it
+(`TerminalRecorder.exited`; its pane keys are never recorded again, so a late listing brings nothing back; a pane that
+exited with nothing attached reports no exit and its record stays). A tab whose window a loaded, connected topology no
+longer lists never shows the attachment's body (which would be another window): after one fresh listing and record read
+it says the terminal ended and offers Close (`windows/endedWindow.ts`); `windows:forget-terminal` only marks it `closed_at`, only when the host is KNOWN unable to
 destroy the window (the attachment not connected, or a complete listing since it connected no longer shows it;
 not yet listed is `unknown`, refused), and a closed-marked record is never recorded again, rewritten, made a tab,
 attached by `nav:set` or counted as a host use (`hostUsesOn`). Pane keys seen together are memory only (see
@@ -1894,7 +1945,7 @@ data)".
 no `current_mode_update` for it (probed on 1.6.1; 1.6.4 sends one, and the rule stands). The mode, Auto included, is
 set only by `session/set_mode`. So the cockpit sends that method ONLY for `model` and `thought_level`, checked
 twice: the adapter's client (`acp/client.ts` `checkConfigParams`: exactly `sessionId`, `configId`, `value`, a string)
-and the helper proxy (`remote-helper/agent_acp.go` `acpConfigIDs`, params rebuilt, `mode` and every other id refused
+and the helper proxy (`remote-helper/agent_acp.go` `acpAgyTable.configIDs`, read through `acpTableFor(harness)`, params rebuilt, `mode` and every other id refused
 with -32014). The mode inside any `configOptions` (a `config_option_update`, a config answer, the state line's config)
 is a MODE REPORT under the unrequested-mode rule (`adoptConfig`): a looser one ends the session, a stricter one is
 adopted, a reflected or replayed one only sets the replay mode. A config ANSWER is adopted in `onSettled` (stream
@@ -2021,22 +2072,35 @@ test:compat` (older builds leave the file byte for byte). Design: docs/design/ag
 persisted-data rule: docs/DESIGN.md "Agent effort record
 (persisted data)".
 
-## A restart-on-change (agy Skip permissions, Pi tools) needs nothing under way; `starting` is not idle
+## A restart-on-change (agy Skip permissions, Pi tools, a typed `/restart`) needs nothing under way; `starting` is not idle
 
 **Invariant:** `restartBlocker` (`src/shared/agent/restartGate.ts`) is the one rule for when a setting change that
 restarts the harness on the same session may run: main's `assertRestartable` (`setAgyLevel`, `setToolAccess`, before
 consent AND as `beforeKill` right before the stop) and the pane's disabled choices (`settingMenuEntries`, reason from
-`restartBlockedText`). It refuses a restore, no attached view, an ended session, any pending request or `waiting`, a
-`starting` view, any other non-idle state, and a queue. Do NOT "fix" a refusal by counting `starting` as idle (as
+`restartBlockedText`), and the typed `/restart` (`BrokerAgentManager.reload` via `agent:reload`: `assertReloadable`
+before consent and as `beforeKill`; the pane's `parseRestartCommand`, words from `restartCommandBlockedText`). It
+refuses a restore, no attached view, an ended session, any pending request or `waiting`, a `starting` view, any other
+non-idle state, background work the view shows (a grok background row, a running Claude background subagent: a new
+binary does not run it on), and a queue. Do NOT "fix" a refusal by counting `starting` as idle (as
 `attentionOf` does): the agy adapter publishes its Permissions picker when its initial `set_mode` settles, before its
 start ends, so the picker shows while the view is `starting` on every start, restart, reattach and restore, and a
 restart there cuts that start; a mode or model pick in flight reads `running` for the same reason. The usual cause of
 the refusal is agy asking for an approval (`waiting`): the pane disables Skip with "answer or stop the pending request
-first". **Regression check:** `restartGate.test.ts`, the "refused while anything would be cut" block of
+first". **During every such relaunch** (`relaunchAt`, also `/cd`) the session is in `relaunching` from the stop until
+the start settles: `viewEnded` must not read the old view's end as the harness ending (it showed "no longer running"
+and could write `halted`) and `attach` must not open a view on the stopped broker; do not drop either guard. The pane's
+`/restart` replaces a session-listed `restart` in the `/` list and is never sent as text. **While any of these holds the
+agent (`starting`) nothing may change under it:** a user setting or model change is refused (`SETTING_WHILE_RESTARTING`;
+main's own go through `applySetting`/`applyModel`), one already sent is answered first (`changesSettled`), the
+permissions are read after the stop (never before the awaits), Close is refused (`CLOSE_WHILE_RESTARTING`) and holds the
+agent itself, a presence end or a window move marks the relaunch `abandoned` (no view back), and an isolated quit waits
+for `holds`. **Regression check:**
+`restartGate.test.ts`, the "/restart" block of `brokerManager.test.ts` and the "a typed /restart" blocks of
+`piManager.test.ts`, `agyManager.test.ts` and `grokManager.test.ts`, `restartCommand.test.tsx`, the "refused while anything would be cut" block of
 `agyManager.test.ts` (real helper, fake agy), `piManager.test.ts` "changing the tool level" (both checks: before
 consent, and a turn started inside `authorize` refused by `beforeKill`), and the Permissions picker block of
 `agyControls.test.tsx` (each rule mutation-verified, the agy and Pi `beforeKill` included). Design: docs/design/agent-pane-controls.md
-"Antigravity (agy) levels".
+"Antigravity (agy) levels", "Restart in place".
 
 ## The Claude Agent SDK is downloaded into the app's profile, never shipped, loaded only from there
 
@@ -2073,6 +2137,79 @@ a stand-in `app`). Mutation-verified, each rule but one: the body-equals-`Conten
 registry, Electron's `net.fetch` (so a redirect under it, and a proxy), a packaged app. Design: docs/design/agent-pane-controls.md "Claude Agent
 SDK download"; docs/BUILD.md "Claude Agent SDK"; persisted data: docs/DESIGN.md "Claude Agent SDK install and consent
 (persisted data)".
+
+## Grok: a native pane and a terminal pane, one writer across both; Ask is the process's; main decides the terminal argv
+
+**Invariant (native):** grok is a native harness (`NATIVE_HARNESS_IDS` is `HARNESS_IDS`): `grok agent
+stdio` under the helper's broker behind the ACP proxy with grok's own row (`acpGrokTable` in
+`remote-helper/agent_acp_grok.go`, `GROK_TABLE` in `host/acp/protocol.ts`; a new `_x.ai/` method needs both, under its
+exact wire name and param keys). **Ask is set by the process:** the helper starts every grok with
+`GROK_AUTO_PERMISSION_MODE=false` (after removing the user's own value and `GROK_CONFIG*`), so the only level is
+`{grokLevel: 'ask'}`; `DEFAULT_AGENT_PERMISSIONS`/`ASK_PERMISSIONS` hold no grok entry, Preferences has no grok row,
+`agent:start` refuses a grok start naming an approval, and a missing, unreadable or foreign record is Ask. grok's
+`plan`/`ask` are conversation modes (`grokMode`, a plain `session/set_mode`), never levels. Approval cards answer only
+`allow_once`/`reject_once` options and `allow-edits-session` by exact id (adapter and helper both). A session id is
+never sent as `resume`: the launch names `sessionId` (`launchIdentity`).
+
+**One writer, decided in main, in both directions, across every project on the host** (grok refuses a second process
+only by its own `held_by_other_process`, and `grok -r <unknown id>` silently starts a new session):
+- Native side, `BrokerAgentManager.grokDecision` on every start with a session id, restart
+  (`refuseGrokHeldElsewhere`) and restore (`revive` answers `elsewhere`): the host's brokers (`grokStartDecision`: this
+  project's live one in the same directory is attached to, any other refuses), then the grok terminal panes of every
+  project (`deps.grokTerminals`), then, for an id the renderer named (`picked`), grok's own list for the directory
+  (`threads('grok', root)`; an id not returned, a child session id included, refuses). Any source that cannot be read
+  refuses, naming why (`GROK_TERMINALS_UNREADABLE` + the cause: a daemon that keeps no specs never passes by trying
+  again); a new session asks nothing. grok starts are serialized (`oneStart`). `deps.grokTerminals`
+  (`agent/index.ts`) has three sources, each needed: the terminal opens starting now (`grokTerminalStarting`), this
+  computer's daemon (`terminalHeldSessions`) and, for a presence on another computer, that host's
+  (`harnessWindowSessions`); without the dep the manager fails OPEN.
+- At a restore, a terminal tab on the session or terminal tabs that cannot be read are refusals FOR NOW
+  (`isHeldForNow`, `restore.ts`): nothing started, nothing written (no `halted`, no `tries`), the tab keeps the
+  reason, the next connect asks again. Written as `halted` the tab would never start again by itself.
+- Terminal side, `checkGrokResume` (`electron/main/ipc/harnessTerminal.ts`), in this order, each failing closed: no
+  other open of the id under way (`releaseHarnessSpec` after the pane create, success or not), no terminal pane of any
+  project (`GROK_HELD`), no broker, remembered agent tab of any project or native start under way
+  (`GROK_HELD_NATIVE`), and grok's list for the approved directory returning it.
+- There is no switch between the two views (`harnessSwitchesViews('grok')` is false; `harnessHasTerminalView('grok')`
+  stays true), and one `agentConsent.grok` list whose text is always the terminal UI's (`GROK_CONSENT_TEXT`).
+- A load grok refuses as held fails the start naming the holder, and the adapter stops the broker it launched (never
+  `KeepBrokerError` there): left running it would be listed as the session's holder until its idle period.
+
+**Terminal pane:** it starts only through `guardHarnessSpec`: a request names the directory and maybe `resume`; main
+picks a new id and the executable (`agent/grokExe.ts`, nothing run); the argv is exactly `[exe, '-s'|'-r', uuid]`; the
+stored spec (with `exe`) is at most 4096 bytes. No resume in place, no hand-off into a grok pane
+(`MuxTopologyPane.vendor`), no broadcast into one. An executable with "=" would be read by `env` as a variable.
+
+**A turn grok starts by itself** is read by the helper from a turn's own update with no client prompt open
+(`grokTurnUpdates`). `tool_call_update` is NOT in that set: after a load of a session that had a background command
+grok sends that command's completed update with no turn and no `turn_completed` behind it, and read as a start it
+left the pane busy for good. A view's Interrupt also ends the helper's self-turn state (`grokCancelSentLocked`).
+Interrupt is always `session/cancel` with `_meta.cancelSubagents: false`; Close tab and every stop main asks for run
+Stop all first. A restart for a setting change or a typed `/restart` is refused while a background row runs
+(`restartBlocker`'s `background`: grok's rows, and Claude's running background subagents). The helper's stop records (`background-bound`, or a kill) are read on a restart
+and a restore of that agent id and told once per run (`noteKilledStop`, `shownStops`).
+
+**The un-asked-action rule stays; its exemptions are exact.** Besides `search_tool`/`spawn_subagent` (by name, kind
+and namespace) only grok's read of its own output is exempt: `get_command_or_subagent_output` carries no `x.ai/tool`,
+so `isOwnReadFrame` (`host/grok/policy.ts`) checks EVERY frame of the call (title, kind `other`, no classification,
+input `task_ids`/`timeout_ms` only). A child session's update marked `_meta.isReplay` is history whenever it arrives
+(`childHistory`): grok replays a child's history on its own, after the load's answer on some hosts, so never bound it
+by the load window; judged as live it stopped every restore. After an Interrupt the steps of a subagent still running are said again (`AgyMapper.running`).
+
+**Do NOT** store a grok default or level other than Ask, send `_meta.autoMode`/`yoloMode` or a `GROK_*` variable from
+main, answer an "always" option, let the renderer name a terminal id or executable, add an argv flag, write grok's
+config or trust files, return `[]` for a list or holder read that failed, drop either side of the one-writer check or
+key it by project, drop a source of `grokTerminals` or answer `starting: () => false` in `grokOpenDeps`, write
+`halted` for a refusal `isHeldForNow` names, add a view switch for grok, put `tool_call_update` back in `grokTurnUpdates`, exempt a tool by its
+title alone or bound a child's replay by the load window, or add a grok terminal Resume without the existence and holder checks.
+**Regression check:** `npx vitest run grok electron/main/agent/harnessExhaustive.test.ts
+electron/main/agent/presenceWiring.test.ts electron/main/windows/createWindow.test.ts electron/main/ipc/terminalCreationWiring electron/main/agent/ipc.test.ts
+src/shared/agent/restartGate.test.ts src/shared/agent/permissions.test.ts electron/main/agent/permissionRecord.test.ts
+src/renderer/agent/AgentLauncher.test.tsx src/renderer/workspace`, `cd remote-helper && go test -run 'Grok' ./...`
+and `npm run test:compat` (a fake grok over the real helper, `grokManager.test.ts`; each rule mutation-verified; no
+real grok was run, and no turn with one has been run in the app). Design: docs/design/unified-tabs.md "Creating a
+tab"; docs/design/agent-pane-controls.md "Grok levels and controls"; persisted data: docs/DESIGN.md "Projects and
+windows (persisted data)".
 
 ## Known upstream noise
 

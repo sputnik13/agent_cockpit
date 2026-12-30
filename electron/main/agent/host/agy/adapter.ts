@@ -131,7 +131,7 @@ import { DropCounter } from '../bounded';
 import { shortReason } from '../historyFailure';
 import { searchMentionFiles } from '../fileMention';
 import { AcpClient, AcpTimeoutError } from '../acp/client';
-import { ACP_ERR, AcpError, boundedName, COCKPIT, type JsonRpcId } from '../acp/protocol';
+import { ACP_ERR, AcpError, acpTableFor, boundedName, COCKPIT, type JsonRpcId } from '../acp/protocol';
 import { brokerAcpTransport, type AcpTransport, type AcpViewEnd } from '../acp/transport';
 import { AgyMapper, commandLine, diffText, mergeTool, obj, plainLine, replayRow, str, visibleText, type AgyRecord, type AgyTool } from './mapper';
 import { isOwnPlanEdit, judgeReportedMode, modeOfLevel, modeRank, watchedKinds } from './policy';
@@ -156,7 +156,7 @@ export const HISTORY_GAP_MESSAGE =
 export const HISTORY_GAP_NO_RELOAD_MESSAGE =
   'Part of this conversation was dropped by the helper before this view could read it. It is shown from that point on; reopen the tab to read it all.';
 export const INVALID_SESSION_MESSAGE = 'the helper reported a session id the cockpit does not accept';
-/** What the helper's proxy answers to a `session/set_mode` naming a mode its allowlist does not hold (`acpModes`). */
+/** What the helper's proxy answers to a `session/set_mode` naming a mode its allowlist does not hold (`acpAgyTable.modes`). */
 const HELPER_MODE_REFUSAL = 'the cockpit does not offer this mode';
 export const OLD_HELPER_CONFIG_MESSAGE =
   "This host's helper is older than this app and cannot change agy's model or thinking level. Reconnect the project to update it.";
@@ -607,7 +607,7 @@ export class AgyAdapter implements HarnessAdapter {
       record: (r) => this.record(r),
       gap: () => this.gap(),
       exit: (why) => this.viewEnded(why),
-    }, this.requestTimeoutMs);
+    }, this.requestTimeoutMs, acpTableFor('agy'));
     this.client = client;
     await transport.attached;
     const first = await this.withTimeout(state, this.stateTimeoutMs, NO_STATE_MESSAGE);

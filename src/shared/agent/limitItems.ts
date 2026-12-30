@@ -63,6 +63,8 @@ export function usageShownFor(harness: HarnessId, section: StatusSection | undef
     case 'agy':
       // agy reports context and tokens (`usage_update`, wave A1 rank 30) and no cost.
       return { context: true, cost: false };
+    case 'grok':
+      return { context: false, cost: false };
     default:
       return unknownHarness(harness);
   }
@@ -77,6 +79,8 @@ export function statusSectionFor(config: HarnessStatusConfig | null | undefined,
     case 'agy':
       // agy's section (wave A3) names its plan limits, which the helper reads with `agy usage --json`.
       return config?.[harness];
+    case 'grok':
+      return undefined;
     default:
       return unknownHarness(harness);
   }

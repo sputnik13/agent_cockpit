@@ -115,6 +115,9 @@ export function permissionBadge(setup: AgentSetup, harness: HarnessId | null): {
       const known = (Object.values(AGY_LEVEL_LABELS) as string[]).includes(shown);
       return { text: shown, danger: !known || agyShownLevelUnsafe(shown) };
     }
+    // Ask is the one level a grok session runs at: no badge.
+    case 'grok':
+      return null;
     default:
       return unknownHarness(harness);
   }
@@ -142,6 +145,8 @@ function permissionField(setup: AgentSetup, harness: HarnessId | null): { label:
       return { label: 'Tools', text: `${PERMISSION_LABELS[setup.permissionMode] ?? setup.permissionMode} (Pi does not ask before a tool)` };
     case 'agy':
       return { label: 'Permissions', text: `${setup.permissionMode} (agy's own settings on this host can allow an action before the pane is asked)` };
+    case 'grok':
+      return { label: 'Permissions', text: `${setup.permissionMode} (grok's own permission rules on this host can allow an action before the pane is asked)` };
     default:
       return unknownHarness(harness);
   }

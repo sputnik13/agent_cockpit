@@ -456,3 +456,59 @@ describe.each(SUBJECTS)('ProviderBase contract ($kind provider)', (subject) => {
     expect(p.status().state).toBe(subject.kind === 'local' ? 'connected' : 'failed');
   });
 });
+
+describe('a harness window asked of main (createMuxWindow)', () => {
+  it('a remote project refuses one whose executable main did not resolve on the host, before the daemon is reached (T19)', async () => {
+    const provider = (await SUBJECTS[1]!.make('p-harness')) as RemoteProvider;
+    const launches = vi.spyOn(internals(provider), 'muxTerminalManager');
+    const harness = { harness: 'claude', cwd: '/srv/repo' } as const;
+    await expect(provider.createMuxWindow('t-new', '/srv/repo', harness)).rejects.toThrow(/path on this host is not known/);
+    await expect(provider.openTerminal({ key: 't-new', cols: 80, rows: 24, harness })).rejects.toThrow(/path on this host/);
+    await expect(provider.newMuxWindow('t0', 't-new', undefined, harness)).rejects.toThrow(/path on this host/);
+    await expect(
+      provider.resumeHarnessTerminal('t-new', { harness: 'claude', sessionId: 's', cwd: '/srv/repo' }),
+    ).rejects.toThrow(/path on this host/);
+    expect(launches).not.toHaveBeenCalled();
+  });
+
+  it('a remote project passes a resolved one to its host\'s terminals', async () => {
+    const provider = (await SUBJECTS[1]!.make('p-harness')) as RemoteProvider;
+    const { manager, calls } = recordingManager();
+    internals(provider).muxTerminals = manager;
+    internals(provider).muxTerminalManager = () => manager;
+    const harness = { harness: 'claude', cwd: '/srv/repo', exe: '/opt/claude' } as const;
+    await provider.createMuxWindow('t-new', '/srv/repo', harness);
+    await provider.newMuxWindow('t0', 't-new2', undefined, harness);
+    await provider.openTerminal({ key: 't-new3', cols: 80, rows: 24, harness });
+    expect(calls.map(([, args]) => JSON.stringify(args)).filter((a) => a.includes('/opt/claude'))).toHaveLength(3);
+  });
+
+  it('a remote project offers a harness window only where its daemon can respawn a pane, and reads it only while connected', async () => {
+    const provider = (await SUBJECTS[1]!.make('p-harness')) as RemoteProvider;
+    const manager = {
+      canRespawn: vi.fn(async (): Promise<boolean | null> => true),
+      harnessInfo: vi.fn(async () => ({ harness: 'codex' as const, resume: 'thread-1', cwd: '/srv/repo', recovered: true })),
+      resumeHarness: vi.fn(async () => undefined),
+    };
+    internals(provider).muxTerminalManager = () => manager;
+    await expect(provider.harnessTerminalSupport()).resolves.toEqual({ open: true, resume: true });
+    manager.canRespawn.mockResolvedValueOnce(false);
+    await expect(provider.harnessTerminalSupport()).resolves.toEqual({ open: false, resume: false });
+    manager.canRespawn.mockResolvedValueOnce(null);
+    await expect(provider.harnessTerminalSupport()).resolves.toEqual({ open: false, resume: false, resumeUnknown: true });
+    manager.canRespawn.mockRejectedValueOnce(new Error('mux channel closed'));
+    await expect(provider.harnessTerminalSupport()).resolves.toEqual({ open: false, resume: false, resumeUnknown: true });
+    await expect(provider.harnessTerminalInfo('t1')).resolves.toEqual({
+      harness: 'codex', sessionId: 'thread-1', cwd: '/srv/repo', recovered: true,
+    });
+    const expected = { harness: 'codex' as const, sessionId: 'thread-1', cwd: '/srv/repo', exe: '/opt/codex' };
+    await provider.resumeHarnessTerminal('t1', expected);
+    expect(manager.resumeHarness).toHaveBeenCalledWith('t1', expected);
+
+    await provider.disconnect();
+    manager.canRespawn.mockClear();
+    await expect(provider.harnessTerminalSupport()).resolves.toEqual({ open: false, resume: false });
+    expect(manager.canRespawn).not.toHaveBeenCalled();
+    await expect(provider.harnessTerminalInfo('t1')).rejects.toThrow(/not connected/);
+  });
+});

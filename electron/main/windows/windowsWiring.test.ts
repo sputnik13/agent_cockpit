@@ -20,6 +20,9 @@ const h = vi.hoisted(() => ({
   /** The consent scope asked for (project, host) and the scope each approval check was given. */
   consentScopeOf: vi.fn((projectId: string, hostId?: string) => ({ prefix: `scope of ${projectId} on ${hostId ?? 'its own host'}:` })),
   consentedRoot: vi.fn(async (..._a: unknown[]) => '/x'),
+  /** Who the host checks and grok's reads were built for: `[project, host, the provider's name]`. */
+  harnessHostFor: vi.fn(),
+  grokOpenDeps: vi.fn(),
 }));
 
 vi.mock('electron', () => ({
@@ -53,7 +56,30 @@ vi.mock('../store/hosts', () => ({ listHostRecords: () => h.hostRecords }));
 vi.mock('../providers/remote', () => ({ RemoteProvider: class {} }));
 vi.mock('../store/sqlite', () => ({ getDb: () => ({}) }));
 vi.mock('../config', () => ({ loadSettings: () => ({ terminalBackend: 'cockpit-mux' }), saveSettings: () => undefined }));
-vi.mock('../agent', () => ({ consentScopeOf: (projectId: string, hostId?: string) => h.consentScopeOf(projectId, hostId) }));
+vi.mock('../agent', () => ({
+  consentScopeOf: (projectId: string, hostId?: string) => h.consentScopeOf(projectId, hostId),
+  grokOpenDeps: (projectId: string, hostId: string | undefined, provider: { name?: string }) => {
+    h.grokOpenDeps(projectId, hostId, provider.name);
+    return {
+      findExe: async () => ({ exe: `/opt/${provider.name}/grok` }),
+      newId: () => '01a26c9d-ae60-71a3-9155-e81e6ededac8',
+      terminals: async () => [],
+      brokers: async () => [],
+      listSessions: async () => [],
+    };
+  },
+  // A named stand-in provider is one on a remote host; its checks are its own.
+  harnessHostFor: (projectId: string, hostId: string | undefined, provider: { name?: string }) => {
+    h.harnessHostFor(projectId, hostId, provider.name);
+    return provider.name === undefined
+      ? undefined
+      : {
+          scope: { prefix: `remote:${provider.name}:`, resolve: async (d: string) => d },
+          findExe: async (harness: string) => ({ exe: `/opt/${provider.name}/${harness}` }),
+        };
+  },
+  piLevelFor: (projectId: string, hostId?: string) => () => (projectId === 'p1' && !hostId ? 'tools-read-only' : 'tools-configured'),
+}));
 vi.mock('../agent/consent', () => ({
   consentedRoot: (...a: unknown[]) => h.consentedRoot(...a),
   LOCAL_SCOPE: { resolve: async (d: string) => d },
@@ -177,6 +203,78 @@ describe('an agent window asked through windows:create', () => {
     await consented('p1', 'codex', '/srv');
     expect(h.consentScopeOf.mock.calls[1]).toEqual(['p1', undefined]);
     expect(h.consentedRoot.mock.calls[1]!.slice(1)).toEqual(['codex', '/srv', { prefix: 'scope of p1 on its own host:' }]);
+  });
+});
+
+describe('a harness terminal asked through windows:create', () => {
+  const provider = (open: boolean) => ({
+    harnessTerminalSupport: vi.fn(async () => ({ open, resume: false })),
+    createMuxWindow: vi.fn(),
+  });
+  const gate = () => createTerminalWindows({ list: () => [] }, () => undefined).deps.harnessSpec;
+
+  it('answers the gate of every harness window: the approved real path, and the Pi level from main', async () => {
+    h.providers.set('p1', provider(true));
+    h.consentedRoot.mockClear();
+    await expect(gate()('p1', { harness: 'pi', cwd: '/w' })).resolves.toEqual({ harness: 'pi', cwd: '/x', toolAccess: 'tools-read-only' });
+    // The approval of this computer: a provider on it has no host checks.
+    expect(h.consentedRoot.mock.calls[0]!.slice(1)).toEqual(['pi', '/w', { resolve: expect.any(Function) }]);
+  });
+
+  it('refuses before anything is created: an unapproved folder, a backend that cannot, agy, a named level, a gone session', async () => {
+    const local = provider(true);
+    const remote = provider(false);
+    h.providers.set('p1', local);
+    h.providers.set(SCOPE, remote);
+    h.consentedRoot.mockRejectedValueOnce(new Error('agent-consent-required: not approved'));
+    await expect(gate()('p1', { harness: 'claude', cwd: '/w' })).rejects.toThrow('agent-consent-required');
+    await expect(gate()(SCOPE, { harness: 'claude', cwd: '/w' })).rejects.toThrow('cannot run a harness in a terminal window');
+    await expect(gate()('p1', { harness: 'agy', cwd: '/w' })).rejects.toThrow(/Antigravity/);
+    await expect(gate()('p1', { harness: 'pi', cwd: '/w', toolAccess: 'tools-configured' })).rejects.toThrow(/set by main/);
+    await expect(gate()('gone', { harness: 'claude', cwd: '/w' })).rejects.toThrow('no longer connected');
+    expect(local.createMuxWindow).not.toHaveBeenCalled();
+    expect(remote.createMuxWindow).not.toHaveBeenCalled();
+  });
+});
+
+describe('a harness terminal asked through windows:create on a remote host', () => {
+  const provider = (name: string) => ({
+    name,
+    kind: 'remote' as const,
+    harnessTerminalSupport: vi.fn(async () => ({ open: true, resume: true })),
+  });
+  const gate = () => createTerminalWindows({ list: () => [] }, () => undefined).deps.harnessSpec;
+
+  it.each([
+    ["the remote project folder's host", 'p1', undefined, 'folder-host', 'tools-read-only'],
+    ['a second host', SCOPE, 'h-other', 'second-host', 'tools-configured'],
+  ])("takes the support, approval, executable, Pi level and grok's reads of %s", async (_where, scope, hostId, name, level) => {
+    const folder = provider('folder-host');
+    const second = provider('second-host');
+    h.providers.set('p1', folder);
+    h.providers.set(SCOPE, second);
+    const [mine, other] = name === 'folder-host' ? [folder, second] : [second, folder];
+    h.consentedRoot.mockClear();
+    h.harnessHostFor.mockClear();
+    h.grokOpenDeps.mockClear();
+    const approval = { prefix: `remote:${name}:`, resolve: expect.any(Function) };
+
+    await expect(gate()(scope, { harness: 'pi', cwd: '/w' })).resolves.toEqual({
+      harness: 'pi',
+      cwd: '/x',
+      toolAccess: level,
+      exe: `/opt/${name}/pi`,
+    });
+    await expect(gate()(scope, { harness: 'grok', cwd: '/w' })).resolves.toMatchObject({ harness: 'grok', exe: `/opt/${name}/grok` });
+    expect(h.consentedRoot.mock.calls.map((c) => c.slice(1))).toEqual([
+      ['pi', '/w', approval],
+      ['grok', '/w', approval],
+    ]);
+    expect(mine.harnessTerminalSupport).toHaveBeenCalled();
+    expect(other.harnessTerminalSupport).not.toHaveBeenCalled();
+    for (const calls of [h.harnessHostFor.mock.calls, h.grokOpenDeps.mock.calls]) {
+      expect(calls).toEqual([['p1', hostId, name], ['p1', hostId, name]]);
+    }
   });
 });
 

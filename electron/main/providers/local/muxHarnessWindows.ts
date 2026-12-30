@@ -151,16 +151,34 @@ export function preSpecMarker(home: string): PreSpecMarker {
   };
 }
 
+/** One harness window: the session it was started on and the pane that runs it. `paneId` '' when the daemon named none. */
+export interface MuxHarnessPane {
+  harness: string;
+  sessionId: string;
+  projectId: string;
+  paneId: string;
+}
+
 /**
  * Every `{harness, sessionId}` a harness window of the daemon holds. `connect` reaches the daemon that runs now, or
- * answers null when positively none runs (`connectRunningLocalMux`); it never starts one. `marker`: the mux home's
- * record of an unproven handoff (see the file comment).
+ * answers null when positively none runs (`connectRunningLocalMux`; on another host `connectRunningRemoteMux`); it
+ * never starts one. `marker`: the mux home's record of an unproven handoff (see the file comment).
  */
 export async function muxHarnessSessions(
   connect: () => Promise<DuplexChannel | null>,
   timeoutMs: number = MUX_HOLD_REQUEST_TIMEOUT_MS,
   marker?: PreSpecMarker,
 ): Promise<Array<{ harness: string; sessionId: string }>> {
+  const panes = await muxHarnessPanes(connect, timeoutMs, marker);
+  return panes.map(({ harness, sessionId }) => ({ harness, sessionId }));
+}
+
+/** {@link muxHarnessSessions} with each window's pane identity. */
+export async function muxHarnessPanes(
+  connect: () => Promise<DuplexChannel | null>,
+  timeoutMs: number = MUX_HOLD_REQUEST_TIMEOUT_MS,
+  marker?: PreSpecMarker,
+): Promise<MuxHarnessPane[]> {
   const channel = await connect();
   if (!channel) return [];
   const client = new MuxClient(channel);
@@ -177,7 +195,7 @@ export async function muxHarnessSessions(
       }
       projects.add(projectId);
     }
-    const held: Array<{ harness: string; sessionId: string }> = [];
+    const held: MuxHarnessPane[] = [];
     const specless: PaneRef[] = [];
     for (const projectId of projects) {
       const topology = await within(client.request<unknown>('session.topology', {}, projectId), timeoutMs, 'session.topology');
@@ -198,7 +216,7 @@ export async function muxHarnessSessions(
             // A spec is stored only for a window started on a known session: one this build cannot read says nothing.
             const named = heldSessionOfSpec(spec);
             if (!named) throw new Error('the mux daemon returned a terminal session record this build cannot read');
-            held.push(named);
+            held.push({ ...named, projectId, paneId: typeof paneId === 'string' ? paneId : '' });
           }
         }
       }

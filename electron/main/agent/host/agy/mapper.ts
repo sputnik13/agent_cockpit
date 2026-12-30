@@ -189,6 +189,17 @@ export class AgyMapper {
     return out;
   }
 
+  /**
+   * The events of every item still running (open text, running tools), unchanged: said again after the view marked
+   * them interrupted with a turn they do not belong to (a grok subagent's steps run on after the main turn's Interrupt).
+   */
+  running(): AgentEvent[] {
+    const out: AgentEvent[] = [];
+    for (const { item } of this.text.values()) out.push({ type: 'item', item });
+    for (const item of this.toolItems.values()) if (item.status === 'running') out.push({ type: 'item', item });
+    return out;
+  }
+
   private chunk(kind: 'agent_message_chunk' | 'agent_thought_chunk', u: AgyRecord): AgentEvent[] {
     const content = obj(u['content']);
     const delta = content?.['type'] === 'text' ? str(content['text']) : undefined;

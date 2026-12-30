@@ -345,6 +345,36 @@ export class HostSession {
           return refused(`Could not stop the subagent: ${errorText(err)}`);
         }
         return OK;
+      case 'task-stop':
+        if (!this.adapter.stopTask || this.adapter.capabilities().stopBackground !== true) {
+          return refused('This session cannot stop a background command');
+        }
+        try {
+          await this.adapter.stopTask(cmd.itemId);
+        } catch (err) {
+          return refused(`Could not stop the background command: ${errorText(err)}`);
+        }
+        return OK;
+      case 'background-stop':
+        if (!this.adapter.stopAll || this.adapter.capabilities().stopBackground !== true) {
+          return refused('This session cannot stop its background work');
+        }
+        try {
+          await this.adapter.stopAll();
+        } catch (err) {
+          return refused(`Could not stop the background work: ${errorText(err)}`);
+        }
+        return OK;
+      case 'send-now-withdraw':
+        if (!this.adapter.withdraw || this.adapter.capabilities().withdrawSendNow !== true) {
+          return refused('This session cannot withdraw a message');
+        }
+        try {
+          await this.adapter.withdraw(cmd.sendId);
+        } catch (err) {
+          return refused(`Could not withdraw the message: ${errorText(err)}`);
+        }
+        return OK;
       case 'shell':
         return this.shell(cmd.command, cmd.excludeFromContext === true);
       case 'cd':

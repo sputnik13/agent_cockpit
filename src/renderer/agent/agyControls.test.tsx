@@ -70,13 +70,14 @@ describe("agy's / list", () => {
     const options = within(list).getAllByRole('option');
     expect(options.map((o) => o.textContent)).toEqual([
       expect.stringContaining('/goal'),
+      expect.stringContaining('/restart'),
       expect.stringContaining('/swarm'),
       expect.stringContaining('/usage'),
     ]);
-    expect(options[1]!.querySelector('[data-agent-command-hint]')).toHaveTextContent(/quota heavy/);
+    expect(options[2]!.querySelector('[data-agent-command-hint]')).toHaveTextContent(/quota heavy/);
     expect(options[0]!.querySelector('[data-agent-command-refused]')).toHaveTextContent('not run from the pane');
     expect(options[0]).toHaveAttribute('aria-disabled', 'true');
-    expect(options[2]!.querySelector('[data-agent-command-hint], [data-agent-command-refused]')).toBeNull();
+    expect(options[3]!.querySelector('[data-agent-command-hint], [data-agent-command-refused]')).toBeNull();
   });
 
   it('a listed command is sent as typed; /goal is refused with why and stays in the box', async () => {

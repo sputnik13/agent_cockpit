@@ -1727,7 +1727,9 @@ describe('slash command completion', () => {
     const prompt = view.getByLabelText('Message to Claude') as HTMLTextAreaElement;
 
     fireEvent.change(prompt, { target: { value: '/' } });
-    expect(view.getAllByRole('option')).toHaveLength(2);
+    // The session's two, and the pane's own /restart between them.
+    expect(view.getAllByRole('option')).toHaveLength(3);
+    fireEvent.keyDown(prompt, { key: 'ArrowDown' });
     fireEvent.keyDown(prompt, { key: 'ArrowDown' });
     fireEvent.keyDown(prompt, { key: 'Tab' });
     expect(prompt.value).toBe('/review ');

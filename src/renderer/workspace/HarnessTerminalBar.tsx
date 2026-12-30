@@ -4,6 +4,7 @@
  * window after a restart. The tab itself is an ordinary terminal tab.
  */
 import { HARNESS_LABELS } from '@shared/agent/types';
+import { harnessSwitchesViews } from '@shared/agent/terminalCommand';
 import { Button } from '../ui';
 import type { HarnessTabLink } from './harnessTabsStore';
 
@@ -15,7 +16,8 @@ export function HarnessTerminalBar({
 }: {
   link: HarnessTabLink;
   busy: boolean;
-  onSwitchToNative: () => void;
+  /** Absent off this computer as the project folder's host: the switch back was built for it alone. */
+  onSwitchToNative?: () => void;
   /** Present only when the window's process is gone and the daemon can start it again. */
   onResume?: () => void;
 }): JSX.Element {
@@ -35,19 +37,22 @@ export function HarnessTerminalBar({
           Resume
         </Button>
       ) : null}
-      <Button
-        size="sm"
-        variant="ghost"
-        disabled={busy || !link.sessionId}
-        title={
-          link.sessionId
-            ? 'End the terminal and continue this session in the native view'
-            : 'This window did not record its session id'
-        }
-        onClick={onSwitchToNative}
-      >
-        {busy ? 'Switching…' : 'Native view'}
-      </Button>
+      {/* A grok conversation stays in the view it was opened in (no switch between its two views). */}
+      {!harnessSwitchesViews(link.harness) || !onSwitchToNative ? null : (
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={busy || !link.sessionId}
+          title={
+            link.sessionId
+              ? 'End the terminal and continue this session in the native view'
+              : 'This window did not record its session id'
+          }
+          onClick={onSwitchToNative}
+        >
+          {busy ? 'Switching…' : 'Native view'}
+        </Button>
+      )}
     </div>
   );
 }

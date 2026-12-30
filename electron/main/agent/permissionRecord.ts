@@ -26,6 +26,7 @@ import {
   type StartPermissions,
 } from '@shared/agent/permissions';
 import { isAgyLevel } from '@shared/agent/agy';
+import { isGrokLevel } from '@shared/agent/grok';
 
 /** What the record holds for one agent id: nothing, a valid value, or something that cannot be read as one. */
 export type RecordEntry =
@@ -63,6 +64,8 @@ export function parseStartPermissions(v: unknown): StartPermissions | undefined 
   if (keys === 'toolAccess' && isPiToolAccess(o.toolAccess)) return { toolAccess: o.toolAccess };
   // agy's own key, so an agy `default` is never read as a Claude `permissionMode` (which has a `default` too).
   if (keys === 'agyLevel' && isAgyLevel(o.agyLevel)) return { agyLevel: o.agyLevel };
+  // grok's own key too: a grok level is never read as another harness's, nor another harness's value as grok's.
+  if (keys === 'grokLevel' && isGrokLevel(o.grokLevel)) return { grokLevel: o.grokLevel };
   return undefined;
 }
 

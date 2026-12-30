@@ -100,6 +100,7 @@ vi.mock('../agent/AgentLauncher', () => ({
     initialHarness?: string | null;
     tabFolder?: unknown;
     onWait?: (harness: string, hostId: string, cwd: string) => void;
+    onOpenInTerminalOnHost?: (harness: string, hostId: string, cwd: string, sessionId: string | null, title: string) => Promise<void>;
   }) =>
     p.controlled?.open ? (
       <div
@@ -111,6 +112,8 @@ vi.mock('../agent/AgentLauncher', () => ({
       >
         {/* What the dialog's Start does for a host that is not connected. */}
         <button onClick={() => p.onWait?.('codex', p.initialHost ?? '', p.initialDirectory ?? '')}>start-waiting</button>
+        {/* What the dialog's Open in terminal does for another host. */}
+        <button onClick={() => void p.onOpenInTerminalOnHost?.('claude', 'h2', '/srv/app', 's-1', 'Fix it')}>terminal-there</button>
       </div>
     ) : null,
 }));
@@ -136,7 +139,7 @@ import { useHostsStore } from '../hosts/hostsStore';
 import { useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { registerMuxTabActions } from '../terminal/muxTabActions';
 import { handoffHost } from './handoff';
-import { usePresenceStore, useProjectsStore } from '../providerClient';
+import { agentCockpit, usePresenceStore, useProjectsStore } from '../providerClient';
 import { FOCUS_TERMINAL_EVENT } from '../terminal/terminalRegistry';
 import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
 import { muxPane, muxSession, muxSnapshot, muxWindow } from '../testing/muxFixtures';
@@ -629,6 +632,218 @@ describe('a window on another host in the workspace', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
+});
+
+describe('a harness terminal on another host', () => {
+  const linked = (): void =>
+    act(() => useHarnessTabsStore.setState({ byProject: { p1: { [HOST_TAB]: { harness: 'claude', sessionId: 's-1', cwd: '/srv/app', title: 'Claude', draft: '' } } } }));
+  const connectedWithBody = () => {
+    const close = vi.fn(async () => {});
+    const off = registerMuxTabActions(S2, { select: vi.fn(), create: vi.fn(async () => null), close });
+    scopeState('connected');
+    useMuxTopologyStore.getState().commit(S2, topo('@4', '@4'));
+    return { close, off };
+  };
+  // An earlier test leaves another project shown.
+  beforeEach(() => useProjectsStore.setState({ activeId: 'p1' }));
+  afterEach(() => useHarnessTabsStore.setState({ byProject: {} }));
+
+  it('closing it while connected asks first; its link survives the strip pruning; no switch to the native view is offered', async () => {
+    const { close, off } = connectedWithBody();
+    // Linked before the strip first prunes its links.
+    linked();
+    render(<TerminalWorkspace />);
+    await act(async () => {});
+    expect(useHarnessTabsStore.getState().byProject.p1?.[HOST_TAB]).toBeDefined();
+    expect(document.querySelector('[data-harness-terminal-bar]')).not.toBeNull();
+    expect(screen.queryByRole('button', { name: 'Native view' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /^Close tab shell/ }));
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toHaveTextContent('ends the harness running in it');
+    expect(close).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'End harness and close tab' }));
+    await waitFor(() => expect(close).toHaveBeenCalledWith('@4'));
+    off();
+  });
+
+  it("the ⌘W closer of that host's body asks for its harness window, and leaves a plain one alone", async () => {
+    const { off } = connectedWithBody();
+    render(<TerminalWorkspace />);
+    expect(closeUnifiedHarnessTerminal(S2, '@4')).toBe(false);
+    linked();
+    expect(closeUnifiedHarnessTerminal(S2, '@9')).toBe(false);
+    act(() => void expect(closeUnifiedHarnessTerminal(S2, '@4')).toBe(true));
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent('ends the harness running in it');
+    off();
+  });
+
+  it('Resume of a recovered window there goes to that host’s terminal scope', async () => {
+    vi.mocked(agentCockpit.terminal.harnessSupport).mockImplementation(async (scope: string) => ({ open: scope === S2, resume: scope === S2 }));
+    vi.mocked(agentCockpit.terminal.harnessInfo).mockResolvedValue({ harness: 'claude', sessionId: 's-1', cwd: '/srv/app', recovered: true } as never);
+    const resume = vi.mocked(agentCockpit.terminal.harnessResume);
+    resume.mockReset().mockResolvedValue(undefined as never);
+    const { off } = connectedWithBody();
+    const exited = topo('@4', '@4');
+    exited.sessions[0]!.windows[1]!.panes[0]!.exited = true;
+    useMuxTopologyStore.getState().commit(S2, { ...exited, revision: 2 });
+    linked();
+    render(<TerminalWorkspace />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Resume' }));
+    await waitFor(() => expect(resume).toHaveBeenCalledWith('key-r1', S2));
+    vi.mocked(agentCockpit.terminal.harnessSupport).mockReset().mockResolvedValue({ open: false, resume: false });
+    vi.mocked(agentCockpit.terminal.harnessInfo).mockReset().mockResolvedValue(null as never);
+    off();
+  });
+
+  it("a window found running a harness is linked, asked of its own host's terminal scope", async () => {
+    const info = vi.mocked(agentCockpit.terminal.harnessInfo);
+    info.mockReset().mockResolvedValue({ harness: 'codex', sessionId: 'thread-9', cwd: '/srv/app', recovered: false } as never);
+    // A record of its own: a window asked about once and found plain is not asked again.
+    const tab = 'term:host:h2:r7';
+    useTerminalWindowsStore.setState({ byProject: { p1: [rec({ id: 'r7' })] }, opened: {} });
+    useWorkspaceTabsStore.getState().setActive('p1', tab);
+    const { off } = connectedWithBody();
+    render(<TerminalWorkspace />);
+    await waitFor(() => expect(useHarnessTabsStore.getState().byProject.p1?.[tab]).toMatchObject({ harness: 'codex', sessionId: 'thread-9' }));
+    expect(info).toHaveBeenCalledWith('key-r1', S2);
+    info.mockReset().mockResolvedValue(null as never);
+    off();
+  });
+
+  it('Open in terminal for another host has main create the harness window there, then links and shows its tab', async () => {
+    const { off } = connectedWithBody();
+    h.windowsCreate.mockResolvedValue({
+      ok: true,
+      terminalId: 'key-new',
+      scopeId: S2,
+      hostId: 'h2',
+      directory: '/srv/real/app',
+      window: rec({ id: 'r3', backendRef: 'key-new' }),
+    } satisfies WindowCreateResult);
+    render(<TerminalWorkspace />);
+    fireEvent.keyDown(screen.getByRole('tab', { name: /shell/ }), { key: 'T', code: 'KeyT', ctrlKey: true, shiftKey: true });
+    await screen.findByTestId('agent-dialog');
+    fireEvent.click(screen.getByRole('button', { name: 'terminal-there' }));
+    await waitFor(() => expect(useWorkspaceTabsStore.getState().byProject.p1?.active).toBe('term:host:h2:r3'));
+    expect(h.windowsCreate).toHaveBeenCalledWith({
+      projectId: 'p1',
+      hostId: 'h2',
+      kind: 'terminal',
+      directory: '/srv/app',
+      harnessTerminal: { harness: 'claude', resume: 's-1' },
+    });
+    expect(useHarnessTabsStore.getState().byProject.p1?.['term:host:h2:r3']).toMatchObject({
+      harness: 'claude',
+      sessionId: 's-1',
+      cwd: '/srv/real/app',
+    });
+    off();
+  });
+});
+
+describe('a tab whose window its host no longer lists', () => {
+  /** The attachment's topology without the record's window: only another window, the daemon's current one. */
+  const without = (revision = 1): MuxTopologySnapshot =>
+    muxSnapshot({
+      revision,
+      activeSessionId: 's',
+      sessions: [
+        muxSession({
+          sessionId: 's',
+          windowOrder: ['@9'],
+          activeWindowId: '@9',
+          windows: [muxWindow({ windowId: '@9', panes: [muxPane({ sessionId: 's', paneId: '%9', key: 'other' })] })],
+        }),
+      ],
+    });
+  const commit = (snapshot: MuxTopologySnapshot): void => void useMuxTopologyStore.getState().commit(S2, snapshot);
+  const card = (): Element | null => document.querySelector('[data-ended-window]');
+  // An earlier test leaves another project on screen.
+  beforeEach(() => useProjectsStore.setState({ activeId: 'p1' } as never));
+  const body = (): HTMLElement => screen.getByTestId('scoped-body').parentElement!;
+
+  it('says the terminal ended and shows no other window; Close forgets the record', async () => {
+    h.topology.mockResolvedValue(without());
+    scopeState('connected');
+    commit(without());
+    render(<TerminalWorkspace />);
+    // Never the other window, not even while it is being checked.
+    expect(body().className).toContain('hidden');
+    expect(h.scoped.at(-1)).toEqual({ scopeId: S2, active: false });
+    await waitFor(() => expect(card()?.getAttribute('data-ended-window')).toBe('ended'));
+    expect(card()).toHaveTextContent('This terminal has ended');
+    expect(card()).toHaveTextContent('no longer on build-box');
+    expect(body().className).toContain('hidden');
+    fireEvent.click(within(card() as HTMLElement).getByRole('button', { name: 'Close tab' }));
+    await waitFor(() => expect(h.forget).toHaveBeenCalledWith('p1', 'r1'));
+  });
+
+  it('leaves the card once the window is listed again', async () => {
+    h.topology.mockResolvedValue(without());
+    scopeState('connected');
+    commit(without());
+    render(<TerminalWorkspace />);
+    await waitFor(() => expect(card()?.getAttribute('data-ended-window')).toBe('ended'));
+    act(() => commit({ ...topo('@4', '@4'), revision: 2 }));
+    expect(card()).toBeNull();
+    expect(body().className).not.toContain('hidden');
+    expect(h.scoped.at(-1)).toEqual({ scopeId: S2, active: true });
+    // Missing again: checked again, never answered from the last time.
+    h.topology.mockResolvedValue({ ...topo('@4', '@4'), revision: 4 });
+    act(() => commit(without(3)));
+    expect(card()?.getAttribute('data-ended-window')).not.toBe('ended');
+  });
+
+  it('is not said when a fresh listing shows the window (the panel’s copy lagged)', async () => {
+    h.topology.mockResolvedValue({ ...topo('@4', '@4'), revision: 2 });
+    scopeState('connected');
+    commit(without());
+    render(<TerminalWorkspace />);
+    await waitFor(() => expect(card()).toBeNull());
+    expect(body().className).not.toContain('hidden');
+  });
+
+  it('is not said when a fresh record read shows the record moved to a pane the window still has', async () => {
+    h.topology.mockResolvedValue(without());
+    h.listTerminals.mockResolvedValue([rec({ backendRef: 'other' })]);
+    scopeState('connected');
+    commit(without());
+    render(<TerminalWorkspace />);
+    await waitFor(() => expect(h.listTerminals).toHaveBeenCalled());
+    await waitFor(() => expect(card()).toBeNull());
+  });
+
+  it('is not said while the listing fails: the check is tried again, and no other window shows meanwhile', async () => {
+    h.topology.mockRejectedValue(new Error('read failed'));
+    scopeState('connected');
+    commit(without());
+    render(<TerminalWorkspace />);
+    await waitFor(() => expect(h.topology.mock.calls.length).toBeGreaterThan(1), { timeout: 3000 });
+    expect(card()?.getAttribute('data-ended-window')).toBe('checking');
+    expect(body().className).toContain('hidden');
+  });
+
+  it('is never said before the topology is loaded, or while the host is not connected', () => {
+    scopeState('connected');
+    const view = render(<TerminalWorkspace />);
+    expect(card()).toBeNull();
+    view.unmount();
+    act(() => scopeState('disconnected'));
+    commit(without());
+    render(<TerminalWorkspace />);
+    expect(card()).toBeNull();
+    expect(h.topology).not.toHaveBeenCalled();
+    expect(screen.getByRole('group', { name: 'build-box is offline' })).toBeInTheDocument();
+  });
+
+  it('is never said for a tab on the project folder’s host', () => {
+    useWorkspaceTabsStore.getState().setActive('p1', 'term:mux:e:w1');
+    scopeState('connected');
+    commit(without());
+    render(<TerminalWorkspace />);
+    expect(card()).toBeNull();
+    expect(h.topology).not.toHaveBeenCalled();
+  });
 });
 
 describe('the hand-off’s host rule: a command is typed only into a terminal on the host it comes from', () => {

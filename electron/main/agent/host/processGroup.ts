@@ -53,6 +53,8 @@ export const STOP_TIMES: Record<HarnessId, StopTimes> = {
   pi: { eofMs: 1500, termMs: 2000 },
   // agy runs only under a broker, which stops it (cancel the open prompts, then SIGTERM, then SIGKILL; P1).
   agy: { eofMs: 2000, termMs: 2000 },
+  // grok runs only under a broker, which stops it (as agy); a grok terminal pane is the mux daemon's to stop.
+  grok: { eofMs: 2000, termMs: 2000 },
 };
 
 /** SIGTERM the group, then SIGKILL what is left; resolves when it is gone. */

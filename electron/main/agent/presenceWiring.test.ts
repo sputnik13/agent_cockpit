@@ -10,18 +10,27 @@
  * - a host the project has no live presence on gets nothing: never this computer's helper or consent scope;
  * - the host of an agent is the one main's window record names, never a function of the project alone;
  * - a restore of a remembered session on another host asks THAT host's approval before it starts anything;
- * - the tool level of a Pi terminal view is read from the tabs of the host the terminal runs on.
+ * - the tool level of a Pi terminal view is read from the tabs of the host the terminal runs on;
+ * - a native grok start asks every place a grok terminal tab can hold its session (an open starting now, this
+ *   computer's daemon, the presence's host), and a grok terminal open is told of a native start under way.
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PassThrough } from 'node:stream';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const h = vi.hoisted(() => {
   /** A stand-in for the remote provider of a presence: it records what is asked of its host and starts nothing. */
   class RemoteProvider {
     readonly opens: string[][] = [];
     readonly resolved: string[] = [];
+    /** What its helper prints per command; absent: asking it fails, as an unreachable or older helper does. */
+    answers: Record<string, unknown> = {};
+    windows: Array<{ harness: string; sessionId: string }> = [];
+    async harnessWindowSessions(): Promise<unknown> {
+      return this.windows;
+    }
     constructor(
       readonly key: string,
       readonly dirs: ReadonlySet<string>,
@@ -31,10 +40,14 @@ const h = vi.hoisted(() => {
         remote: true,
         open: async (argv) => {
           this.opens.push([...argv]);
-          throw new Error(`asked the helper of ${this.key}`);
+          const command = argv.find((a) => a in this.answers);
+          if (command === undefined) throw new Error(`asked the helper of ${this.key}`);
+          return this.reply(this.answers[command]) as never;
         },
       };
     }
+    /** A finished helper command that printed one JSON value. */
+    reply: (value: unknown) => unknown = () => undefined;
     agentHostKey(): string {
       return this.key;
     }
@@ -93,6 +106,9 @@ import { closeDb } from '../store/sqlite';
 import { isConsentRequired } from '@shared/agent/types';
 import { loadSettings, saveSettings } from '../config';
 import { LOCAL_SCOPE, recordConsent } from './consent';
+import { GROK_IN_TERMINAL, GROK_SESSIONS_UNREADABLE } from './brokerManager';
+import { grokTerminalStarting, guardHarnessSpec, type GrokOpenDeps } from '../ipc/harnessTerminal';
+import { fakeMuxSocketDaemon } from '../providers/local/fakeMuxSocketDaemon';
 import {
   NOT_CONNECTED_THERE,
   agentAwayHost,
@@ -104,6 +120,9 @@ import {
   agentWindows,
   attentionLedger,
   consentScopeOf,
+  agentHostGrokAvailability,
+  grokOpenDeps,
+  harnessHostFor,
   piLevelFor,
   setAgentHostAddresses,
 } from './index';
@@ -326,5 +345,209 @@ describe('agent wiring by presence: a presence ended', () => {
     // Recorded on the host the project's folder WAS on: its needs and notifications go with that presence.
     expect(r.needsOf('agent-old-home')).toBe(true);
     expect(r.onIt('agent-old-home')).toBe(true);
+  });
+});
+
+describe('agent wiring by presence: a harness terminal window on a remote host (T19, T23)', () => {
+  const answer = (path: string): void => {
+    hostB.answers = { 'agent-which': { path } };
+    hostB.reply = (value) => {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.end(JSON.stringify(value));
+      stderr.end();
+      return { stdin: new PassThrough(), stdout, stderr };
+    };
+  };
+
+  it("checks approvals in that host's scope and finds the executable through that host's helper", async () => {
+    presentOnB();
+    answer('/home/u/bin/claude');
+    const host = harnessHostFor(projectId, HOST_B, hostB)!;
+    expect(host.scope.prefix).toBe(`remote:${KEY_B}:`);
+    await expect(host.findExe('claude')).resolves.toEqual({ exe: '/home/u/bin/claude' });
+    // The host's PATH as a pane there may get it; one that is not clean is left out.
+    hostB.answers = { 'agent-which': { path: '/home/u/bin/claude', envPath: '/home/u/bin::rel:/usr/bin' } };
+    await expect(host.findExe('claude')).resolves.toEqual({ exe: '/home/u/bin/claude', path: '/home/u/bin:/usr/bin' });
+    hostB.answers = { 'agent-which': { path: '/home/u/bin/claude', envPath: '/a\n:/usr/bin' } };
+    await expect(host.findExe('claude')).resolves.toEqual({ exe: '/home/u/bin/claude' });
+    expect(hostB.opens[0]).toEqual(expect.arrayContaining(['agent-which', 'claude']));
+    expect(h.localHelperAsked).toBe(0);
+  });
+
+  it('has no host checks for a provider on this computer', () => {
+    expect(harnessHostFor(projectId, undefined, new h.LocalProvider())).toBeUndefined();
+  });
+
+  it('refuses a harness not found there, a path a pane could not start, and a helper that cannot be asked', async () => {
+    presentOnB();
+    const host = harnessHostFor(projectId, HOST_B, hostB)!;
+    answer('');
+    await expect(host.findExe('codex')).rejects.toThrow(/codex was not found on/);
+    answer('/a=b/codex');
+    await expect(host.findExe('codex')).rejects.toThrow(/cannot launch/);
+    hostB.answers = {};
+    await expect(host.findExe('codex')).rejects.toThrow(/could not resolve codex on .*asked the helper of/);
+    expect(h.localHelperAsked).toBe(0);
+  });
+
+  it("reads who holds a grok session, and grok's list, from that host alone", async () => {
+    presentOnB();
+    hostB.windows = [{ harness: 'grok', sessionId: 'held-there' }];
+    const deps = grokOpenDeps(projectId, HOST_B, hostB);
+    await expect(deps.terminals()).resolves.toEqual(hostB.windows);
+    await expect(deps.brokers()).rejects.toThrow(`asked the helper of ${KEY_B}`);
+    await expect(deps.listSessions('/srv/work')).rejects.toThrow(`asked the helper of ${KEY_B}`);
+    await expect(deps.findExe()).rejects.toThrow(`asked the helper of ${KEY_B}`);
+    expect(hostB.opens.map((argv) => argv.find((a) => a.startsWith('agent-')))).toEqual(['agent-list', 'agent-threads', 'agent-which']);
+    expect(h.localHelperAsked).toBe(0);
+  });
+
+  it('counts a remembered grok agent tab, of any host, as a holder for a grok terminal open, on that host and on this computer', () => {
+    presentOnB();
+    const session = '7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f';
+    const there = grokOpenDeps(projectId, HOST_B, hostB);
+    const here = grokOpenDeps(projectId, undefined, {});
+    expect(there.remembered().some((t) => t.harness === 'grok' && t.sessionId === session)).toBe(false);
+    agentRestorer.started({ projectId, agentId: 'agent-away-grok', hostId: HOST_B }, { harness: 'grok', root: '/srv/work', sessionId: session, title: 'Grok', resumed: false });
+    for (const deps of [there, here]) {
+      expect(deps.remembered()).toEqual(expect.arrayContaining([expect.objectContaining({ harness: 'grok', sessionId: session })]));
+      // No native start of it is under way.
+      expect(deps.starting(session)).toBe(false);
+    }
+    expect(h.localHelperAsked).toBe(0);
+  });
+
+  it("says whether grok is on that host, and never answers from this computer's", async () => {
+    presentOnB();
+    answer('/home/u/.grok/bin/grok');
+    await expect(agentHostGrokAvailability(projectId, HOST_B)).resolves.toEqual({ available: true });
+    answer('');
+    await expect(agentHostGrokAvailability(projectId, HOST_B)).resolves.toMatchObject({ available: false, reason: expect.stringMatching(/not found/) });
+    h.sessions.delete(terminalScopeId(projectId, HOST_B, 'local'));
+    await expect(agentHostGrokAvailability(projectId, HOST_B)).resolves.toEqual({ available: false, reason: NOT_CONNECTED_THERE });
+    expect(h.localHelperAsked).toBe(0);
+  });
+});
+
+describe('agent wiring: one writer between a native grok start and grok terminal tabs', () => {
+  const SESSION = '5e0f1a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b';
+  const OTHER = '6f1a2b3c-4d5e-4f6a-9b7c-8d9e0f1a2b3c';
+  const priorMuxHome = process.env['COCKPIT_MUX_HOME'];
+  let muxHome: string;
+  let daemon: ReturnType<typeof fakeMuxSocketDaemon> | null;
+
+  beforeEach(() => {
+    // This computer's daemon is read too: a throwaway home, never the one of the environment the tests run in.
+    muxHome = mkdtempSync(join(tmpdir(), 'apw-'));
+    process.env['COCKPIT_MUX_HOME'] = muxHome;
+    daemon = null;
+    presentOnB();
+    // host-b's helper lists no broker and cannot list grok's sessions: a start that gets past the terminal tabs
+    // stops at grok's own list, so nothing is ever launched here.
+    hostB.answers = { 'agent-list': { brokers: [] } };
+    hostB.reply = (value) => {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      stdout.end(JSON.stringify(value));
+      stderr.end();
+      return { stdin: new PassThrough(), stdout, stderr };
+    };
+  });
+  afterEach(async () => {
+    await daemon?.close();
+    if (priorMuxHome === undefined) delete process.env['COCKPIT_MUX_HOME'];
+    else process.env['COCKPIT_MUX_HOME'] = priorMuxHome;
+    rmSync(muxHome, { recursive: true, force: true });
+  });
+
+  /** A native resume of the session on host-b, through the real manager and its real wiring. */
+  const resume = (sessionId = SESSION): Promise<string> =>
+    agentManager.start({ projectId, hostId: HOST_B, harness: 'grok', root: '/srv/work', title: 'Grok', resume: sessionId });
+  const asked = (): Array<string | undefined> => hostB.opens.map((argv) => argv.find((a) => a.startsWith('agent-')));
+
+  it('with no terminal tab on the session, the start gets past the terminal tabs (and stops at grok`s own list)', async () => {
+    await expect(resume()).rejects.toThrow(GROK_SESSIONS_UNREADABLE);
+    expect(asked()).toEqual(['agent-list', 'agent-threads']);
+  });
+
+  it("a terminal tab on the presence's host holds the session: refused before grok is asked anything", async () => {
+    hostB.windows = [{ harness: 'grok', sessionId: SESSION }];
+    await expect(resume()).rejects.toThrow(GROK_IN_TERMINAL);
+    expect(asked()).toEqual(['agent-list']);
+    // Another session's tab there holds nothing of this one.
+    hostB.windows = [{ harness: 'grok', sessionId: OTHER }];
+    await expect(resume()).rejects.toThrow(GROK_SESSIONS_UNREADABLE);
+  });
+
+  it("a terminal tab of this computer's daemon holds the session, in another project: refused", async () => {
+    daemon = fakeMuxSocketDaemon();
+    await daemon.listen(muxHome);
+    daemon.put({
+      projectId: 'some-other-project',
+      key: 'h1',
+      spec: new TextEncoder().encode(JSON.stringify({ v: 1, harness: 'grok', sessionId: SESSION, cwd: '/srv/work' })),
+      exited: false,
+      kind: 'terminal',
+    });
+    await expect(resume()).rejects.toThrow(GROK_IN_TERMINAL);
+    expect(asked()).toEqual(['agent-list']);
+    await expect(resume(OTHER)).rejects.toThrow(GROK_SESSIONS_UNREADABLE);
+  });
+
+  it('a grok terminal open of the session that is starting now (no pane yet) holds it: refused until that open ended', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'apw-cwd-')));
+    try {
+      const store = { load: loadSettings, save: saveSettings };
+      await recordConsent(store, 'grok', dir, LOCAL_SCOPE);
+      let release!: (err: Error) => void;
+      const reading = new Promise<never>((_resolve, reject) => {
+        release = reject;
+      });
+      /** An open whose holder check has not answered yet: its session is held from before that check. */
+      const deps: GrokOpenDeps = {
+        findExe: async () => ({ exe: '/opt/grok/bin/grok' }),
+        newId: () => OTHER,
+        terminals: () => reading,
+        brokers: async () => [],
+        listSessions: async () => [],
+        remembered: () => [],
+        starting: () => false,
+      };
+      const local = { kind: 'local', harnessTerminalSupport: async () => ({ open: true }) as never };
+      const opening = guardHarnessSpec(local, { harness: 'grok', cwd: dir, resume: SESSION }, store, undefined, deps);
+      opening.catch(() => undefined);
+      await vi.waitFor(() => expect(grokTerminalStarting()).toEqual([SESSION]));
+      await expect(resume()).rejects.toThrow(GROK_IN_TERMINAL);
+      expect(asked()).toEqual(['agent-list']);
+      release(new Error('the open ended'));
+      await expect(opening).rejects.toThrow('the open ended');
+      expect(grokTerminalStarting()).toEqual([]);
+      await expect(resume()).rejects.toThrow(GROK_SESSIONS_UNREADABLE);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a native start of the session that is under way is told to a grok terminal open, on that host and on this computer', async () => {
+    let answer!: (panes: Array<{ harness: string; sessionId: string }>) => void;
+    // The start waits on host-b's terminal tabs: it is under way, with nothing started yet.
+    hostB.harnessWindowSessions = () =>
+      new Promise((resolve) => {
+        answer = resolve;
+      });
+    const there = grokOpenDeps(projectId, HOST_B, hostB);
+    const here = grokOpenDeps(projectId, undefined, {});
+    for (const deps of [there, here]) expect(deps.starting(SESSION)).toBe(false);
+    const starting = resume();
+    starting.catch(() => undefined);
+    await vi.waitFor(() => expect(answer).toBeDefined());
+    for (const deps of [there, here]) {
+      expect(deps.starting(SESSION)).toBe(true);
+      expect(deps.starting(OTHER)).toBe(false);
+    }
+    answer([]);
+    await expect(starting).rejects.toThrow(GROK_SESSIONS_UNREADABLE);
+    for (const deps of [there, here]) expect(deps.starting(SESSION)).toBe(false);
   });
 });

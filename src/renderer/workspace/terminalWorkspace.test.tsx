@@ -7,7 +7,7 @@ import { closeUnifiedHarnessTerminal, requestUnifiedNewTab } from './unifiedTabN
 import { resetHarnessTerminalSupportCache, switchesIdleForTest, takeToggleNotice, twoViewsTiming } from './twoViews';
 import { reportMuxActionFailure, reportMuxCreateFailure } from '../terminal/muxTabActions';
 import type { TerminalTabsSource, TerminalTab } from './terminalTabsSource';
-import { HARNESS_IDS, HARNESS_LABELS, type HarnessId } from '@shared/agent/types';
+import { HARNESS_IDS, NATIVE_HARNESS_IDS, HARNESS_LABELS, type HarnessId } from '@shared/agent/types';
 
 const h = vi.hoisted(() => ({
   ids: ['@1', '@2'] as string[],
@@ -73,6 +73,7 @@ vi.mock('../providerClient', async () => {
 });
 
 vi.mock('./terminalTabsSource', () => ({
+  WindowUnknownError: class extends Error {},
   terminalTabsSource: (projectId: string): TerminalTabsSource => ({
     backend: 'mux',
     projectId,
@@ -1989,20 +1990,29 @@ describe('two views of one session (UT10)', () => {
     useProjectsStore.setState({ projects: [{ id: 'p1', connection: { kind: 'local', rootPath: '/repo' } }] as never });
   });
 
-  it('is not offered on a mux project with no terminal window to start from, and is back once one exists', async () => {
+  it('asks a remote project folder’s host whether it runs a harness window only once connected, and offers the dialog’s terminal path', async () => {
+    useProjectsStore.setState({ projects: [{ id: 'p1', connection: { kind: 'remote', host: 'h', remotePath: '/r' } }] as never });
+    h.harnessSupport.mockResolvedValue({ open: true, resume: true });
+    useSessionStore.setState({ statuses: { p1: { state: 'connecting' } } } as never);
+    render(<TerminalWorkspace />);
+    await act(async () => {});
+    expect(h.harnessSupport).not.toHaveBeenCalled();
+    await act(async () => useSessionStore.setState({ statuses: { p1: { state: 'connected' } } } as never));
+    expect(h.harnessSupport).toHaveBeenCalledWith('p1');
+    // The two-view switch stays off this computer.
+    expect(screen.queryByLabelText('two views a1')).toBeNull();
+    useProjectsStore.setState({ projects: [{ id: 'p1', connection: { kind: 'local', rootPath: '/repo' } }] as never });
+  });
+
+  it('is offered on a mux project with no terminal window: the harness window is then the first', async () => {
     knowSession();
     h.harnessSupport.mockResolvedValue({ open: true, resume: true });
     const ids = h.ids;
     h.ids = [];
-    const { unmount } = render(<TerminalWorkspace />);
-    await act(async () => {});
-    // Every window was closed: a harness window cannot be created (it needs a source window), so the toggle could only fail.
-    expect(screen.queryByLabelText('two views a1')).toBeNull();
-    unmount();
-    h.ids = ids;
     render(<TerminalWorkspace />);
     await act(async () => {});
     expect(screen.getByLabelText('two views a1')).toBeInTheDocument();
+    h.ids = ids;
   });
 
   it('shows why a mux terminal could not be started, and keeps another project\'s failure for when the user is back', async () => {
@@ -2276,6 +2286,53 @@ describe('two views of one session (UT10)', () => {
       expect(h.startSession).not.toHaveBeenCalled();
     });
 
+    describe('Open in terminal where the strip has no terminal tab', () => {
+      const openFromDialog = async (): Promise<void> => {
+        h.harnessSupport.mockResolvedValue({ open: true, resume: false });
+        h.listSessions.mockResolvedValue([]);
+        render(<TerminalWorkspace />);
+        await act(async () => {});
+        await openAgentDialog();
+        const button = await screen.findByRole('button', { name: 'Open in terminal' });
+        await waitFor(() => expect(button).toBeEnabled());
+        await act(async () => fireEvent.click(button));
+      };
+      const creates = (): void => {
+        h.termCreate.mockImplementation(async () => {
+          h.ids = ['@9'];
+          h.listeners.forEach((l) => l());
+          return '@9';
+        });
+      };
+
+      for (const [what, agents] of [['an empty strip', false], ['agent tabs only', true]] as const) {
+        it(`opens a tab on ${what}`, async () => {
+          const ids = h.ids;
+          h.ids = [];
+          if (agents) knowSession();
+          else useHarnessStore.setState({ byProject: {} });
+          creates();
+          await openFromDialog();
+          await waitFor(() =>
+            expect(useHarnessTabsStore.getState().byProject.p1?.['term:mux:e:@9']).toMatchObject({ harness: 'claude', cwd: '/repo' }),
+          );
+          await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+          h.ids = ids;
+        });
+      }
+
+      it('shows the reason when the window cannot be created', async () => {
+        const ids = h.ids;
+        h.ids = [];
+        useHarnessStore.setState({ byProject: {} });
+        h.termCreate.mockRejectedValue(new Error('The terminal could not be opened on This computer: daemon down'));
+        await openFromDialog();
+        expect((await screen.findByRole('alert')).textContent).toContain('daemon down');
+        expect(screen.getByRole('dialog')).toBeInTheDocument();
+        h.ids = ids;
+      });
+    });
+
     it('closing a harness terminal tab asks first (it cannot know a turn is running), then ends it', async () => {
       useHarnessTabsStore.getState().set('p1', 'term:mux:e:@1', link);
       render(<TerminalWorkspace />);
@@ -2451,7 +2508,7 @@ describe('agent panes placed in the mux topology (inSplit, ended, focus, beside)
     fireEvent.click(tab('T0'));
     await openCreateMenu();
     const beside = (await screen.findAllByRole('menuitem', { name: /beside this pane$/ })).map((el) => el.textContent);
-    expect(beside).toEqual(HARNESS_IDS.map((id) => `New ${HARNESS_LABELS[id]} session beside this pane`));
+    expect(beside).toEqual(NATIVE_HARNESS_IDS.map((id) => `New ${HARNESS_LABELS[id]} session beside this pane`));
     await act(async () => {
       fireEvent.click(screen.getByRole('menuitem', { name: 'New Pi session beside this pane' }));
     });

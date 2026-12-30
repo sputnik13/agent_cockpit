@@ -182,6 +182,15 @@ describe('ScopedTerminalPanel', () => {
     await mountBoth();
     const away = document.querySelector('[data-terminal-scope-body] .ac-term') as HTMLElement;
     h.destroyWindow.mockImplementation(async () => snap('away', []));
+    // The attachment's own closer is asked first (a harness window there gets the confirmation too).
+    const awayClose = vi.fn(() => true);
+    const offAway = registerUnifiedClose(S2, awayClose);
+    await act(async () => {
+      away.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', code: 'KeyW', metaKey: true, ctrlKey: true, bubbles: true }));
+    });
+    expect(awayClose).toHaveBeenCalledWith('@1');
+    expect(h.destroyWindow).not.toHaveBeenCalled();
+    offAway();
     await act(async () => {
       away.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', code: 'KeyW', metaKey: true, ctrlKey: true, bubbles: true }));
     });

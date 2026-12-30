@@ -206,3 +206,37 @@ describe('harness window resume spec and Resume', () => {
     expect(calls('pane.respawn')).toEqual([{ pane_id: '', command: '' }]);
   });
 });
+
+describe("a harness pane on a remote host gets that host's PATH", () => {
+  const remote = { harness: 'pi', cwd: '/proj', resume: UUID, toolAccess: 'tools-configured', exe: '/opt/pi', path: '/opt/node/bin:/usr/bin' } as const;
+
+  it('passes it as one operand before the program at every creation site, and never stores it with the pane', async () => {
+    const { manager, calls } = setup();
+    await manager.open({ key: 'h1', cols: 80, rows: 24, harness: remote });
+    await manager.split('h1', 's', 'vertical', remote);
+    await manager.newWindow('h1', 'w', undefined, remote);
+    for (const method of ['session.create', 'pane.split', 'window.new']) {
+      const [request] = calls(method);
+      expect(request!.args, method).toEqual(['BYOBU_DISABLE=1', 'PATH=/opt/node/bin:/usr/bin', '/opt/pi', '--session-id', UUID]);
+      expect(new TextDecoder().decode(request!.resume_spec as Uint8Array), method).not.toContain('node');
+    }
+  });
+
+  it('passes none without an executable of its own, nor one that is not clean', async () => {
+    const { manager, calls } = setup();
+    await manager.open({ key: 'root', cols: 80, rows: 24 });
+    await manager.newWindow('root', 'a', undefined, { harness: 'claude', cwd: '/proj', resume: UUID, path: '/evil' });
+    await manager.newWindow('root', 'b', undefined, { harness: 'claude', cwd: '/proj', resume: UUID, exe: '/opt/c', path: 'rel' });
+    const [bare, unclean] = calls('window.new');
+    expect(bare!.args).toEqual(['BYOBU_DISABLE=1', 'claude', '--resume', UUID]);
+    expect(unclean!.args).toEqual(['BYOBU_DISABLE=1', '/opt/c', '--resume', UUID]);
+  });
+
+  it('takes the PATH read at Resume, not anything stored', async () => {
+    const spec = new TextEncoder().encode(JSON.stringify({ v: 1, harness: 'claude', sessionId: UUID, cwd: '/proj', path: '/stored' }));
+    const { manager, calls } = setup({ respawn: 'ok', topologyPane: { resume_spec: spec, exited: true }, listed: [{ key: 'h1', exited: true }] });
+    await manager.open({ key: 'h1', cols: 80, rows: 24 });
+    await manager.resumeHarness('h1', { harness: 'claude', sessionId: UUID, cwd: '/proj', exe: '/opt/c', path: '/now' });
+    expect(calls('pane.respawn').at(-1)!.args).toEqual(['BYOBU_DISABLE=1', 'PATH=/now', '/opt/c', '--resume', UUID]);
+  });
+});

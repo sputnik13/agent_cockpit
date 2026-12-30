@@ -6,7 +6,7 @@
  * closing a tab, a restart or an isolated run's quit may end one.
  */
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,12 +23,15 @@ import {
   CD_NOT_IDLE,
   cdNotRestarted,
   cdUnanswered,
+  CLOSE_WHILE_RESTARTING,
   clipTitle,
   HELD_ELSEWHERE,
+  SETTING_WHILE_RESTARTING,
   RESUME_RECORD_UNREADABLE,
   EFFORT_NOT_RESTORED_CODE,
   effortNotRestoredText,
   movedText,
+  restartedText,
   resumeWithheldText,
   type SessionEndObserver,
   type SessionMemory,
@@ -44,6 +47,7 @@ import { fileEffortRecord, memoryEffortRecord, type EffortRecord } from './effor
 import { planRestore, REASON_ENDED, SessionRestorer } from './restore';
 import { AttentionLedger } from './attentionLedger';
 import { AGENT_CONSENT_REQUIRED } from '@shared/agent/types';
+import { restartCommandBlockedText } from '@shared/agent/restartGate';
 
 let work: string;
 let real: string;
@@ -56,16 +60,47 @@ const managers: BrokerAgentManager[] = [];
 let trustPlans = 0;
 
 /** Remembers where each attach started, to tell a first attach (the whole ring) from a restore (the tail). */
+/** Hold every `op` the manager sends until the gate opens: a change on its way when something else is asked for. */
+const holdOp = (m: BrokerAgentManager, op: string): (() => void) => {
+  const mm = m as unknown as { issue: (...a: unknown[]) => Promise<unknown> };
+  const issue = mm.issue.bind(m);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  mm.issue = async (...a: unknown[]) => {
+    if ((a[1] as { op?: string }).op === op) await gate;
+    return issue(...a);
+  };
+  return release;
+};
+
 class SpyClient extends BrokerClient {
   readonly froms = new Map<string, number[]>();
   /** The next this many stops fail, as a helper that cannot stop a broker now does. */
   failStops = 0;
+  /** The next this many starts fail, as a helper that cannot start a broker now does. */
+  failStarts = 0;
+  /** Called once a stop the helper took returned (a test's look into the moment after a stop). */
+  onStop: ((id: string) => void) | null = null;
+  /** Called at the start of every listing. */
+  onList: (() => void) | null = null;
   override async stop(id: string): Promise<void> {
     if (this.failStops > 0) {
       this.failStops--;
       throw new Error('the helper could not stop it now');
     }
-    return super.stop(id);
+    await super.stop(id);
+    this.onStop?.(id);
+  }
+  override list(): ReturnType<BrokerClient['list']> {
+    this.onList?.();
+    return super.list();
+  }
+  override start(id: string, spec: Parameters<BrokerClient['start']>[1]): ReturnType<BrokerClient['start']> {
+    if (this.failStarts > 0) {
+      this.failStarts--;
+      return Promise.reject(new Error('the helper could not start it now'));
+    }
+    return super.start(id, spec);
   }
   override trustPlan(root: string): ReturnType<BrokerClient['trustPlan']> {
     trustPlans++;
@@ -3354,6 +3389,34 @@ describe('/cd: a session moved to another directory (real helper, stand-in claud
       await m.close(ref(id));
     });
 
+    it('Codex: a permission change already sent when the move is asked for is the one the new directory resumes with', async () => {
+      const { m, id, sessionId } = await conversed('codex', { permissions: codexLoose });
+      // Not awaited: the move is asked for while the change is on its way.
+      const narrowing = m.setSetting(ref(id), 'permissions', 'read-only');
+      const to = newRoot();
+      expect(await m.changeDirectory(ref(id), to, async (_h, r) => r)).toEqual({ root: to, changed: true });
+      expect(await narrowing).toMatchObject({ ok: true });
+      await until(idle(m, id), 'the session in its new directory');
+      expect(resumesIn(to)).toEqual([expect.objectContaining({ threadId: sessionId, cwd: to, sandbox: 'read-only' })]);
+      expect(mode(m, id, 'permissions')).toBe('read-only');
+      await m.close(ref(id));
+    });
+
+    it('Codex: a permission change still on its way when the move is asked for is answered first, and the new directory resumes with it', async () => {
+      const { m, id, sessionId } = await conversed('codex', { permissions: codexLoose });
+      const release = holdOp(m, 'setting');
+      const narrowing = m.setSetting(ref(id), 'permissions', 'read-only');
+      const to = newRoot();
+      const moving = m.changeDirectory(ref(id), to, async (_h, r) => r);
+      await new Promise((r) => setTimeout(r, 100));
+      release();
+      expect(await narrowing).toMatchObject({ ok: true });
+      expect(await moving).toEqual({ root: to, changed: true });
+      await until(idle(m, id), 'the session in its new directory');
+      expect(resumesIn(to)).toEqual([expect.objectContaining({ threadId: sessionId, cwd: to, sandbox: 'read-only' })]);
+      await m.close(ref(id));
+    });
+
     it('Codex: a view that shows no permissions and no record resumes with the strictest values and says so (reached only by a view without the setting)', async () => {
       const record = memoryPermissionRecord();
       const { m, id, sessionId } = await conversed('codex', { permissions: codexLoose, permissionRecord: record });
@@ -3369,5 +3432,332 @@ describe('/cd: a session moved to another directory (real helper, stand-in claud
       await until(() => JSON.stringify(m.snapshot(ref(id))!.entries).includes('were not known'), 'the notice');
       await m.close(ref(id));
     });
+  });
+});
+
+describe('/restart: the running session started again in place (real helper, stand-in claude and codex)', () => {
+  afterEach(() => {
+    client.failStops = 0;
+    client.failStarts = 0;
+    client.onStop = null;
+    client.onList = null;
+  });
+  const lines = (root: string, file: string): string[] => {
+    try {
+      return readFileSync(join(root, file), 'utf8').split('\n').filter(Boolean);
+    } catch {
+      return [];
+    }
+  };
+  const argvs = (root: string): string[][] => lines(root, 'claude-argv.log').map((l) => JSON.parse(l) as string[]);
+  /** A manager with the app's tab memory and an inbox observer, as main wires them. */
+  const restartingApp = (o: { permissions?: () => AgentPermissions } = {}) => {
+    const store = memoryResumeFacts();
+    let manager: BrokerAgentManager | null = null;
+    const restorer = new SessionRestorer({
+      store,
+      sessions: (projectId) => manager!.listed(projectId),
+      revive: async () => 'started',
+      attach: () => undefined,
+      isConnected: () => true,
+    });
+    const ends: string[] = [];
+    const m = new BrokerAgentManager({
+      profileHash: () => hash,
+      client: () => client,
+      startClient: async () => client,
+      memory: restorer,
+      ends: { ended: (r, why) => ends.push(`ended ${r.agentId} ${why}`), expectEnd: (r) => ends.push(`expect ${r.agentId}`), cancelExpectEnd: (r) => ends.push(`cancel ${r.agentId}`) },
+      adapter: (h) =>
+        h === 'claude'
+          ? new ClaudeAdapter({ auth: async () => null, statusDelayMs: 0, sessions: { list: async () => [], history: async () => [], rename: async () => true } })
+          : new CodexAdapter({ version: async () => '0.173.0' }),
+      retryMs: 20,
+      slowRetryMs: 50,
+      ...o,
+    });
+    manager = m;
+    managers.push(m);
+    return { m, store, restorer, ends };
+  };
+  const idle = (m: BrokerAgentManager, id: string) => () => m.snapshot(ref(id))?.link === 'attached' && m.snapshot(ref(id))?.state === 'idle';
+  const session = async (harness: 'claude' | 'codex', o: { turn?: boolean; files?: string[]; permissions?: () => AgentPermissions } = {}) => {
+    const app = restartingApp(o.permissions ? { permissions: o.permissions } : {});
+    const root = newRoot();
+    for (const f of o.files ?? []) writeFileSync(join(root, f), '');
+    const id = await app.m.start({ projectId: 'p1', harness, root, title: 'Work' });
+    await until(idle(app.m, id), 'the session');
+    if (o.turn !== false) {
+      expect(await app.m.send(ref(id), 'hello')).toMatchObject({ ok: true });
+      const done = harness === 'claude' ? 'item' : 'user';
+      await until(() => (app.m.snapshot(ref(id))?.entries.some((e) => e.type === done) ?? false) && idle(app.m, id)(), 'the turn');
+    }
+    const sessionId = app.m.snapshot(ref(id))!.session!.sessionId;
+    return { ...app, root, id, sessionId };
+  };
+  const listed = async (id: string) => (await client.list()).find((b) => b.id === id && b.live && !b.exited);
+  const holders = async (sessionId: string) => (await client.list()).filter((b) => b.sessionId === sessionId && b.live && !b.exited);
+  const held = (m: BrokerAgentManager, id: string) =>
+    [
+      ...(m as unknown as { sessions: Map<string, { agentId: string; key: string; link: string; view: Record<string, unknown> }> }).sessions.values(),
+    ].find((x) => x.agentId === id)!;
+  const mode = (m: BrokerAgentManager, id: string, setting: string) => m.snapshot(ref(id))?.settings.find((st) => st.id === setting)?.current;
+  const same = (r: string) => async (_h: string, root: string) => {
+    expect(root).toBe(r);
+    return root;
+  };
+
+  it('Claude: a new broker under the same agent id, in the same directory, resuming the session at the mode the pane chose; one writer', async () => {
+    const { m, store, ends, root, id, sessionId } = await session('claude');
+    expect(await m.setSetting(ref(id), 'permissionMode', 'acceptEdits')).toMatchObject({ ok: true });
+    await until(() => mode(m, id, 'permissionMode') === 'acceptEdits', 'the chosen mode');
+    const before = (await listed(id))!;
+    const asked: string[] = [];
+    expect(await m.reload(ref(id), async (h, r) => (asked.push(`${h} ${r}`), r))).toEqual({ resumed: true });
+    expect(asked).toEqual([`claude ${root}`]);
+    await until(idle(m, id), 'the restarted session');
+    const now = (await listed(id))!;
+    expect(now).toMatchObject({ root, sessionId, harness: 'claude' });
+    expect(now.pid).not.toBe(before.pid);
+    expect(argvs(root).at(-1)).toContain(`--resume=${sessionId}`);
+    expect((await holders(sessionId)).map((b) => b.id)).toEqual([id]);
+    expect(mode(m, id, 'permissionMode')).toBe('acceptEdits');
+    expect(m.snapshot(ref(id))?.session?.setup.permissionMode).toBe('acceptEdits');
+    await until(() => JSON.stringify(m.snapshot(ref(id))!.entries).includes(restartedText('claude', true)), 'the notice');
+    // Main's own stop is announced (and its announcement taken back as the view is dropped): never an end of the harness.
+    expect(ends.filter((e) => e.startsWith('ended'))).toEqual([]);
+    expect(ends).toContain(`expect ${id}`);
+    expect(store.get('p1', id)).toMatchObject({ cwd: root, sessionId });
+    expect(store.entry('p1', id)?.halted ?? null).toBeNull();
+    await m.close(ref(id));
+  });
+
+  it('Codex: the thread is resumed in its directory with its permissions, and the effort it took is set again', async () => {
+    const { m, root, id, sessionId } = await session('codex', { files: ['with-models'] });
+    const effort = () => m.snapshot(ref(id))?.settings.find((st) => st.id === 'effort');
+    await until(() => effort() !== undefined, 'the effort picker');
+    expect(await m.setSetting(ref(id), 'effort', 'low')).toMatchObject({ ok: true });
+    expect(await m.setSetting(ref(id), 'permissions', 'read-only')).toMatchObject({ ok: true });
+    await until(() => mode(m, id, 'permissions') === 'read-only' && effort()?.current === 'low', 'the choices');
+    expect(await m.reload(ref(id), same(root))).toEqual({ resumed: true });
+    await until(
+      () => idle(m, id)() && effort()?.current === 'low' && effort()?.choices.find((c) => c.id === 'low')?.label === 'low',
+      'the effort set again',
+    );
+    const resumed = fakeLog(root)
+      .map((l) => JSON.parse(l) as { method?: string; params?: Record<string, unknown> })
+      .filter((x) => x.method === 'thread/resume');
+    expect(resumed).toEqual([expect.objectContaining({ params: expect.objectContaining({ threadId: sessionId, cwd: root, sandbox: 'read-only' }) })]);
+    expect((await holders(sessionId)).map((b) => b.id)).toEqual([id]);
+    await m.send(ref(id), 'again');
+    const turns = () => fakeLog(root).filter((l) => l.includes('"method":"turn/start"'));
+    await until(() => turns().length === 2, 'the turn after the restart');
+    expect((JSON.parse(turns()[1]!) as { params: Record<string, unknown> }).params).toMatchObject({ effort: 'low' });
+    await m.close(ref(id));
+  });
+
+  it('Claude: a session with no conversation yet starts as a new session in the same tab', async () => {
+    const { m, root, id, sessionId } = await session('claude', { turn: false });
+    expect(await m.reload(ref(id), same(root))).toEqual({ resumed: false });
+    await until(idle(m, id), 'the new session');
+    const argv = argvs(root).at(-1)!;
+    expect(argv.some((a) => a.startsWith('--resume'))).toBe(false);
+    expect(argv.some((a) => a.startsWith('--session-id='))).toBe(true);
+    expect((await listed(id))?.sessionId).not.toBe(sessionId);
+    await until(() => JSON.stringify(m.snapshot(ref(id))!.entries).includes(restartedText('claude', false)), 'the notice');
+    await m.close(ref(id));
+  });
+
+  it('refused with why, before consent and with nothing stopped: a turn, a request, a queue, background work, a restore, no view', async () => {
+    const { m, restorer, root, id } = await session('claude');
+    const before = (await listed(id))!;
+    let asked = 0;
+    const authorize = async (_h: string, r: string) => (asked++, r);
+    const refused = (b: Parameters<typeof restartCommandBlockedText>[1]) => restartCommandBlockedText('Claude', b);
+    expect(await m.send(ref(id), 'slow')).toMatchObject({ ok: true });
+    await until(() => m.snapshot(ref(id))?.state === 'running', 'the slow turn');
+    await expect(m.reload(ref(id), authorize)).rejects.toThrow(refused('turn'));
+    await until(idle(m, id), 'the slow turn to end');
+    const s = held(m, id);
+    const view = s.view;
+    s.view = { ...view, pending: [{ requestId: 'r1', type: 'question' }] };
+    await expect(m.reload(ref(id), authorize)).rejects.toThrow(refused('request'));
+    s.view = { ...view, queue: [{ id: 'q1', text: 'later' }] };
+    await expect(m.reload(ref(id), authorize)).rejects.toThrow(refused('queue'));
+    // A Claude background subagent runs inside the binary: a new binary does not run it.
+    const entries = view['entries'] as unknown[];
+    s.view = {
+      ...view,
+      entries: [...entries, { type: 'item', item: { id: 'bg', kind: 'subagent', title: 'x', status: 'running', meta: { background: true } } }],
+    };
+    await expect(m.reload(ref(id), authorize)).rejects.toThrow(refused('background'));
+    s.view = view;
+    const link = s.link;
+    s.link = 'connecting';
+    await expect(m.reload(ref(id), authorize)).rejects.toThrow(refused('not-attached'));
+    s.link = link;
+    (restorer as unknown as { restoring: () => boolean }).restoring = () => true;
+    await expect(m.reload(ref(id), authorize)).rejects.toThrow(refused('restoring'));
+    delete (restorer as unknown as { restoring?: unknown }).restoring;
+    // Consent withdrawn: refused, nothing stopped.
+    await expect(m.reload(ref(id), async () => Promise.reject(new Error(AGENT_CONSENT_REQUIRED)))).rejects.toThrow(AGENT_CONSENT_REQUIRED);
+    expect(asked).toBe(0);
+    expect(await listed(id)).toMatchObject({ root, pid: before.pid, startedAt: before.startedAt });
+    expect(argvs(root)).toHaveLength(1);
+    await m.close(ref(id));
+  });
+
+  it('Codex: a request that begins while the directory is checked is never cut: refused right before the stop', async () => {
+    const { m, root, id } = await session('codex');
+    const before = (await listed(id))!;
+    const reloading = m.reload(ref(id), async (_h, r) => {
+      await m.send(ref(id), 'approve');
+      await until(() => (m.snapshot(ref(id))?.pending.length ?? 0) === 1, 'the approval');
+      return r;
+    });
+    await expect(reloading).rejects.toThrow(restartCommandBlockedText('Codex', 'request'));
+    expect(await listed(id)).toMatchObject({ root, pid: before.pid, startedAt: before.startedAt });
+    expect(m.snapshot(ref(id))!.pending).toHaveLength(1);
+    await m.close(ref(id));
+  });
+
+  it('no view is opened between the stop and the start: an attach then is left to the restart, never made on the stopped broker', async () => {
+    const { m, root, id, sessionId } = await session('claude');
+    let during: unknown = 'not reached';
+    client.onStop = (stopped) => {
+      if (stopped !== id) return;
+      client.onStop = null;
+      // The next listing is the restart's wait for the stopped broker to go: an attach (a pane, the status feed) then.
+      client.onList = () => {
+        client.onList = null;
+        m.attach(ref(id));
+        during = m.snapshot(ref(id));
+      };
+    };
+    expect(await m.reload(ref(id), same(root))).toEqual({ resumed: true });
+    expect(during).toBeNull();
+    await until(idle(m, id), 'the restarted session');
+    expect((await holders(sessionId)).map((b) => b.id)).toEqual([id]);
+    await m.close(ref(id));
+  });
+
+  it('a start that fails after the stop leaves the tab ended with its Restart, which resumes the session', async () => {
+    const { m, store, root, id, sessionId } = await session('claude');
+    client.failStarts = 1;
+    await expect(m.reload(ref(id), same(root))).rejects.toThrow('could not start');
+    await until(() => m.snapshot(ref(id))?.link === 'not-running', 'the tab, not running');
+    expect(await listed(id)).toBeUndefined();
+    // The tab and its memory stay, never halted; no restart notice is left for a later view.
+    expect(store.get('p1', id)).toMatchObject({ cwd: root, sessionId });
+    expect(store.entry('p1', id)?.halted ?? null).toBeNull();
+    await m.restart(ref(id));
+    await until(idle(m, id), 'restarted from its tab');
+    expect(argvs(root).at(-1)).toContain(`--resume=${sessionId}`);
+    expect(JSON.stringify(m.snapshot(ref(id))!.entries)).not.toContain(restartedText('claude', true));
+    await m.close(ref(id));
+  });
+
+  it('Claude: a fork with no turn of its own is forked again from its source, as Restart does', async () => {
+    const { m, root, id } = await session('claude', { turn: false });
+    const source = randomUUID();
+    forksOf(m).set(held(m, id).key, { source, sourceRef: ref('src'), started: true, turned: false, ownView: false });
+    expect(await m.reload(ref(id), same(root))).toEqual({ resumed: false });
+    await until(idle(m, id), 'the fork started again');
+    const argv = argvs(root).at(-1)!;
+    expect(argv).toContain(`--resume=${source}`);
+    expect(argv).toContain('--fork-session');
+    await m.close(ref(id));
+  });
+
+  it('a permission change already sent when /restart is asked for is the one the new process runs with', async () => {
+    const { m, root, id } = await session('claude');
+    // Not awaited: the restart is asked for while the change is on its way.
+    const change = m.setSetting(ref(id), 'permissionMode', 'acceptEdits');
+    expect(await m.reload(ref(id), same(root))).toEqual({ resumed: true });
+    expect(await change).toMatchObject({ ok: true });
+    await until(idle(m, id), 'the restarted session');
+    expect(m.snapshot(ref(id))?.session?.setup.permissionMode).toBe('acceptEdits');
+    expect(mode(m, id, 'permissionMode')).toBe('acceptEdits');
+    await m.close(ref(id));
+  });
+
+  it('a permission change still on its way when /restart is asked for is answered first, and the new process runs with it', async () => {
+    const { m, root, id } = await session('claude');
+    const release = holdOp(m, 'setting');
+    const change = m.setSetting(ref(id), 'permissionMode', 'acceptEdits');
+    const reloading = m.reload(ref(id), same(root));
+    await new Promise((r) => setTimeout(r, 100));
+    release();
+    expect(await change).toMatchObject({ ok: true });
+    expect(await reloading).toEqual({ resumed: true });
+    await until(idle(m, id), 'the restarted session');
+    expect(m.snapshot(ref(id))?.session?.setup.permissionMode).toBe('acceptEdits');
+    await m.close(ref(id));
+  });
+
+  it('while a restart holds the agent a setting or model change and a close are refused; once it ran a close stays closed', async () => {
+    const { m, id } = await session('claude');
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const reloading = m.reload(ref(id), async (_h, r) => {
+      await gate;
+      return r;
+    });
+    await expect(m.setSetting(ref(id), 'permissionMode', 'bypassPermissions')).rejects.toThrow(SETTING_WHILE_RESTARTING);
+    await expect(m.setModel(ref(id), 'claude-other')).rejects.toThrow(SETTING_WHILE_RESTARTING);
+    await expect(m.close(ref(id))).rejects.toThrow(CLOSE_WHILE_RESTARTING);
+    release();
+    expect(await reloading).toEqual({ resumed: true });
+    await until(idle(m, id), 'the restarted session');
+    expect(mode(m, id, 'permissionMode')).toBe('default');
+    await m.close(ref(id));
+    await new Promise((r) => setTimeout(r, 150));
+    expect(await listed(id)).toBeUndefined();
+    expect(m.snapshot(ref(id))).toBeNull();
+  });
+
+  it('a close under way refuses a restart: nothing brings the closed tab back', async () => {
+    const { m, root, id } = await session('claude');
+    const release = holdOp(m, 'stop');
+    const closing = m.close(ref(id));
+    await expect(m.reload(ref(id), same(root))).rejects.toThrow(/already being started/);
+    release();
+    await closing;
+    await new Promise((r) => setTimeout(r, 150));
+    expect(await listed(id)).toBeUndefined();
+    expect(m.snapshot(ref(id))).toBeNull();
+  });
+
+  it('a window moved to another project while the restart runs gets no view back under the old project', async () => {
+    const { m, root, id } = await session('claude');
+    client.onStop = () => m.moveView(ref(id), 'p2');
+    expect(await m.reload(ref(id), same(root))).toEqual({ resumed: true });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(held(m, id)).toBeUndefined();
+    client.onStop = null;
+    await m.close({ projectId: 'p2', agentId: id }).catch(() => undefined);
+    await client.stop(id).catch(() => undefined);
+  });
+
+  it("an isolated run's quit while the restart runs waits for it, and stops the broker it started", async () => {
+    const { m, root, id } = await session('claude');
+    let quitting: Promise<void> | null = null;
+    client.onStop = () => {
+      quitting ??= m.stopAllOwn();
+    };
+    expect(await m.reload(ref(id), same(root))).toEqual({ resumed: true });
+    client.onStop = null;
+    await quitting;
+    await until(async () => (await listed(id)) === undefined, 'no broker left running', 4000);
+  });
+
+  it('a presence that ends while the restart runs gets no view back from it', async () => {
+    const { m, root, id } = await session('claude');
+    client.onStop = () => m.detachProject('p1');
+    expect(await m.reload(ref(id), same(root))).toEqual({ resumed: true });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(held(m, id)).toBeUndefined();
+    client.onStop = null;
+    await m.close(ref(id));
   });
 });

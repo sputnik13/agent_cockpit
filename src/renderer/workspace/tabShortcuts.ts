@@ -9,7 +9,7 @@
  *   tab's host, in the active tab's folder, and also works from an agent body).
  * - New agent: primary+Shift+T opens the New agent dialog (harness, host, folder, session, model, approval,
  *   effort), with every field defaulted, so Enter starts. There is no chord per harness: in the dialog
- *   Alt+1..4 choose the harness (matched by the physical digit key, since Option+digit types a symbol on macOS;
+ *   Alt+1..5 choose the harness (matched by the physical digit key, since Option+digit types a symbol on macOS;
  *   in a text field, a layout's Option+digit that types a plain character such as `@` stays the field's).
  * - Ask an agent about the selected terminal text: primary+Shift+K, claimed only by a terminal that has a
  *   selection (without one the chord passes through to the program). No other registered key uses K.
@@ -74,7 +74,7 @@ export function ariaShortcut(action: TabShortcutAction, isMac: boolean): string 
 }
 
 /**
- * Alt+1..4 in the New agent dialog: the harness at that position of `HARNESS_IDS`. Matched by the physical digit
+ * Alt+1..5 in the New agent dialog: the harness at that position of `HARNESS_IDS`. Matched by the physical digit
  * key (`code`): with Option held, macOS types a symbol, so the produced character is not the digit. No other
  * modifier, no repeat.
  */

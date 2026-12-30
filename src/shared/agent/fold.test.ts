@@ -162,3 +162,13 @@ describe('foldAgentEvent: images in a prompt', () => {
     expect(fold([{ type: 'user', text: 'plain', images: [] }]).entries[0]).not.toHaveProperty('images');
   });
 });
+
+describe('the Send now messages not read yet', () => {
+  it('are the latest list, and an ended session holds none', () => {
+    const at = (view: ReturnType<typeof emptyAgentView>, seq: number, event: Parameters<typeof foldAgentEvent>[1]['event']) =>
+      foldAgentEvent(view, { epoch: 'e', seq, event });
+    const listed = at(emptyAgentView(), 1, { type: 'send-now', items: [{ id: 'i', text: 'x' }] });
+    expect(listed.sendNow).toEqual([{ id: 'i', text: 'x' }]);
+    expect(at(listed, 2, { type: 'status', state: 'ended' }).sendNow).toEqual([]);
+  });
+});

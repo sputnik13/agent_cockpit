@@ -51,7 +51,8 @@ export class LocalBrokerSpawn implements BrokerSpawn {
 }
 
 /**
- * Only `agent-start`, `agent-trust`, `agent-threads`, `agent-thread-action`, `agent-fork` and `agent-usage` need the
+ * Only `agent-start`, `agent-trust`, `agent-threads`, `agent-thread-action`, `agent-fork`, `agent-usage` and
+ * `agent-which` need the
  * user's login PATH (it is what resolves `claude`, `codex` and `agy`, and holds a Pi directory the profile sets; an
  * exec channel's own PATH is minimal). Every other subcommand runs the
  * helper directly, so a profile that prints a banner or reads stdin cannot touch an
@@ -59,7 +60,15 @@ export class LocalBrokerSpawn implements BrokerSpawn {
  * '<script>' words`), valid in sh, bash, zsh, csh and fish alike; the script itself is
  * POSIX. A login shell is used only when $SHELL is a POSIX one.
  */
-const LOGIN_COMMANDS = new Set(['agent-start', 'agent-trust', 'agent-threads', 'agent-thread-action', 'agent-fork', 'agent-usage']);
+const LOGIN_COMMANDS = new Set([
+  'agent-start',
+  'agent-trust',
+  'agent-threads',
+  'agent-thread-action',
+  'agent-fork',
+  'agent-usage',
+  'agent-which',
+]);
 
 export const remoteCommand = (helperPath: string, argv: readonly string[]): string => {
   const words = [helperPath, ...argv].map(shellQuote).join(' ');

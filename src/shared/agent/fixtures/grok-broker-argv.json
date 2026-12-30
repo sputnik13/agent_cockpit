@@ -1,0 +1,46 @@
+{
+  "cases": [
+    {
+      "name": "a new session, at Ask",
+      "sessionId": "pending-0b6f4d2e-1a3c-4e5f-8a9b-0c1d2e3f4a5b",
+      "argv": ["agent", "stdio"],
+      "envAdded": ["GROK_AUTO_PERMISSION_MODE=false"]
+    },
+    {
+      "name": "a restart, restore or resume of grok's own session, at Ask",
+      "sessionId": "7d3c2b1a-0f9e-4d8c-b7a6-5e4d3c2b1a09",
+      "argv": ["agent", "stdio"],
+      "envAdded": ["GROK_AUTO_PERMISSION_MODE=false"]
+    }
+  ],
+  "neverArgs": [
+    "--no-auto-update",
+    "--permission-mode",
+    "--no-leader",
+    "--leader",
+    "--always-approve",
+    "--yolo",
+    "--trust",
+    "--reauth",
+    "--agent-profile",
+    "--sandbox",
+    "--allow",
+    "--deny",
+    "-m",
+    "-s",
+    "-r",
+    "-p",
+    "serve",
+    "headless"
+  ],
+  "removedEnv": ["GROK_AUTO_PERMISSION_MODE", "GROK_CONFIG", "GROK_CONFIG_PATH"],
+  "keptEnv": ["XAI_API_KEY", "CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "GROK_AUTH"],
+  "refusedSessionIds": [
+    "7D3C2B1A-0F9E-4D8C-B7A6-5E4D3C2B1A09",
+    "pending-abcdefgh",
+    "abcdefgh-1234",
+    "pending-7D3C2B1A-0F9E-4D8C-B7A6-5E4D3C2B1A09",
+    "7d3c2b1a0f9e4d8cb7a65e4d3c2b1a09",
+    "remote-turn-7d3c2b1a-0f9e-4d8c-b7a6-5e4d3c2b1a09"
+  ]
+}

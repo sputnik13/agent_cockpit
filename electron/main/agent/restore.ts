@@ -34,13 +34,15 @@
  *  - bounded: one pass per project connection (shared by every caller, a new connection's pass waits for the last
  *    one to settle); a start that fails leaves the tab not running with the reason (`halted`) and is not tried again
  *    by itself; so does a session whose harness had ended; and a session that was started again
- *    {@link MAX_AUTO_STARTS} times without ever coming up is left for the user to restart;
+ *    {@link MAX_AUTO_STARTS} times without ever coming up is left for the user to restart; a start refused only for
+ *    now (a grok terminal tab holds the session, or the terminal tabs could not be read) is not a failed start: it
+ *    writes nothing, the tab says why, and the next connect tries it again;
  *  - single-flight per agent id: from the moment a pass is asked for until that session's start settled, nothing
  *    else starts it (the manager refuses a Restart, a Close and a resume of the same harness session).
  */
 import { CLAUDE_SDK_NAME, CLAUDE_SDK_REQUIRED, isClaudeSdkRequired } from '@shared/agent/claudeSdk';
 import { HARNESS_LABELS, isConsentRequired, resumesWithoutTurn, type AgentHostInfo, type HarnessId } from '@shared/agent/types';
-import { isStartInFlight, type ListedSession, type PaneRef, type RecalledSession, type SessionMemory } from './brokerManager';
+import { isHeldForNow, isStartInFlight, type ListedSession, type PaneRef, type RecalledSession, type SessionMemory } from './brokerManager';
 import { conversedBefore, type RememberedSession, type ResumeFactsStore } from './resumeFacts';
 
 /** Automatic starts of one session without it ever being seen up, after which it is left for the user. */
@@ -447,6 +449,14 @@ export class SessionRestorer implements SessionMemory {
         // A restore never asks for the SDK download: nothing is started or written (no `halted`), so the tab's
         // Restart, which may ask, starts it; so does the next connect once the SDK is installed.
         this.reasons.set(this.refKey(ref), `${CLAUDE_SDK_REQUIRED}: ${CLAUDE_SDK_NAME} is not installed; restart the tab to install it`);
+        return false;
+      }
+      if (isHeldForNow(err)) {
+        // A terminal tab holds the session, or the terminal tabs could not be read: not a verdict on the session.
+        // Nothing is started or written (no `halted`, no try counted), so the next connect starts it once the
+        // terminal tab is closed or the read works; the tab says why meanwhile, and its Restart asks again.
+        this.deps.warn?.(`remembered agent session not started for now: ${errorText(err)}`);
+        this.reasons.set(this.refKey(ref), errorText(err));
         return false;
       }
       this.deps.warn?.(`remembered agent session not started again: ${errorText(err)}`);

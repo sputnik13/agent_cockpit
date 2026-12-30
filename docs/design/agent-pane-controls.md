@@ -67,6 +67,7 @@ Claude commands (names from the SDK's initialization result):
 | permission mode (Shift+Tab in the terminal UI, `--permission-mode`) | control | Permissions picker under the message box (Ask, Don't ask, Accept edits, Auto, Plan, Bypass permissions); default for new sessions in Preferences |
 | `/compact` `/clear` `/context` `/usage` `/init` | listed as commands | type them |
 | `/cd <directory>` | handled by the pane (Claude and Codex) | moves the session to another directory: Claude moves its own session there, then main restarts it there resuming the conversation; the binary's own `/cd` (a terminal dialog) is hidden (see [Change directory](#change-directory)) |
+| `/restart` | handled by the pane, every harness | stops the running harness and starts it again in the same tab, resuming this conversation, so new config, MCP servers, plugins and an updated binary take effect; refused while anything is under way; the binary's own `/restart` (a terminal-UI reload) is never listed or sent (see [Restart in place](#restart-in-place)) |
 | `/rename <name>` | handled by the pane, every harness; the same call as a rename from the tab strip (`renameAgentTab`) | renames the tab and the harness's own session (Claude: session title, shown in earlier sessions, written where the transcript is: the SDK locally, the helper's `agent-rename` on a remote host; a session before its first saved turn takes the title when a turn ends; Codex: `thread/name/set`; Pi: `set_session_name`); never sent as a message. One title rule (`src/shared/agent/sessionTitle.ts`, replayed by the helper from one fixture) cleans the name for the tab and the session, locally and on a remote host: control and format characters become spaces, white space collapses, at most 200 UTF-16 units, an empty or over-long name is refused. Needs a name. A host that cannot rename leaves the tab renamed and says so |
 | harness status items (the host's `harness.yaml`; full reference for people and agents writing it: [harness-yaml.md](../reference/harness-yaml.md)) | plan limits, the context meter and the cost drawn in the control bar under the message box (Claude, Codex, Pi and agy); no separate row | the host's helper (`agent-harness-config`) reads `~/.config/agent-cockpit/harness.yaml` (`$XDG_CONFIG_HOME` honoured; one fixed path, a regular file under 64 KiB) and the app validates it (`version: 1`; per harness (`claude`, `codex`, `pi`, `agy`) `colors`, `separator`, `lines` of item names; unknown items are dropped with a notice logged once, an unusable file means no config; an app older than a section ignores it). Items: `project-name`, `git-branch`, `model`, `model-with-reasoning`, `permission-mode` (alias `approval-mode`), `context-used`, `five-hour-limit`, `weekly-limit`, `task-progress`, `cost`. Each item is shown once. `five-hour-limit` and `weekly-limit` add a limits button after the usage meter (`UsageLimits`, from `configuredLimits` in `limitItems.ts`) showing the quota left per window and, when known, its reset time. `context-used` and `cost` choose the usage meter's parts (`configuredUsage` in `limitItems.ts`): when the file has a section for the session's harness, the context meter (with the in/out token counts it falls back to when the context window is unknown) shows only if that section names `context-used`, and the cost only if it names `cost`; a section naming neither draws no usage meter, and the meter's tooltip and spoken text hold only the parts shown. With no section for the harness (no file, an unusable file, a file for another harness only, an old helper or an unreachable host) Claude and Codex show both, the bar exactly as without a config, and Pi shows the context meter but not the cost: Pi's cost is drawn only when a `pi` section names `cost` (`usageShownFor` in `limitItems.ts`); agy shows the context but never a cost (it reports none). Pi reports no plan limits, so its limit items draw nothing; agy's are read with `agy usage --json` only while an `agy` section names a limit ([Antigravity (agy) levels](#antigravity-agy-levels)). Every other item is already on screen (directory and branch in the pane header; model, effort and permissions as pickers; tasks in the plan), so it is accepted and not drawn again; the pickers do not depend on the file. An item the file does not name, a window the session has no data for, no file, an old helper, an unreachable host or a view without `limits` (an old host) all mean no limits. Tone: 80 % used warns, 95 % is danger; the colour (off with `colors: false`) is backed by a warning glyph and the words "running low" or "almost used up". Width, lowest priority first (thresholds in `em` of the pane font, so they follow the font size, measured on the message box, which spans the pane with no maximum width): the reset times give way below 88em (so in a narrow pane they are in the details only), the quota text below 48em (a glyph remains, warning-shaped when a window is low). The key hint is a line of its own under the message box and does not compete. The button's accessible name, its tooltip and the details it opens (keyboard: Enter or Space opens, Escape closes) always hold every window with its reset, so nothing depends on hover. Nothing is executed: the pane draws each item from the session's own state. Plan windows: Claude reads the SDK's experimental usage call after start and each turn, and again (at most every 15 s) when the binary sends a `rate_limit_event` (a failure leaves them out); that event raises no transcript notice for a warning, only a refused request says "Rate limit reached" in the transcript; Codex reads `account/rateLimits/read` at start and follows `account/rateLimits/updated`; agy as above. The file is re-read when a session attaches and when the window is focused again |
 | `/output-style` `/advisor` `/autocompact` | control (command hidden) | Style, Advisor and Compact at pickers under the message box, session flag layer only (see [Claude output style, advisor and auto-compact](#claude-output-style-advisor-and-auto-compact)) |
@@ -78,8 +79,8 @@ Claude commands (names from the SDK's initialization result):
 | `!` at the start of a message | sent as typed | Claude's SDK has no shell escape of the user's own, so the pane does not run one (see [Shell escape](#shell-escape)) |
 | `/config` `/import` `/agents` `/auto-mode-setup` `/heapdump` `/usage-credits` `/extra-usage` `/design-consent` `/design-revoke` | hidden, no control | each needs its own decision |
 
-Codex (`codex app-server`): the `/` list holds `/rename`, `/cd` (over a helper), `/compact`, `/goal` and `/review`
-(all handled by the pane, see [Change directory](#change-directory),
+Codex (`codex app-server`): the `/` list holds `/restart`, `/rename`, `/cd` (over a helper), `/compact`, `/goal` and
+`/review` (all handled by the pane, see [Restart in place](#restart-in-place), [Change directory](#change-directory),
 [Thread actions: compact and goal](#thread-actions-compact-and-goal) and
 [Codex review, turn diff and reasoning summary](#codex-review-turn-diff-and-reasoning-summary)) and the enabled
 skills; none of Codex's other built-in slash commands are offered, and any other `/text` reaches the model as plain
@@ -97,6 +98,7 @@ The same settings are controls where the protocol supports them:
 | Named permission profiles (`:read-only`, `:workspace`, `:danger-full-access`, user `[permissions.*]`) | not used | selecting one (`permissions` on `thread/start`/`thread/resume`/`turn/start`) is experimental API; `permissionProfile/list` and `activePermissionProfile` in responses are stable in 0.178 |
 | Rename thread | handled by the pane (`/rename`) | `thread/name/set` |
 | Change directory | handled by the pane (`/cd <directory>`, a session over a helper; refused unless idle) | a restart of the app-server in the new directory under the same agent id, `thread/resume` with the new `cwd` (see [Change directory](#change-directory)) |
+| Restart in place | handled by the pane (`/restart`; refused unless nothing is under way) | the app-server stopped and started again under the same agent id, `thread/resume` of the same thread (see [Restart in place](#restart-in-place)) |
 | Compact now | handled by the pane (`/compact`; refused while a turn runs) | `thread/compact/start`; the compaction's own `turn/*` and `contextCompaction` item |
 | Goal | handled by the pane (`/goal <objective>`, `/goal clear`, `/goal resume`, `/goal`) and a goal row with Clear and, for a stopped goal, Resume | `thread/goal/set` (`origin: user`; a resume: `status: active` and no objective), `thread/goal/clear`, `thread/goal/get`; `thread/goal/updated`, `thread/goal/cleared` |
 | Review | handled by the adapter (`/review [uncommitted \| base <branch> \| commit <sha> \| <instructions>]`), a turn of its own | `review/start` (`delivery: inline`); items `enteredReviewMode`, `exitedReviewMode` |
@@ -114,8 +116,8 @@ The same settings are controls where the protocol supports them:
 
 Pi (`pi --mode rpc`): the pane sends fifteen RPC command types and no others
 (`PI_COMMANDS` in `electron/main/agent/host/pi/rpc.ts`, checked in the one place a line is written). The
-controls are the tool level, the model and the thinking level; `/rename`, `/compact`, `/model` and `/thinking` are
-handled by the pane, and so is a typed `!command` ([Shell escape](#shell-escape)); the full Pi inventory, with what each excluded command would need, is
+controls are the tool level, the model and the thinking level; `/restart`, `/rename`, `/compact`, `/model` and
+`/thinking` are handled by the pane, and so is a typed `!command` ([Shell escape](#shell-escape)); the full Pi inventory, with what each excluded command would need, is
 [agent-harness-inventory.md](agent-harness-inventory.md#pi-pi---mode-rpc):
 
 | Pi capability | State | How |
@@ -126,7 +128,7 @@ handled by the pane, and so is a typed `!command` ([Shell escape](#shell-escape)
 | Extension dialogs (`select`, `confirm`, `input`, `editor`) | question cards | `extension_ui_response`; `notify` is a notice; a timed dialog is withdrawn when its time runs out; other UI methods are ignored |
 | Thinking level | control (Thinking picker, only for a model with reasoning; a typed `/thinking` is handled by the pane) | levels computed from the model object as Pi computes them; `set_thinking_level`, read back with `get_state`; `thinking_level_changed` keeps it current (see [Pi thinking, commands, compact and Send now](#pi-thinking-commands-compact-and-send-now)) |
 | Compact now | handled by the pane (`/compact [instructions]`; refused while a turn runs) | `compact` with `customInstructions`; a turn of its own until `compaction_end` |
-| `/` list | the pane's `/rename` and `/compact`, then Pi's extension commands, prompt templates and skills | `get_commands` once per view; a listed command is sent as a `prompt`, which is how Pi runs it |
+| `/` list | the pane's `/restart`, `/rename` and `/compact`, then Pi's extension commands, prompt templates and skills | `get_commands` once per view; a listed command is sent as a `prompt`, which is how Pi runs it |
 | Send now (queued messages) | control (the queue's Send now) | `steer` |
 | Shell escape (`!command`, `!!command`) | handled by the pane after a confirm, a turn of its own; refused at the read-only tool level and while a run or a compaction goes | `bash` (with `excludeFromContext` for `!!`), `bash_execution_update`, `abort_bash` (see [Shell escape](#shell-escape)) |
 | Images in a message | control (attach, paste, drop; only for a model whose `input` lists `image`) | `images` (base64 `ImageContent`) on `prompt` and `steer`; no new command (see [Images in a prompt](#images-in-a-prompt)) |
@@ -138,6 +140,7 @@ handled by the pane, and so is a typed `!command` ([Shell escape](#shell-escape)
 | Extension title, status, widgets | a plain-text "Extensions" row at the top of the composer card | `extension_ui_request` `setTitle`, `setStatus`, `setWidget` |
 | MCP server control, subagents | not offered | Pi's RPC has neither |
 | Change directory (`/cd`) | not offered; a typed `/cd` is refused in the pane with why (unless an extension lists a `cd` of its own, which is sent as typed) | Pi keeps sessions per directory, and a resume by `--session-id` in another directory starts a new, empty session; see [Change directory](#change-directory) |
+| Restart in place (`/restart`) | handled by the pane; refused while a run, a compaction or a dialog goes | Pi stopped and started again with `--session-id` of the same session at its recorded tool level (see [Restart in place](#restart-in-place)) |
 
 ## How a control is built
 
@@ -968,7 +971,9 @@ checked against the fake agy only. What main decides:
 - **When a restart can run, one rule for main and the pane** (`src/shared/agent/restartGate.ts`, also Pi's tools):
   `restartBlocker` refuses while the session is being restored, has no attached view, has ended, has a request
   waiting (an approval or a question: the stop would cancel the prompt it belongs to), is still starting, runs a
-  turn (or holds one: an agy mode, model or thinking change in flight reads as `running`), or has messages queued.
+  turn (or holds one: an agy mode, model or thinking change in flight reads as `running`), runs background work it
+  shows (a grok background row; a Claude background subagent, which a new binary does not run on), or has messages
+  queued. The typed `/restart` goes by the same rule ([Restart in place](#restart-in-place)).
   `starting` is never idle here, although the attention feed counts it as idle: on every start, restart, reattach
   and restore the adapter publishes the Permissions picker when its own `set_mode` settles, before its start ends
   (and, after a load, before the model and thinking are set again), so the picker shows while the view is still
@@ -1025,7 +1030,7 @@ The rules below are what the adapter does and its tests pin.
   it set. What the cockpit does:
   - It is offered only in a session whose agy lists it, and set only by `session/set_mode`, after `session/new`,
     `session/load` and on every attach like every level (never by `session/set_config_option`, which the client
-    and the helper still refuse for `mode`). The helper's `acpModes` forwards `auto`.
+    and the helper still refuse for `mode`). The helper's `acpAgyTable.modes` forwards `auto`.
   - **Not available means Ask, said aloud.** Auto not listed ("Auto is not on offer for this session (agy does
     not list it): it runs at Ask"), refused by agy at start ("agy refused the Auto level (...): the session runs
     at Ask"), or refused by a helper older than this app ("This host's helper is older than this app and cannot
@@ -1263,6 +1268,99 @@ The rules below are what the adapter does and its tests pin.
   meanwhile, a failed load) stays in agy's own list, unused. Whether a fork is consistent while the source's broker
   writes a turn is (U), which is why only an idle source is forked.
 
+### Grok levels and controls
+
+Grok Build runs natively as `grok agent stdio` under the helper's broker, behind the ACP proxy with
+grok's own allowlist row, and [GrokAdapter](../../electron/main/agent/host/grok/adapter.ts) is a view of it. Every rule
+here is checked with a stand-in grok (a scripted ACP server on a test-only `PATH`) over the real helper, or with an
+in-memory proxy; no turn with a real grok has been run in the app.
+
+**One level, set by the process.** grok asks before it acts only when it starts with
+`GROK_AUTO_PERMISSION_MODE=false`; the helper sets that variable on every grok start (new, restart, restore, resume)
+after removing any value of it and of `GROK_CONFIG*` from the user's environment, and adds nothing else. So the level
+is Ask and nothing a session sends can change it. The Permissions picker shows Ask as its one choice with a note that
+grok's own rules on the host can still allow an action. There is no Auto, no "always approve" and no skip, no
+Preferences default and no start option for the approval: the New agent dialog shows a fixed line in place of the
+approval choice, with the same caveat under the options (grok's own permission rules on the host can allow an action
+before it asks, and the session is then stopped if an open tab saw it run), and main refuses a grok start that names one. `DEFAULT_AGENT_PERMISSIONS` and `ASK_PERMISSIONS` hold
+no grok entry and nothing about grok's level is stored in `config.json`. A session's permission record is
+`{ grokLevel: 'ask' }`; a missing record, one that cannot be read and one that holds another harness's values all
+start grok at Ask, and no notice is needed since there is nothing stricter to fall back to.
+
+**Conversation modes are not levels.** grok's `default`, `plan` and `ask` modes are shown as the Mode picker (Agent,
+Plan, Questions only) and set with a plain `session/set_mode`, with no restart. They say what the model is told to do;
+grok still asks before it acts in each, and grok's `ask` is never labelled Ask.
+
+**Approvals by the option rule.** A card offers and answers only an option of kind `allow_once` or `reject_once`, and
+`allow-edits-session` by its exact id. An "always" option is neither offered nor answered, because grok writes it to
+its own settings; the helper refuses such an answer too. A rejection ends grok's turn as cancelled, which the pane
+shows as the user's denial.
+
+**An action grok did not ask about ends the session.** At Ask, a tool call whose `_meta["x.ai/tool"].read_only` is
+not `true` and that ran with no approval request ends the session with a notice naming grok's own permission rules on
+that host: the cockpit cannot tell a rule grok holds from a prompt it skipped. Not judged: `search_tool` and
+`spawn_subagent` (the calls they lead to ask for themselves), a file change after the user allowed edits for the session,
+and grok's read of its own output, `get_command_or_subagent_output`. grok 2.0.31 calls that one with no request, by
+itself in a turn it starts after a background command ended, and from a subagent waiting for its own command; it reads
+the output grok already keeps of a task it started (or a subagent's result) and starts, stops and writes nothing. It
+carries no `x.ai/tool` classification, so it is recognized by its exact shape on every frame of the call (that title,
+ACP kind `other` or none, no classification, an input of only `task_ids` and `timeout_ms`); a call that differs in any
+of these is judged as before. Its sibling `kill_command_or_subagent` stops work, so it stays judged. A subagent's call
+in a load's replay is history and is never judged. A load replays each subagent's spawn inside its own replay
+(`_x.ai/session/update`, the subagent's end in `_meta["x.ai/replaySubagentFinish"]`), then each child session's
+history on its own, marked `_meta.isReplay`: grok 2.0.31 sent it before the load's answer on one host and after
+`_cockpit/session_ready` on another, so the load's window cannot bound it. A child update marked `_meta.isReplay` is
+therefore history whenever it arrives; grok does not mark a live one, and an unmarked update is judged. A call whose
+start a view saw live was judged by its live frames, and one it missed is not judged in any case. Judged as live, a
+replayed command (cut short by Stop this subagent or Close tab, replayed as a call and an update that says only
+`failed`, or one that finished) stopped every restore, restart and resume of the session. What can get past it: a live
+call that grok itself marks `_meta.isReplay`. A replayed subagent reads as its replayed end says: `cancelled` or
+`killed` read stopped, `failed` failed, otherwise done.
+
+**Interrupt, background work and Close tab.** Interrupt sends `session/cancel` with `_meta.cancelSubagents: false`:
+the turn ends and background shell tasks and subagents keep running, shown as rows that end only on grok's own
+report. Stop this subagent on a subagent's row sends `_x.ai/subagent/cancel`. Close tab, and every stop main asks
+for, first cancels with `cancelSubagents: true` and sends `_x.ai/session/background_work/kill`, then stops grok.
+**Stop a background command and Stop all** (`capabilities.stopBackground`, grok only) are a section at the top of the
+composer, shown while something runs in the background: one line per background command with Stop (`op: task-stop`,
+`agent:task-stop`, `_x.ai/task/kill`), the count of background subagents (each has its own Stop in the Subagents area),
+and Stop all (`op: background-stop`, `agent:background-stop`: the running turn, every subagent, then every background
+command). It is not in the Subagents area because a session with only background commands has no such area to open.
+The lines are the transcript's own running background rows, so a row older than the view's entry cap is not listed
+(Close tab still stops it). A row leaves only on grok's report; a refused stop says why. When a turn ends interrupted
+the view marks every running row, so the adapter says the background rows again, and the steps still running of
+each subagent that runs on (its command keeps running: Interrupt does not reach it). A restart the
+cockpit would start for a setting change is refused while a background row runs (`restartBlocker`'s `background`
+reason, read for grok only); no grok setting restarts today, since Ask is the only level.
+
+**A turn grok starts by itself.** When background work ends, grok may start a turn with no prompt from the cockpit.
+The helper reads one from a turn's own output arriving while no client prompt is open; an update of a tool call that
+began earlier is not such a start (right after a load of a session that had a background command, grok sends that
+command's completed update with no turn behind it, and reading it as a start left the pane busy for good). The pane
+shows the turn running, a typed message waits and Interrupt cancels it; an Interrupt also ends the helper's own
+"turn running" state, so a misread start cannot hold the pane. With no view attached the helper cancels such a turn
+and the next view says so.
+
+**Send now** is `_x.ai/interject` with a fresh id, only while a turn runs. Until grok has read it, it is listed at
+the top of the composer ("Sent now, not read yet") with **Withdraw** (`capabilities.withdrawSendNow`; the `send-now`
+event, the view's `sendNow`; `op: send-now-withdraw`, `agent:send-now-withdraw`, `_x.ai/interject/withdraw`). It
+leaves the list on grok's `steer_settled` (`delivered`, or `cancelled`, which also raises a notice naming the text; the
+message's row stays in the transcript) or on a `not_pending` answer, which says grok already read it. grok's
+`_x.ai/session/interjection` frame does not take it off the list. A view attached again does not know the earlier
+view's messages, so it offers no Withdraw for them. **The model** is grok's `model` config
+option, offered only when grok lists more than one, kept by session id in `userData/grok-session-choices.json` and set
+again after a load; there is no effort or thinking control. **Typed configuration commands** (`/always-approve`,
+`/hooks-trust`, `/hooks-add`, `/hooks-remove`, `/hooks-untrust`, `/auto-review`) are refused by the pane, the host and
+the adapter and are not in the `/` list.
+
+**When the helper ended grok.** The helper keeps a stop record when it had to kill a harness, and when it ended a grok
+with no view attached at its bound for background work. On the next start or restore of that tab, main reads the
+records and the pane says once what happened; a record of another harness or with an unknown reason says nothing.
+
+**Not offered:** a usage meter, fork, rewind, compact, archive and delete of earlier sessions, rename in grok,
+`/cd`, and a switch between the native pane and grok's terminal UI (they are separate tabs
+under the one-writer rule in [unified-tabs.md](unified-tabs.md) "Creating a tab").
+
 ### Pi model
 
 Pi's model is a session setting like Claude's and Codex's, through the same `models` event and `model` op.
@@ -1324,7 +1422,7 @@ untouched, and each refusal is shown as Pi wrote it.
   names the level and the levels the model offers, `/thinking <level>` takes an id or a label without case, the level
   in use again sends nothing, and an unknown level, or any level on a model without levels, is refused with the text
   kept in the message box.
-- **The `/` list.** The pane's own `/rename` and `/compact`, then what `get_commands` answers (read once per view, not
+- **The `/` list.** The pane's own `/restart`, `/rename` and `/compact`, then what `get_commands` answers (read once per view, not
   awaited by the start): the name, the first line of the description and the kind (extension as `plugin`, prompt
   template as `command`, skill as `skill`); the source path is never read. A name the pane runs itself (`rename`,
   `compact`, `model`, `thinking`) is left out, and so are the extension commands bundled with Pi
@@ -1657,6 +1755,8 @@ written to a harness's config.
   (`/resume`, `/clear`). It says that the cockpit-mux daemon is not running, so its tabs were not checked and a session
   in one may still be running (`MUX_STOPPED_CAVEAT`), when no daemon answers and its home keeps a `state.db`, or when
   connecting to it fails (`terminalCaveats` in `electron/main/agent/terminalHolds.ts`). A check that fails shows both.
+  For a session on a remote host it also says when that host's daemon is stopped with its store kept, or could not be
+  asked (`HOST_MUX_STOPPED_CAVEAT`).
   Its
   buttons are Cancel and "Delete permanently"; Cancel is the default and what a dismissed dialog answers, and only
   "Delete permanently" deletes. Nothing the renderer sends can skip that dialog. After it, main checks the holders
@@ -1668,7 +1768,9 @@ written to a harness's config.
   remembered agent of the profile on any host that is not closed (`agentWindowFacts.heldSessions`, which includes the
   projects the app no longer lists and what the older builds' file holds), every harness window of this profile's
   local cockpit-mux daemon, of any project (`muxHarnessSessions` in
-  `electron/main/providers/local/muxHarnessWindows.ts`), and a resume from the launcher that is starting
+  `electron/main/providers/local/muxHarnessWindows.ts`), for a session on a remote host also every harness window of
+  the daemon running on that host (`providers/remote/muxHolders.ts`, the same reader over a one-off channel that never
+  starts a daemon; docs/ARCHITECTURE.md "Holder read of another host's mux daemon"), and a resume from the launcher that is starting
   (`BrokerAgentManager.resumeStarting`). A mux harness window ("Open in terminal", a Resume) holds the harness and
   session id it was started with: the daemon stores them as the pane's `resume_spec` and returns them in
   `session.topology`. A daemon older than the resume spec accepts the window and drops the spec, so its answer would
@@ -1686,8 +1788,8 @@ written to a harness's config.
   pane). A spec is stored only for a window started on a known session, so one present that does not name a
   harness and a session id (not JSON, a field missing) refuses every action; one that names them counts, validated
   or not. A reply whose `sessions`, `windows` or `panes` is missing or not a list (`null` included: the daemon always
-  sends a list) refuses too. An agent pane is the tab memory's. Harness windows are local only (a remote project
-  offers none), so the local daemon is the only one read.
+  sends a list) refuses too. An agent pane is the tab memory's. This app opens harness windows on this computer only today;
+  a remote session's host is read all the same, and a host read that fails refuses like a local one.
 - **A window opened under an older daemon, after the app upgrades that daemon.** The app's live upgrade
   (`liveUpgradeLocalMux` in `electron/main/providers/local/mux.ts`) keeps every pane, and the new daemon passes the
   probe, but a window the older one opened has no spec. So before handing off from a daemon it cannot prove keeps
@@ -1765,6 +1867,83 @@ written to a harness's config.
   update it." in the list's place, never an empty list.
 - **Not built.** Claude actions on a remote host; deleting several sessions at once; a Codex `/archive` or
   `/delete` typed in the pane.
+
+## Restart in place
+
+A typed `/restart` stops the running harness and starts it again in the same tab, resuming the same conversation:
+the same agent id, session, directory and permissions, the model and effort it runs. What the new process reads at
+its start takes effect (the harness's config, MCP servers, plugins, skills, extensions, an updated binary), as the
+Claude terminal UI's own reload does. Nothing is sent to the model; the new view shows the conversation again from
+its history. It is offered for every harness (Claude, Codex, Pi, agy, Grok), on this computer and on another host.
+The ended pane's **Restart** is the same start for a session that is no longer running; `/restart` is for one that
+is.
+
+- **A command the pane runs, never text.** `parseRestartCommand` (`src/renderer/agent/restartCommand.ts`) takes
+  `/restart` alone (an argument is refused: "/restart takes no arguments"), refuses images with it, and refuses with
+  the reason while a restart would cut something; a refused command stays in the message box. It is listed first in
+  the `/` list (`withRestartCommand`).
+- **Which `/restart` wins: the pane's.** A harness may list a command of the same name: Claude's own `/restart` (a
+  terminal-UI reload, unavailable over the SDK), a user's or project's command or skill, a Pi extension command or
+  prompt template, a command agy or grok announces. The pane's `/restart` replaces it in the list and a typed
+  `/restart` never reaches it. Why: the command must mean one thing in every harness's pane, and it must never reach
+  the model as text (where Claude's own is not runnable over the SDK, and an extension's would run inside the very
+  process being replaced). A namespaced plugin command (`/plugin:restart`) is another name and stays listed.
+- **When it can run: the restart rule, in the pane and in main.** `restartBlocker`
+  (`src/shared/agent/restartGate.ts`, the rule of a setting change that restarts the harness, see "When a restart
+  can run" in [Antigravity (agy) levels](#antigravity-agy-levels)): refused while the session is being restored, has
+  no attached view, has ended, is still starting, runs a turn, has a request waiting (an approval or a question), runs
+  background work it shows (a grok background row, a Claude background subagent), or has messages queued. The words
+  say what blocks it and what to do (`restartCommandBlockedText`, e.g. "/restart restarts Claude on this session:
+  answer or stop the pending request first."). Main checks it before consent and again right before the stop
+  (`beforeKill`), so a turn or request that began during the awaits refuses it with nothing stopped.
+- **Main** (`agent:reload`, `electron/main/agent/ipc.ts`; `BrokerAgentManager.reload`). The request names only the
+  pane; its host is main's own record of the agent (`paneRef`), so on another host everything comes from that
+  presence: its helper, its consent scope (`remote:user@host:port:`), its listing. Inside the manager's start lock
+  (`exclusive`, and `oneStart` for agy, Pi and grok session ids) consent is checked again (`consentedRoot`): an
+  approval removed since is a refusal (`agent-consent-required`, "This directory is not approved for this agent.")
+  before anything stops, and the session runs on unchanged; the pane does not ask for the approval in place (a new
+  agent in that directory does). For agy and grok the one-writer check runs as for a restart
+  (`refuseAgyHeldElsewhere`, `refuseGrokHeldElsewhere`: another tab's broker, or a grok terminal tab, on the session
+  refuses it). Then the stop and the start go through `relaunchAt`, shared with `/cd`, Pi's tool level and agy's
+  levels: stop, wait until the helper lists the broker gone, start under the same agent id.
+- **What the new process starts with.** The session's own permissions (`restorePermissions`: Claude and Codex from
+  the view, else the record by agent id; Pi's tool level, agy's level and grok's Ask from their records), read once
+  the old process is stopped, never before the awaits; the
+  conversation resumed by its session id when it has one (`resumesWithoutTurn`: Codex, agy and grok always; Claude
+  and Pi once a turn ran), which brings back Claude's and Codex's model; agy's and grok's chosen model and agy's
+  thinking set again from their session choices; Pi's model and thinking from its session file; a Claude or Codex
+  effort set again by `reapplyEffort`. A session with no conversation yet starts a new one in the same tab, and a fork
+  with no turn of its own is forked again from its source. A `/cd` move that is owed its restart restarts in the new
+  directory.
+- **What the user sees.** The pane says "Restarting Claude…" while it runs; the new view tells "Claude was restarted
+  and resumed this conversation." (or "... had no conversation yet, so it started a new one."), unless the helper
+  left a notice of its own for the stop (agy or grok killed), which says more.
+- **Nothing changes under it.** Every stop-and-start main runs (`/restart`, `/cd`, Pi's tool level, agy's Skip
+  permissions, Restart) holds the agent from the moment it is asked for until it settled (`exclusive`'s `starting`):
+  - a setting or model pick is refused meanwhile (`SETTING_WHILE_RESTARTING`), and one sent before is answered
+    first (`changesInFlight`, `changesSettled`), so no change is applied to the old process and then lost, or written
+    over by older values in the new one (which `startPrepared` would also write back to the record). Main's own
+    setting changes (a start's options, an effort set again) do not go through that refusal (`applySetting`,
+    `applyModel`). The pane disables the model and setting pickers while its own restart, `/cd` or a pick that
+    restarts the harness runs, saying why;
+  - Close tab is refused (`CLOSE_WHILE_RESTARTING`): the start would bring the closed tab back running (for grok it
+    would also hold the session). A close holds the agent too, so no restart begins while it runs;
+  - a presence that ends (a disconnect, the project removed) or a window moved to another project meanwhile gets no
+    view back from it (`abandoned`): the broker, if it started, is restored like any other on the presence's next
+    connect; an isolated run's quit waits for it and then stops the broker it started (`holds`).
+- **No end in between.** From the stop until the start settles the manager marks the session `relaunching`: the old
+  view's end is not read as the harness ending (`viewEnded`: no "no longer running", never `halted`) and no view
+  attaches to the stopped broker (`attach`); the tab is attached again when the relaunch settles. This holds for
+  `/cd`, Pi's tool level and agy's levels too.
+- **A failure never loses the tab.** A stop that fails leaves the session running, with the error. A start that
+  fails after the stop leaves the tab not running with its **Restart** (never `halted`, no restart notice left
+  behind); Restart resumes the same session. The command's text goes back into the message box.
+- **Not seen by the rule.** Background work the pane does not show: a Claude or Codex background shell command, a
+  Codex background terminal, a Pi extension's own work. A restart ends it with the process. The Claude
+  background-subagent mark comes from the mapper's `background` flag, not seen on a real binary.
+- **Not verified live:** no real harness binary was run, no real remote host was used, and no launched app was
+  driven: the manager tests run the real helper with stand-in claude, codex, Pi, agy and grok; the IPC tests run the
+  real wiring with two hosts.
 
 ## Change directory
 
@@ -2142,7 +2321,7 @@ is; a listed file is put back whole, which also undoes a shell command's later c
    once (its store and the older file it mirrors), so tabs are told apart by agent id and never counted; an entry with
    no agent id counts as another tab. A terminal tab holds it too: a harness window of this profile's local cockpit-mux
    daemon (any project) started on the session, read as the earlier-session gate reads it (`terminalHeldSessions`;
-   agent panes are not listed there), refused with "A terminal tab runs this session: close it first". A holder list
+   agent panes are not listed there; for a remote session the host's daemon too), refused with "A terminal tab runs this session: close it first". A holder list
    that cannot be read refuses, the daemon's included.
 4. Asks the session for a **dry run** (host op `rewind` with `mode: 'preview'`). Claude: `rewindFiles(point,
    { dryRun: true })` answers the absolute paths that would change and the line counts. Codex: the adapter checks the
@@ -2401,6 +2580,10 @@ profile (not removed).
   the refusal into "This host's helper is older than this app and cannot fork a Claude session. Reconnect
   the project to update it." A Codex fork needs nothing from the helper. A view without `capabilities.fork`
   shows no Fork, and one without `capabilities.stopSubagent` shows no Stop this subagent.
+- A view or session without `capabilities.stopBackground` shows no background section, and one without
+  `capabilities.withdrawSendNow` no Withdraw; a view without `sendNow` merges to an empty list. The `send-now` event is
+  ignored by an older fold, and an older host answers the `task-stop`, `background-stop` and `send-now-withdraw` ops
+  `invalid command`. Nothing is stored, and nothing is asked of the helper that it did not already allow.
 - agy's earlier sessions, plan limits and Fork need a helper that knows `agent-threads agy`,
   `agent-usage` and `agent-fork`; the Go change alters the helper's source hash, so a reconnect uploads it. Until then
   the list shows "This host's helper is older than this app and cannot list earlier Antigravity sessions. Reconnect

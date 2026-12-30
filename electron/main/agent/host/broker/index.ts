@@ -8,6 +8,7 @@ export {
   isNoSuchBroker,
   isUnknownCommand,
   parseStopRecords,
+  STOP_REASON_BACKGROUND_BOUND,
 } from './client';
 export type { AgyUsageGroup, AgyUsageWindow, AttachHandlers, BrokerAttach, BrokerErrorCode, BrokerListing, BrokerSpec, BrokerStopRecord } from './client';
 export { FrameError, FrameParser } from './frames';

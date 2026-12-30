@@ -30,6 +30,11 @@
 //      reads the version-2 file runs its own store over a copy of the profile (lists it under no project,
 //      keeps the entry and the record while rewriting the file), and the new build then finds the tab on
 //      that host again (docs/ARCHITECTURE.md "Agents on Any Host").
+//      A native grok agent tab the new build opened on its project folder's host is part of every profile too
+//      (window record and tab-memory entries with harness `grok`, a `{ grokLevel }` permission record, the model
+//      pick in grok-session-choices.json): an older build that does not know grok lists it under no project and
+//      removes its entry only from the older builds' file; the new build still has the tab, and its own files
+//      read back.
 //   5. A summary; an older build's settings-save key loss is printed as a KNOWN PRE-EXISTING RISK, not a pass.
 //
 // Touches only tmp/compat/work. Never reads a real profile, never launches Electron, never rebuilds a native

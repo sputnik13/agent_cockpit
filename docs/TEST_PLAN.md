@@ -90,7 +90,7 @@ panels never touch a real transport.
   "Keeping this current"): [electron/main/agent/harnessInventory.static.test.ts](../electron/main/agent/harnessInventory.static.test.ts)
   reads the document and fails when, under "### Matrix", a `|` block is not a well-formed table (a stray row after a
   blank line, no delimiter row); a matrix table's columns are not exactly Capability, Claude, Codex, Pi, agy, Notes; the
-  tables and their capability names, in order, differ from the pinned list (9 tables, 70 rows: a deleted or split table,
+  tables and their capability names, in order, differ from the pinned list (9 tables, 71 rows: a deleted or split table,
   an added, dropped, renamed or moved row); a row has no capability name, a duplicate name or a missing cell; a cell is
   not a status and a mark of the closed sets, or those sets differ from the section's own vocabulary tables; a
   `decided-against` row links no rationale; a link to an anchor of the document in the section resolves to no heading;
@@ -877,7 +877,15 @@ panels never touch a real transport.
   record through a split and the close of its original pane, across a restart, and is deleted by a
   close by any pane seen in it; `forget` marks closed only while the host cannot destroy the window,
   never an agent record, and a marked record is never recorded again; a failed write never throws;
-  the listing off the home with scope ids, closed records left out), `hosts/hostsService.test.ts`
+  the listing off the home with scope ids, closed records left out; an exit on its own removes the
+  record only when the listing shows no window of it, keeps a split with a live pane, leaves closed
+  and agent records, a home scope and another host's same pane key, is harmless beside a user close,
+  and a late listing does not record it again; `ipc/scopeWiring.test.ts` "a terminal that exits":
+  the record and `evt:windows-changed` on an attachment, nothing on a daemon crash, at home, on a
+  failed listing or a connection that is down before or after it; `renderer/workspace/offHomeStrip.test.tsx`
+  the tab leaves on `windows-changed`; `renderer/workspace/offHomeWorkspace.test.tsx` "a tab whose
+  window its host no longer lists": no other window shown, the ended card and Close, and no card while
+  not loaded, not connected, at home or when a fresh read finds the window), `hosts/hostsService.test.ts`
   "windows on hosts other than their home" (T13 risk: removing the home project leaves the host and
   the other project's window; Connect attaches and Disconnect lets go, reported by project; an
   address edit disconnects and closes the attachments too, counted in the preview, and one opened
@@ -886,7 +894,7 @@ panels never touch a real transport.
   or environment; a home session keeps both), and `ipc/scopeWiring.test.ts` over the real
   `registerIpc` and a real `SessionManager` of fake providers (a terminal by scope id runs on the
   attachment and its data carries the scope id; every non-terminal call refuses a scope id; a harness terminal
-  is refused off the home; an attachment's status goes on `evt:scope-status` only and its eviction
+  there answers to that host's approval; an attachment's status goes on `evt:scope-status` only and its eviction
   leaves the home's terminals live; `nav:set` answers before the connect and is active at once, and
   attaches each recorded host off the home once; every `projects:*` call
   refuses a scope id; removing a project or changing its connection closes its attachments, a label
@@ -2083,7 +2091,7 @@ panels never touch a real transport.
   other 34: each shipped value, both confirm-gate comparisons, `settings:set` letting the shipped Auto-review
   through, agy Auto as a stored default and its tone, the four `brokerManager` fallbacks, the agy offered check,
   start fallback, picker list, older-helper notice, start notice, watched kinds, mode rank and both card facts,
-  the Claude start fallback, the Codex no-values start, the helper's `acpModes`, the three Preferences reset
+  the Claude start fallback, the Codex no-values start, the helper's `acpAgyTable.modes`, the three Preferences reset
   rules, the tone baseline, the strict patch's absent agy and the Pi line. Not verified: anything in
   the running app, the conversion at a real startup included (its call site is checked by reading the source,
   the function against real files and a real database); an older build reading a file this build converted,
@@ -2566,6 +2574,48 @@ panels never touch a real transport.
   guards, each of the host's rewind, compaction and goal guards, the directory check before the move, Codex's
   re-check, and main's real-path check before the approval. The agy stop notice's `warn` level is pinned in
   `agyManager.test.ts`. Not covered: an app restart while a move is owed (see the design's residuals).
+- **Restart in place (`/restart`)** ([agent-pane-controls.md](design/agent-pane-controls.md) "Restart in place"): the
+  rule and its words (`src/shared/agent/restartGate.test.ts`: a running Claude background subagent is a `background`
+  blocker, a foreground or ended one is not; `restartCommandBlockedText` for every blocker); the pane
+  (`src/renderer/agent/restartCommand.test.tsx`: the parse, an argument refused, a session-listed `restart` replaced in
+  the `/` list by the one pane entry while a namespaced plugin command stays; for every harness a typed `/restart` calls
+  `agent.reload` and never `send`; refused while a turn runs with the text kept; main's refusal putting the text back,
+  a consent refusal named; `imageAttach.test.tsx`: images refused with it, both kept); main's wiring (`ipc.test.ts`
+  "agent:reload": consent checked again in main, an approval of another harness only, or one removed, refused with
+  nothing restarted, a link restarted in its resolved path; T-CH10: the host pinned from main's record, a request naming another host refused before the manager is
+  asked; `agentsOnAnyHost.test.ts` T-CH3: on another host, through the real IPC, that host's approval and that host's
+  live session only); the manager over the real helper (`brokerManager.test.ts` "/restart", stand-in claude and
+  codex: same agent id, directory and session, a new process, the mode and the Codex sandbox kept, the Codex effort set
+  again, the restart notice, never an "ended" in between and never `halted`; a Claude session with no conversation
+  starting a new session id; refused, with nothing asked and the same process, while a turn runs, a request waits, a
+  message is queued, a Claude background subagent runs, no view is attached, a restore is in flight, and when consent
+  is refused; a Codex request begun during the authorization refused right before the stop; no view opened between the
+  stop and the start; a start failing after the stop leaving the tab not running, not halted, with no stale notice,
+  and Restart resuming it; an unturned fork forked again from its source); Pi (`piManager.test.ts` "a typed
+  /restart": refused while running before consent is asked, then the same session id at the read-only level with its
+  history and no prompt sent, and a Pi with no conversation starting a new id); agy (`agyManager.test.ts`: the same
+  session loaded at its level with the chosen model set again and the old process gone; the session unlisted during
+  the authorization refused with nothing stopped); grok (`grokManager.test.ts`: the same session loaded at Ask with
+  one holder; refused while a background row runs; a grok terminal tab on the session refused with nothing stopped).
+  Mutation-checked, each failing its test: the `relaunching` guard in `viewEnded` and in `attach`, the `beforeKill`
+  re-check, main's first check, the Claude background blocker, `reapplyEffort`, the refork, the notice taken back on a
+  failed start, a resume for a session with no conversation, the grok and agy holder checks, the session's own
+  permissions (the Preferences default instead), the `/` list dedupe, the pane's blocker, the pane sending the text,
+  main's consent check, and the pane's image refusal.
+  Nothing changes under a stop-and-start (`brokerManager.test.ts`, `piManager.test.ts`, `agyManager.test.ts`,
+  `restartCommand.test.tsx`): a permission change already sent when `/restart` or `/cd` is asked for, and one still
+  held on its way (the manager's send held until released), is the one the new process runs with; a Pi thinking
+  change and an agy model change on their way when the tool level or Skip permissions is picked are answered first,
+  never lost; while a restart holds the agent a setting, a model change and a close are refused, and once it ran a
+  close stays closed (no broker, no view); a close under way refuses a restart; a presence that ends, or a window
+  moved to another project, while the restart runs gets no view back; an isolated run's quit while it runs stops the
+  broker it started; the pane's model and setting pickers are disabled while its `/restart` runs and while a pick
+  that restarts the harness runs. Mutation-checked, each failing its test: the wait for changes on their way in
+  `/restart`, `/cd`, Pi's tool level and agy's Skip permissions; the old read of the permissions before the awaits;
+  the refusal of a setting change; the close's refusal and its hold; the abandoned attach and its marks by
+  `detachProject` and `moveView`; the quit's wait; the pane's lock and the hold of a restarting pick. Not killed: main's
+  own effort re-apply going through the refused path (it runs once the hold ended in every run seen; it uses
+  `applySetting` so a fast view cannot be refused).
 - **Antigravity ACP client and adapter** ([agent-pane-controls.md](design/agent-pane-controls.md)
   "Antigravity (agy) levels"): `acp/client.test.ts` (the allowlist table-driven over every refused method, nonce
   ids, `jsonrpc` on every line, an answer only to a request agy asked of this view and only once, timeouts, a view
@@ -3818,6 +3868,39 @@ speaking the recorded wire shapes); see "Integration Scope".
   fixture (`src/shared/agent/fixtures/agy-broker-argv.json`) is checked by both sides (`agyBrokerArgv.test.ts`, the
   Go tests); every app-side run used a stand-in `agy` (`agyManager.test.ts`), never the installed one.
 
+### Known Verification Gaps: Native Grok
+
+Grok's native pane is tested only with stand-ins: a scripted ACP server as `grok` on a test-only `PATH` over the
+real helper (`grokManager.test.ts`, the helper's Go tests), and an in-memory proxy (`host/grok/adapter.test.ts`).
+
+- **No real grok in the app.** No turn, approval, Interrupt or restore with an installed grok has been run through
+  the cockpit. Risk: a frame shape or an answer the stand-in does not reproduce. The frames of T-GK16 were captured
+  from a real grok 2.0.31 driven directly over its ACP stdio, not through the helper or the app.
+- **Withdraw and Stop** were run against the stand-in only. Whether grok sends `steer_settled` for a delivered Send
+  now is taken from the protocol spike's notes, not a live run; without it the message stays listed until Withdraw is
+  answered `not_pending`.
+- **The Ask start** is checked by the environment the stand-in records, not by a real grok asking.
+- **A turn grok starts by itself after a load.** The rule that an update of an earlier tool call starts no turn
+  comes from recorded frames of grok 2.0.31; a later version may send another frame there. Risk: a pane shown busy
+  (an Interrupt clears it) or a self-started turn not shown.
+- **One writer against a grok started by hand** outside the cockpit is only grok's own refusal, taken from recorded
+  frames. A terminal tab and an agent tab on one session were never run against a real grok.
+- **Not run:** a real remote host (the login-shell route ran with a stand-in), a packaged app, images and `@`
+  mentions for grok, and the unreleased builds between the terminal-only grok and this one on a profile holding a
+  native grok tab (read in their code only).
+
+### Known Verification Gaps: Restart in Place
+
+- **No real harness.** `/restart` ran only against the stand-ins over the real helper: no installed Claude, Codex,
+  Pi, agy or grok was restarted, so that each one reads its config, MCP servers, plugins and an updated binary again
+  at the new start is from their documented start behaviour, not a run. Codex's model comes back with the thread's
+  resume, as for `/cd`, not checked against a real app-server.
+- **The Claude background-subagent blocker** reads the mapper's `background` mark, which was not seen on a real
+  binary. Background work the pane does not show (Claude and Codex background shell commands, Codex background
+  terminals, a Pi extension's own work) is not a blocker and ends with the restart.
+- **Not run:** a real remote host (the other-host case ran through the real IPC with two stand-in helpers), a
+  launched app.
+
 ### Quality Gates
 
 - `npm run typecheck` (project references for main + renderer).
@@ -4393,6 +4476,62 @@ and four scripts the removal touched have fewer. What remains is older: `no-empt
 isolated-run and mux-e2e guardian and runner scripts, one `no-useless-escape` in
 `scripts/test-mux-e2e-guardian.mjs`, one `no-empty-pattern` in `tests/e2e/mux-topology.spec.ts`
 and one `react-hooks/exhaustive-deps` warning in `src/renderer/terminal/XtermView.tsx`.
+
+### Remote Holder Read Scenarios
+
+`muxHolders.test.ts` runs the probe in a real shell against a throwaway HOME with a stand-in binary, and the read
+against a fake daemon; `hostMux.test.ts` drives real `RemoteProvider`s and `HostConnection`s; `ipc.test.ts` and
+`agentHoldWiring.test.ts` drive the gates. No SSH.
+
+| ID | Scenario | State |
+|---|---|---|
+| T-RH1 | The read names no project, returns each window's project and pane, closes its channel, and only ever runs `bridge`: nothing is provisioned, started, upgraded or stopped, and no bridge is opened | pass |
+| T-RH2 | No mux home, no socket or a refused socket (three tries) holds nothing, subject to T-RH6; a stopped daemon with a store is named in the delete and rewind dialogs | pass |
+| T-RH3 | A channel or transport failure, a timeout, any other exit, a project or host not connected, a connection changed under the read, an unreadable or malformed answer, and unproven spec support refuse | pass |
+| T-RH4 | Archive, unarchive, delete and rewind of a session on a remote host refuse one a harness window there runs, and refuse when the host read fails; this computer's daemon still counts; a session on this computer asks no host | pass |
+| T-RH5 | With a real `cockpit-mux` binary in a throwaway HOME (opt-in, `COCKPIT_MUX_HOLDERS_LIVE`): stopped reads start nothing, a running daemon's window is read | pass on this computer (macOS), 2026-12-29; not run over SSH or on Linux |
+| T-RH6 | A mux home whose `host-name` names another machine refuses, for a missing and for a refused socket, as does an unreadable `host-name`, a failing `uname` or an unsearchable mux home; this machine's name or no file holds nothing; the probe passes a csh-family login shell (`tcsh`) | pass |
+
+### Harness Terminal on a Remote Host
+
+"Open in terminal" on a remote project folder and another connected host (the vendor CLI terminal proposal, T13,
+T14, T19, T23). Stand-in harness scripts, fake daemons and the real helper over pipes; no SSH, no real harness.
+
+| ID | Scenario | State |
+|---|---|---|
+| T-RT1 | The gate: the approval of the window's host (an unapproved one refused before anything is asked of it), the executable found there, a remote backend without host checks refused, a local window's spec unchanged; Resume in place resolves both again (`harnessTerminal.remote.test.ts`, `scopeWiring.test.ts`) | pass |
+| T-RT2 | `agent-which`: the login-shell `PATH`, grok's install directories, empty when absent, refusals, an older helper rejects (`agent_which_test.go`, `agentWhich.test.ts`) | pass |
+| T-RT3 | Host checks and grok's reads come from that host's provider and helper alone; grok availability there (`presenceWiring.test.ts`, `ipc.test.ts`) | pass |
+| T-RT4 | A remote provider refuses a harness spec with no executable; support follows `pane.respawn` and only while connected (`providerBase.test.ts`) | pass |
+| T-RT5 | The dialog opens on the chosen host, disabled with its reason while that host is down (`AgentLauncher.test.tsx`) | pass |
+| T-RT6 | A window on another host: linked, asks before a close from the strip and ⌘W, Resume in its own scope, no view switch (`offHomeWorkspace.test.tsx`, `scopedTerminalPanel.test.tsx`, `terminalWorkspace.test.tsx`) | pass |
+| T-RT8 | The pane's `PATH`: a script harness whose interpreter is only on the login `PATH` starts with it and fails without; absolute entries only, at every creation site and Resume, never stored (`agentWhich.test.ts`, `muxTerminal.harness.test.ts`, `terminalCommand.test.ts`, `agent_which_test.go`) | pass |
+| T-RT9 | `windows:create` takes the window host's support, approval, executable, Pi level and grok reads (`windowsWiring.test.ts`); a remote dialog shows the other harnesses before grok answers (`ipc.test.ts`, `AgentLauncher.test.tsx`) | pass |
+| T-RT7 | Live: a real remote host and daemon with each harness (P8) | not-executed |
+
+### Native Grok Scenarios
+
+A scripted ACP server as `grok` on a test-only `PATH`, the real helper over pipes, fake mux daemons; no SSH, no
+real grok. Each rule below fails a test when broken in the code.
+
+| ID | Scenario | State |
+|---|---|---|
+| T-GK1 | `agent:start` for grok needs the approval of the resolved path on the session's host, refuses a named approval, and an agent on another host uses that presence's helper and approval list (`ipc.test.ts`, `createWindow.test.ts`) | pass |
+| T-GK2 | A new session starts at Ask whatever any stored default says; a missing, unreadable or foreign record is Ask; `{ grokLevel }` is never another harness's level (`grokManager.test.ts`, `permissions.test.ts`, `permissionRecord.test.ts`) | pass |
+| T-GK3 | One writer on the native side: a resume attaches to this project's live broker, two starts of one id make one process, another project's or directory's broker refuses, no listing refuses, an id grok does not list refuses, grok's own held refusal stops the broker it launched (`grokManager.test.ts`) | pass |
+| T-GK4 | One writer between the views: a terminal pane refuses a native resume, restart and restore; a broker, a remembered tab and a native start under way refuse a terminal open; an unreadable source refuses both, the native refusal naming the cause; no view switch (`grokManager.test.ts`, `harnessTerminal.grok.test.ts`, `twoViews.test.ts`). The production wiring: a native start through the real manager is refused by each of the three terminal sources alone (an open starting now, this computer's daemon over a fake daemon's socket, the presence's host) and passes them with none, and a native start under way is told to a terminal open on that host and on this computer (`presenceWiring.test.ts`) | pass |
+| T-GK5 | Restore: the tab starts again under its agent id at Ask, loads its session and sends nothing; a gone conversation or a refused start halts it; a lost helper channel does not; withdrawn consent starts nothing; a terminal tab on the session, or terminal tabs that cannot be read, start nothing and write neither `halted` nor a try, the tab names the reason, and the next connect starts it once the tab is gone or the read works (`grokManager.test.ts`) | pass |
+| T-GK6 | Reattach with and without a running turn, a lost view channel, an approval raised before a reattach, Close tab's stop order (`grokManager.test.ts`) | pass |
+| T-GK7 | A listed broker this run did not start is attached, and one whose grok is gone ends the tab without retrying; the helper's stop records are told once (`grokManager.test.ts`) | pass |
+| T-GK8 | The login-shell route: grok found only through the login profile; start, turn, approval, detach, reattach, restore (`grokManager.test.ts`) | pass |
+| T-GK9 | grok was sent only allowlisted methods with exact params, nothing was written under its home, and no log line or notice holds a prompt, a host name or a raw frame (`grokManager.test.ts`) | pass |
+| T-GK10 | The helper: an update of an earlier tool call starts no self-started turn, and a view's cancel ends that state (`agent_grok_test.go`) | pass |
+| T-GK11 | The restart gate's `background` reason for grok only (`restartGate.test.ts`); the dialog starts grok natively with the fixed approval line (`AgentLauncher.test.tsx`); every harness site lists grok (`harnessExhaustive.test.ts`, `agent_harness_exhaustive_test.go`) | pass |
+| T-GK12 | Older builds on a profile holding a native grok tab: listed under no project, nothing started, the record, the entry and grok's own files kept (`npm run test:compat`) | pass |
+| T-GK14 | Pane controls: a background command's Stop, Stop all and Withdraw reach grok with exact params from their own pane only; another project's pane or an unknown row or message id sends nothing; a host without the capability refuses; a Send now stays listed until `steer_settled` or `not_pending`; background rows stay running in the view after an interrupted turn (`grokManager.test.ts`, `host/grok/adapter.test.ts`, `session.test.ts`, `ipc.test.ts`, `hostProtocol.test.ts`, `backgroundControls.test.tsx`) | pass |
+| T-GK15 | The one grok consent list says what holds in each view: a terminal tab's approvals cannot be seen or answered; an agent tab can still act without asking (`grok.test.ts`) | pass |
+| T-GK16 | Frames captured from grok 2.0.31 (placeholder content), through the in-memory proxy: grok's read of its own output (`get_command_or_subagent_output`) in a turn it started itself and from a subagent does not stop the session, a call that differs from its shape in input, classification, kind or title does; a replay of a subagent's commands (`_meta.isReplay`) is history before or after the load's answer, interleaved for several children, and after a gap for a child seen spawn live; an unmarked one is judged; a replayed subagent reads as its replayed end says (also over the real helper, `grokManager.test.ts`); after an Interrupt a running subagent's steps stay running and the main turn's own read interrupted (`adapter.test.ts`, `policy.test.ts`) | pass |
+| T-GK13 | Live: an isolated cockpit with a real grok at Ask | not-executed |
 
 ## Linked Documents
 

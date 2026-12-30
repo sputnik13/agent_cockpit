@@ -73,7 +73,17 @@ export interface BrokerStopRecord {
   projectId: string;
   sessionId: string;
   stoppedAt: string;
+  /** The stop had to SIGKILL the harness. */
+  killed: boolean;
+  /** Why the broker stopped the harness itself, when it says ({@link STOP_REASON_BACKGROUND_BOUND}); else ''. */
+  reason: string;
 }
+
+/**
+ * The helper's `stopReasonBackgroundBound`: a grok broker with no view attached and background work running for its
+ * whole hard bound ended grok itself. Recorded although nothing was killed.
+ */
+export const STOP_REASON_BACKGROUND_BOUND = 'background-bound';
 
 /** The well-formed stop records of an `agent-list` answer (an older helper sends none; a malformed one is skipped). */
 export function parseStopRecords(value: unknown): BrokerStopRecord[] {
@@ -85,8 +95,11 @@ export function parseStopRecords(value: unknown): BrokerStopRecord[] {
     const text = (k: string): string | null => (typeof o[k] === 'string' ? (o[k] as string) : null);
     const id = text('id');
     const stoppedAt = text('stoppedAt');
-    if (!id || !stoppedAt || o['killed'] !== true) continue;
-    out.push({ id, harness: text('harness') ?? '', projectId: text('projectId') ?? '', sessionId: text('sessionId') ?? '', stoppedAt });
+    const killed = o['killed'] === true;
+    // Only a reason this build knows makes a record of a stop that killed nothing.
+    const reason = text('reason') === STOP_REASON_BACKGROUND_BOUND ? STOP_REASON_BACKGROUND_BOUND : '';
+    if (!id || !stoppedAt || (!killed && !reason)) continue;
+    out.push({ id, harness: text('harness') ?? '', projectId: text('projectId') ?? '', sessionId: text('sessionId') ?? '', stoppedAt, killed, reason });
   }
   return out;
 }
@@ -244,6 +257,16 @@ export class BrokerClient {
     return { id, pid: r.pid as number };
   }
 
+  /**
+   * The executable of `harness` on this helper's host, or null. `envPath` is the PATH it was looked for with, as the
+   * helper sent it (unvalidated; absent from an older helper).
+   */
+  async which(harness: HarnessId): Promise<{ exe: string; envPath?: unknown } | null> {
+    const r = await this.run(['agent-which', harness]);
+    if (typeof r.path !== 'string') throw new BrokerError('protocol', 'agent-which answered with something else');
+    return r.path === '' ? null : { exe: r.path, envPath: r.envPath };
+  }
+
   async list(): Promise<BrokerListing[]> {
     return (await this.listing()).brokers;
   }
@@ -310,7 +333,8 @@ export class BrokerClient {
       // agy's list (wave A3): a helper that predates it says so (its usage names claude, codex and pi only).
       if (harness === 'agy' && (isUnknownCommand(err) || isThreadsUsage(err))) throw new BrokerError('refused', HELPER_TOO_OLD_FOR_AGY_LIST);
       // One that predates the command, or the Pi list (its usage names only claude and codex), lists none.
-      if (isUnknownCommand(err) || (harness === 'pi' && isThreadsUsage(err))) return [];
+      // grok's list is also a resume's existence check: a helper without it is an error, never "no sessions".
+      if (harness !== 'grok' && (isUnknownCommand(err) || (harness === 'pi' && isThreadsUsage(err)))) return [];
       throw err;
     }
     if (!Array.isArray(r.sessions)) throw new BrokerError('protocol', 'agent-threads returned no list');

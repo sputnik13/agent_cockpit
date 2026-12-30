@@ -173,6 +173,7 @@ describe("Pi's / list and Send now", () => {
     expect(within(list).getAllByRole('option').map((o) => o.textContent)).toEqual([
       expect.stringContaining('/compact'),
       expect.stringContaining('/rename'),
+      expect.stringContaining('/restart'),
       expect.stringContaining('/review'),
       expect.stringContaining('/skill:lint'),
     ]);

@@ -29,10 +29,11 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { HARNESS_LABELS, unknownHarness, type HarnessId } from '@shared/agent/types';
 import { isBusy } from '@shared/agent/attention';
-import { AGY_NO_TERMINAL, harnessHasTerminalView, SESSION_ID_RE, type HarnessTerminalSpec } from '@shared/agent/terminalCommand';
+import { AGY_NO_TERMINAL, harnessHasTerminalView, harnessSwitchesViews, SESSION_ID_RE, type HarnessTerminalSpec } from '@shared/agent/terminalCommand';
 import { WindowUnknownError } from './terminalTabsSource';
 import type { HarnessTerminalSupport } from '@shared/providers/types';
-import { agentCockpit } from '../providerClient';
+import { agentCockpit, usePresenceStore } from '../providerClient';
+import { createTerminalAt, tabWhenListed } from '../windows/createTerminal';
 import { agentSlotKey, useAgentStore } from '../agent/agentStore';
 import { useAttentionStore } from '../agent/attentionStore';
 import { draftKey, useDraftStore } from '../agent/draftStore';
@@ -164,6 +165,9 @@ export function harnessSpec(harness: HarnessId, cwd: string, sessionId: string |
       return { harness, cwd, newSessionId: crypto.randomUUID() };
     case 'agy':
       throw new Error(AGY_NO_TERMINAL);
+    case 'grok':
+      // Main picks a grok session's id and executable; the renderer names neither.
+      return { harness, cwd };
     default:
       return unknownHarness(harness);
   }
@@ -227,9 +231,65 @@ export async function openHarnessTerminalTab(
   if (listed === null) throw new HarnessOpenError('the terminal tab did not appear', reservedId);
   await confirmStarted(host, reservedId);
   link(reservedId);
+  if (spec.harness === 'grok' && sessionId === null) await learnSessionId(projectId, reservedId);
   if (opts.at !== undefined) placeInStrip(host, reservedId, opts.at);
   host.strip()?.select(reservedId);
   return reservedId;
+}
+
+/**
+ * The session id of a new grok terminal is main's: read it back from the pane's stored spec, so the tab is known to
+ * hold the session (the picker's "Show"). Best effort: without it the picker's open is refused by main.
+ */
+async function learnSessionId(projectId: string, tabId: string): Promise<void> {
+  for (const { key } of muxWindowPanes(projectId, tabId.slice(tabId.lastIndexOf(':') + 1))) {
+    const info = await agentCockpit.terminal.harnessInfo(key, projectId).catch(() => null);
+    const link = useHarnessTabsStore.getState().byProject[projectId]?.[tabId];
+    if (info?.harness !== 'grok' || !info.sessionId || !link) continue;
+    useHarnessTabsStore.getState().set(projectId, tabId, { ...link, sessionId: info.sessionId });
+    return;
+  }
+}
+
+/**
+ * "Open in terminal" on another host than the project folder's (the New agent dialog): main creates the window there
+ * (`windows:create`, which runs the harness gate with that host's approval and executable), then the tab is named,
+ * linked to its session and shown. Rejects with main's reason; nothing was created then. Once main made the window
+ * nothing rejects (a second press would make a second window): a tab not listed yet is recognised when it is.
+ */
+export async function openHarnessTerminalOnHost(
+  projectId: string,
+  hostId: string,
+  spec: HarnessTerminalSpec,
+  title: string,
+  stillShown: () => boolean,
+  show: (tabId: string) => void,
+): Promise<void> {
+  const { cwd, toolAccess: _mainSetsIt, ...session } = spec;
+  const outcome = await createTerminalAt(projectId, hostId, cwd, stillShown, session);
+  if (!outcome.ok) throw new Error(outcome.message);
+  const { created } = outcome;
+  if (!stillShown()) return;
+  const tabId = created.tabId ?? (await tabWhenListed(projectId, created, twoViewsTiming.confirmMs));
+  if (!tabId || wasEvicted(projectId)) return;
+  const sessionId = spec.resume ?? spec.newSessionId ?? null;
+  useTerminalTabLabelsStore.getState().rename(projectId, tabId, tuiLabel(spec.harness, title));
+  useHarnessTabsStore.getState().set(projectId, tabId, {
+    harness: spec.harness,
+    sessionId,
+    cwd: created.directory,
+    title,
+    draft: '',
+  });
+  if (stillShown()) show(tabId);
+  // A new grok session's id is main's: read it from the pane's stored spec, on the pane's own host.
+  if (spec.harness === 'grok' && sessionId === null) {
+    const info = await agentCockpit.terminal.harnessInfo(created.terminalId, created.scopeId).catch(() => null);
+    const link = useHarnessTabsStore.getState().byProject[projectId]?.[tabId];
+    if (info?.harness === 'grok' && info.sessionId && link) {
+      useHarnessTabsStore.getState().set(projectId, tabId, { ...link, sessionId: info.sessionId });
+    }
+  }
 }
 
 /**
@@ -300,6 +360,10 @@ async function checkReady(projectId: string, harness: HarnessId, cwd: string, ne
   return null;
 }
 
+/** Why a grok conversation is not switched between its two views. */
+export const GROK_NO_VIEW_SWITCH =
+  'A Grok conversation stays in the view it was opened in: close this tab, then open the session from New agent in the other view.';
+
 /** Native -> TUI. The caller has already confirmed while a turn or approval is pending. */
 export async function switchToTui(host: TwoViewsHost, agentId: string): Promise<ToggleResult> {
   const { projectId } = host;
@@ -312,6 +376,7 @@ export async function switchToTui(host: TwoViewsHost, agentId: string): Promise<
   const cwd = slot?.cwd ?? tab.cwd ?? null;
   if (!harness || !cwd) return refused('This session has no known directory.');
   if (!harnessHasTerminalView(harness)) return refused('An Antigravity session has no terminal view: it runs in its agent tab only.');
+  if (!harnessSwitchesViews(harness)) return refused(GROK_NO_VIEW_SWITCH);
   if (!sessionId) return refused('The harness has not reported this session’s id yet. Try again in a moment.');
   if (!SESSION_ID_RE.test(sessionId)) return refused('This session’s id cannot be opened in a terminal.');
   const release = beginToggle(projectId, sessionId);
@@ -388,6 +453,7 @@ export async function switchToNative(host: TwoViewsHost, tabId: string): Promise
   const strip = host.strip();
   const link: HarnessTabLink | undefined = useHarnessTabsStore.getState().byProject[projectId]?.[tabId];
   if (!strip || !link) return refused('This terminal tab is not a harness session.');
+  if (!harnessSwitchesViews(link.harness)) return refused(GROK_NO_VIEW_SWITCH);
   if (!link.sessionId) {
     return refused('This window did not record its session id, so it cannot be opened in the native view.');
   }
@@ -457,17 +523,18 @@ const MAX_LOOKUPS = 3;
 const NONE: HarnessTerminalSupport = { open: false, resume: false };
 
 /**
- * Whether this project's terminal backend can run a harness window (and resume one): asked of main once per
- * project. Never offered for a remote project, or while the answer is unknown.
+ * Whether the terminal backend of a terminal scope (a project id, or the scope of its presence on another host) can
+ * run a harness window (and resume one): asked of main when `enabled`. A remote scope is enabled only while connected
+ * (asking connects nothing that is down, and each connect is asked again); false while not enabled or unknown.
  */
-export function useHarnessTerminalSupport(projectId: string, local: boolean): HarnessTerminalSupport {
+export function useHarnessTerminalSupport(projectId: string, enabled: boolean): HarnessTerminalSupport {
   const key = projectId;
   const [answer, setAnswer] = useState<{ key: string; support: HarnessTerminalSupport } | null>(() => {
     const cached = supportCache.get(key);
     return cached ? { key, support: cached } : null;
   });
   useEffect(() => {
-    if (!local) return;
+    if (!enabled) return;
     let live = true;
     agentCockpit.terminal.harnessSupport(projectId).then(
       (support) => {
@@ -483,8 +550,8 @@ export function useHarnessTerminalSupport(projectId: string, local: boolean): Ha
     return () => {
       live = false;
     };
-  }, [projectId, local, key]);
-  if (!local) return NONE;
+  }, [projectId, enabled, key]);
+  if (!enabled) return NONE;
   return answer?.key === key ? answer.support : (supportCache.get(key) ?? NONE);
 }
 
@@ -528,37 +595,65 @@ export function useMuxHarnessRecognition(
     if (!enabled || !slice?.loaded) return;
     for (const { tabId, windowId } of windows) {
       if (links?.[tabId]) continue;
-      const once = `${projectId} ${tabId}`;
-      if ((asked.get(once) ?? 0) >= MAX_LOOKUPS || inFlight.has(once)) continue;
-      const keys = muxWindowPanes(projectId, windowId).map((p) => p.key);
-      if (keys.length === 0) continue;
-      inFlight.add(once);
-      void (async () => {
-        let failed = false;
-        let found = false;
-        for (const key of keys) {
-          try {
-            const info = await agentCockpit.terminal.harnessInfo(key, projectId);
-            if (!info) continue;
-            useHarnessTabsStore.getState().set(projectId, tabId, {
-              harness: info.harness,
-              sessionId: info.sessionId || null,
-              cwd: info.cwd,
-              title: HARNESS_LABELS[info.harness],
-              draft: '',
-            });
-            found = true;
-            break;
-          } catch {
-            // An older main, or a transient failure: not proof of a plain terminal; retried later.
-            failed = true;
-          }
-        }
-        inFlight.delete(once);
-        asked.set(once, found || !failed ? SETTLED : (asked.get(once) ?? 0) + 1);
-      })();
+      if ((asked.get(`${projectId} ${tabId}`) ?? 0) >= MAX_LOOKUPS) continue;
+      recognise(projectId, tabId, projectId, muxWindowPanes(projectId, windowId).map((p) => p.key));
     }
   }, [projectId, windows, links, enabled, slice]);
+}
+
+/** Ask main which of a window's panes (of the terminal scope `scopeId`) runs a harness, and link its tab. */
+function recognise(projectId: string, tabId: string, scopeId: string, keys: string[]): void {
+  const once = `${projectId} ${tabId}`;
+  if (keys.length === 0 || inFlight.has(once)) return;
+  inFlight.add(once);
+  void (async () => {
+    let failed = false;
+    let found = false;
+    for (const key of keys) {
+      try {
+        const info = await agentCockpit.terminal.harnessInfo(key, scopeId);
+        if (!info) continue;
+        useHarnessTabsStore.getState().set(projectId, tabId, {
+          harness: info.harness,
+          sessionId: info.sessionId || null,
+          cwd: info.cwd,
+          title: HARNESS_LABELS[info.harness],
+          draft: '',
+        });
+        found = true;
+        break;
+      } catch {
+        // An older main, or a transient failure: not proof of a plain terminal; retried later.
+        failed = true;
+      }
+    }
+    inFlight.delete(once);
+    asked.set(once, found || !failed ? SETTLED : (asked.get(once) ?? 0) + 1);
+  })();
+}
+
+/**
+ * The same recognition for the windows on other hosts (tab id, the presence's terminal scope, the record's pane key).
+ * Only a connected presence whose topology was read is asked: nothing is connected to learn this.
+ */
+export function useOffHomeHarnessRecognition(
+  projectId: string,
+  windows: ReadonlyArray<{ tabId: string; scopeId: string; paneKey: string }>,
+): void {
+  const slices = useMuxTopologyStore((s) => s.byProject);
+  const statuses = usePresenceStore((s) => s.statuses);
+  const links = useHarnessTabsStore((s) => s.byProject[projectId]);
+  useEffect(() => {
+    for (const { tabId, scopeId, paneKey } of windows) {
+      if (links?.[tabId] || (asked.get(`${projectId} ${tabId}`) ?? 0) >= MAX_LOOKUPS) continue;
+      if (statuses[scopeId]?.state !== 'connected' || !slices[scopeId]?.loaded) continue;
+      const window = muxSliceOf(useMuxTopologyStore.getState(), scopeId)
+        .snapshot.sessions.flatMap((s) => s.windows)
+        .find((w) => w.panes.some((p) => p.key === paneKey));
+      if (!window) continue;
+      recognise(projectId, tabId, scopeId, window.panes.filter((p) => p.kind !== 'agent').map((p) => p.key));
+    }
+  }, [projectId, windows, links, slices, statuses]);
 }
 
 /**
@@ -567,8 +662,10 @@ export function useMuxHarnessRecognition(
  * through it: only a pane main recognises as a harness pane counts.
  */
 export function useResumablePaneKey(projectId: string, windowId: string | null, linked: boolean, canResume: boolean): string | null {
+  // `projectId` is the terminal scope the window runs in; window ids repeat across scopes.
+  const at = `${projectId} ${windowId}`;
   const slice = useMuxTopologyStore((s) => s.byProject[projectId]);
-  const [key, setKey] = useState<{ windowId: string; key: string | null } | null>(null);
+  const [key, setKey] = useState<{ at: string; key: string | null } | null>(null);
   const exitedKeys = !linked || !canResume || !windowId || !slice ? [] : muxWindowPanes(projectId, windowId).filter((p) => p.exited).map((p) => p.key);
   const joined = exitedKeys.join('\n');
   useEffect(() => {
@@ -580,32 +677,34 @@ export function useResumablePaneKey(projectId: string, windowId: string | null, 
     void (async () => {
       for (const candidate of exitedKeys) {
         try {
-          if (await agentCockpit.terminal.harnessInfo(candidate, projectId)) {
-            if (live) setKey({ windowId, key: candidate });
+          // Grok has no resume in place.
+          const info = await agentCockpit.terminal.harnessInfo(candidate, projectId);
+          if (info && info.harness !== 'grok') {
+            if (live) setKey({ at, key: candidate });
             return;
           }
         } catch {
           /* not provably a harness pane: skip */
         }
       }
-      if (live) setKey({ windowId, key: null });
+      if (live) setKey({ at, key: null });
     })();
     return () => {
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `joined` is the content of `exitedKeys`
   }, [projectId, windowId, joined]);
-  return windowId && key?.windowId === windowId && exitedKeys.includes(key.key ?? '') ? key.key : null;
+  return windowId && key?.at === at && exitedKeys.includes(key.key ?? '') ? key.key : null;
 }
 
 /** Start the recorded session again in a recovered window, then refresh the topology so the exited mark clears. */
-export async function resumeHarnessWindow(projectId: string, paneKey: string): Promise<ToggleResult> {
+export async function resumeHarnessWindow(scopeId: string, paneKey: string, projectId = scopeId): Promise<ToggleResult> {
   const release = beginToggle(projectId, paneKey);
   if (!release) return alreadySwitching;
   try {
-    await agentCockpit.terminal.harnessResume(paneKey, projectId);
-    const snapshot = await agentCockpit.muxSessions.topology(projectId);
-    useMuxTopologyStore.getState().commit(projectId, snapshot);
+    await agentCockpit.terminal.harnessResume(paneKey, scopeId);
+    const snapshot = await agentCockpit.muxSessions.topology(scopeId);
+    useMuxTopologyStore.getState().commit(scopeId, snapshot);
     return { ok: true };
   } catch (e) {
     return refused(ipcErrorText(e));

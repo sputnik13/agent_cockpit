@@ -382,8 +382,12 @@ const api: RendererApi = {
     chooseDir: (defaultPath) =>
       invoke<{ path: string | null }>(Channels.agentChooseDir, { defaultPath }).then((r) => r.path),
     // A host is sent only when one is named: a call for the project folder's host is sent exactly as before.
-    availability: (projectId, hostId) =>
-      invoke<{ availability: never }>(Channels.agentAvailability, { projectId, ...(hostId ? { hostId } : {}) }).then((r) => r.availability),
+    availability: (projectId, hostId, grok) =>
+      invoke<{ availability: never }>(Channels.agentAvailability, {
+        projectId,
+        ...(hostId ? { hostId } : {}),
+        ...(grok ? { grok } : {}),
+      }).then((r) => r.availability),
     installClaudeSdk: () => invoke<{ state: never }>(Channels.agentClaudeSdkInstall, {}).then((r) => r.state),
     harnessStatus: (projectId, hostId) =>
       invoke<ParsedHarnessStatus>(Channels.agentHarnessStatus, { projectId, ...(hostId ? { hostId } : {}) }),
@@ -417,6 +421,7 @@ const api: RendererApi = {
       invoke<{ hosts: never }>(Channels.agentList, { projectId, ...(hostId ? { hostId } : {}) }).then((r) => r.hosts),
     attach: (ref) => invoke<{ ok: true }>(Channels.agentAttach, ref).then(() => undefined),
     restart: (ref) => invoke<{ ok: true }>(Channels.agentRestart, ref).then(() => undefined),
+    reload: (ref) => invoke<{ resumed: boolean }>(Channels.agentReload, ref),
     close: (ref) => invoke<{ ok: true }>(Channels.agentClose, ref).then(() => undefined),
     send: (ref, text, images) => invoke<{ note?: string }>(Channels.agentSend, { ...ref, text, ...(images?.length ? { images } : {}) }).then((r) => r.note),
     setSetting: (ref, setting, value, confirmed) =>
@@ -459,6 +464,10 @@ const api: RendererApi = {
       invoke<{ text: string; images?: never }>(Channels.agentQueueCancel, { ...ref, queueId }).then((r) => ({ text: r.text, images: r.images ?? [] })),
     fork: (ref, title) => invoke<{ agentId: string; harness: never; cwd: string; title: string }>(Channels.agentFork, { ...ref, ...(title ? { title } : {}) }),
     stopSubagent: (ref, itemId) => invoke<{ note?: string }>(Channels.agentSubagentStop, { ...ref, itemId }).then(() => undefined),
+    stopTask: (ref, itemId) => invoke<{ note?: string }>(Channels.agentTaskStop, { ...ref, itemId }).then(() => undefined),
+    stopBackground: (ref) => invoke<{ note?: string }>(Channels.agentBackgroundStop, ref).then(() => undefined),
+    withdrawSendNow: (ref, sendId) =>
+      invoke<{ note?: string }>(Channels.agentSendNowWithdraw, { ...ref, sendId }).then(() => undefined),
     shell: (ref, command, opts) =>
       invoke<{ note?: string }>(Channels.agentShell, {
         ...ref,

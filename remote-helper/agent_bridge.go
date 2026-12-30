@@ -124,6 +124,8 @@ func agentInvocation(argv []string, in io.Reader, out, stderr io.Writer) (int, b
 		return runAgentTrust(argv[2:], out, stderr), true
 	case "agent-threads":
 		return runAgentThreads(argv[2:], out, stderr), true
+	case "agent-which":
+		return runAgentWhich(argv[2:], out, stderr), true
 	case "agent-thread-action":
 		return runAgentThreadAction(argv[2:], out, stderr), true
 	case "agent-history":

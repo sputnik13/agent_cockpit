@@ -89,6 +89,11 @@ export interface HarnessAdapter {
    */
   sessionGone?(): boolean;
   /**
+   * grok: the child session ids (a subagent's own session inside this conversation) the harness named to this view.
+   * Main never opens one on its own (`grokStartDecision`). Absent: the harness has none.
+   */
+  childSessions?(): readonly string[];
+  /**
    * Why this adapter never sends a message with this text, whatever the session's state (agy's `/goal`), else null.
    * The host refuses such a message before it is queued, so it never waits at the head of the queue refused on every
    * try and holding back the messages behind it. Absent: every message may be sent.
@@ -159,6 +164,18 @@ export interface HarnessAdapter {
    * the subagent's end as usual; throws when it cannot (an item that is not a running subagent, one not yet known).
    */
   stopSubagent?(itemId: string): Promise<void>;
+  /**
+   * Stop one background command (the item of its running row). Only when `capabilities().stopBackground`. The
+   * harness reports its end; nothing is published here.
+   */
+  stopTask?(itemId: string): Promise<void>;
+  /** Stop the running turn, every subagent and every background command. Only when `capabilities().stopBackground`. */
+  stopAll?(): Promise<void>;
+  /**
+   * Withdraw a Send now the harness has not read (its id in the `send-now` event); throws when it was read already.
+   * Only when `capabilities().withdrawSendNow`.
+   */
+  withdraw?(sendId: string): Promise<void>;
   /**
    * Run the user's own shell command, outside any turn of the model (docs/design/agent-pane-controls.md "Shell
    * escape"). Only when `capabilities().shell` has no refusal, and only while no turn runs (the host refuses otherwise);

@@ -49,6 +49,8 @@ import {
 } from './helper';
 import { hostLinkKey } from './hostLink';
 import { HostMuxBridge } from './hostMux';
+import { probeRemoteMux, remoteMuxHarnessPanes, type RemoteMuxAccess } from './muxHolders';
+import { MUX_HOLD_REQUEST_TIMEOUT_MS, type MuxHarnessPane } from '../local/muxHarnessWindows';
 import { RemoteMuxLauncher } from './mux';
 import type { HelperRpcClient } from './rpcClient';
 import { createRemoteTransport } from './transportFactory';
@@ -413,6 +415,30 @@ export class HostConnection {
    */
   helperEpoch(): number {
     return this.helpers;
+  }
+
+  /**
+   * The harness windows of the daemon running on this host (./muxHolders.ts): a one-off read over the host's own
+   * transport that opens no bridge and starts nothing. Rejects when the host is not up, or went down meanwhile.
+   */
+  harnessWindows(): Promise<MuxHarnessPane[]> {
+    return this.whileUp((access) => remoteMuxHarnessPanes(access, this.label));
+  }
+
+  /** No daemon answers on this host but its mux home keeps a store (its windows were not read). Same rules. */
+  muxStoppedWithStore(): Promise<boolean> {
+    return this.whileUp(async (access) => (await probeRemoteMux(access, MUX_HOLD_REQUEST_TIMEOUT_MS)) === 'stopped-with-store');
+  }
+
+  private async whileUp<T>(read: (access: RemoteMuxAccess) => Promise<T>): Promise<T> {
+    if (!this.isUp()) throw new Error(`the host ${this.label} is not connected`);
+    const generation = this.generation;
+    const result = await read({
+      exec: (command, opts) => this.transport.exec(command, opts),
+      execStream: (command) => this.transport.execStream(command),
+    });
+    if (generation !== this.generation || !this.isUp()) throw new Error(`the connection to ${this.label} changed`);
+    return result;
   }
 
   /**

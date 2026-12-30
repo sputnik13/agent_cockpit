@@ -2094,7 +2094,10 @@ the one it was created in). Main writes it the first time a topology listing of 
 the window; a window is one row whatever its panes do (a listing matches it by any of its pane
 keys, and `backend_ref` moves to the window's current first terminal pane when the recorded pane
 closed after a split). Main deletes the row only after the daemon destroyed the window on a user
-close. When the user closes a tab whose host is known unable to destroy it (not connected, or a
+close, or after a shell on that host ended by itself and a complete listing taken then shows no
+window of the row (ARCHITECTURE.md "Terminal records"); a failed listing, a daemon crash or a lost
+connection deletes nothing, and agent rows are never touched. Both deletions are of the same rows
+in the same form, so a build that reads them sees one tab fewer and nothing else. When the user closes a tab whose host is known unable to destroy it (not connected, or a
 complete listing since it connected no longer shows the window), the row is only marked
 `closed_at`; a marked row is not a tab, is never recorded again or rewritten by a later listing,
 and does not count as a use of its host (an agent row marked closed still does: reopening its
@@ -2235,6 +2238,42 @@ flowchart TD
 into the model beyond their panel mode (`adoptPanelLocationOn`). The agent-memory import and mirror are in
 ARCHITECTURE.md "Unified Terminal and Agent Tabs", the orphan notice under "Moved
 windows, name-only projects and orphans".
+
+**Grok terminal panes and consent.** `agentConsent` holds one more list, `grok`, in `config.json`; an older build
+rebuilds `agentConsent` from the harnesses it knows, so its next settings save drops the list and grok directories
+are approved again after upgrading. A grok pane's stored spec (in the mux daemon, not the profile) is
+`{v:1, harness:'grok', sessionId, cwd, exe}`, at most 4096 bytes: the only spec with an executable path, taken as
+main found it and re-validated on every read (absolute, at most 1024 characters, no control character, no "=").
+Claude, Codex and Pi specs keep their bytes. An older build reads a grok spec as no harness pane (no Resume, nothing
+started) and, for a pane on this computer, still counts the session it names as held. No table, migration or other key changes.
+
+**Grok agent tabs.** A native grok session stores what every agent tab stores, with `grok` as the harness name, and
+adds one file. No table, migration or `config.json` key is added, and no stored form changes.
+
+| Data | Form | An older build that does not know grok |
+|---|---|---|
+| Window record (`agent_cockpit_windows`) | an ordinary agent row, harness `grok` | keeps the row; hands its renderer a window with no known harness and starts nothing for it |
+| Entry in `agent-windows.json` (version 2) | an ordinary entry under its host, harness `grok` | lists it under no project; keeps the entry when it rewrites the file |
+| Mirror in `agent-pane-resume.json` (a tab on the project folder's host) | an ordinary entry, harness `grok` | removes the entry from that file on its next write. The record and the version-2 entry stay, so this build still has the tab and mirrors it again |
+| Permission record (`agent-permissions.json`, by agent id) | `{ "grokLevel": "ask" }` | leaves the file as it is |
+| Session level record (`agent-session-permissions.json`) | a key with harness `grok`, value `{ "grokLevel": "ask" }` | neither reads nor writes the file |
+| Model pick (`grok-session-choices.json`, by grok session id; the form of `agy-session-choices.json`) | `{ model, at }` | neither reads nor writes the file |
+| `agentPermissions` in `config.json` | no grok entry: grok has one level, set by the process environment at start | nothing to drop |
+
+A record that is missing, cannot be read or holds another harness's values starts grok at Ask, which is also its only
+level, so no older build's write can loosen a grok session. A live grok broker is skipped by an older build's
+harness filter and ends by the helper's idle rule; an older helper refuses a grok launch by name, which this build
+reports as "This host's helper is older than this app and cannot run Grok. Reconnect the project to update it." Each row above but the session level record is run by
+`npm run test:compat` (the fixture holds a grok tab; six older builds, their own store code). The builds between the
+terminal-only grok and this one were never released: they know `grok` as a harness id and list such a tab, and by
+their code their restore refuses the start and marks the tab halted (not run), which this build shows with Restart.
+
+**Harness panes on a remote host.** A Claude, Codex or Pi pane started there carries the same optional `exe` (the
+path found on that host, the same rules and size limit); one on this computer as the project folder's host keeps its
+bytes. Readers take `exe` for grok only, so for the others it is inert, and Resume in place resolves the path again.
+No released build reads a remote host's daemon, so an older build neither shows such a pane as a harness window nor
+counts its session as held (the same for a grok pane there). The `PATH` such a pane starts with is never stored. Its
+approval is an ordinary `agentConsent` entry under `remote:user@host:port:`, the form agent sessions there already use.
 
 ### Folders (persisted data)
 
@@ -2706,6 +2745,10 @@ src/shared/
   topology (daemon, main, and the mux daemon's explicit-shutdown latch) design breakout.
 - [docs/design/ui-subagents-area.md](design/ui-subagents-area.md) — subagents area in the agent
   pane (UI design and what is built) design breakout.
+- [docs/design/ui-mixed-windows-and-vendor-panes.md](design/ui-mixed-windows-and-vendor-panes.md) —
+  vendor terminal UI sessions created like native ones (the New agent dialog's "Open in terminal", on
+  any host), resuming them, the native Grok pane and honest approvals; its mixed-window model is
+  deferred: a proposed UI design, not built.
 - [docs/design/ui-pane-keybindings.md](design/ui-pane-keybindings.md) — command-line keys in the
   agent pane's message box: a proposed UI design, not built.
 - [docs/design/ui-host-project-model.md](design/ui-host-project-model.md) — hosts, projects as

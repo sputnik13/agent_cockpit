@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { app, net } from 'electron';
@@ -12,6 +13,11 @@ import type { AgentPanesReport } from '@shared/agent/panes';
 import { DEFAULT_PI_TOOL_ACCESS, PI_FALLBACK_TOOL_ACCESS, type PiToolAccess } from '@shared/agent/permissions';
 import { consentedRoot, LOCAL_SCOPE, REMOTE_PREFIX, type ConsentScope } from './consent';
 import { BrokerClient, LocalBrokerSpawn, profileHash } from './host/broker';
+import { findGrokExe } from './grokExe';
+import { terminalHeldSessions } from './terminalHolds';
+import { grokTerminalStarting, type GrokOpenDeps, type HarnessExe, type HarnessHost } from '../ipc/harnessTerminal';
+import { cleanHostPath, isLaunchableExe, unusableExe } from '@shared/agent/terminalCommand';
+import type { HarnessAvailability, HarnessId } from '@shared/agent/types';
 import { adapterFor } from './host/adapters';
 import { scrubHostEnv } from './hostEnv';
 import { BrokerAgentManager } from './brokerManager';
@@ -27,6 +33,7 @@ import { hostLinkKey } from '../providers/remote/hostLink';
 import { SESSION_RECORD_LIMIT, filePermissionRecord } from './permissionRecord';
 import { fileEffortRecord } from './effortRecord';
 import { configureAgyChoices } from './host/agy/choices';
+import { configureGrokChoices } from './host/grok/choices';
 import { loadSettings, saveSettings } from '../config';
 import { SessionRestorer } from './restore';
 import { sharedRestoreSessions } from './sharedListing';
@@ -49,6 +56,7 @@ export { listHarnessSessions, localSessionAction, probeHarnesses } from './harne
 const profile = (): string => profileHash(resolve(app.getPath('userData')));
 // agy's model and thinking picks, set again after a load (agy forgets them in a new process); the app's memory only.
 configureAgyChoices(() => join(app.getPath('userData'), 'agy-session-choices.json'));
+configureGrokChoices(() => join(app.getPath('userData'), 'grok-session-choices.json'));
 
 /**
  * Anthropic's Claude Agent SDK is not shipped: the packaged app downloads it, after the user agreed in main's dialog,
@@ -161,8 +169,13 @@ export const consentScopeOf = (projectId: string, hostId?: string): ConsentScope
   requirePresence(projectId, hostId);
   const remote = remoteProvider(projectId, hostId);
   if (!remote) return LOCAL_SCOPE;
-  return { prefix: `${REMOTE_PREFIX}${remote.agentHostKey()}:`, resolve: (dir) => remote.resolveAgentDirectory(dir) };
+  return remoteScopeOf(remote);
 };
+
+const remoteScopeOf = (remote: RemoteProvider): ConsentScope => ({
+  prefix: `${REMOTE_PREFIX}${remote.agentHostKey()}:`,
+  resolve: (dir) => remote.resolveAgentDirectory(dir),
+});
 
 /**
  * Where each project's agent sessions run: its home host (a project attaches only its home). The host id is
@@ -241,6 +254,23 @@ export const forgetOrphanAgentTab = (projectId: string, agentId: string, hostId:
 /** Every remembered, not closed agent session of this profile (the resume list's archive/delete gate). */
 export const agentHeldSessions = (): Array<{ harness: string; sessionId: string; agentId: string }> => sessionFacts.heldSessions();
 export { terminalCaveats as agentTerminalCaveats, terminalHeldSessions as agentTerminalSessions } from './terminalHolds';
+
+/** The remote provider of a presence on another computer; throws rather than answer from this computer. */
+const hostWindows = (projectId: string, hostId?: string): RemoteProvider => {
+  const remote = remoteProvider(projectId, hostId);
+  if (!remote) throw new Error(NOT_CONNECTED_THERE);
+  return remote;
+};
+
+/** The harness windows of the running daemon on a remote session's host (the gates add them to this computer's). */
+export const agentHostTerminalSessions = async (
+  projectId: string,
+  hostId?: string,
+): Promise<Array<{ harness: string; sessionId: string }>> => hostWindows(projectId, hostId).harnessWindowSessions();
+
+/** Whether that host's daemon is stopped with its store kept (the delete dialog says so). */
+export const agentHostMuxStopped = async (projectId: string, hostId?: string): Promise<boolean> =>
+  hostWindows(projectId, hostId).harnessWindowsStopped();
 
 /** The host main's own window record of an agent names; undefined when it has none (or it cannot be read now). */
 const recordedHostOf = (agentId: string): string | undefined => {
@@ -363,6 +393,13 @@ export const agentManager: BrokerAgentManager = new BrokerAgentManager({
     ended: (ref, why) => attentionLedger.sessionEnded(ref, why),
   },
   hostName: (hostId) => listedHostName(hostId),
+  // One writer per grok session, both ways: the terminal panes that hold one where this presence's grok would run
+  // (this computer's daemon and, for a presence on another computer, that host's), and the opens starting now.
+  grokTerminals: async (projectId, hostId) => {
+    const starting = grokTerminalStarting().map((sessionId) => ({ harness: 'grok', sessionId }));
+    const remote = remoteProvider(projectId, hostId);
+    return [...starting, ...(await terminalHeldSessions()), ...(remote ? await remote.harnessWindowSessions() : [])];
+  },
   warn: (message) => logger.warn(message, 'agent'),
 });
 
@@ -388,6 +425,102 @@ export const piLevelFor =
     }
     return level;
   };
+
+/** The helper of exactly this remote provider's host: never looked up again, so never this computer's. */
+const remoteHelper = (remote: RemoteProvider): BrokerClient => {
+  const spawn = remote.agentBrokerSpawn();
+  if (!spawn) throw new Error(`the project is not connected to ${remote.agentHostKey()}`);
+  return new BrokerClient(spawn, profile());
+};
+
+/**
+ * `harness` on a remote provider's host: its absolute path by that host's executable rule, and that host's login PATH
+ * when the helper sends a usable one. Rejects with why when it
+ * is not found there, cannot be launched, or cannot be asked (a helper older than `agent-which` included).
+ */
+const hostExe = async (remote: RemoteProvider, hostName: string, harness: HarnessId): Promise<HarnessExe> => {
+  let found: { exe: string; envPath?: unknown } | null;
+  try {
+    found = await remoteHelper(remote).which(harness);
+  } catch (err) {
+    throw new Error(`could not resolve ${harness} on ${hostName}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (found === null) throw new Error(`${harness} was not found on ${hostName}`);
+  const { exe } = found;
+  if (!isLaunchableExe(exe)) throw new Error(unusableExe(harness));
+  const path = cleanHostPath(found.envPath);
+  return path === undefined ? { exe } : { exe, path };
+};
+
+/** The name of a remote provider's host (`hostId` absent: the project folder's), for messages. */
+const remoteHostName = (projectId: string, hostId: string | undefined, remote: RemoteProvider): string =>
+  listedHostName(hostId ?? homeOf(projectId)?.hostId ?? '') ?? remote.agentHostKey();
+
+/**
+ * What a harness terminal window of `provider` is checked with when it runs on a remote host (`guardHarnessSpec`):
+ * that host's approvals and executables. Undefined for a provider on this computer. `hostId`: the presence's, absent
+ * on the project folder's host.
+ */
+export const harnessHostFor = (projectId: string, hostId: string | undefined, provider: unknown): HarnessHost | undefined => {
+  if (!(provider instanceof RemoteProvider)) return undefined;
+  return {
+    scope: remoteScopeOf(provider),
+    findExe: (harness) => hostExe(provider, remoteHostName(projectId, hostId, provider), harness),
+  };
+};
+
+/**
+ * What a grok terminal open of the project's presence on a host is checked with (`guardHarnessSpec`). For a remote
+ * `provider` every read is that host's: its executable, its daemon's windows, its helper's brokers and list.
+ */
+export const grokOpenDeps = (projectId: string, hostId: string | undefined, provider: unknown): GrokOpenDeps => {
+  if (provider instanceof RemoteProvider) {
+    return {
+      findExe: () => hostExe(provider, remoteHostName(projectId, hostId, provider), 'grok'),
+      newId: () => randomUUID(),
+      terminals: () => provider.harnessWindowSessions(),
+      brokers: async () =>
+        (await remoteHelper(provider).list()).map((b) => ({ harness: b.harness, sessionId: b.sessionId || null })),
+      listSessions: (cwd) => remoteHelper(provider).threads('grok', cwd),
+      remembered: () => sessionFacts.heldSessions(),
+      starting: (id) => agentManager.resumeStarting('grok', id),
+    };
+  }
+  return {
+    findExe: async () => {
+      const exe = await findGrokExe();
+      return exe === null ? null : { exe };
+    },
+    newId: () => randomUUID(),
+    terminals: () => terminalHeldSessions(),
+    brokers: () => agentManager.brokerSessions(projectId, hostId),
+    listSessions: (cwd) => agentManager.hostSessions(projectId, 'grok', cwd, undefined, hostId),
+    remembered: () => sessionFacts.heldSessions(),
+    starting: (id) => agentManager.resumeStarting('grok', id),
+  };
+};
+
+/** How long the dialog's availability waits for a host to resolve grok. */
+const HOST_AVAILABILITY_TIMEOUT_MS = 20_000;
+
+/** Whether grok is on the host of a remote presence (`agent-which`, nothing run). Never rejects. */
+export const agentHostGrokAvailability = async (projectId: string, hostId?: string): Promise<HarnessAvailability> => {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const remote = remoteProvider(projectId, hostId);
+    if (!remote) throw new Error(NOT_CONNECTED_THERE);
+    const late = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('the availability check did not finish')), HOST_AVAILABILITY_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    await Promise.race([hostExe(remote, remoteHostName(projectId, hostId, remote), 'grok'), late]);
+    return { available: true };
+  } catch (err) {
+    return { available: false, reason: err instanceof Error ? err.message : String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+};
 
 /**
  * The live provider of the project's presence on a host (absent: its folder's host); throws when it has none now.

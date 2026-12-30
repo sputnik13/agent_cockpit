@@ -61,6 +61,11 @@ const AGENT_PANE_REFUSAL = fail(
   'The selected pane of that window is an agent, not a terminal. Select a terminal pane in that window first.',
 );
 
+const VENDOR_PANE_REFUSAL = fail(
+  'refused',
+  'The selected pane of that window runs Grok, where the text would be a prompt to the model. Choose a shell terminal.',
+);
+
 const BROADCAST_ON = fail(
   'refused',
   'Input broadcast is on for that pane, so the text would be typed into several panes. Turn it off first.',
@@ -84,6 +89,8 @@ async function resolveMux(projectId: string, tab: TerminalTabKey): Promise<Resol
   // An agent pane is never a typing target: its body is not a terminal. Not redirected to another pane of the
   // window either (the text would land where the user did not point): the refusal says how to proceed.
   if (isAgentPane(pane)) return { ok: false, result: AGENT_PANE_REFUSAL };
+  // Nor a grok pane: a command typed there is a prompt to the model.
+  if (pane.vendor) return { ok: false, result: VENDOR_PANE_REFUSAL };
   // Fail closed: broadcast must be positively known to be off. The inventory failing, this project's part of it
   // being unreadable (main names it, its rows absent) or the pane missing from it (a split the daemon has not
   // listed yet) leaves broadcast unknown, never "off".
@@ -113,6 +120,7 @@ async function resolveAway(away: AwayTerminal): Promise<Resolved> {
   const pane = window.panes.find((p) => p.paneId === window.activePaneId) ?? window.panes[0];
   if (!pane || (pane.exited && !isAgentPane(pane))) return { ok: false, result: GONE };
   if (isAgentPane(pane)) return { ok: false, result: AGENT_PANE_REFUSAL };
+  if (pane.vendor) return { ok: false, result: VENDOR_PANE_REFUSAL };
   let broadcast: boolean | undefined;
   try {
     const rows = await agentCockpit.muxSessions.list();

@@ -11,6 +11,7 @@
  * then may the strip prune a saved key against it.
  */
 import type { HarnessTerminalSpec } from '@shared/agent/terminalCommand';
+import { HARNESS_LABELS } from '@shared/agent/types';
 import { agentCockpit, useProjectsStore, useSessionStore } from '../providerClient';
 import { muxSliceOf, useMuxTopologyStore } from '../terminal/muxTopologyStore';
 import { isAgentPane, shownTerminalWindow, terminalMuxWindows } from '../terminal/muxTopologyModel';
@@ -93,8 +94,8 @@ export class NotWiredError extends Error {
 const isConnected = (projectId: string): boolean =>
   useSessionStore.getState().statuses[projectId]?.state === 'connected';
 
-function appLabel(projectId: string, id: string): string {
-  return tabLabelsOf(useTerminalTabLabelsStore.getState(), projectId)[id] ?? DEFAULT_TERMINAL_LABEL;
+function appLabel(projectId: string, id: string, fallback: string): string {
+  return tabLabelsOf(useTerminalTabLabelsStore.getState(), projectId)[id] ?? fallback;
 }
 
 function subscribeAll(
@@ -171,7 +172,8 @@ export function muxTabsSource(projectId: string): TerminalTabsSource {
         return {
           key,
           id,
-          label: appLabel(projectId, id),
+          // A window the app has no name for, whose first pane runs grok, says so.
+          label: appLabel(projectId, id, w.panes[0]?.vendor ? HARNESS_LABELS[w.panes[0].vendor] : DEFAULT_TERMINAL_LABEL),
           active: w.windowId === shown,
         };
       });

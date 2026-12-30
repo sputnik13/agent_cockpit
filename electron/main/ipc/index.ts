@@ -12,6 +12,7 @@ import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import { BrowserWindow, dialog, ipcMain, Notification } from 'electron';
 import { Channels } from '@shared/ipc/channels';
+import type { HarnessTerminalSpec } from '@shared/agent/terminalCommand';
 import type { BeadsCreateInput, ProjectInfo } from '@shared/ipc/channels';
 import type {
   ConnectionStatus,
@@ -37,7 +38,7 @@ import {
   type PanelLocationDeps,
 } from '../locations/panelLocations';
 import { parseLocation } from '../locations/service';
-import { locationKey, parseLocationKey } from '@shared/hostProject/keys';
+import { LOCAL_HOST_ID, locationKey, parseLocationKey } from '@shared/hostProject/keys';
 import { sameLocation } from '@shared/hostProject/panelLocation';
 import { getNoteLocationOn, listNotesAtLocationOn, setNoteLocationOn } from '../store/noteLocations';
 import type { LocationReads } from '../locations/types';
@@ -78,6 +79,8 @@ import {
   agentHeldSessions,
   agentTerminalCaveats,
   agentTerminalSessions,
+  agentHostTerminalSessions,
+  agentHostMuxStopped,
   attentionLedger,
   consentScopeOf,
   agentAwayHost,
@@ -90,6 +93,9 @@ import {
   listHarnessSessions,
   localSessionAction,
   probeHarnesses,
+  grokOpenDeps,
+  harnessHostFor,
+  agentHostGrokAvailability,
   piLevelFor,
   claudeSdkIpc,
 } from '../agent';
@@ -100,7 +106,7 @@ import { createPermissionDefaultsNotice } from '../agent/permissionDefaultsNotic
 import { MODEL_META_KEYS, getModelMetaOn, setModelMetaOn } from '../store/modelMeta';
 import { createNeedNotifier, forgetOnEnd } from '../agent/notify';
 import { withoutConsent } from '../agent/consent';
-import { guardHarnessSpec, resumeHarnessGuarded } from './harnessTerminal';
+import { guardHarnessSpec, releaseHarnessSpec, resumeHarnessGuarded } from './harnessTerminal';
 import { requireAddress } from './addressing';
 
 type WinGetter = () => BrowserWindow | null;
@@ -516,6 +522,9 @@ export function registerIpc(
     heldSessions: agentHeldSessions,
     terminalSessions: agentTerminalSessions,
     terminalCaveats: agentTerminalCaveats,
+    hostTerminalSessions: agentHostTerminalSessions,
+    hostMuxStopped: agentHostMuxStopped,
+    hostGrok: agentHostGrokAvailability,
     permissionDefaults: () => loadSettings().agentPermissions,
     // Read on the window's first request, never at startup; both markers are in the store.
     defaultsNotice: createPermissionDefaultsNotice({
@@ -1094,14 +1103,37 @@ export function registerIpc(
   );
 
   // ---- Terminal (by terminal scope: a project's home or its attachment to another host) ----
+  /**
+   * A terminal on another host exited: its window's record leaves once a listing of that attachment, taken now,
+   * proves the window gone. Nothing is read for a home scope or an attachment that is not connected, and a listing
+   * that fails removes nothing (the user can still close the tab).
+   */
+  const forgetExited = async (provider: WorkspaceProvider, id: string): Promise<void> => {
+    const scopeId = scopeKeyOf(provider);
+    if (!terminalRecorder || isHomeScopeId(scopeId)) return;
+    const live = (): boolean =>
+      sessionManager.get(scopeId) === provider && sessionManager.statusOf(scopeId)?.state === 'connected';
+    if (!live()) return;
+    try {
+      const snapshot = await provider.listMuxTopology();
+      if (live()) terminalRecorder.exited(scopeId, id, snapshot);
+    } catch (err) {
+      logger.warn(
+        `an exited terminal's window was not checked on ${describeScopeId(scopeId)}: ${err instanceof Error ? err.message : String(err)}`,
+        'mux',
+      );
+    }
+  };
   const bindTerminal = (provider: WorkspaceProvider, id: string): void => {
     const pid = scopeKeyOf(provider);
     const offData = provider.onTerminalData(id, (data) =>
       send(Channels.evtTerminalData, { projectId: pid, terminalId: id, data }),
     );
-    const offExit = provider.onTerminalExit(id, (info) =>
-      send(Channels.evtTerminalExit, { projectId: pid, terminalId: id, info }),
-    );
+    const offExit = provider.onTerminalExit(id, (info) => {
+      send(Channels.evtTerminalExit, { projectId: pid, terminalId: id, info });
+      // A shell that ended on its own (`signal` is null; a daemon crash names one).
+      if (info.signal === null) void forgetExited(provider, id);
+    });
     const dkey = termKey(pid, id);
     termDisposers.get(dkey)?.forEach((off) => off());
     termDisposers.set(dkey, [offData, offExit]);
@@ -1157,12 +1189,38 @@ export function registerIpc(
       (req.opts as { harness?: unknown } | undefined)?.harness,
       consentStore,
       piLevelFor(provider.projectId, presenceHostOf(provider)),
+      grokOpenDeps(provider.projectId, presenceHostOf(provider), provider),
+      harnessHostFor(provider.projectId, presenceHostOf(provider), provider),
     );
-    const { id } = await provider.openTerminal(harness ? { ...(req.opts as object), harness } as never : req.opts);
+    let id: string;
+    try {
+      ({ id } = await provider.openTerminal(harness ? { ...(req.opts as object), harness } as never : req.opts));
+    } finally {
+      releaseHarnessSpec(harness);
+    }
     const cwd = (req.opts as { cwd?: unknown } | undefined)?.cwd;
-    if (typeof cwd === 'string') terminalRecorder?.created(scopeKeyOf(provider), id, cwd);
+    keepFolder(provider, id, harness, typeof cwd === 'string' ? cwd : undefined);
     bindTerminal(provider, id);
     return { terminalId: id };
+  }
+  /**
+   * The folder a terminal was started in. A grok pane's is the approved real path it runs in, which also becomes a
+   * recent folder of its host; every other terminal's is what the request named.
+   */
+  function keepFolder(provider: WorkspaceProvider, id: string, harness: HarnessTerminalSpec | undefined, requested: string | undefined): void {
+    const grok = harness?.harness === 'grok' ? harness.cwd : undefined;
+    const folder = grok ?? requested;
+    if (folder !== undefined) terminalRecorder?.created(scopeKeyOf(provider), id, folder);
+    if (grok === undefined) return;
+    try {
+      // The host the pane runs on: the presence's, else the project folder's. Unknown for a remote one: none noted.
+      const hostId =
+        presenceHostOf(provider) ??
+        (provider.kind === 'remote' ? sessionManager.homeLocationOf(provider.projectId)?.hostId : LOCAL_HOST_ID);
+      if (hostId !== undefined) noteRecentFolderOn(getDb(), hostId, grok);
+    } catch (err) {
+      logger.warn(`recent folder not saved: ${err instanceof Error ? err.message : String(err)}`, 'terminal');
+    }
   }
   ipcMain.handle(
     Channels.terminalSplit,
@@ -1194,14 +1252,26 @@ export function registerIpc(
     ) => {
       const provider = terminalProviderFor(requireAddress(req?.projectId, Channels.terminalNewWindow));
       await callbackReadyFor(provider);
-      const harness = await guardHarnessSpec(provider, req?.harness, consentStore, piLevelFor(provider.projectId, presenceHostOf(provider)));
-      const { id } = await provider.newMuxWindow(
-        requireString(req?.sourceId, 'sourceId'),
-        requireString(req?.terminalId, 'terminalId'),
-        typeof req?.cwd === 'string' && req.cwd ? req.cwd : undefined,
-        harness,
+      const harness = await guardHarnessSpec(
+        provider,
+        req?.harness,
+        consentStore,
+        piLevelFor(provider.projectId, presenceHostOf(provider)),
+        grokOpenDeps(provider.projectId, presenceHostOf(provider), provider),
+        harnessHostFor(provider.projectId, presenceHostOf(provider), provider),
       );
-      if (typeof req?.cwd === 'string' && req.cwd) terminalRecorder?.created(scopeKeyOf(provider), id, req.cwd);
+      let id: string;
+      try {
+        ({ id } = await provider.newMuxWindow(
+          requireString(req?.sourceId, 'sourceId'),
+          requireString(req?.terminalId, 'terminalId'),
+          typeof req?.cwd === 'string' && req.cwd ? req.cwd : undefined,
+          harness,
+        ));
+      } finally {
+        releaseHarnessSpec(harness);
+      }
+      keepFolder(provider, id, harness, typeof req?.cwd === 'string' && req.cwd ? req.cwd : undefined);
       bindTerminal(provider, id);
       return { terminalId: id };
     },
@@ -1220,6 +1290,7 @@ export function registerIpc(
       requireString(req?.terminalId, 'terminalId'),
       consentStore,
       piLevelFor(provider.projectId, presenceHostOf(provider)),
+      harnessHostFor(provider.projectId, presenceHostOf(provider), provider),
     );
     return { ok: true as const };
   });

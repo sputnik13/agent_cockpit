@@ -27,6 +27,9 @@ func TestUnknownHarnessIsRefusedEverywhere(t *testing.T) {
 	if code := runAgentHistory([]string{"gemini", "/tmp", "abcdefgh"}, &out, &errb); code != 2 {
 		t.Fatalf("agent-history of an unknown harness = %d; want the usage refusal", code)
 	}
+	if code := runAgentWhich([]string{"gemini"}, &out, &errb); code != 2 {
+		t.Fatalf("agent-which of an unknown harness = %d; want the usage refusal", code)
+	}
 	dir := t.TempDir() + "/abcdefgh"
 	if _, err := startBroker(brokerConfig{Dir: dir, Spec: spec, Binary: "/bin/true"}); err == nil {
 		t.Fatal("startBroker started an unknown harness")

@@ -11,6 +11,7 @@ import type {
   TerminalExitHandler,
   TerminalExitInfo,
   TerminalHandle,
+  ResumeExpectation,
   TerminalOpenOptions,
   TerminalScrollbackLine,
   AgentPanePlacement,
@@ -22,7 +23,9 @@ import type {
 import {
   encodeResumeSpec,
   harnessTerminalTail,
+  heldSessionOfSpec,
   parseResumeSpec,
+  cleanHostPath,
   validateTerminalDir,
   type HarnessTerminalSpec,
 } from '@shared/agent/terminalCommand';
@@ -396,7 +399,14 @@ export class RemoteMuxTerminalManager {
   private shellArgs(key: string, harness?: HarnessTerminalSpec): string[] {
     const environment = resolveCallbackEnvironment(this.callbackEnvironment, `mux key=${key}`);
     const operands = environment ? callbackMuxOperands(environment, key) : undefined;
-    return [...COCKPIT_SHELL_ENV, ...(operands ?? []), ...(harness ? harnessTerminalTail(harness) : COCKPIT_SHELL_EXEC)];
+    // A remote host's harness also gets the PATH it was found with: a script harness needs its interpreter.
+    const path = harness?.exe !== undefined ? cleanHostPath(harness.path) : undefined;
+    return [
+      ...COCKPIT_SHELL_ENV,
+      ...(operands ?? []),
+      ...(path !== undefined ? [`PATH=${path}`] : []),
+      ...(harness ? harnessTerminalTail(harness) : COCKPIT_SHELL_EXEC),
+    ];
   }
 
   /** The `resume_spec` field of a create request: present only for a harness window that records its session. */
@@ -426,7 +436,8 @@ export class RemoteMuxTerminalManager {
     const pane = await this.topologyPane((candidate) => candidate.pane_id === known.paneId);
     if (!pane) return null;
     const spec = parseResumeSpec(pane.resume_spec);
-    return spec ? { ...spec, recovered: known.recovered || pane.exited } : null;
+    // A grok window is never reported resumable: there is no resume in place for it.
+    return spec ? { ...spec, recovered: spec.harness !== 'grok' && (known.recovered || pane.exited) } : null;
   }
 
   /** The first pane of the daemon's current topology that `match` accepts (the connection is open); null if none. */
@@ -467,11 +478,12 @@ export class RemoteMuxTerminalManager {
    */
   async resumeHarness(
     id: string,
-    expected?: { harness: HarnessTerminalSpec['harness']; sessionId: string; cwd: string; toolAccess?: HarnessTerminalSpec['toolAccess'] },
+    expected?: ResumeExpectation,
   ): Promise<void> {
     const term = this.require(id);
     const info = await this.harnessInfo(id);
     if (!info) throw new Error('this terminal has no recorded harness session to resume');
+    if (info.harness === 'grok') throw new Error('a grok terminal cannot be resumed in place');
     // The caller approved a specific harness, session and (resolved) directory: this second read of the stored
     // spec must still be that one, and the process starts in the approved path, never the stored one.
     if (expected && (info.harness !== expected.harness || (info.resume ?? '') !== expected.sessionId)) {
@@ -483,7 +495,15 @@ export class RemoteMuxTerminalManager {
     if (!supported) throw new Error('this mux daemon cannot resume a pane; restart the mux to update it');
     const { recovered: _recovered, ...stored } = info;
     // A Pi level is never stored with the window: main reads it from the session's record (without it, Pi refuses).
-    const spec = expected ? { ...stored, cwd: expected.cwd, ...(expected.toolAccess ? { toolAccess: expected.toolAccess } : {}) } : stored;
+    const spec = expected
+      ? {
+          ...stored,
+          cwd: expected.cwd,
+          ...(expected.toolAccess ? { toolAccess: expected.toolAccess } : {}),
+          ...(expected.exe !== undefined ? { exe: expected.exe } : {}),
+          ...(expected.path !== undefined ? { path: expected.path } : {}),
+        }
+      : stored;
     await this.connection.current().request('pane.respawn', {
       pane_id: term.paneId,
       command: COCKPIT_SHELL,
@@ -772,17 +792,18 @@ export class RemoteMuxTerminalManager {
   }
 
   /**
-   * A new terminal window made by main for a create request that names its directory (`windows:create`): no
+   * A new terminal window made by main for a create request that names its directory (`windows:create`): a shell,
+   * or with `harness` that harness session (the caller guarded the spec; it runs in the spec's directory). No
    * renderer view exists for it yet, so nothing is attached. The window goes into the project's interactive
    * session (the one holding the daemon's selected terminal pane, else any terminal pane but Run's); with none it
    * is that session's first pane. The pane is remembered as detached, exactly as a pane listed after an app
    * restart, and the view that mounts for `id` attaches it through {@link open} (which never creates it again).
    */
-  async createWindow(id: string, cwd: string): Promise<TerminalHandle> {
+  async createWindow(id: string, cwd: string, harness?: HarnessTerminalSpec): Promise<TerminalHandle> {
     if (agentIdOfPaneKey(id) !== null || id === MUX_RUN_KEY) throw new Error(`mux key ${id} cannot name a terminal window`);
     // One at a time (a failed create does not stop the next): the topology is read only after the create before
     // this one settled.
-    const result = this.windowCreates.then(() => this.createWindowNow(id, cwd));
+    const result = this.windowCreates.then(() => this.createWindowNow(id, cwd, harness));
     this.windowCreates = result.then(
       () => undefined,
       () => undefined,
@@ -790,7 +811,7 @@ export class RemoteMuxTerminalManager {
     return result;
   }
 
-  private async createWindowNow(id: string, cwd: string): Promise<TerminalHandle> {
+  private async createWindowNow(id: string, cwd: string, harness?: HarnessTerminalSpec): Promise<TerminalHandle> {
     // A terminal open that is about to create its session: wait until it has, so this window joins that session.
     await Promise.all([...this.openCreates]);
     await this.connection.open();
@@ -810,19 +831,26 @@ export class RemoteMuxTerminalManager {
       activeWindow?.panes.find((p) => usable(p) && !p.exited) ??
       panes.find((p) => !p.exited) ??
       panes[0];
-    const shell = { command: COCKPIT_SHELL, args: this.shellArgs(id), cwd, key: id };
+    const directory = harness ? validateTerminalDir(harness.cwd) : cwd;
+    const pane = {
+      command: COCKPIT_SHELL,
+      args: this.shellArgs(id, harness),
+      cwd: directory,
+      key: id,
+      ...this.resumeField(harness),
+    };
     const created = source
-      ? await client.request<CreateSessionResponse>('window.new', { session_id: source.session_id, ...shell })
+      ? await client.request<CreateSessionResponse>('window.new', { session_id: source.session_id, ...pane })
       : await client
           .request<CreateSessionResponse>('session.create', {
-            ...shell,
+            ...pane,
             ...(this.broadcastGroup ? { broadcast_group: this.broadcastGroup } : {}),
           })
           .catch((error: unknown) => {
             throw explainRecoveryConflict(error);
           });
     this.detached.set(id, { sessionId: created.session_id, paneId: created.pane_id, nextSequence: 1, recovered: false });
-    this.createdCwd.set(id, cwd);
+    this.createdCwd.set(id, directory);
     return { id };
   }
 
@@ -918,6 +946,14 @@ export class RemoteMuxTerminalManager {
 
   async setBroadcast(id: string, enabled: boolean): Promise<void> {
     const term = this.require(id);
+    // Keys typed in another pane would reach grok as a prompt: its pane never receives broadcast input, so a
+    // window's or session's broadcast (which reaches the panes whose own flag is on) skips it.
+    if (enabled) {
+      const pane = await this.topologyPane((candidate) => candidate.pane_id === term.paneId);
+      if (heldSessionOfSpec(pane?.resume_spec)?.harness === 'grok') {
+        throw new Error('input broadcast cannot be turned on for a grok terminal');
+      }
+    }
     await this.connection
       .current()
       .request('pane.broadcast', { pane_id: term.paneId, client_id: this.clientId, enabled });
@@ -1675,6 +1711,7 @@ function topologySnapshot(response: TopologyResponse): MuxTopologySnapshot {
 		actualRows: pane.actual_rows ?? pane.rows,
         kind: pane.kind === 'agent' ? 'agent' : 'terminal',
         hostRef: pane.host_ref ?? null,
+        ...(heldSessionOfSpec(pane.resume_spec)?.harness === 'grok' ? { vendor: 'grok' as const } : {}),
       })),
     })),
   })) };

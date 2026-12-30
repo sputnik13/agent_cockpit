@@ -6,9 +6,10 @@
 import { LOCAL_HOST_ID } from '@shared/hostProject/keys';
 import { LOCAL_HOST_NAME } from '@shared/hosts';
 import { parseTerminalScopeId } from '@shared/hostProject/scope';
-import { consentScopeOf } from '../agent';
+import { consentScopeOf, grokOpenDeps, harnessHostFor, piLevelFor } from '../agent';
 import { consentedRoot, LOCAL_SCOPE } from '../agent/consent';
 import { loadSettings, saveSettings } from '../config';
+import { guardHarnessSpec } from '../ipc/harnessTerminal';
 import { logger } from '../logger';
 import { hostConnections, sessionManager } from '../providers';
 import { RemoteProvider } from '../providers/remote';
@@ -127,6 +128,23 @@ export function createTerminalWindows(
       folderUsed: folderUsedOn,
       warn: (message) => logger.warn(message, 'windows'),
     }),
+    // The gate every harness terminal window answers to (`terminal:new-window` runs the same one). On a remote host
+    // the approval, the executable and grok's reads are that host's (`harnessHostFor`).
+    harnessSpec: async (scopeId, request) => {
+      const at = parseTerminalScopeId(scopeId);
+      const provider = sessionManager.get(scopeId);
+      if (!at || !provider) throw new Error('the project is no longer connected there');
+      const spec = await guardHarnessSpec(
+        provider,
+        request,
+        { load: loadSettings, save: saveSettings },
+        piLevelFor(at.projectId, at.hostId ?? undefined),
+        grokOpenDeps(at.projectId, at.hostId ?? undefined, provider),
+        harnessHostFor(at.projectId, at.hostId ?? undefined, provider),
+      );
+      if (!spec) throw new Error('invalid harness terminal request');
+      return spec;
+    },
     // The same record and scope as agent:start: the approval of the host the window is asked on (the project's
     // presence there), never the project folder's host's by default.
     consentedRoot: (scopeId, harness, directory) => {

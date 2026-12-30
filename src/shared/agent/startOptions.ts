@@ -111,6 +111,7 @@ export function effortSettingOf(harness: HarnessId): string {
   switch (harness) {
     case 'claude':
     case 'codex':
+    case 'grok':
       return 'effort';
     case 'pi':
     case 'agy':
@@ -140,6 +141,7 @@ export function approvalChoicesFor(harness: HarnessId): ApprovalChoice[] {
         dangerous: agyLevelDangerous(id),
       }));
     case 'pi':
+    case 'grok':
       return [];
     default:
       return unknownHarness(harness);
@@ -158,6 +160,7 @@ export function approvalIdOf(harness: HarnessId, p: StartPermissions): string | 
     case 'agy':
       return p.agyLevel ?? null;
     case 'pi':
+    case 'grok':
       return null;
     default:
       return unknownHarness(harness);
@@ -202,6 +205,7 @@ export function startPermissionsOfApproval(harness: HarnessId, id: string): Star
     case 'agy':
       return isAgyDefaultLevel(id) ? { agyLevel: id } : null;
     case 'pi':
+    case 'grok':
       return null;
     default:
       return unknownHarness(harness);

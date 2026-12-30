@@ -19,6 +19,7 @@ import type {
   Changeset,
   WorktreeRecord,
 } from '@shared/ipc/channels';
+import type { HarnessTerminalSpec } from '@shared/agent/terminalCommand';
 import type { LocationReads } from '../locations/types';
 import type {
   ConnectionStatus,
@@ -168,8 +169,8 @@ export abstract class ProviderBase<C extends MuxChannel> {
     return this.muxTerminalManager().split(sourceId, id, direction);
   }
   /** A new terminal window in `cwd`, made by main with no view attached yet (`windows:create`). */
-  async createMuxWindow(id: string, cwd: string): Promise<TerminalHandle> {
-    return this.muxTerminalManager().createWindow(id, cwd);
+  async createMuxWindow(id: string, cwd: string, harness?: HarnessTerminalSpec): Promise<TerminalHandle> {
+    return this.muxTerminalManager().createWindow(id, cwd, harness);
   }
   // A write, resize or broadcast change for a terminal this provider does not hold (closed, or never opened) is a no-op.
   async writeTerminal(id: string, data: string, kind?: TerminalWriteKind): Promise<void> {

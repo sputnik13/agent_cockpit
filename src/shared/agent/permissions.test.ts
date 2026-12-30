@@ -420,6 +420,49 @@ describe('Codex permission presets', () => {
     expect(isDangerousPermissionChoice('effort', 'never')).toBe(false);
   });
 
+  // GT20: grok has one level, Ask. Nothing is stored for it; a stored value is kept only when it is that level.
+  it('grok: no entry in the shipped default or the Ask fallback, and every start value is Ask (GT20)', () => {
+    expect('grok' in DEFAULT_AGENT_PERMISSIONS).toBe(false);
+    expect('grok' in ASK_PERMISSIONS).toBe(false);
+    expect(startPermissionsFor('grok', DEFAULT_AGENT_PERMISSIONS)).toEqual({ grokLevel: 'ask' });
+    expect(startPermissionsFor('grok', ASK_PERMISSIONS)).toEqual({ grokLevel: 'ask' });
+    // Another harness's stored level, however loose, never reaches grok's start values, nor grok's theirs.
+    const loose: AgentPermissions = {
+      claude: { permissionMode: 'bypassPermissions' },
+      codex: { approvalPolicy: 'never', sandbox: 'danger-full-access' },
+      agy: { agyLevel: 'skip-permissions' },
+    };
+    expect(startPermissionsFor('grok', loose)).toEqual({ grokLevel: 'ask' });
+    const withGrok: AgentPermissions = { ...ASK_PERMISSIONS, grok: { grokLevel: 'ask' } };
+    expect(startPermissionsFor('agy', withGrok)).toEqual({ agyLevel: 'default' });
+    expect(startPermissionsFor('claude', withGrok)).toEqual({ permissionMode: 'default' });
+  });
+
+  it('grok: a stored value is kept only as exactly a grok level; a patch naming anything else is refused (GT20)', () => {
+    const ok = { claude: { permissionMode: 'auto' }, codex: { approvalPolicy: 'never', sandbox: 'read-only' }, agy: { agyLevel: 'plan' } };
+    // Absent stays absent: a save writes no grok key into a profile that stored none.
+    expect(parseAgentPermissions(ok)).toEqual(ok);
+    expect(normalizeAgentPermissions(ok)).toEqual(ok);
+    expect('grok' in normalizeAgentPermissions(ok)).toBe(false);
+    expect(parseAgentPermissions({ ...ok, grok: { grokLevel: 'ask' } })).toEqual({ ...ok, grok: { grokLevel: 'ask' } });
+    expect(normalizeAgentPermissions({ ...ok, grok: { grokLevel: 'ask' } }).grok).toEqual({ grokLevel: 'ask' });
+    for (const bad of [{ grokLevel: 'auto' }, { grokLevel: 'always-approve' }, { agyLevel: 'default' }, { permissionMode: 'default' }, 'ask', null]) {
+      expect(parseAgentPermissions({ ...ok, grok: bad })).toBeNull();
+      // Read from storage, it is dropped (Ask where it is used), never kept and never read as Auto.
+      const read = normalizeAgentPermissions({ ...ok, grok: bad });
+      expect('grok' in read).toBe(false);
+      expect(startPermissionsFor('grok', read)).toEqual({ grokLevel: 'ask' });
+    }
+    // A patch is exact (an extra key refuses it); a stored value is read field by field (the extra key is dropped).
+    expect(parseAgentPermissions({ ...ok, grok: { grokLevel: 'ask', extra: 1 } })).toBeNull();
+    expect(normalizeAgentPermissions({ ...ok, grok: { grokLevel: 'ask', extra: 1 } }).grok).toEqual({ grokLevel: 'ask' });
+  });
+
+  it('grok: only Ask is a level; any other value for its setting is held to the gate (GT20)', () => {
+    expect(isDangerousPermissionChoice('grokLevel', 'ask')).toBe(false);
+    for (const v of ['auto', 'default', 'always-approve', 'bypassPermissions', 'skip-permissions', 'bogus']) expect(isDangerousPermissionChoice('grokLevel', v)).toBe(true);
+  });
+
   it('agy: Auto is a pick with no confirm (its tone is not danger); Skip permissions and an unknown level are held to the gate', () => {
     expect(AGY_AUTO_TONE).toBe('changed');
     expect(agyLevelDangerous('auto')).toBe(false);

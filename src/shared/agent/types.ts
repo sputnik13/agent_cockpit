@@ -8,9 +8,17 @@
 import type { AgentImage, AgentImageRef } from './images';
 import type { AgentSessionAction } from './sessionActions';
 
-export type HarnessId = 'claude' | 'codex' | 'pi' | 'agy';
-export const HARNESS_IDS: readonly HarnessId[] = ['claude', 'codex', 'pi', 'agy'];
-export const HARNESS_LABELS: Record<HarnessId, string> = { claude: 'Claude', codex: 'Codex', pi: 'Pi', agy: 'Antigravity' };
+export type HarnessId = 'claude' | 'codex' | 'pi' | 'agy' | 'grok';
+export const HARNESS_IDS: readonly HarnessId[] = ['claude', 'codex', 'pi', 'agy', 'grok'];
+export const HARNESS_LABELS: Record<HarnessId, string> = { claude: 'Claude', codex: 'Codex', pi: 'Pi', agy: 'Antigravity', grok: 'Grok' };
+
+/** A harness the cockpit runs as a native agent pane: every one. */
+export type NativeHarnessId = HarnessId;
+/**
+ * The harnesses that have a native pane: what every loop that starts or probes a native session uses. Every harness
+ * has one today; the list stays its own name so a harness that runs in a terminal pane only can be left out of it.
+ */
+export const NATIVE_HARNESS_IDS: readonly NativeHarnessId[] = HARNESS_IDS;
 
 /**
  * Where an exhaustive `switch` over {@link HarnessId} ends: a harness added to the union and not handled is a compile
@@ -24,7 +32,8 @@ export function unknownHarness(harness: never): never {
 /**
  * Whether a session of this harness can be resumed before a turn was seen in it. Codex resumes any real thread; a
  * Claude or Pi session id names a session file only once it had a turn. agy makes its session (a SQLite file of its
- * own) at `session/new`, before any turn, and loads one that never had a turn [P].
+ * own) at `session/new`, before any turn, and loads one that never had a turn [P]. grok keeps a session on disk before
+ * any turn too; its own lister does not show one that never had a turn.
  */
 export function resumesWithoutTurn(harness: HarnessId): boolean {
   switch (harness) {
@@ -33,6 +42,7 @@ export function resumesWithoutTurn(harness: HarnessId): boolean {
       return false;
     case 'codex':
     case 'agy':
+    case 'grok':
       return true;
     default:
       return unknownHarness(harness);
@@ -45,6 +55,8 @@ export interface HarnessAvailability {
   available: boolean;
   reason?: string;
   version?: string;
+  /** The answer is not in yet (grok on a remote host): ask `availability` again for it. */
+  pending?: boolean;
   /**
    * Claude only, while Anthropic's Claude Agent SDK is not installed in the app's profile: why not, so the launcher
    * can offer Install (or Retry). Absent once it is installed, and for every other harness.
@@ -132,6 +144,17 @@ export interface HarnessCapabilities {
    * `turn/interrupt` on the child thread). Absent from an older host and from Pi: no Stop is shown.
    */
   stopSubagent?: boolean;
+  /**
+   * Background work can be stopped from the pane: one background command (`op: task-stop`, the item of a running row
+   * with `meta.background`) and everything at once (`op: background-stop`: the running turn, every subagent and every
+   * background command). Grok only. Absent from an older host and from the other harnesses: no such control.
+   */
+  stopBackground?: boolean;
+  /**
+   * A Send now the harness has not read yet is listed (the `send-now` event) and can be withdrawn
+   * (`op: send-now-withdraw`). Grok only. Absent: a Send now cannot be taken back.
+   */
+  withdrawSendNow?: boolean;
   /**
    * A typed `!command` is the user's own shell command (`op: shell`; Codex `thread/shellCommand`, Pi `bash`), run
    * outside any turn and outside the session's sandbox or tool level, after the pane's confirm
@@ -528,6 +551,11 @@ export type AgentEvent =
   | { type: 'limits'; fiveHour?: { used: number; resetsAt?: number }; sevenDay?: { used: number; resetsAt?: number } }
   /** The messages waiting to be sent, in the order they will be (full replacement; empty when none). */
   | { type: 'queue'; items: AgentQueuedMessage[] }
+  /**
+   * The Send now messages the harness holds and has not read yet, which can still be withdrawn (full replacement;
+   * empty when none; only where the session reports `capabilities.withdrawSendNow`).
+   */
+  | { type: 'send-now'; items: AgentQueuedMessage[] }
   /** The models the harness offers and the one in use (full replacement). */
   | { type: 'models'; models: AgentModel[]; current?: string }
   /** The settings that can be changed now (full replacement). */

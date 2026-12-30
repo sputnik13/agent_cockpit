@@ -62,11 +62,11 @@ const (
 	agyNameRunes      = 100
 )
 
-// acpOneShot is every method the helper's own short `agy acp` sends, on purpose: session/list and
-// session/fork are sent only here, never by a view (acpForwarded refuses them from a view, and the
+// acpOneShotMethods is every method the helper's own short `agy acp` (and short `grok agent stdio`) sends, on purpose: session/list and
+// session/fork are sent only here, never by a view (the agy acpTable refuses them from a view, and the
 // adapter's ACP_CLIENT_REQUESTS does not hold them). No session/new, session/load, session/prompt,
 // session/set_mode, session/set_config_option or authenticate.
-var acpOneShot = map[string]bool{"initialize": true, "session/list": true, "session/fork": true}
+var acpOneShotMethods = map[string]bool{"initialize": true, "session/list": true, "session/fork": true}
 
 // agyCaller sends one request on a short agy and waits for its answer.
 type agyCaller func(method string, params any) (json.RawMessage, error)
@@ -88,23 +88,56 @@ func (e agyRefusal) Error() string {
 
 var agyMinVersion = [3]int{1, 5, 30}
 
-// agyOneShot starts `agy acp` in dir (never with --dangerously-skip-permissions), sends
-// initialize, checks the protocol, the version and the session capability `need` ("list" or
-// "fork"), then lets work send the methods of acpOneShot. agy's requests are answered "method not
+// acpOneShotHarness is what the short ACP run needs of one harness: how to find and start it, how its
+// refusals and its own failures are told, and how its initialize answer is checked. agy's is
+// agyOneShotHarness; grok's is grokOneShotHarness (agent_grok_oneshot.go).
+type acpOneShotHarness struct {
+	name      string
+	find      func() (string, error)
+	argv      []string
+	env       func([]string) []string
+	refusal   func(code int) error
+	checkInit func(raw json.RawMessage, need string) error
+}
+
+var agyOneShotHarness = acpOneShotHarness{
+	name: "agy",
+	find: func() (string, error) {
+		bin, err := exec.LookPath("agy")
+		if err != nil {
+			return "", errors.New("agy was not found on this host")
+		}
+		return bin, nil
+	},
+	argv:      []string{"acp"},
+	env:       agyEnv,
+	refusal:   func(code int) error { return agyRefusal{code} },
+	checkInit: checkAgyOneShotInit,
+}
+
+// agyOneShot is acpOneShot for agy.
+func agyOneShot(dir, need string, work func(call agyCaller) error) error {
+	return acpOneShot(agyOneShotHarness, dir, need, work)
+}
+
+// acpOneShot starts the harness's ACP server in dir (`agy acp`, never with
+// --dangerously-skip-permissions; grok's fixed argv and Ask environment), sends initialize, checks
+// the protocol, the version and the session capability `need` ("list" or "fork"), then lets work
+// send the methods of acpOneShotMethods. The harness's requests are answered "method not
 // found" (no prompt runs, so none is expected); its notifications are dropped. The whole run shares
 // one time limit, which every write is held to too (one writer goroutine: an agy that never reads
 // its input cannot block a call past it); agy is then asked to end (stdin closed), and its process
 // group is killed if it does not, at once when the time limit passed.
-func agyOneShot(dir, need string, work func(call agyCaller) error) error {
-	bin, err := exec.LookPath("agy")
+func acpOneShot(h acpOneShotHarness, dir, need string, work func(call agyCaller) error) error {
+	bin, err := h.find()
 	if err != nil {
-		return errors.New("agy was not found on this host")
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), agyOneShotTimeout)
 	defer cancel()
-	cmd := exec.Command(bin, "acp")
+	cmd := exec.Command(bin, h.argv...)
 	cmd.Dir = dir
-	cmd.Env = agyEnv(os.Environ())
+	cmd.Env = h.env(os.Environ())
 	cmd.Stderr = io.Discard
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	in, err := cmd.StdinPipe()
@@ -116,7 +149,7 @@ func agyOneShot(dir, need string, work func(call agyCaller) error) error {
 		return err
 	}
 	if err := cmd.Start(); err != nil {
-		return errors.New("agy could not be started")
+		return errors.New(h.name + " could not be started")
 	}
 	exited := make(chan struct{})
 	go func() {
@@ -197,22 +230,22 @@ func agyOneShot(dir, need string, work func(call agyCaller) error) error {
 				}
 			}
 			if err != nil {
-				ended <- errors.New("agy ended before answering")
+				ended <- errors.New(h.name + " ended before answering")
 				return
 			}
 		}
 	}()
 	next := 0
 	call := func(method string, params any) (json.RawMessage, error) {
-		if !acpOneShot[method] {
-			return nil, fmt.Errorf("the helper does not send %s to agy", method)
+		if !acpOneShotMethods[method] {
+			return nil, fmt.Errorf("the helper does not send %s to %s", method, h.name)
 		}
 		next++
 		id := fmt.Sprintf(`"cockpit-%d"`, next)
 		write(map[string]any{"id": json.RawMessage(id), "method": method, "params": params})
 		answer := func(m msg) (json.RawMessage, error) {
 			if m.Error != nil {
-				return nil, agyRefusal{m.Error.Code}
+				return nil, h.refusal(m.Error.Code)
 			}
 			return m.Result, nil
 		}
@@ -239,7 +272,7 @@ func agyOneShot(dir, need string, work func(call agyCaller) error) error {
 				}
 				return nil, err
 			case <-ctx.Done():
-				return nil, errors.New("agy did not answer in time")
+				return nil, errors.New(h.name + " did not answer in time")
 			}
 		}
 	}
@@ -251,7 +284,7 @@ func agyOneShot(dir, need string, work func(call agyCaller) error) error {
 	if err != nil {
 		return err
 	}
-	if err := checkAgyOneShotInit(raw, need); err != nil {
+	if err := h.checkInit(raw, need); err != nil {
 		return err
 	}
 	return work(call)

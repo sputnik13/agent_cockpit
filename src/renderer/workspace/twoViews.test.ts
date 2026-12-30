@@ -13,12 +13,13 @@ const api = vi.hoisted(() => ({
   start: vi.fn(),
   consentCheck: vi.fn(),
   harnessSupport: vi.fn(),
+  harnessInfo: vi.fn(),
   order: [] as string[],
 }));
 vi.mock('../providerClient', () => ({
   agentCockpit: {
     agent: { close: api.close, start: api.start, consentCheck: api.consentCheck },
-    terminal: { harnessSupport: api.harnessSupport },
+    terminal: { harnessSupport: api.harnessSupport, harnessInfo: api.harnessInfo },
   },
 }));
 
@@ -31,6 +32,7 @@ import { useHarnessTabsStore } from './harnessTabsStore';
 import { tabLabelsOf, useTerminalTabLabelsStore } from './terminalTabLabelsStore';
 import { useWorkspaceTabsStore } from './workspaceTabsStore';
 import {
+  GROK_NO_VIEW_SWITCH,
   agentTabBusy,
   beginToggle,
   harnessSpec,
@@ -41,7 +43,11 @@ import {
   takeToggleNotice,
   tuiLabel,
   twoViewsTiming,
+  useResumablePaneKey,
 } from './twoViews';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { useMuxTopologyStore } from '../terminal/muxTopologyStore';
+import { muxPane, muxSession, muxSnapshot, muxWindow } from '../testing/muxFixtures';
 import { WindowUnknownError } from './terminalTabsSource';
 import { wasEvicted } from './harnessTabsStore';
 import type { TerminalHealth } from './terminalTabsSource';
@@ -575,5 +581,65 @@ describe('failure notices and evicted projects', () => {
     // A late mux recognition writes through the store itself.
     useHarnessTabsStore.getState().set(P, 'late', { harness: 'claude', sessionId: SID, cwd: '/repo', title: 't', draft: '' });
     expect(useHarnessTabsStore.getState().byProject[P]).toBeUndefined();
+  });
+});
+
+describe('a grok terminal tab', () => {
+  const tabId = 'term:mux:e:k1';
+  // A project no earlier test evicted: a link is not written for an evicted one.
+  const G = 'p-grok';
+  const gHost = (strip: UnifiedStrip) => ({ projectId: G, strip: () => strip });
+  const topology = (exited = false): void => {
+    useMuxTopologyStore.setState({
+      byProject: {
+        [G]: {
+          loaded: true,
+          snapshot: muxSnapshot({
+            sessions: [muxSession({ windows: [muxWindow({ windowId: 'k1', panes: [muxPane({ paneId: 'p', key: 'kp', exited })] })] })],
+          }),
+        },
+      },
+    } as never);
+  };
+
+  it('names neither id nor executable, and learns the id main picked from the pane', async () => {
+    topology();
+    api.harnessInfo.mockResolvedValue({ harness: 'grok', sessionId: SID, cwd: '/repo', recovered: false });
+    const { strip, specs } = fakeStrip([]);
+    await openHarnessTerminalTab(gHost(strip), harnessSpec('grok', '/repo', null), 'Grok');
+    expect(specs).toEqual([{ harness: 'grok', cwd: '/repo' }]);
+    expect(api.harnessInfo).toHaveBeenCalledWith('kp', G);
+    expect(useHarnessTabsStore.getState().byProject[G]![tabId]).toMatchObject({ harness: 'grok', sessionId: SID });
+    expect(tabLabelsOf(useTerminalTabLabelsStore.getState(), G)[tabId]).toBe('Grok (terminal)');
+  });
+
+  // The one-writer rule: a grok conversation is in one of its two views; neither is turned into the other.
+  it('is not switched to the native view: nothing is ended and nothing is started', async () => {
+    useHarnessTabsStore.getState().set(G, tabId, { harness: 'grok', sessionId: SID, cwd: '/repo', title: 'Grok', draft: '' });
+    const { strip } = fakeStrip([tabId]);
+    expect(await switchToNative(gHost(strip), tabId)).toEqual({ ok: false, message: GROK_NO_VIEW_SWITCH });
+    expect(strip.close).not.toHaveBeenCalled();
+    expect(api.start).not.toHaveBeenCalled();
+  });
+
+  it('a native grok tab is not switched to the terminal: its host is not ended and no terminal opens', async () => {
+    seedNative({ harness: 'grok' });
+    const { strip } = fakeStrip(['agent:a1']);
+    expect(await switchToTui(host(strip), 'a1')).toEqual({ ok: false, message: GROK_NO_VIEW_SWITCH });
+    expect(api.close).not.toHaveBeenCalled();
+    expect(strip.create).not.toHaveBeenCalled();
+    expect(api.harnessSupport).not.toHaveBeenCalled();
+  });
+
+  it('offers no Resume for an exited pane (T31); another harness does', async () => {
+    topology(true);
+    for (const [harness, expected] of [['grok', null], ['claude', 'kp']] as const) {
+      api.harnessInfo.mockReset().mockResolvedValue({ harness, sessionId: SID, cwd: '/repo', recovered: true });
+      const hook = renderHook(() => useResumablePaneKey(G, 'k1', true, true));
+      await waitFor(() => expect(api.harnessInfo).toHaveBeenCalled());
+      await act(async () => {});
+      expect(hook.result.current).toBe(expected);
+      hook.unmount();
+    }
   });
 });

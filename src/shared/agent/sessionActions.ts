@@ -48,6 +48,7 @@ export function offersArchivedList(harness: HarnessId, remote: boolean): boolean
       return true;
     case 'pi':
     case 'agy':
+    case 'grok':
       return false;
     default:
       return unknownHarness(harness);

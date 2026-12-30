@@ -1,12 +1,17 @@
 /**
  * What the cockpit's ACP client knows of the Agent Client Protocol (JSON-RPC 2.0, one message per line) and of the
- * helper broker's ACP proxy (docs/design/agent-pane-controls.md "The broker's ACP proxy"). Written for agy alone,
- * not offered as a general "any ACP agent" client.
+ * helper broker's ACP proxy (docs/design/agent-pane-controls.md "The broker's ACP proxy"). What a harness may send
+ * and answer is one row of {@link ACP_TABLES}, keyed by harness id and mirrored by `acpTables` in
+ * `remote-helper/agent_acp.go`; a harness with no row may send nothing. `agentRequests` is enforced by the client's
+ * answer site: a request of a method outside the row can be answered only with an error, never a result. Rows: agy
+ * and grok.
  *
  * The proxy's own frames (`_cockpit/...`) are the frame contract P1 builds in `remote-helper/agent_acp.go`; their
  * names and fields are read from that package as it was being written, and an integration test over the real helper
  * (P3) confirms them.
  */
+
+import { AGY_CONFIG_IDS } from '@shared/agent/agy';
 
 export type JsonRpcId = string | number;
 
@@ -41,6 +46,80 @@ export type AcpClientNotification = (typeof ACP_CLIENT_NOTIFICATIONS)[number];
 /** The requests agy makes of a client that the adapter answers; any other is answered "method not found". */
 export const ACP_AGENT_REQUESTS = ['session/request_permission', 'elicitation/create'] as const;
 
+/**
+ * What one harness's client may send and answer, and the config ids `session/set_config_option` may name. Values
+ * only: the rules that read them (`checkConfigParams`, the write site) are the same for every harness.
+ */
+export interface AcpHarnessTable {
+  readonly requests: readonly string[];
+  readonly notifications: readonly string[];
+  readonly agentRequests: readonly string[];
+  readonly configIds: readonly string[];
+  /** How the client's refusals name the harness ("the Antigravity adapter ..."); absent: Antigravity. */
+  readonly label?: string;
+  /** The short name in a timeout ("agy did not answer ..."); absent: agy. */
+  readonly short?: string;
+  /**
+   * Requests whose params are checked by key at the write site: exactly these keys, each a string. The helper
+   * checks the same (`acpGrokExtensions` in `remote-helper/agent_acp_grok.go`).
+   */
+  readonly paramKeys?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * `session/cancel` carries exactly `{sessionId, _meta: {cancelSubagents: boolean}}` (grok: a plain cancel also
+   * cancels every running subagent unless `cancelSubagents` is false).
+   */
+  readonly cancelMeta?: boolean;
+}
+
+/** agy's row: exactly the lists above and `AGY_CONFIG_IDS`. */
+const AGY_TABLE: AcpHarnessTable = {
+  requests: ACP_CLIENT_REQUESTS,
+  notifications: ACP_CLIENT_NOTIFICATIONS,
+  agentRequests: ACP_AGENT_REQUESTS,
+  configIds: AGY_CONFIG_IDS,
+};
+
+/**
+ * grok's own extensions the adapter sends, with their exact params (all strings): the background list and stop
+ * controls and Send now (proposal "Grok: methods and events"). The helper forwards the same and nothing else.
+ */
+export const GROK_EXTENSIONS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  '_x.ai/task/list': ['sessionId'],
+  '_x.ai/subagent/list_running': ['sessionId'],
+  '_x.ai/task/kill': ['sessionId', 'taskId'],
+  '_x.ai/subagent/cancel': ['sessionId', 'subagentId'],
+  '_x.ai/session/background_work/kill': ['sessionId'],
+  '_x.ai/interject': ['sessionId', 'interjectionId', 'text'],
+  '_x.ai/interject/withdraw': ['sessionId', 'interjectionId'],
+});
+
+/**
+ * grok's row (`grok agent stdio`): the ACP methods agy's adapter sends plus {@link GROK_EXTENSIONS}; the model is the
+ * only config id; grok's one agent request the adapter answers is a permission request (no forms: the cockpit offers
+ * no elicitation capability, and grok's `fs/*` and `terminal/*` requests are never answered with a result).
+ */
+export const GROK_TABLE: AcpHarnessTable = Object.freeze({
+  requests: Object.freeze([...ACP_CLIENT_REQUESTS, ...Object.keys(GROK_EXTENSIONS)]),
+  notifications: ACP_CLIENT_NOTIFICATIONS,
+  agentRequests: Object.freeze(['session/request_permission']),
+  configIds: Object.freeze(['model']),
+  label: 'grok',
+  short: 'grok',
+  paramKeys: GROK_EXTENSIONS,
+  cancelMeta: true,
+});
+
+/** The row of a harness with no table: nothing is sent, nothing is answered (fail closed). */
+export const ACP_NO_TABLE: AcpHarnessTable = { requests: [], notifications: [], agentRequests: [], configIds: [] };
+
+/** One row per harness id, as the helper's `acpTables`. */
+export const ACP_TABLES: Readonly<Record<string, AcpHarnessTable>> = Object.freeze({ agy: AGY_TABLE, grok: GROK_TABLE });
+
+/** The table of a harness id, or {@link ACP_NO_TABLE}. */
+export function acpTableFor(harness: string): AcpHarnessTable {
+  return Object.prototype.hasOwnProperty.call(ACP_TABLES, harness) ? ACP_TABLES[harness]! : ACP_NO_TABLE;
+}
+
 /** The proxy's frames: methods the cockpit owns, which agy never sends (the proxy drops a line from agy that uses one). */
 export const COCKPIT_PREFIX = '_cockpit/';
 export const COCKPIT = {
@@ -61,9 +140,26 @@ export const COCKPIT = {
    * `asOf` (the ring position it is current at), `sessionId`, `prompts` (the open ones), `loadInFlight`,
    * `newInFlight`, `ready` (the last session-ready payload or null), `pending` (agy's requests raised during a prompt
    * and still waiting: `id` agy's own, `method`, `seq`; absent from an older helper), and `dataDir` (agy's data
-   * directory on the session's host; absent from a helper that does not report it).
+   * directory on the session's host; absent from a helper that does not report it). grok's state adds `background`
+   * (`tasks`: task ids, `subagents`: `{subagentId, childSessionId}`, `overflow`), `selfTurn` (a turn grok started is
+   * running), `selfTurnsStopped` (such turns the proxy cancelled with no view attached since the last state line),
+   * `dropped` (frames of a session the broker does not know, dropped) and `level` (`ask`, always); a pending entry of a
+   * running subagent's request carries its `child` session id.
    */
   sessionState: '_cockpit/session_state',
+  /**
+   * grok only. Ring frame: grok started a turn by itself (a background task's result arriving while no prompt of the
+   * cockpit is open): `sessionId`, `stopped` (true: no view was attached, so the proxy cancelled the turn at once).
+   * The turn's own updates follow.
+   */
+  selfTurnStarted: '_cockpit/self_turn_started',
+  /** grok only. Ring frame: that turn ended (`sessionId`). */
+  selfTurnEnded: '_cockpit/self_turn_ended',
+  /**
+   * grok only. Ring frame: the background set after one of grok's live lists replaced it (the helper's own true-up
+   * after every load): `sessionId`, `background` as the state line has it.
+   */
+  background: '_cockpit/background',
 } as const;
 
 /**
@@ -88,6 +184,8 @@ export class AcpError extends Error {
   constructor(
     readonly code: number | undefined,
     message: string,
+    /** The error's `data`, as the peer sent it (grok names a held session's holder there [P1]). Never logged. */
+    readonly data?: unknown,
   ) {
     super(message);
     this.name = 'AcpError';

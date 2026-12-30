@@ -19,6 +19,8 @@ class FakeAdapter implements HarnessAdapter {
       goalResume: this.canResumeGoal,
       earlierHistory: this.canEarlier,
       stopSubagent: this.canStopSubagent,
+      stopBackground: this.canStopBackground,
+      withdrawSendNow: this.canWithdraw,
       ...(this.shellCaps ? { shell: this.shellCaps } : {}),
       mcpSignIn: this.canSignIn,
       fileMentions: this.canMention,
@@ -48,6 +50,21 @@ class FakeAdapter implements HarnessAdapter {
     if (query === 'bad') throw new Error('the helper is too old');
     this.calls.push(['files', query]);
     return { files: [{ path: 'src/a.ts', dir: false }], truncated: query === 'cut' };
+  }
+  canStopBackground = true;
+  canWithdraw = true;
+  async stopTask(itemId: string): Promise<void> {
+    if (itemId === 'gone') throw new Error('it is not running');
+    this.calls.push(['task-stop', itemId]);
+  }
+  stopAllFails = false;
+  async stopAll(): Promise<void> {
+    if (this.stopAllFails) throw new Error('no background work is running');
+    this.calls.push(['background-stop']);
+  }
+  async withdraw(sendId: string): Promise<void> {
+    if (sendId === 'gone') throw new Error('grok already read that message');
+    this.calls.push(['withdraw', sendId]);
   }
   async stopSubagent(itemId: string): Promise<void> {
     if (itemId === 'gone') throw new Error('it is not running');
@@ -606,6 +623,24 @@ describe('HostSession queue', () => {
     adapter.canStopSubagent = false;
     expect(await session.handle({ op: 'subagent-stop', itemId: 'a' })).toEqual({ ok: false, error: 'This session cannot stop one subagent' });
     expect(adapter.calls).toHaveLength(1);
+  });
+
+  it('stops background work and withdraws a Send now through the harness, only where it says it can', async () => {
+    const { adapter, session } = await setup();
+    expect(await session.handle({ op: 'task-stop', itemId: 't' })).toEqual({ ok: true });
+    expect(await session.handle({ op: 'background-stop' })).toEqual({ ok: true });
+    expect(await session.handle({ op: 'send-now-withdraw', sendId: 's' })).toEqual({ ok: true });
+    expect(adapter.calls).toEqual([['task-stop', 't'], ['background-stop'], ['withdraw', 's']]);
+    expect(await session.handle({ op: 'task-stop', itemId: 'gone' })).toEqual({ ok: false, error: 'Could not stop the background command: it is not running' });
+    adapter.stopAllFails = true;
+    expect(await session.handle({ op: 'background-stop' })).toEqual({ ok: false, error: 'Could not stop the background work: no background work is running' });
+    expect(await session.handle({ op: 'send-now-withdraw', sendId: 'gone' })).toEqual({ ok: false, error: 'Could not withdraw the message: grok already read that message' });
+    adapter.canStopBackground = false;
+    adapter.canWithdraw = false;
+    expect(await session.handle({ op: 'task-stop', itemId: 't' })).toEqual({ ok: false, error: 'This session cannot stop a background command' });
+    expect(await session.handle({ op: 'background-stop' })).toEqual({ ok: false, error: 'This session cannot stop its background work' });
+    expect(await session.handle({ op: 'send-now-withdraw', sendId: 's' })).toEqual({ ok: false, error: 'This session cannot withdraw a message' });
+    expect(adapter.calls).toHaveLength(3);
   });
 
   it('signs in to an MCP server only where the session says it can', async () => {

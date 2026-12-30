@@ -1193,6 +1193,34 @@ host, none loses data):
   8 MiB) of one project is written before the frames queued behind it, so it delays
   the other projects' replies and events on the same host.
 
+#### Holder read of another host's mux daemon
+
+The earlier-session and rewind gates ([agent-pane-controls.md](design/agent-pane-controls.md) "Earlier sessions:
+archive, delete and Pi's list") of a session on another host read that host's harness windows, of every project there
+([muxHolders.ts](../electron/main/providers/remote/muxHolders.ts), through `HostConnection.harnessWindows`). It is a
+one-off read over the host's own transport, apart from the bridge: a connected project need not have opened the
+bridge, and listing sessions must not provision, start or upgrade a daemon.
+
+- A `sh` probe runs `~/.agent-cockpit/cockpit-mux --home ~/.agent-cockpit/mux bridge` with no input. `bridge` only
+  dials the daemon socket (`cockpit-mux/cmd/cockpit-mux/main.go` `bridgeSocket`), so it cannot start a daemon.
+- Nothing runs, so nothing is held, when the account has no mux home, or the binary reports its connect answered "no
+  such file or directory" or "connection refused". Both are said by a command that ran on the host, so a transport
+  failure is never read as either.
+- A failed connect counts only when the mux home's `host-name` is absent or names this machine (`uname -n`), the
+  rule by which the launcher calls a socket stale. A `$HOME` shared between machines can hold another machine's
+  daemon, which refuses a connect from here; the gate then refuses and says the home is in use by another machine.
+  A machine that changed its name is refused the same way.
+- A daemon that answers is read over a `bridge` channel by the reader the local gate uses, spec proof included, and the
+  channel is closed. Panes keep their identity (`projectId`, `paneId`).
+- Anything else rejects and the gate refuses.
+
+A daemon older than the resume spec is not upgraded by this read: the gate refuses until a terminal is opened on that
+host, whose launch upgrades it. The host's `spec-unproven-panes.json` marker is not read: this app opens no harness
+window on another host under a daemon without spec support. The launcher of an app running on a machine itself writes
+no `host-name`, so such a daemon on a shared `$HOME` is not told apart.
+
+Covered by `muxHolders.test.ts` and `hostMux.test.ts`.
+
 #### Cockpit mux topology and focus ownership
 
 The mux daemon, not a Cockpit renderer store, owns selected topology. Each
@@ -2371,7 +2399,13 @@ flowchart LR
   from a host a session-less request names and main checks (see "Agents on Any Host"). A harness
   terminal (a harness TUI in a terminal pane) on an attachment answers to the same gate as at the
   home (`guardHarnessSpec`): a backend that can run one, and the directory approved for that
-  harness on the host the window runs on. An attachment's status goes on its own channel `evt:scope-status`
+  harness on the host the window runs on. On a remote host (a remote project folder or an
+  attachment) main also resolves the executable there (`agent-which`), stores it in the pane's
+  spec, gives the pane that host's login `PATH` (a script harness needs its interpreter; never
+  stored) and reads Pi's level and grok's holders from that host only; a remote backend asked
+  without those host checks is refused, and a remote provider refuses a harness spec that names no
+  executable ([harnessTerminal.ts](../electron/main/ipc/harnessTerminal.ts); UX in
+  [unified-tabs.md](design/unified-tabs.md)). An attachment's status goes on its own channel `evt:scope-status`
   (`scopes:statuses` for the first read), never `evt:status`. The renderer writes it to the same
   presence store as a project's own status, under its scope id; `panelDataSync` runs a project's
   own load and teardown only for a project id (`homeStatusEntries`, `isHomeScopeId`) and the attention inbox reads by project id, so neither treats a scope id as a project
@@ -2407,6 +2441,13 @@ flowchart LR
      part of the answer. A listing that fails leaves the window in place and the answer without a
      record (the next listing records it);
   5. the directory becomes a recent folder of its host (a failure here never fails the create).
+
+  A terminal request may carry `harnessTerminal {harness, resume?, newSessionId?}`: the window then runs that
+  harness instead of a shell (the New agent dialog's "Open in terminal" and the two views, where the shown mux
+  session has no terminal window to open one next to). Main runs `guardHarnessSpec` (backend support; consent on the resolved directory in the host's
+  scope; on a remote host the executable found there; the Pi tool level; no agy) on the resolved directory
+  before step 2, and a refusal creates nothing (`agent-consent-required`, or `failed` with the reason). The
+  create itself is step 2 with the harness argv and its `resume_spec`.
 
   The terminal flow, as built
   ([electron/main/windows/createWindow.ts:112](../electron/main/windows/createWindow.ts#L112)
@@ -2454,8 +2495,24 @@ flowchart LR
   attachment removes nothing. A window is ONE record: a listed window matches a record by any of its
   pane keys (the stored `backend_ref`, or a key seen in that window by an earlier listing), and
   when the recorded pane left a window that still matches (split, then the original pane closed),
-  `backend_ref` moves to the window's current first terminal pane. A record is deleted only after
-  the daemon destroyed the window on a user close (`mux-topology:destroy-window`).
+  `backend_ref` moves to the window's current first terminal pane. A record is deleted after
+  the daemon destroyed the window on a user close (`mux-topology:destroy-window`), or when its
+  shell ends by itself: on a terminal exit with no signal from an attachment's provider (a daemon
+  crash names a signal, a lost connection sends no exit), the exit handler in `ipc/index.ts` takes a
+  fresh listing through that provider and `TerminalRecorder.exited` deletes the record when no listed
+  window holds its `backend_ref` or any pane key seen in it. A split with a live pane keeps the
+  record; a closed-marked record stays; an attachment that is not connected (before or after the
+  listing) or a failed listing deletes nothing. The ended window's pane keys are remembered so a
+  listing answered late does not record it again. A missing pane reported by the daemon (another
+  client destroyed it, or a restarted daemon no longer has it) ends a terminal the same way, and the
+  same proof applies. **Limit:** a pane that exited while nothing was attached to it reports no exit
+  until something attaches, so its record stays.
+  **The tab of a missing window.** The attachment's body shows its scope's current window, so when
+  the loaded topology of a connected presence does not list the shown tab's window, the body is
+  hidden and takes no focus ([endedWindow.ts](../src/renderer/windows/endedWindow.ts)): one fresh
+  listing and record read cover a copy that lags, then the tab says the terminal ended and offers
+  Close (`windows:forget-terminal`). Not said while the topology is not loaded or the presence is not
+  connected, nor for a tab on the project folder's host.
   `windows:forget-terminal` only marks the record `closed_at`, and only when the host is known to
   be unable to destroy the window: the attachment is not connected, or a complete listing since it
   connected (the recorder forgets its listings when the attachment's provider is evicted) no
@@ -5116,7 +5173,7 @@ flowchart TB
   the held-then-offered case of [src/renderer/agent/rewind.test.tsx](../src/renderer/agent/rewind.test.tsx).
 - **Consent lives in main.** `agentConsent` (`{claude, codex, pi, agy}` of resolved real paths) in the app
   settings file is written only by `consent.ts`; `settings:set` strips the key from any renderer
-  patch. `agent:start`, `agent:restart`, `agent:change-directory` (a typed `/cd`), every harness terminal
+  patch. `agent:start`, `agent:restart`, `agent:reload` (a typed `/restart`), `agent:change-directory` (a typed `/cd`), every harness terminal
   window and Resume of a recovered harness window resolve the directory with `realpath` once
   (`consentedRoot`), refuse an unapproved one with `agent-consent-required` before anything is spawned
   or moved, and start the harness in the resolved path. A `/cd` is a restart of the session under the
@@ -5199,6 +5256,18 @@ flowchart TB
   session id are serialized in main and the live-holder lookup covers Pi, Pi itself refusing nothing. Detail:
   [docs/design/agent-pane-controls.md](design/agent-pane-controls.md) "Pi tool access" and
   [docs/design/unified-tabs.md](design/unified-tabs.md) "Launch and consent", "Resume history replay".
+- **Grok is a fifth harness under the same broker, behind the same ACP proxy with its own allowlist row.**
+  `grok agent stdio` runs as the child of the helper's broker
+  (`remote-helper/agent_grok.go`, `agent_acp_grok.go`); main's `AcpClient` and `GrokAdapter`
+  ([electron/main/agent/host/grok/adapter.ts](../electron/main/agent/host/grok/adapter.ts)) speak to it through
+  grok's row of the per-harness tables (a harness with no row is sent nothing). Ownership is unchanged: the helper
+  holds the session, its turn state, its background set and the turns grok starts by itself; main owns consent, the
+  tab memory, the permission record (Ask only, set by the helper through grok's environment at start), the
+  one-writer decision between agent tabs and grok terminal tabs of every project on the host, and the restore; the
+  renderer renders. Grok also keeps its terminal tab ("Open in terminal"), with no switch between the two views.
+  Detail: [docs/design/agent-pane-controls.md](design/agent-pane-controls.md) "Grok levels and controls",
+  [docs/design/unified-tabs.md](design/unified-tabs.md) "Creating a tab" and
+  [docs/design/agent-harness-inventory.md](design/agent-harness-inventory.md) "Grok".
 - **Antigravity (agy) is a fourth harness under the same broker, behind the helper's ACP proxy.** `agy acp`
   runs as the child of the helper's broker, which owns its turn and session state and replays it to a view that
   attaches (`remote-helper/agent_acp.go`); main's `AcpClient` and `AgyAdapter`
@@ -5262,7 +5331,7 @@ flowchart TB
   `{"type":…}` frame, is replaced, from agy, by an error frame, and refused from a view), matches ids by value,
   caches `initialize`, rewrites request ids, and forwards from a view only `initialize`, `session/new`,
   `session/load`, `session/prompt`, `session/set_mode`, `session/set_config_option` (for `configId` `model` or
-  `thought_level` only, `acpConfigIDs`; never `mode`) and the `session/cancel` notification, each with its
+  `thought_level` only, `acpAgyTable.configIDs`; never `mode`) and the `session/cancel` notification, each with its
   top-level params rebuilt from the checked fields (the broker's resolved directory, the bound session, no MCP
   servers, no `_meta`, form questions only, no `auto` mode, a config value of at most 256 bytes with no control
   character). The prompt content and a view's answer to agy pass as

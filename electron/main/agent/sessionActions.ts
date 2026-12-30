@@ -20,6 +20,9 @@
  *   short `agy acp` (`session/list` with that directory; no session is opened), on the session's host either side.
  *   Titles are agy's text: shown as plain text, with control and invisible characters removed. agy has no archive or
  *   delete over ACP, so its sessions offer no action and every action is refused.
+ * - grok's earlier sessions are listed the same way (a short `grok agent stdio`, `session/list` only), for a
+ *   directory approved for grok, with no action; the same list is what a resume of one is checked against
+ *   (`ipc/harnessTerminal.ts`).
  */
 import { isAbsolute } from 'node:path';
 import { stat } from 'node:fs/promises';
@@ -38,6 +41,8 @@ import { cleanServerText } from './host/elicitation';
 
 /** The longest earlier-session title shown (the helper clips agy's at 200 characters too). */
 const AGY_TITLE_LIMIT = 200;
+/** Grok has no archive or delete the cockpit runs. */
+export const GROK_NO_SESSION_ACTIONS = 'Grok sessions cannot be archived or deleted';
 /** What an agy session with no title of its own is listed as. */
 export const AGY_UNTITLED = 'Untitled Antigravity session';
 
@@ -124,8 +129,8 @@ export async function listEarlierSessions(
 ): Promise<AgentSessionInfo[]> {
   const { projectId, harness, archived } = req;
   let found: AgentSessionInfo[];
-  if (harness === 'pi' || harness === 'agy') {
-    // Neither keeps an archive: an archived list is always empty.
+  if (harness === 'pi' || harness === 'agy' || harness === 'grok') {
+    // None keeps an archive: an archived list is always empty.
     if (archived) return [];
     let root: string;
     try {
@@ -137,6 +142,11 @@ export async function listEarlierSessions(
       throw err;
     }
     found = await deps.listHost(projectId, harness, root, { archived });
+    // grok's list (the helper's short `grok agent stdio`) rejects when it cannot be read, never an empty list. Its
+    // titles are its own text; a session with none shows its id. It offers no action.
+    if (harness === 'grok') {
+      found = found.map(({ actions: _none, ...s }) => ({ ...s, title: cleanServerText(s.title, AGY_TITLE_LIMIT) || s.id }));
+    }
     // agy's titles are its own text (its first message): plain, one line, no control or invisible character.
     if (harness === 'agy') {
       found = found.map(({ actions: _none, ...s }) => ({ ...s, title: cleanServerText(s.title, AGY_TITLE_LIMIT) || AGY_UNTITLED }));
@@ -196,6 +206,7 @@ export async function runSessionAction(
   const sessionId = req.sessionId;
   if (harness === 'pi') throw new Error('Pi sessions cannot be archived or deleted');
   if (harness === 'agy') throw new Error(AGY_NO_SESSION_ACTIONS);
+  if (harness === 'grok') throw new Error(GROK_NO_SESSION_ACTIONS);
   const archived = req.archived === true;
   await refuseHeld(deps, projectId, harness, sessionId);
   if (action === 'delete') {

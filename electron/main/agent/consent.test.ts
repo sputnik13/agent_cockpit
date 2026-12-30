@@ -28,13 +28,14 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 describe('agent consent record', () => {
   it('is empty by default and backward-compatible with a settings file that lacks the key', () => {
-    expect(DEFAULT_SETTINGS.agentConsent).toEqual({ claude: [], codex: [], pi: [], agy: [] });
-    expect(normalizeSettings({ theme: 'solarized-light' }).agentConsent).toEqual({ claude: [], codex: [], pi: [], agy: [] });
+    expect(DEFAULT_SETTINGS.agentConsent).toEqual({ claude: [], codex: [], pi: [], agy: [], grok: [] });
+    expect(normalizeSettings({ theme: 'solarized-light' }).agentConsent).toEqual({ claude: [], codex: [], pi: [], agy: [], grok: [] });
     expect(normalizeSettings({ agentConsent: { claude: ['/a', 3, '', '/a'], codex: 'x' } }).agentConsent).toEqual({
       claude: ['/a'],
       codex: [],
       pi: [],
       agy: [],
+      grok: [],
     });
   });
 
@@ -83,7 +84,7 @@ describe('agent consent record', () => {
     // A record for a missing directory is ignored at launch.
     expect((await checkConsent(store, 'codex', b)).consented).toBe(false);
     removeConsent(store, 'codex', b);
-    expect(settings.agentConsent).toEqual({ claude: [a], codex: [], pi: [], agy: [] });
+    expect(settings.agentConsent).toEqual({ claude: [a], codex: [], pi: [], agy: [], grok: [] });
   });
 
   it('a renderer settings patch can never write the record', () => {

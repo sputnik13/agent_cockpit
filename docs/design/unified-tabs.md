@@ -411,14 +411,25 @@ One create path serves every host
     grok's list. Its tab is "Grok (terminal)" or "Grok · <title>"; the folder kept and the recent folder are the
     resolved real path. It offers no Resume in place, is never a hand-off target, and input broadcast cannot be
     turned on for it. Grok is remembered as used last after either kind of tab opened.
+  - *The older Cursor agent.* Only when no `grok` is found anywhere, `agent` is looked for in the same places and
+    taken only by its real path (nothing is run to ask): under `~/.grok/` it is the unified product, grok itself; in
+    the older, date-versioned Cursor CLI's install layout (`…/cursor-agent/versions/<version>/cursor-agent`) it is
+    that agent; anything else is another program. `cursor-agent` is never looked up. The older agent has no
+    `agent stdio` and takes an unknown word as a paid prompt, so it runs only in this terminal tab, as
+    `<exe> --resume <id>` (a new session's id main picks; an unused id starts a chat under exactly that id), with
+    the same approval and holder reads. It has no session list and its files are not read, so no earlier session is
+    listed, and a request naming one is refused. In the New agent dialog grok is offered for Open in terminal only: Start is unavailable with a sentence
+    saying the host has the older Cursor agent, which runs only in a terminal tab, and no model, approval or effort
+    is offered. Every native run of it (a start, a restore, the earlier-sessions list) is refused by the helper.
 - **A harness terminal on a remote host.** "Open in terminal" works on a remote project folder and on another
   connected host chosen in the dialog, for Claude, Codex, Pi and grok, new and resumed. For a host that is not
-  connected the button is disabled with "<host> is not connected: connect it first" (a waiting tab has no terminal
-  form). It is offered only where that host's mux daemon can respawn a pane, which is also what keeps a pane's spec
+  connected it opens a pending agent tab that waits for that host (see "A tab that waits for its host": "Open in
+  terminal" waits the same way), always for a new session, since no earlier one can be listed there. It is offered only where that host's mux daemon can respawn a pane, which is also what keeps a pane's spec
   for the holder reads. Everything is that host's: the approval (`remote:user@host:port:`, the directory resolved
   there), Pi's tool level (the record of the tabs there), grok's holder reads and list, and the executable, which
   the helper finds (`agent-which <claude|codex|pi|grok>`, under the login shell, nothing run; grok also in its two
-  install directories) and the pane runs by absolute path, stored as `exe` in its `resume_spec`. A harness not
+  install directories, and the older Cursor agent as `agent` by the same rule as here, answered apart as
+  `legacyCursorAgent` with an empty `path`, so an app that reads only `path` finds no grok there) and the pane runs by absolute path, stored as `exe` in its `resume_spec`. A harness not
   found there, a host that cannot be asked (a helper older than `agent-which` included) or a path a pane could not
   start refuses before any pane exists. A window on this computer as the project folder's host still runs by bare
   name, its spec unchanged. On a remote project folder, Resume in place is offered for Claude, Codex and Pi and
@@ -493,6 +504,17 @@ New agent dialog, "New <harness> in…" on a tab, or a hand-off) is accepted as 
   to waiting.
 - **Memory only**, like a waiting terminal tab: a pending agent tab has no record and no memory entry until
   its session starts, and is lost at quit and on a reload.
+- **"Open in terminal" waits the same way.** On a host the project is not connected to, the dialog's "Open in
+  terminal" opens the same pending agent tab, marked for the harness's own terminal UI (`pending.view:
+  'terminal'`; it reads "<Harness> opens in a terminal in <folder> when its host is connected."). It connects
+  only that presence, then checks the folder there and the approval (asked in the tab, its button "Open in
+  terminal"), exactly as above; then, instead of `agent:start`, main is asked for the window (`windows:create`
+  with `harnessTerminal`, the same request as "A harness window with no window to open it next to"), whose gate
+  (`guardHarnessSpec`: the daemon, the approval, the executable on that host, grok's one-writer rules) runs
+  before anything is created. The terminal tab takes the pending tab's place in the strip and its selection. A
+  refusal says main's sentence in the tab with Try again (an approval refusal shows the approval again); once
+  main made the window nothing is retried. It is always a new session: the dialog lists no earlier session of a
+  host that is down.
 
 ### Choosing a folder
 

@@ -17,6 +17,7 @@ import { findGrokExe } from './grokExe';
 import { terminalHeldSessions } from './terminalHolds';
 import { grokTerminalStarting, type GrokOpenDeps, type HarnessExe, type HarnessHost } from '../ipc/harnessTerminal';
 import { cleanHostPath, isLaunchableExe, unusableExe } from '@shared/agent/terminalCommand';
+import { cursorAgentTerminalOnly } from '@shared/agent/grok';
 import type { HarnessAvailability, HarnessId } from '@shared/agent/types';
 import { adapterFor } from './host/adapters';
 import { scrubHostEnv } from './hostEnv';
@@ -439,7 +440,7 @@ const remoteHelper = (remote: RemoteProvider): BrokerClient => {
  * is not found there, cannot be launched, or cannot be asked (a helper older than `agent-which` included).
  */
 const hostExe = async (remote: RemoteProvider, hostName: string, harness: HarnessId): Promise<HarnessExe> => {
-  let found: { exe: string; envPath?: unknown } | null;
+  let found: { exe: string; envPath?: unknown; legacyCursorAgent?: true } | null;
   try {
     found = await remoteHelper(remote).which(harness);
   } catch (err) {
@@ -449,7 +450,9 @@ const hostExe = async (remote: RemoteProvider, hostName: string, harness: Harnes
   const { exe } = found;
   if (!isLaunchableExe(exe)) throw new Error(unusableExe(harness));
   const path = cleanHostPath(found.envPath);
-  return path === undefined ? { exe } : { exe, path };
+  // Only grok's answer can name the older Cursor agent: it runs in a terminal tab only, with its own argv.
+  const legacy = harness === 'grok' && found.legacyCursorAgent === true ? { legacyCursorAgent: true as const } : {};
+  return path === undefined ? { exe, ...legacy } : { exe, path, ...legacy };
 };
 
 /** The name of a remote provider's host (`hostId` absent: the project folder's), for messages. */
@@ -487,10 +490,7 @@ export const grokOpenDeps = (projectId: string, hostId: string | undefined, prov
     };
   }
   return {
-    findExe: async () => {
-      const exe = await findGrokExe();
-      return exe === null ? null : { exe };
-    },
+    findExe: () => findGrokExe(),
     newId: () => randomUUID(),
     terminals: () => terminalHeldSessions(),
     brokers: () => agentManager.brokerSessions(projectId, hostId),
@@ -513,8 +513,9 @@ export const agentHostGrokAvailability = async (projectId: string, hostId?: stri
       timer = setTimeout(() => reject(new Error('the availability check did not finish')), HOST_AVAILABILITY_TIMEOUT_MS);
       timer.unref?.();
     });
-    await Promise.race([hostExe(remote, remoteHostName(projectId, hostId, remote), 'grok'), late]);
-    return { available: true };
+    const hostName = remoteHostName(projectId, hostId, remote);
+    const found = await Promise.race([hostExe(remote, hostName, 'grok'), late]);
+    return found.legacyCursorAgent ? { available: true, terminalOnly: cursorAgentTerminalOnly(hostName) } : { available: true };
   } catch (err) {
     return { available: false, reason: err instanceof Error ? err.message : String(err) };
   } finally {

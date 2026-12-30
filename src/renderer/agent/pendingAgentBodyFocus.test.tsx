@@ -39,3 +39,27 @@ describe('PendingAgentBody focus', () => {
     expect(row).toHaveFocus();
   });
 });
+
+describe('PendingAgentBody for the harness terminal UI (Open in terminal on a host that was down)', () => {
+  const terminal = (phase: NonNullable<HarnessTab['pending']>['phase'], error?: string): HarnessTab => ({
+    ...tab,
+    hostId: 'h2',
+    pending: { cwd: '/srv/app', phase, view: 'terminal', ...(error ? { error } : {}) },
+  });
+
+  it('says a terminal opens, and its button is Open in terminal (focused when shown)', () => {
+    render(<PendingAgentBody projectId="p1" tab={terminal('asking')} active />);
+    expect(screen.getByRole('heading')).toHaveTextContent('Open this session in a terminal?');
+    expect(screen.getByRole('button', { name: 'Open in terminal' })).toHaveFocus();
+  });
+
+  it('waiting and failing say the terminal, the failure with main’s reason and Try again', () => {
+    render(<PendingAgentBody projectId="p1" tab={terminal('waiting')} active={false} />);
+    expect(screen.getByRole('status')).toHaveTextContent('Claude opens in a terminal in /srv/app when its host is connected.');
+    cleanup();
+    render(<PendingAgentBody projectId="p1" tab={terminal('error', 'claude was not found there')} active={false} />);
+    expect(screen.getByRole('heading')).toHaveTextContent('Claude could not open in a terminal');
+    expect(screen.getByRole('alert')).toHaveTextContent('claude was not found there');
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+});

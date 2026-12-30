@@ -7,6 +7,20 @@
  * (`./terminalCommand.ts`); one conversation is in one of the two at a time (the one-writer rule, main's).
  */
 
+/**
+ * The helper's refusal of every native run (a start, a restore, a list) on a host whose only grok is the older,
+ * date-versioned Cursor agent (`errCursorAgentTerminalOnly` in `remote-helper/agent_grok.go`): it has no `agent stdio`
+ * and takes an unknown word as a paid prompt, so grok's argv is never run against it.
+ */
+export const CURSOR_AGENT_NATIVE_REFUSAL = 'this host has the older Cursor agent, which runs only in a terminal tab';
+
+/** Why Start is unavailable for grok on a host whose only grok is the older Cursor agent (`terminalOnly`). */
+export const cursorAgentTerminalOnly = (host: string): string =>
+  `${host} has the older Cursor agent, which runs only in a terminal tab: use Open in terminal.`;
+
+/** What the dialog says in place of the earlier-sessions list for the older Cursor agent. */
+export const CURSOR_AGENT_NO_LIST = 'Earlier sessions are not listed for the older Cursor agent: Open in terminal starts a new one.';
+
 /** The harness id grok is registered under. */
 export const GROK_HARNESS = 'grok' as const;
 export type GrokHarness = typeof GROK_HARNESS;

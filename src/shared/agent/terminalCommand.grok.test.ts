@@ -66,3 +66,27 @@ describe('grok stored spec (T3)', () => {
     expect(parseResumeSpec(json({ v: 1, harness: 'claude', sessionId: ID, cwd: '/w', exe: EXE }))).not.toHaveProperty('exe');
   });
 });
+
+describe('the older Cursor agent as grok (its own argv)', () => {
+  const AGENT = '/home/u/.local/bin/agent';
+  const legacy = (over: Partial<HarnessTerminalSpec> = {}): HarnessTerminalSpec => spec({ exe: AGENT, legacyCursorAgent: true, ...over });
+
+  it('is exactly the executable, --resume and the id, for a new and an earlier session: never -s or -r', () => {
+    expect(harnessTerminalTail(legacy({ newSessionId: ID }))).toEqual([AGENT, '--resume', ID]);
+    expect(harnessTerminalTail(legacy({ resume: ID }))).toEqual([AGENT, '--resume', ID]);
+  });
+
+  it('keeps every grok refusal, and is refused for any other harness or value', () => {
+    expect(() => harnessTerminalTail(legacy({}))).toThrow();
+    expect(() => harnessTerminalTail(legacy({ resume: 'not-a-uuid' }))).toThrow();
+    expect(() => harnessTerminalTail(legacy({ resume: ID, exe: 'agent' }))).toThrow(GROK_EXE_UNUSABLE);
+    expect(() => harnessTerminalTail({ harness: 'claude', cwd: '/w', resume: ID, legacyCursorAgent: true })).toThrow('older Cursor agent');
+    expect(() => harnessTerminalTail({ ...spec({ resume: ID }), legacyCursorAgent: false as unknown as true })).toThrow('older Cursor agent');
+  });
+
+  it('stores the same form as grok, with no new field: an older reader sees an ordinary grok spec', () => {
+    const bytes = new TextDecoder().decode(encodeResumeSpec(legacy({ newSessionId: ID })));
+    expect(bytes).toBe(`{"v":1,"harness":"grok","sessionId":"${ID}","cwd":"/w","exe":"${AGENT}"}`);
+    expect(parseResumeSpec(encodeResumeSpec(legacy({ resume: ID })))).toEqual({ harness: 'grok', resume: ID, cwd: '/w', exe: AGENT });
+  });
+});

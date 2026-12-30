@@ -47,6 +47,12 @@ export interface PendingAgent {
   waited?: true;
   /** Cockpit mux only: the started session takes a split of this daemon pane instead of a new window. */
   place?: AgentPanePlace;
+  /**
+   * The session opens as the harness's own terminal UI in a terminal tab (the New agent dialog's "Open in terminal"
+   * on a host that was not connected), never as a native pane: main creates the window (`windows:create` with
+   * `harnessTerminal`) and the terminal tab takes this tab's place.
+   */
+  view?: 'terminal';
 }
 
 /** Agent ids of pending tabs start with this; no real host id does. */

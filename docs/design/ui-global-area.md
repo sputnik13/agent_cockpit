@@ -137,7 +137,7 @@ Rules a panel must meet to be an all-projects panel:
    mark on a row (the here tag) or an optional filter the user turned on.
 2. Every row that concerns a project names it and carries its identity. An action on a row
    addresses that project explicitly and never "the active project".
-3. It shows what it cannot see. A project or host it has no data for is named in a coverage line
+3. It shows what it cannot see. A host it cannot reach is named in a coverage line
    with the action that would fix it, as the inbox does today.
 4. It has its own loading, empty and error states and never borrows a project panel's.
 
@@ -258,7 +258,7 @@ Rules a panel must meet to be an all-projects panel:
 | Surface | Loading | Empty | Error | Partial |
 | --- | --- | --- | --- | --- |
 | All projects area | restored from its record before first paint | hides itself when its last panel closes | unreadable record: defaults | not applicable |
-| Attention (docked) | as built: "Checking agent sessions…" | as built: "Nothing needs you." | as built: reason and Retry | as built: coverage line per host or project not seen |
+| Attention (docked) | as built: "Checking agent sessions…" | as built: "Nothing needs you." | as built: reason and Retry | as built: coverage line per host not connected |
 | Hosts | list from the store at once; "Reading hosts…" only before the first read | "No hosts yet", with Open Hosts… | per-row reason; an unreadable list: reason and Retry; a failed re-read keeps the rows with a line and Retry | per-row state |
 
 ### Accessibility

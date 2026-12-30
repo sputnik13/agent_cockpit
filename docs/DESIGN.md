@@ -1745,8 +1745,8 @@ an optional dock panel (Layout > Attention, or the popover's Dock). The Attentio
 project tab carry the needs count and an unseen dot; the status bar reads "N need you (M in this
 project)". Activating a row, or the jump chord once the active project has no other need,
 switches to that project and window and focuses its request card, activates no other dock panel,
-and the status bar says where it went. Projects with remembered agent tabs that are not
-connected are named on a coverage line with Connect. Structure, rules and IPC:
+and the status bar says where it went. A host that is not connected and has
+remembered agent tabs is named on a coverage line with Connect. Structure, rules and IPC:
 [docs/ARCHITECTURE.md](ARCHITECTURE.md) ("Attention Inbox").
 
 ### Hosts (persisted data)
@@ -2246,6 +2246,11 @@ are approved again after upgrading. A grok pane's stored spec (in the mux daemon
 main found it and re-validated on every read (absolute, at most 1024 characters, no control character, no "=").
 Claude, Codex and Pi specs keep their bytes. An older build reads a grok spec as no harness pane (no Resume, nothing
 started) and, for a pane on this computer, still counts the session it names as held. No table, migration or other key changes.
+A pane of the older Cursor agent (a host whose only grok is that agent, run as `<exe> --resume <id>` for a new id) stores exactly
+that form, with `exe` the `agent` path found: no field is added and none changes meaning, and whether the executable
+is the older agent is never stored (nothing resumes a grok pane in place; a reader that ever does must classify the
+executable again, never rebuild an argv from the spec). This build and every build that knows grok read it as a grok
+pane, which offers no Resume in place and holds its session; an older build reads it as any grok spec above.
 
 **Grok agent tabs.** A native grok session stores what every agent tab stores, with `grok` as the harness name, and
 adds one file. No table, migration or `config.json` key is added, and no stored form changes.

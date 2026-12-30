@@ -44,6 +44,8 @@ import { initAttentionVisibility } from './attentionVisibility';
 import { ProjectTabs } from '../shell/ProjectTabs';
 import { addStubPanel, mountDockview, watchActivation } from '../testing/dockviewHarness';
 import { PanelIds } from '../workspace/panelIds';
+import { useHostsStore } from '../hosts/hostsStore';
+import type { HostInfo } from '@shared/hosts';
 import { TooltipProvider } from '../ui';
 
 const project = (id: string, label: string, host?: string): ProjectInfo =>
@@ -300,14 +302,14 @@ describe('coverage (T23)', () => {
     render(<AttentionButton />);
     setInbox([], [{ projectId: 'p1', label: 'billing', host: 'host-b', hostId: 'h-b', agents: 1, state: 'disconnected' }]);
     const line = openPopover().querySelector('[data-inbox-coverage="host-b"]')!;
-    expect(line).toHaveTextContent('host-b is not connected: its agents are not listed (billing).');
+    expect(line).toHaveTextContent('host-b is not connected: its agents are not listed.');
     fireEvent.click(within(line as HTMLElement).getByRole('button', { name: 'Connect host-b' }));
     await waitFor(() => expect(api.windows.create).toHaveBeenCalledTimes(1));
     expect(api.windows.create.mock.calls[0]![0]).toMatchObject({ projectId: 'p1', hostId: 'h-b', connectOnly: true });
     expect(api.projects.connect).not.toHaveBeenCalled();
   });
 
-  it('names each host it cannot see, with the projects there, and Connect connects them', () => {
+  it('names each host that is not connected once, and Connect connects the projects with agents there', () => {
     render(<AttentionButton />);
     setInbox(
       [inboxItem({ projectId: 'p1', agentId: 'a' })],
@@ -318,7 +320,7 @@ describe('coverage (T23)', () => {
     );
     const pop = openPopover();
     const line = pop.querySelector('[data-inbox-coverage="build-box"]')!;
-    expect(line).toHaveTextContent('build-box is not connected: its agents are not listed (search, infra).');
+    expect(line).toHaveTextContent('build-box is not connected: its agents are not listed.');
     fireEvent.click(within(line as HTMLElement).getByRole('button', { name: 'Connect build-box' }));
     expect(api.projects.connect.mock.calls).toEqual([['p2'], ['p3']]);
     expect(activate).not.toHaveBeenCalled();
@@ -352,6 +354,33 @@ describe('coverage (T23)', () => {
     expect(screen.getByText('Nothing needs you.')).toBeInTheDocument();
     expect(document.querySelector('[data-inbox-coverage="build-box"]')).toHaveTextContent('build-box is not connected');
     expect(screen.getByRole('button', { name: 'Connecting…' })).toBeDisabled();
+  });
+});
+
+describe('coverage follows the host status, not a project status', () => {
+  const host = (over: Partial<HostInfo>): HostInfo =>
+    ({ hostId: 'h-bb', kind: 'remote', name: 'builder', state: 'connected', projectIds: ['p2', 'p3'], ...over }) as HostInfo;
+  const uncovered: InboxSnapshot['uncovered'] = [
+    { projectId: 'p2', label: 'search', host: 'build-box', agents: 2, state: 'disconnected' },
+    { projectId: 'p1', label: 'billing', host: 'build-box', hostId: 'h-bb', agents: 1, state: 'disconnected' },
+  ];
+  const lines = (): string[] => [...document.querySelectorAll('[data-inbox-coverage]')].map((l) => l.textContent ?? '');
+  afterEach(() => useHostsStore.setState({ hosts: [] }));
+
+  it('says nothing about a disconnected project on a connected host, or on this computer', () => {
+    useHostsStore.setState({ hosts: [host({}), host({ hostId: 'local', kind: 'local', name: 'This computer', projectIds: ['p4'] })] });
+    render(<AttentionPanel />);
+    setInbox([], [...uncovered, { projectId: 'p4', label: 'notes', host: 'local', agents: 1, state: 'disconnected' }]);
+    expect(lines()).toEqual([]);
+  });
+
+  it('shows one line under the Hosts list name while the host is down, and drops it when the host connects', () => {
+    useHostsStore.setState({ hosts: [host({ state: 'disconnected' })] });
+    render(<AttentionPanel />);
+    setInbox([], uncovered);
+    expect(lines()).toEqual(['builder is not connected: its agents are not listed.Connect builder']);
+    act(() => useHostsStore.setState({ hosts: [host({})] }));
+    expect(lines()).toEqual([]);
   });
 });
 

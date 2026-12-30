@@ -259,12 +259,17 @@ export class BrokerClient {
 
   /**
    * The executable of `harness` on this helper's host, or null. `envPath` is the PATH it was looked for with, as the
-   * helper sent it (unvalidated; absent from an older helper).
+   * helper sent it (unvalidated; absent from an older helper). For grok alone, a host whose only grok is the older
+   * Cursor agent answers no `path` and the agent's path as `legacyCursorAgent` (absent from an older helper, which
+   * never finds it): it comes back marked, for a terminal tab only.
    */
-  async which(harness: HarnessId): Promise<{ exe: string; envPath?: unknown } | null> {
+  async which(harness: HarnessId): Promise<{ exe: string; envPath?: unknown; legacyCursorAgent?: true } | null> {
     const r = await this.run(['agent-which', harness]);
     if (typeof r.path !== 'string') throw new BrokerError('protocol', 'agent-which answered with something else');
-    return r.path === '' ? null : { exe: r.path, envPath: r.envPath };
+    if (r.path !== '') return { exe: r.path, envPath: r.envPath };
+    const legacy = r.legacyCursorAgent;
+    if (harness === 'grok' && typeof legacy === 'string' && legacy !== '') return { exe: legacy, envPath: r.envPath, legacyCursorAgent: true };
+    return null;
   }
 
   async list(): Promise<BrokerListing[]> {

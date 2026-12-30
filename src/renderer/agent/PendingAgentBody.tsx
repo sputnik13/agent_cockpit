@@ -11,7 +11,8 @@ import type { HarnessTab } from './harnessStore';
 /**
  * Body of an agent tab that has no session host yet. While `asking` it holds the
  * "Start this session?" disclosure; nothing is started before Start. Cancel closes the tab. A tab that waits for
- * its host asks nothing; one whose folder is missing on its host, or whose start failed, says why (`error`).
+ * its host asks nothing; one whose folder is missing on its host, or whose start failed, says why (`error`). A tab
+ * for the harness's terminal UI (`pending.view === 'terminal'`) says so, and its Start opens that terminal.
  */
 export function PendingAgentBody({
   projectId,
@@ -30,6 +31,8 @@ export function PendingAgentBody({
   }, [active, phase]);
   if (!pending || !tab.harness) return null;
   const label = HARNESS_LABELS[tab.harness];
+  // "Open in terminal" on a host that was down: the same steps, but a terminal tab running the harness opens.
+  const terminal = pending.view === 'terminal';
   if (pending.phase === 'waiting' || pending.phase === 'checking' || pending.phase === 'starting') {
     return (
       <div
@@ -39,10 +42,14 @@ export function PendingAgentBody({
       >
         {/* While it waits, the workspace shows its host's offline card over this body. */}
         {pending.phase === 'waiting'
-          ? `${label} starts in ${pending.cwd} when its host is connected.`
+          ? terminal
+            ? `${label} opens in a terminal in ${pending.cwd} when its host is connected.`
+            : `${label} starts in ${pending.cwd} when its host is connected.`
           : pending.phase === 'checking'
             ? `Opening ${label}…`
-            : `Starting ${label}…`}
+            : terminal
+              ? `Opening ${label} in a terminal…`
+              : `Starting ${label}…`}
       </div>
     );
   }
@@ -50,7 +57,13 @@ export function PendingAgentBody({
     <div className="agent-font flex h-full items-center justify-center overflow-auto p-4" data-pending-agent={pending.phase}>
       <div className="flex max-w-xl flex-col gap-3">
         <h2 className="text-[length:calc(var(--mono-size)*1.08)] text-fg">
-          {pending.phase === 'error' ? `${label} could not start` : 'Start this session?'}
+          {pending.phase === 'error'
+            ? terminal
+              ? `${label} could not open in a terminal`
+              : `${label} could not start`
+            : terminal
+              ? 'Open this session in a terminal?'
+              : 'Start this session?'}
         </h2>
         <div className="text-[length:calc(var(--mono-size)*0.92)] text-dim">
           Directory <span className="break-all font-mono text-fg" data-pending-agent-dir>{pending.cwd}</span>
@@ -78,7 +91,7 @@ export function PendingAgentBody({
                 : startPending(projectId, tab.agentId))
             }
           >
-            {pending.phase === 'error' ? 'Try again' : 'Start'}
+            {pending.phase === 'error' ? 'Try again' : terminal ? 'Open in terminal' : 'Start'}
           </Button>
           <Button variant="default" onClick={() => cancelPending(projectId, tab.agentId)}>
             Cancel

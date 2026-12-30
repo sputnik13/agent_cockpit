@@ -18,7 +18,7 @@ comparison and a column in the matrix. How the matrix is kept true: [Keeping thi
 
 ## At a glance
 
-Matrix as of 2026-12-30, against `main` at `6d745e6f` (the Restart in place row: the change that added the typed `/restart`, from the code and its stand-in tests over the real helper, every harness; the other rows as of 2026-12-29 at `e8ed3ace`; the Grok column: the change that gave grok its native pane and the one that added its background and Send now controls, from the code and its stand-in tests; no grok was run for it): every cell was derived from the per-harness rows below and
+Matrix as of 2026-12-30, against `main` at `5640285c` for the Grok column's older Cursor agent note (the change that finds `agent` when no `grok` is found: from the code and its stand-in tests over the real helper; no real `agent` or `cursor-agent` was run), otherwise against `6d745e6f` (the Restart in place row: the change that added the typed `/restart`, from the code and its stand-in tests over the real helper, every harness; the other rows as of 2026-12-29 at `e8ed3ace`; the Grok column: the change that gave grok its native pane and the one that added its background and Send now controls, from the code and its stand-in tests; no grok was run for it): every cell was derived from the per-harness rows below and
 checked against the code (each adapter's `capabilities()` under `electron/main/agent/host/<harness>/`, the shared
 types in `src/shared/agent/`, the pane under `src/renderer/agent/`). Where the two disagreed the code won and the row
 below was corrected. One row per capability family; the detail and the evidence stay in the harness sections.
@@ -74,7 +74,7 @@ What the cockpit refuses below, per harness. The test compares each floor with i
 
 | Capability | Claude | Codex | Pi | agy | Grok | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| Start a new session | plumbing L | plumbing F | plumbing F | plumbing F | plumbing F | session id chosen by the cockpit |
+| Start a new session | plumbing L | plumbing F | plumbing F | plumbing F | plumbing F | session id chosen by the cockpit; Grok: none where the host has only the older Cursor agent (a terminal tab only) |
 | Resume an earlier session | control L | control F | control F | control F | control F | one writer per session; agy and Grok resume at Ask |
 | Restart, restore after reconnect | control L | control F | control F | control F | control F | same agent id; Claude revived live |
 | Restart in place (`/restart`) | pane F | pane F | pane F | pane F | pane F | the running harness stopped and resumed in the same tab: [restart in place](agent-pane-controls.md#restart-in-place) |
@@ -314,6 +314,9 @@ flowchart LR
 Inventoried on 2026-12-19 against `main` at `91afde4`.
 The [At a glance](#at-a-glance) matrix, the agy column of the comparison and rank 43 are as of 2026-12-29 against
 `main` at `e8ed3ace`, from these rows and the code (no harness was run for them).
+The Grok rows for the older Cursor agent (its terminal tab, no native start, no list) are as of 2026-12-30 against
+`main` at `5640285c` plus that change, from the code and stand-in tests; the older CLI's behaviour is the owner's
+probe of build 2026.12.29 (Linux, partly macOS); no real `agent` or `cursor-agent` was run for this document.
 The Codex Compact and Goal rows were re-verified on 2026-12-20 against `codex-cli` 0.178.0 (its generated
 schema, and a no-turn probe of the goal methods with a throwaway `CODEX_HOME`); the goal resume on 2026-12-22, the
 same way.
@@ -1193,8 +1196,9 @@ before this integration. No grok was run for this inventory, and no turn with a 
 | grok's own files | `~/.grok`, Claude settings grok imports | never written by any control | decided-against | the fake grok's home unchanged over the manager suite |
 | One writer | `session/load` answers -32600 `held_by_other_process` for a session another grok process holds | main decides first (brokers of every project, remembered tabs, terminal panes, starts under way; an unreadable source refuses); grok's own refusal fails the start naming the holder and the broker launched for it is stopped | plumbing | the fake grok over the real helper |
 | Version floor | `initialize`'s `_meta.agentVersion` | below `GROK_MIN_VERSION`, unreadable or another protocol version: refused, grok stopped | plumbing | tests |
-| Remote host, another host | runs there under that host's helper | that host's approval list, helper and holder reads; grok found on the login-shell `PATH`, then `~/.grok/bin`, then `~/.local/bin` | plumbing | the fake grok through the login-shell route |
+| Remote host, another host | runs there under that host's helper | that host's approval list, helper and holder reads; grok found on the login-shell `PATH`, then `~/.grok/bin`, then `~/.local/bin`, and only with no `grok` anywhere an `agent` there by its real path (see the older Cursor agent below) | plumbing | the fake grok through the login-shell route |
 | Terminal UI | `-s <uuid>`, `-r <uuid>` (a new session for an unknown id) | "Open in terminal"; main picks the id and the executable; an earlier session only after the holder and existence checks; no Resume in place | control | tests, stand-ins |
+| The older Cursor agent | the date-versioned Cursor CLI, found as `agent` only when no `grok` is found anywhere, by its real path (`…/cursor-agent/versions/<version>/cursor-agent`; an `agent` under `~/.grok/` is grok itself, any other is ignored; `cursor-agent` is never looked up); no `agent stdio`, no `-s`/`-r`, an unknown word is a paid prompt, `--resume <uuid>` starts or opens a chat under that id, no lock, no non-interactive list (new sessions only) | "Open in terminal" only, as `<exe> --resume <uuid>` (a new id main's), with the consent and holder reads of the terminal tab; no Start, no model, approval or effort, no earlier-sessions list (its files are not read); every native run (a start, a restore, the list) refused by the helper; `agent-which grok` answers it apart (`legacyCursorAgent`, empty `path`) | control | stand-ins over the real helper, on this computer and the remote route; no real `agent` or `cursor-agent` was run |
 
 ## Cross-harness comparison
 
@@ -1205,9 +1209,9 @@ cell, with how it was verified, is [At a glance](#at-a-glance); this table names
 
 | Capability | Claude mechanism | Codex mechanism | Pi mechanism | agy mechanism | Grok mechanism | Cockpit C / X / P / A / G | Parity |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Start, resume | `query`, `resume` | `thread/start`, `thread/resume` | `--session-id` | `session/new`, `session/load` | `session/new`, `session/load` | control / control / control / control / control | same |
+| Start, resume | `query`, `resume` | `thread/start`, `thread/resume` | `--session-id` | `session/new`, `session/load` | `session/new`, `session/load` (the older Cursor agent: none, a terminal tab only) | control / control / control / control / control | same |
 | Restart in place | a new binary, `resume` | a new app-server, `thread/resume` | a new Pi, `--session-id` | a new `agy acp`, `session/load` | a new `grok agent stdio`, `session/load` | pane / pane / pane / pane / pane | same (typed `/restart`; the restart rule in main) |
-| List earlier sessions | `listSessions` | `thread/list` | none (files on disk; helper read) | `session/list` (the helper's short `agy acp`) | `session/list` (the helper's short `grok agent stdio`) | control / control / control / control / control | same (P and A for an approved directory only) |
+| List earlier sessions | `listSessions` | `thread/list` | none (files on disk; helper read) | `session/list` (the helper's short `agy acp`) | `session/list` (the helper's short `grok agent stdio`; the older Cursor agent: none, nothing listed) | control / control / control / control / control | same (P and A for an approved directory only) |
 | History replay | `getSessionMessages` | `thread/items/list` | helper `agent-history pi` | `session/load` replay | `session/load` replay | plumbing / control / plumbing / plumbing / plumbing | same (C and P show the newest 200 messages; only X pages back on request, "Show earlier items") |
 | Send, interrupt | prompt iterable, `interrupt()` | `turn/start`, `turn/interrupt` | `prompt`, `clear_queue` + `abort` | `session/prompt`, `session/cancel` | `session/prompt`, `session/cancel` (`cancelSubagents: false`) | control / control / control / control / control | same |
 | Steer (Send now) | `priority: 'next'` | `turn/steer` | `steer` | a second open `session/prompt` | `_x.ai/interject` | control / control / control / control / control | same |
@@ -1248,7 +1252,9 @@ cell, with how it was verified, is [At a glance](#at-a-glance); this table names
 
 Grok is not ranked here. What its pane does not offer yet, each with its mechanism in [Grok](#grok-grok-agent-stdio):
 A usage meter, fork, rewind, compact, archive
-and delete, `/cd`, and Resume in place of its terminal tab.
+and delete, `/cd`, and Resume in place of its terminal tab. On a host with only the older Cursor agent: an
+earlier-sessions list (it has no non-interactive one; reading its chat files is not done) and a check that an earlier
+chat exists in the directory before it is opened.
 
 Ranked by value for the pane, with size (S, M, L). Every item keeps the
 [controls rules](agent-pane-controls.md#key-design-rationale): session-only, no write to the

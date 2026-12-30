@@ -17,6 +17,12 @@
  * is accepted at once, shows that host's offline card, and asks nothing until the presence is connected. Then the
  * folder is checked on that host (one that is missing ends the tab with the reason), and the approval is asked in
  * the tab. A waiting tab is memory only, like every pending tab.
+ *
+ * A TERMINAL VIEW (`pending.view === 'terminal'`, the dialog's "Open in terminal" on a host that is not connected):
+ * the same tab, the same wait, folder check and approval, but what opens is the harness's own terminal UI in a
+ * terminal tab on that host. Main creates the window (`windows:create` with `harnessTerminal`, which runs its harness
+ * gate: the approval on that host, the executable there, grok's one-writer rules) and the terminal tab takes this
+ * tab's place in the strip. It is always a new session: the dialog lists no earlier one while the host is down.
  */
 import { HARNESS_LABELS, isConsentRequired, type HarnessId } from '@shared/agent/types';
 import type { AgentPanePlace } from '@shared/agent/panes';
@@ -24,6 +30,8 @@ import { agentCockpit, useSessionStore } from '../providerClient';
 import { FOLDER_CHECK_DEFERRED } from '@shared/folders';
 import { reconnectPresence } from '../presence/reconnect';
 import { agentPresenceConnected, projectFolderHostOf } from './agentPresence';
+import { activeProjectIdOf } from '../workspace/navigationStore';
+import { harnessSpec, openHarnessTerminalOnHost } from '../workspace/twoViews';
 import { useWorkspaceTabsStore } from '../workspace/workspaceTabsStore';
 import { PENDING_AGENT_PREFIX, useHarnessStore } from './harnessStore';
 import { useDraftStore } from './draftStore';
@@ -55,6 +63,7 @@ const pendingTab = (projectId: string, id: string) =>
  * Open a pending tab for `harness` in `cwd` and resolve its consent. Returns the pending tab's agent id. `hostId`
  * names the host the session runs on; one that is the project folder's (or absent) is the project's own presence.
  * A host that is not connected is asked for at once (the attach a create does, no window made) and the tab waits.
+ * `view: 'terminal'` opens the session as the harness's terminal UI in a terminal tab instead of a native pane.
  */
 export function openPendingAgent(
   projectId: string,
@@ -62,6 +71,7 @@ export function openPendingAgent(
   cwd: string,
   place?: AgentPanePlace,
   hostId?: string | null,
+  view?: 'terminal',
 ): string {
   const id = nextPendingId();
   const home = projectFolderHostOf(projectId);
@@ -77,7 +87,13 @@ export function openPendingAgent(
       sessionId: null,
       cwd,
       ...(away ? { hostId: away } : {}),
-      pending: { cwd, phase: waits ? 'waiting' : 'checking', ...(waits ? { waited: true } : {}), ...(place ? { place } : {}) },
+      pending: {
+        cwd,
+        phase: waits ? 'waiting' : 'checking',
+        ...(waits ? { waited: true } : {}),
+        ...(place ? { place } : {}),
+        ...(view ? { view } : {}),
+      },
     },
     true,
   );
@@ -191,6 +207,10 @@ async function launchPending(projectId: string, id: string): Promise<void> {
   const { harness, title, hostId } = tab;
   const { cwd, place } = tab.pending;
   useHarnessStore.getState().patchPending(projectId, id, { phase: 'starting', error: '' });
+  if (tab.pending.view === 'terminal') {
+    await launchTerminal(projectId, id, harness, hostId ?? projectFolderHostOf(projectId), cwd, title);
+    return;
+  }
   let agentId: string;
   try {
     agentId = await agentCockpit.agent.start({ projectId, ...(hostId ? { hostId } : {}), cwd, harness, title, ...(place ? { place } : {}) });
@@ -213,6 +233,52 @@ async function launchPending(projectId: string, id: string): Promise<void> {
   useHarnessStore
     .getState()
     .replaceTab(projectId, id, { agentId, title, harness, sessionId: null, cwd, ...(hostId ? { hostId } : {}) });
+}
+
+/**
+ * Open the harness's terminal UI for pending tab `id` on `hostId`: main creates the window there (and refuses with
+ * its reason before creating anything), then the terminal tab takes the pending tab's place in the strip (and the
+ * selection, when the pending tab was the shown one) and the pending tab goes. A tab closed meanwhile leaves the
+ * terminal to the strip, unselected. Once main made the window nothing is retried (a retry would make a second one).
+ */
+async function launchTerminal(
+  projectId: string,
+  id: string,
+  harness: HarnessId,
+  hostId: string | null,
+  cwd: string,
+  title: string,
+): Promise<void> {
+  if (!hostId) {
+    useHarnessStore.getState().patchPending(projectId, id, { phase: 'error', error: 'The project folder’s host is not known yet.' });
+    return;
+  }
+  const pendingKey = `agent:${id}`;
+  const takePlace = (tabId: string): void => {
+    if (!pendingTab(projectId, id)) return;
+    // Order first, then the tab: one batch, so no render sees the terminal outside the pending tab's slot.
+    useWorkspaceTabsStore.getState().replaceKey(projectId, pendingKey, tabId);
+    useHarnessStore.getState().removeTab(projectId, id);
+  };
+  try {
+    await openHarnessTerminalOnHost(
+      projectId,
+      hostId,
+      harnessSpec(harness, cwd, null),
+      title,
+      () => activeProjectIdOf() === projectId,
+      takePlace,
+    );
+  } catch (e) {
+    if (!pendingTab(projectId, id)) return;
+    // Main refused before creating anything: the approval is not (or no longer) on record, so ask again.
+    if (isConsentRequired(e)) useHarnessStore.getState().patchPending(projectId, id, { phase: 'asking', error: '' });
+    else useHarnessStore.getState().patchPending(projectId, id, { phase: 'error', error: ipcErrorText(e) });
+    return;
+  }
+  // The window exists; its tab was not placed (the project is not on screen, or it is not listed yet): it joins the
+  // strip when it is listed.
+  if (pendingTab(projectId, id)) useHarnessStore.getState().removeTab(projectId, id);
 }
 
 /** Cancel / close of a pending tab: nothing to end, the tab just goes. */

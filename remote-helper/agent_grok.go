@@ -52,10 +52,9 @@ func grokEnv(base []string) []string {
 	return append(out, grokAskEnv)
 }
 
-// grokInstallDirs are the only places looked in when `grok` is not on PATH (a non-interactive ssh
+// grokInstallDirs are the only places looked in when a name is not on PATH (a non-interactive ssh
 // PATH may hold neither [P0]): grok's own install directory and ~/.local/bin, under the helper's
-// HOME. Nothing else on the disk is searched, and `agent`/`cursor-agent` (legacy names of the
-// same binary) are never looked up: `agent` is too generic a name to trust.
+// HOME. Nothing else on the disk is searched. `cursor-agent` is never looked up.
 func grokInstallDirs(home string) []string {
 	if !filepath.IsAbs(home) {
 		return nil
@@ -67,36 +66,115 @@ func grokInstallDirs(home string) []string {
 // errNoGrok is how a missing grok is told: fixed words, never a path.
 var errNoGrok = errors.New("grok was not found on this host")
 
-// findGrok is the binary a grok start runs, and its real path (recorded in the broker's meta: the
-// real path is the versioned agent host, so a self-update between starts shows as a changed path).
-// exec.LookPath first; then grokInstallDirs, taking the first `grok` that resolves to a regular,
-// executable file. The found path (not the real one) is what is exec'd, directly, so an alias or a
-// shell function never applies.
-func findGrok(home string) (bin, real string, err error) {
+// errCursorAgentTerminalOnly refuses every native run (a broker start, a one-shot list, agent-start) on a host whose
+// only grok is the older, date-versioned Cursor agent: it has no `agent stdio` and takes an unknown word as a paid
+// prompt, so grok's argv is never run against it. CURSOR_AGENT_NATIVE_REFUSAL in src/shared/agent/grok.ts.
+var errCursorAgentTerminalOnly = errors.New("this host has the older Cursor agent, which runs only in a terminal tab")
+
+// grokCandidates are the paths a name is looked for at, in order: exec.LookPath, then grokInstallDirs.
+func grokCandidates(name, home string) []string {
 	candidates := []string{}
-	if p, err := exec.LookPath("grok"); err == nil {
+	if p, err := exec.LookPath(name); err == nil {
 		candidates = append(candidates, p)
 	}
 	for _, d := range grokInstallDirs(home) {
-		candidates = append(candidates, filepath.Join(d, "grok"))
+		candidates = append(candidates, filepath.Join(d, name))
 	}
-	for _, c := range candidates {
-		r, err := filepath.EvalSymlinks(c)
-		if err != nil {
-			continue
+	return candidates
+}
+
+// executableAt is a candidate as it is exec'd (absolute, never resolved) and its real path, when it resolves to a
+// regular, executable file.
+func executableAt(c string) (bin, real string, ok bool) {
+	r, err := filepath.EvalSymlinks(c)
+	if err != nil {
+		return "", "", false
+	}
+	fi, err := os.Stat(r)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+		return "", "", false
+	}
+	if !filepath.IsAbs(c) { // LookPath may answer a relative path for a relative PATH entry
+		if abs, err := filepath.Abs(c); err == nil {
+			c = abs
 		}
-		fi, err := os.Stat(r)
-		if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
-			continue
+	}
+	return c, r, true
+}
+
+// agentKind is what a found `agent` is, from its real path alone (it is never run to ask).
+type agentKind int
+
+const (
+	agentNotGrok   agentKind = iota // a generic name: anything else is ignored
+	agentUnified                    // the unified product (grok itself): its real path is under <home>/.grok/
+	agentCursorOld                  // the older Cursor agent: <...>/cursor-agent/versions/<version>/cursor-agent
+)
+
+// classifyAgent tells an `agent` by where its real path lies. The legacy layout's version directory starts with a
+// digit (its builds are date-versioned). TS: classifyAgentReal in electron/main/agent/grokExe.ts.
+func classifyAgent(real, home string) agentKind {
+	if filepath.IsAbs(home) {
+		homes := []string{filepath.Clean(home)}
+		if r, err := filepath.EvalSymlinks(home); err == nil {
+			homes = append(homes, r)
 		}
-		if !filepath.IsAbs(c) { // LookPath may answer a relative path for a relative PATH entry
-			if abs, err := filepath.Abs(c); err == nil {
-				c = abs
+		for _, h := range homes {
+			if strings.HasPrefix(real, filepath.Join(h, ".grok")+string(filepath.Separator)) {
+				return agentUnified
 			}
 		}
-		return c, r, nil
 	}
-	return "", "", errNoGrok
+	if filepath.Base(real) != "cursor-agent" {
+		return agentNotGrok
+	}
+	version := filepath.Dir(real)
+	versions := filepath.Dir(version)
+	v := filepath.Base(version)
+	if filepath.Base(versions) != "versions" || filepath.Base(filepath.Dir(versions)) != "cursor-agent" || v == "" || v[0] < '0' || v[0] > '9' {
+		return agentNotGrok
+	}
+	return agentCursorOld
+}
+
+// findGrokInstall is the grok of this host by the executable rule: `grok` first (PATH, then grokInstallDirs, the first
+// regular, executable file); only when no `grok` is found anywhere, `agent` in the same places, taken only when its
+// real path says what it is (classifyAgent): the unified product is grok; the older Cursor agent is found but
+// `legacy` (a terminal tab only). Nothing is run.
+func findGrokInstall(home string) (bin, real string, legacy bool, err error) {
+	for _, c := range grokCandidates("grok", home) {
+		if b, r, ok := executableAt(c); ok {
+			return b, r, false, nil
+		}
+	}
+	for _, c := range grokCandidates("agent", home) {
+		b, r, ok := executableAt(c)
+		if !ok {
+			continue
+		}
+		switch classifyAgent(r, home) {
+		case agentUnified:
+			return b, r, false, nil
+		case agentCursorOld:
+			return b, r, true, nil
+		}
+	}
+	return "", "", false, errNoGrok
+}
+
+// findGrok is the binary a native grok start runs (a broker, a one-shot), and its real path (recorded in the broker's
+// meta: the real path is the versioned agent host, so a self-update between starts shows as a changed path). The
+// found path (not the real one) is what is exec'd, directly, so an alias or a shell function never applies. A host
+// whose only grok is the older Cursor agent is refused (errCursorAgentTerminalOnly): it is never run with grok's argv.
+func findGrok(home string) (bin, real string, err error) {
+	bin, real, legacy, err := findGrokInstall(home)
+	if err != nil {
+		return "", "", err
+	}
+	if legacy {
+		return "", "", errCursorAgentTerminalOnly
+	}
+	return bin, real, nil
 }
 
 // harnessBinary is the binary a broker or a one-shot starts for a harness, and its real path when

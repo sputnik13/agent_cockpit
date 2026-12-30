@@ -11,6 +11,8 @@ import {
   type HarnessId,
 } from '@shared/agent/types';
 import { GROK_EXE_UNUSABLE, isLaunchableExe } from '@shared/agent/terminalCommand';
+import { cursorAgentTerminalOnly } from '@shared/agent/grok';
+import { LOCAL_HOST_NAME } from '@shared/hosts';
 import { SESSION_ACTIONS, withActions, type AgentSessionAction } from '@shared/agent/sessionActions';
 import { findGrokExe, GROK_NOT_FOUND } from './grokExe';
 import { adapterFor } from './host/adapters';
@@ -65,14 +67,15 @@ const UNFINISHED = { available: false as const, reason: 'the availability check 
 
 /**
  * Grok's availability is the executable rule, with no binary run (its adapter's probe runs nothing either: grok's
- * version is checked by a session's own start). It never rejects, so a failure here leaves the other harnesses'
- * answer as it is.
+ * version is checked by a session's own start). The older Cursor agent is available for a terminal tab only
+ * (`terminalOnly`). It never rejects, so a failure here leaves the other harnesses' answer as it is.
  */
 async function probeGrok(): Promise<HarnessAvailability> {
   try {
-    const exe = await findGrokExe();
-    if (exe === null) return { available: false, reason: GROK_NOT_FOUND };
-    return isLaunchableExe(exe) ? { available: true } : { available: false, reason: GROK_EXE_UNUSABLE };
+    const found = await findGrokExe();
+    if (found === null) return { available: false, reason: GROK_NOT_FOUND };
+    if (!isLaunchableExe(found.exe)) return { available: false, reason: GROK_EXE_UNUSABLE };
+    return found.legacyCursorAgent ? { available: true, terminalOnly: cursorAgentTerminalOnly(LOCAL_HOST_NAME) } : { available: true };
   } catch {
     return UNFINISHED;
   }

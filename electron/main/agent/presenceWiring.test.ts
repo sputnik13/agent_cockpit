@@ -104,6 +104,7 @@ import { terminalScopeId } from '@shared/hostProject/scope';
 import { addProject, updateProject } from '../store/projects';
 import { closeDb } from '../store/sqlite';
 import { isConsentRequired } from '@shared/agent/types';
+import { cursorAgentTerminalOnly } from '@shared/agent/grok';
 import { loadSettings, saveSettings } from '../config';
 import { LOCAL_SCOPE, recordConsent } from './consent';
 import { GROK_IN_TERMINAL, GROK_SESSIONS_UNREADABLE } from './brokerManager';
@@ -426,6 +427,28 @@ describe('agent wiring by presence: a harness terminal window on a remote host (
     await expect(agentHostGrokAvailability(projectId, HOST_B)).resolves.toMatchObject({ available: false, reason: expect.stringMatching(/not found/) });
     h.sessions.delete(terminalScopeId(projectId, HOST_B, 'local'));
     await expect(agentHostGrokAvailability(projectId, HOST_B)).resolves.toEqual({ available: false, reason: NOT_CONNECTED_THERE });
+    expect(h.localHelperAsked).toBe(0);
+  });
+
+  it("takes the older Cursor agent a host's helper names apart: grok's only, for a terminal tab only", async () => {
+    presentOnB();
+    const legacy = (harnessPath: string): void => {
+      answer('');
+      hostB.answers = { 'agent-which': { path: harnessPath, legacyCursorAgent: '/home/u/.local/bin/agent', envPath: '/usr/bin' } };
+    };
+    legacy('');
+    const deps = grokOpenDeps(projectId, HOST_B, hostB);
+    await expect(deps.findExe()).resolves.toEqual({ exe: '/home/u/.local/bin/agent', path: '/usr/bin', legacyCursorAgent: true });
+    await expect(agentHostGrokAvailability(projectId, HOST_B)).resolves.toEqual({
+      available: true,
+      terminalOnly: cursorAgentTerminalOnly(KEY_B),
+    });
+    // Another harness never takes it: no path is not found, whatever else the answer holds.
+    const host = harnessHostFor(projectId, HOST_B, hostB)!;
+    await expect(host.findExe('claude')).rejects.toThrow(/claude was not found on/);
+    // A path beside it (a newer helper that found grok after all) is grok, with no legacy mark.
+    legacy('/home/u/.grok/bin/grok');
+    await expect(deps.findExe()).resolves.toEqual({ exe: '/home/u/.grok/bin/grok', path: '/usr/bin' });
     expect(h.localHelperAsked).toBe(0);
   });
 });

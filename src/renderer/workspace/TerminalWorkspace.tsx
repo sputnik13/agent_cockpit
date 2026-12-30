@@ -1368,7 +1368,12 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
               {...(waitingActive
                 ? { waitingFor: `A new terminal in ${waitingActive.directory} opens here when ${activeHostName} is connected.` }
                 : agentWaiting?.pending
-                  ? { waitingFor: `A new ${agentWaiting.title} session in ${agentWaiting.pending.cwd} starts here when ${activeHostName} is connected.` }
+                  ? {
+                      waitingFor:
+                        agentWaiting.pending.view === 'terminal'
+                          ? `A new ${agentWaiting.title} session in ${agentWaiting.pending.cwd} opens here in a terminal when ${activeHostName} is connected.`
+                          : `A new ${agentWaiting.title} session in ${agentWaiting.pending.cwd} starts here when ${activeHostName} is connected.`,
+                    }
                   : {})}
               others={strip.tabs
                 .filter((t) => t.id !== activeTab?.id && (t.host ? t.host.hostId === activeHostId : activeHostId === homeHostId))
@@ -1495,6 +1500,8 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
           }}
           // A host that is not connected: the tab opens at once and waits for it (agent/pendingAgent.ts).
           onWait={(harness, hostId, cwd) => openPendingAgent(projectId, harness, cwd, undefined, hostId)}
+          // "Open in terminal" on such a host: the same waiting tab, which opens the harness in a terminal there.
+          onWaitInTerminal={(harness, hostId, cwd) => openPendingAgent(projectId, harness, cwd, undefined, hostId, 'terminal')}
           shownSessions={shown}
           onShow={(tabId) => strip.select(tabId)}
           tabFolder={here}

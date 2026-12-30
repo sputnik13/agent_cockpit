@@ -1,7 +1,7 @@
 /**
  * The attention inbox's list (docs/design/ui-host-project-model.md "Attention inbox"): one component in two
  * places, the top-bar popover and the optional dock panel. Three sections (Needs you, longest wait first; Problems
- * and Finished, newest first), one row per item, a coverage line per project it cannot see, and the empty state.
+ * and Finished, newest first), one row per item, a coverage line per host that is not connected, and the empty state.
  *
  * A row is one button (activating it jumps to the window); problems and finished items have a Dismiss button
  * beside it. There is no approve or deny here: a request is answered on its card. Keys: Up and Down move between
@@ -19,6 +19,8 @@ import {
 } from '@shared/agent/inbox';
 import { Badge, Button, StateBlock, cn } from '../ui';
 import { HarnessIcon } from '../agent/HarnessIcon';
+import { useHostsStore } from '../hosts/hostsStore';
+import type { HostInfo } from '@shared/hosts';
 import { clearFinished, dismissInboxItem, loadInbox, useInboxStore } from '../agent/inboxStore';
 import { useAttentionStore } from '../agent/attentionStore';
 import { agentCockpit, useProjectsStore } from '../providerClient';
@@ -212,11 +214,30 @@ export function liveSessionCount(
   return n;
 }
 
-/** Group the projects the inbox cannot see by host, for one coverage line per host. */
-export function coverageByHost(uncovered: readonly InboxUncovered[]): Array<{ host: string; projects: InboxUncovered[] }> {
-  const byHost = new Map<string, InboxUncovered[]>();
-  for (const u of uncovered) byHost.set(u.host, [...(byHost.get(u.host) ?? []), u]);
-  return [...byHost].map(([host, projects]) => ({ host, projects }));
+/** A host that is not connected, with the presences on it whose agents the inbox cannot list. */
+export interface CoverageHost {
+  /** The host's id when the Hosts list has it, else the name main sent. */
+  key: string;
+  name: string;
+  projects: InboxUncovered[];
+}
+
+/**
+ * One coverage line per host that is itself not connected. The status is the HOST's own (the Hosts list, as the Hosts
+ * panel shows it), not a project's: a host that is up through any project gets no line, and this computer never does.
+ * A host the list does not have (not read yet) keeps its line.
+ */
+export function coverageByHost(uncovered: readonly InboxUncovered[], hosts: readonly HostInfo[]): CoverageHost[] {
+  const byHost = new Map<string, CoverageHost>();
+  for (const u of uncovered) {
+    const info = hosts.find((h) => (u.hostId === undefined ? h.projectIds.includes(u.projectId) : h.hostId === u.hostId));
+    if (info ? info.kind === 'local' || info.state === 'connected' : u.host === 'local') continue;
+    const key = info?.hostId ?? u.host;
+    const line = byHost.get(key) ?? { key, name: info?.name ?? u.host, projects: [] };
+    line.projects.push(u);
+    byHost.set(key, line);
+  }
+  return [...byHost.values()];
 }
 
 /**
@@ -239,12 +260,10 @@ export async function connectUncovered(projects: readonly InboxUncovered[]): Pro
   );
 }
 
-function CoverageLine({ host, projects }: { host: string; projects: InboxUncovered[] }): JSX.Element {
+function CoverageLine({ name, projects }: { name: string; projects: InboxUncovered[] }): JSX.Element {
   const [busy, setBusy] = useState(false);
   const [failures, setFailures] = useState<string[]>([]);
   const connecting = busy || projects.every((p) => p.state === 'connecting' || p.state === 'reconnecting');
-  const where = host === 'local' ? 'This computer' : host;
-  const names = projects.map((p) => p.label).join(', ');
   const run = (): void => {
     setBusy(true);
     setFailures([]);
@@ -254,22 +273,12 @@ function CoverageLine({ host, projects }: { host: string; projects: InboxUncover
     });
   };
   return (
-    <div className="border-t border-edge px-[10px] py-[6px] text-[11px] text-dim" data-inbox-coverage={host}>
+    <div className="border-t border-edge px-[10px] py-[6px] text-[11px] text-dim" data-inbox-coverage={name}>
       <div className="flex items-center gap-[8px]">
         <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-removed" />
-        <span className="min-w-0 flex-1">
-          {host === 'local' ? (
-            <>
-              {where}: {names} {projects.length === 1 ? 'is' : 'are'} not open; {projects.length === 1 ? 'its' : 'their'} agents are not listed.
-            </>
-          ) : (
-            <>
-              {where} is not connected: its agents are not listed ({names}).
-            </>
-          )}
-        </span>
+        <span className="min-w-0 flex-1">{name} is not connected: its agents are not listed.</span>
         <Button size="sm" variant="ghost" disabled={connecting} onClick={run}>
-          {connecting ? 'Connecting…' : failures.length > 0 ? 'Try again' : host === 'local' ? 'Open' : `Connect ${host}`}
+          {connecting ? 'Connecting…' : failures.length > 0 ? 'Try again' : `Connect ${name}`}
         </Button>
       </div>
       {failures.length > 0 ? (
@@ -306,6 +315,7 @@ function onListKey(e: ReactKeyboardEvent<HTMLDivElement>, items: readonly InboxI
 export function InboxList({ surface, onJumped, onDock, markHere = false }: InboxListProps): JSX.Element {
   const items = useInboxStore((s) => s.items);
   const uncovered = useInboxStore((s) => s.uncovered);
+  const hosts = useHostsStore((s) => s.hosts);
   const loaded = useInboxStore((s) => s.loaded);
   const error = useInboxStore((s) => s.error);
   const activeId = useProjectsStore((s) => s.activeId);
@@ -400,7 +410,7 @@ export function InboxList({ surface, onJumped, onDock, markHere = false }: Inbox
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">{body}</div>
       {loaded
-        ? coverageByHost(shownUncovered).map(({ host, projects }) => <CoverageLine key={host} host={host} projects={projects} />)
+        ? coverageByHost(shownUncovered, hosts).map(({ key, name, projects }) => <CoverageLine key={key} name={name} projects={projects} />)
         : null}
     </div>
   );

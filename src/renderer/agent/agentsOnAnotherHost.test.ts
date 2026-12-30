@@ -25,13 +25,16 @@ const api = vi.hoisted(() => {
     },
     windows: { list: vi.fn(), onChanged: vi.fn(() => () => undefined), create: vi.fn() },
     folders: { check: vi.fn() },
+    muxSessions: { topology: vi.fn() },
+    terminal: { harnessInfo: vi.fn() },
   };
   (globalThis as unknown as { window: Record<string, unknown> }).window.api = fake;
   return fake;
 });
 
 import { useSessionStore } from '../providerClient';
-import { localProject, seedProjects } from '../testing/locationFixtures';
+import { localProject, seedProjects, terminalOn } from '../testing/locationFixtures';
+import { offHomeTabId } from '../windows/offHomeTabs';
 import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
 import { applyScopeStatus } from '../windows/scopeStatusStore';
 import { useWorkspaceTabsStore } from '../workspace/workspaceTabsStore';
@@ -84,6 +87,8 @@ beforeEach(() => {
   api.windows.list.mockReset().mockResolvedValue([]);
   api.windows.create.mockReset().mockResolvedValue({ ok: false, reason: 'host-not-connected', message: 'build-box could not be reached.' });
   api.folders.check.mockReset().mockResolvedValue({ ok: true, git: null });
+  api.muxSessions.topology.mockReset().mockRejectedValue(new Error('no topology in this test'));
+  api.terminal.harnessInfo.mockReset().mockResolvedValue(null);
 });
 
 describe('which presence an agent tab is on', () => {
@@ -378,5 +383,92 @@ describe('T-CH19 (agent): a new agent tab for a host that is down waits, starts 
     expect(api.windows.create).not.toHaveBeenCalled();
     expect(api.folders.check).not.toHaveBeenCalled();
     expect(api.agent.consentCheck).toHaveBeenCalledWith('codex', '/srv/app', P, AWAY);
+  });
+});
+
+describe('"Open in terminal" on a host that is down: the waiting tab opens the harness in a terminal there', () => {
+  const record = terminalOn(P, AWAY, '/srv/app', 'rec-1');
+  const terminalTab = offHomeTabId(record);
+  /** Main: a connect alone is refused while the host is down; a create with a harness makes the window. */
+  const mainCreates = (refusal?: { reason: string; message: string }): void =>
+    void api.windows.create.mockImplementation(async (req: { connectOnly?: boolean }) =>
+      req.connectOnly
+        ? { ok: false, reason: 'host-not-connected', message: 'build-box could not be reached.' }
+        : refusal
+          ? { ok: false, ...refusal }
+          : { ok: true, kind: 'terminal', hostId: AWAY, scopeId: S2, directory: '/srv/app', terminalId: record.backendRef, window: record },
+    );
+  const harnessCreates = (): unknown[] => api.windows.create.mock.calls.filter(([req]) => (req as { harnessTerminal?: unknown }).harnessTerminal);
+  beforeEach(() => {
+    api.agent.list.mockResolvedValue([]);
+    mainCreates();
+  });
+
+  it('waits like a native tab (the connect asked for, nothing else); on connect: folder, approval, then main creates the harness window there', async () => {
+    home('connected');
+    const id = openPendingAgent(P, 'codex', '/srv/app', undefined, AWAY, 'terminal');
+    useWorkspaceTabsStore.getState().setOrder(P, ['term:mux:e:@1', `agent:${id}`, 'agent:a-other']);
+    useWorkspaceTabsStore.getState().setActive(P, `agent:${id}`);
+    await flush();
+    expect(tabs()).toMatchObject([{ agentId: id, hostId: AWAY, pending: { phase: 'waiting', waited: true, view: 'terminal' } }]);
+    expect(api.windows.create).toHaveBeenCalledWith({ projectId: P, hostId: AWAY, kind: 'terminal', directory: '/srv/app', connectOnly: true });
+    expect(harnessCreates()).toEqual([]);
+    expect(api.agent.consentCheck).not.toHaveBeenCalled();
+    const order: string[] = [];
+    api.folders.check.mockImplementation(async () => (order.push('folder'), { ok: true, git: null }));
+    api.agent.consentCheck.mockImplementation(async () => (order.push('consent'), { consented: true, path: '/srv/app' }));
+    away('connected');
+    await vi.waitFor(() => expect(ids()).toEqual([]));
+    expect(order).toEqual(['folder', 'consent']);
+    expect(api.folders.check).toHaveBeenCalledWith({ projectId: P, hostId: AWAY, path: '/srv/app' });
+    expect(api.agent.consentCheck).toHaveBeenCalledWith('codex', '/srv/app', P, AWAY);
+    // Main creates the window on THAT host, running the harness (its gate checks the approval and the executable there).
+    expect(harnessCreates()).toEqual([[{ projectId: P, hostId: AWAY, kind: 'terminal', directory: '/srv/app', harnessTerminal: { harness: 'codex' } }]]);
+    // No native session was started, and the terminal tab took the pending tab's place and the selection.
+    expect(api.agent.start).not.toHaveBeenCalled();
+    expect(useWorkspaceTabsStore.getState().byProject[P]).toMatchObject({ order: ['term:mux:e:@1', terminalTab, 'agent:a-other'], active: terminalTab });
+  });
+
+  it('an unapproved folder is asked about IN THE TAB; its button records the approval for that host, then main creates the window', async () => {
+    home('connected');
+    api.agent.consentCheck.mockResolvedValue({ consented: false, path: '/srv/app' });
+    const id = openPendingAgent(P, 'claude', '/srv/app', undefined, AWAY, 'terminal');
+    away('connected');
+    await vi.waitFor(() => expect(tabs()[0]?.pending?.phase).toBe('asking'));
+    expect(harnessCreates()).toEqual([]);
+    await startPending(P, id);
+    expect(api.agent.consentRecord).toHaveBeenCalledWith('claude', '/srv/app', P, AWAY);
+    expect(harnessCreates()).toEqual([
+      [{ projectId: P, hostId: AWAY, kind: 'terminal', directory: '/srv/app', harnessTerminal: { harness: 'claude', newSessionId: expect.any(String) } }],
+    ]);
+    expect(ids()).toEqual([]);
+    expect(api.agent.start).not.toHaveBeenCalled();
+  });
+
+  it('main refusing the window says why in the tab with Try again (asked again from the approval); a consent refusal asks again', async () => {
+    home('connected');
+    mainCreates({ reason: 'failed', message: 'The terminal could not be opened on build-box: codex was not found there.' });
+    const id = openPendingAgent(P, 'codex', '/srv/app', undefined, AWAY, 'terminal');
+    away('connected');
+    await vi.waitFor(() => expect(tabs()[0]?.pending?.phase).toBe('error'));
+    expect(tabs()[0]?.pending?.error).toBe('The terminal could not be opened on build-box: codex was not found there.');
+    mainCreates({ reason: 'agent-consent-required', message: 'agent-consent-required: /srv/app is not approved for codex' });
+    await resolvePending(P, id);
+    expect(tabs()[0]?.pending).toMatchObject({ phase: 'asking', error: '' });
+    mainCreates();
+    await startPending(P, id);
+    expect(ids()).toEqual([]);
+    expect(harnessCreates()).toHaveLength(3);
+  });
+
+  it('a waiting terminal tab closed before its host connects creates nothing', async () => {
+    home('connected');
+    const id = openPendingAgent(P, 'grok', '/srv/app', undefined, AWAY, 'terminal');
+    await flush();
+    cancelPending(P, id);
+    away('connected');
+    await flush();
+    expect(harnessCreates()).toEqual([]);
+    expect(api.agent.consentCheck).not.toHaveBeenCalled();
   });
 });

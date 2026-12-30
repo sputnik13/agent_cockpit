@@ -2180,6 +2180,18 @@ picks a new id and the executable (`agent/grokExe.ts`, nothing run); the argv is
 stored spec (with `exe`) is at most 4096 bytes. No resume in place, no hand-off into a grok pane
 (`MuxTopologyPane.vendor`), no broadcast into one. An executable with "=" would be read by `env` as a variable.
 
+**The older Cursor agent (owner, 2026-12-30):** only when no `grok` is found anywhere, `agent` is looked for in the
+same places (main `findGrokExe`, helper `findGrokInstall`, one rule) and classified by its REAL path, never run:
+under `<home>/.grok/` it is grok; `…/cursor-agent/versions/<digit…>/cursor-agent` is the older, date-versioned Cursor
+agent (`legacyCursorAgent`); anything else is ignored; `cursor-agent` is never looked up. It has no `agent stdio` and
+takes an unknown word as a PAID prompt, so it runs only as a terminal tab, argv exactly `[exe, '--resume', uuid]`
+(main's new id only: a request naming an earlier session is refused, `GROK_NO_EARLIER_SESSION`, since no list can
+confirm it and a wrong id or folder silently opens an empty chat), and every native run is refused
+by the helper (`findGrok` → `errCursorAgentTerminalOnly`: broker, `agent-start`, the one-shot `agent-threads grok`).
+`agent-which grok` answers it as `legacyCursorAgent` with `path: ""`, so an app that reads only `path` sees "not
+found"; the dialog shows `terminalOnly` (Start unavailable, no list, no native options). The stored spec keeps the
+grok form; the legacy mark is never stored.
+
 **A turn grok starts by itself** is read by the helper from a turn's own update with no client prompt open
 (`grokTurnUpdates`). `tool_call_update` is NOT in that set: after a load of a session that had a background command
 grok sends that command's completed update with no turn and no `turn_completed` behind it, and read as a start it
@@ -2199,13 +2211,15 @@ by the load window; judged as live it stopped every restore. After an Interrupt 
 **Do NOT** store a grok default or level other than Ask, send `_meta.autoMode`/`yoloMode` or a `GROK_*` variable from
 main, answer an "always" option, let the renderer name a terminal id or executable, add an argv flag, write grok's
 config or trust files, return `[]` for a list or holder read that failed, drop either side of the one-writer check or
-key it by project, drop a source of `grokTerminals` or answer `starting: () => false` in `grokOpenDeps`, write
+key it by project, drop a source of `grokTerminals` or answer `starting: () => false` in `grokOpenDeps`, run grok's
+argv or any grok subcommand against the older Cursor agent, run an `agent` to tell what it is, take an `agent` while a
+`grok` is found, look up `cursor-agent`, read `~/.cursor`, put the older agent's path in `agent-which`'s `path`, write
 `halted` for a refusal `isHeldForNow` names, add a view switch for grok, put `tool_call_update` back in `grokTurnUpdates`, exempt a tool by its
 title alone or bound a child's replay by the load window, or add a grok terminal Resume without the existence and holder checks.
-**Regression check:** `npx vitest run grok electron/main/agent/harnessExhaustive.test.ts
+**Regression check:** `npx vitest run grok electron/main/agent/cursorAgentLegacy.test.ts electron/main/agent/harnessExhaustive.test.ts
 electron/main/agent/presenceWiring.test.ts electron/main/windows/createWindow.test.ts electron/main/ipc/terminalCreationWiring electron/main/agent/ipc.test.ts
 src/shared/agent/restartGate.test.ts src/shared/agent/permissions.test.ts electron/main/agent/permissionRecord.test.ts
-src/renderer/agent/AgentLauncher.test.tsx src/renderer/workspace`, `cd remote-helper && go test -run 'Grok' ./...`
+src/renderer/agent/AgentLauncher.test.tsx src/renderer/workspace`, `cd remote-helper && go test -run 'Grok|CursorAgent|ClassifyAgent|AgentWhich' ./...`
 and `npm run test:compat` (a fake grok over the real helper, `grokManager.test.ts`; each rule mutation-verified; no
 real grok was run, and no turn with one has been run in the app). Design: docs/design/unified-tabs.md "Creating a
 tab"; docs/design/agent-pane-controls.md "Grok levels and controls"; persisted data: docs/DESIGN.md "Projects and

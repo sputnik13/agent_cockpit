@@ -195,8 +195,8 @@ pane in the cockpit yet: use Open in terminal", ↵ runs Open in terminal, and M
 replaced by one line: "Model, approvals and effort are set inside Grok's terminal UI. The cockpit passes the
 folder and the session to continue, nothing else." Once the native pane exists, Start opens it and Open in
 terminal the terminal UI, as for the others. Open in terminal works on a remote host too (a remote project
-folder, or another connected host chosen in the dialog); for a host that is down it is disabled with "<host>
-is not connected: connect it first". The tab opens on its own, never beside a pane. Remembered: only the
+folder, or another host chosen in the dialog); for a host that is down it opens a tab that waits for that host
+and then opens the terminal there (unified-tabs.md "A tab that waits for its host"). The tab opens on its own, never beside a pane. Remembered: only the
 agent used last, as today (for Grok also after Open in terminal). The point-by-point list is the vendor CLI
 proposal's "Creating a vendor session".
 

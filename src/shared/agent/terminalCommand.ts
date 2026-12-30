@@ -27,6 +27,12 @@ export interface HarnessTerminalSpec {
    */
   toolAccess?: PiToolAccess;
   /**
+   * Grok only, and set only by main from the executable rule: the executable is the older Cursor agent, which takes
+   * `--resume <uuid>` (a new chat under that id, or the one it has) and nothing of grok's argv. Never stored with the
+   * pane: nothing resumes a grok window in place, and a reader that ever does must classify the executable again.
+   */
+  legacyCursorAgent?: true;
+  /**
    * The PATH the pane of a remote host starts with, set by main alone ({@link cleanHostPath}); never stored with the
    * pane. Absent on this computer and with a helper that does not send one.
    */
@@ -125,6 +131,9 @@ export function harnessTerminalTail(spec: HarnessTerminalSpec): string[] {
   validateTerminalDir(spec.cwd);
   const { resume, newSessionId } = spec;
   if (spec.toolAccess !== undefined && spec.harness !== 'pi') throw new Error('only a Pi terminal has a tool level');
+  if (spec.legacyCursorAgent !== undefined && (spec.harness !== 'grok' || spec.legacyCursorAgent !== true)) {
+    throw new Error('only a grok terminal can run the older Cursor agent');
+  }
   if (spec.exe !== undefined && !isLaunchableExe(spec.exe)) throw new Error(unusableExe(spec.harness));
   if (resume !== undefined && newSessionId !== undefined) throw new Error('resume and a new session id are exclusive');
   if (resume !== undefined && (typeof resume !== 'string' || !SESSION_ID_RE.test(resume))) throw new Error('invalid session id');
@@ -163,9 +172,12 @@ export function harnessTerminalTail(spec: HarnessTerminalSpec): string[] {
       throw new Error(AGY_NO_TERMINAL);
     case 'grok': {
       // Exactly `-s <new uuid>` or `-r <uuid>`: no other flag and no positional word (grok takes one as a prompt).
+      // The older Cursor agent knows neither (it too takes a positional word as a paid prompt): exactly
+      // `--resume <uuid>`, which starts a chat under a new id and opens the one it has, and no update flag.
       if (!isLaunchableExe(spec.exe)) throw new Error(GROK_EXE_UNUSABLE);
       const id = resume ?? newSessionId;
       if (!isGrokSessionId(id)) throw new Error('invalid session id');
+      if (spec.legacyCursorAgent === true) return [spec.exe, '--resume', id];
       return [spec.exe, resume !== undefined ? '-r' : '-s', id];
     }
     default:

@@ -15,6 +15,11 @@
  * `-r` silently starts another session). Each of those reads fails closed. A session a native grok agent tab holds
  * is held too (one writer per grok session, both ways): its broker, its remembered tab while the broker is gone (a
  * restore starts it again) and a native start of it in flight.
+ *
+ * A host whose only grok is the older Cursor agent (the executable rule marks it `legacyCursorAgent`) runs it here
+ * with its own argv (`<exe> --resume <id>`, an id main picks), under the same consent. NEW sessions only: it has no
+ * session list to check an earlier id against, and its `--resume` of an id it does not have (or from another folder)
+ * silently opens an empty chat, so a request naming one is refused.
  */
 import { HARNESS_IDS, type HarnessId } from '@shared/agent/types';
 import { AGY_NO_TERMINAL, harnessHasTerminalView, harnessTerminalTail, type HarnessTerminalSpec } from '@shared/agent/terminalCommand';
@@ -34,6 +39,8 @@ export type PiLevelOf = (sessionId: string | undefined) => PiToolAccess;
 export interface HarnessExe {
   exe: string;
   path?: string;
+  /** grok only: the executable is the older Cursor agent, which runs only in a terminal tab, with its own argv. */
+  legacyCursorAgent?: true;
 }
 
 /** What a window on a remote host is checked with. */
@@ -80,6 +87,8 @@ export const GROK_HOLDERS_UNREADABLE = 'grok was not started: the cockpit could 
 export const GROK_LIST_UNREADABLE = "grok was not started: grok's session list could not be read";
 export const GROK_SESSION_NOT_LISTED =
   'grok lists no conversation for this session in this folder, so it was not started: start a new one instead';
+export const GROK_NO_EARLIER_SESSION =
+  'the older Cursor agent on this host cannot open an earlier session: nothing can check that it exists';
 export const GROK_NO_RESUME = 'a grok terminal cannot be resumed in place: close it and open the session from New agent';
 
 /**
@@ -98,7 +107,7 @@ export function releaseHarnessSpec(spec: HarnessTerminalSpec | undefined): void 
 
 const reasonOf = (err: unknown): string => (err instanceof Error && err.message ? ` (${err.message})` : '');
 
-/** Refuses unless the earlier session is free and grok lists it for this directory. */
+/** Refuses unless the earlier session is free and grok lists it for this directory (the older Cursor agent: free). */
 async function checkGrokResume(deps: GrokOpenDeps, id: string, cwd: string): Promise<void> {
   const holds = (h: { harness: string; sessionId: string | null }): boolean => h.harness === 'grok' && h.sessionId === id;
   let pane: boolean;
@@ -175,6 +184,7 @@ async function grokSpec(grok: GrokOpenDeps, spec: HarnessTerminalSpec): Promise<
   if (resume !== undefined && !isGrokSessionId(resume)) throw new Error('invalid session id');
   const found = await grok.findExe();
   if (found === null) throw new Error(GROK_NOT_FOUND);
+  if (resume !== undefined && found.legacyCursorAgent) throw new Error(GROK_NO_EARLIER_SESSION);
   const full: HarnessTerminalSpec = { ...spec, ...found, ...(resume === undefined ? { newSessionId: grok.newId() } : {}) };
   harnessTerminalTail(full); // the path, the id and the stored spec's size, before any pane exists
   if (resume === undefined) return full;

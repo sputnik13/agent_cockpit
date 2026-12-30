@@ -28,12 +28,12 @@ What the inbox build does differently from this record:
 
 - The host chip in an inbox row is the host's name (`local` for this computer) in a neutral
   outlined chip, with no short code, identity hue or state.
-- The coverage line is grouped by host and names the projects there: "<host> is not connected: its
-  agents are not listed (<projects>)" with "Connect <host>"; a local project with remembered agent
-  tabs that is not open yet reads "This computer: <project> is not open; its agents are not listed"
-  with "Open". Connect opens those projects without switching to them. A project whose folder's host
-  is up but whose agent tabs are on a host that is down is named on that host's line, and its Connect
-  is that presence's own Reconnect. A row's host chip is the host the agent runs on.
+- There is one coverage line per host that is not connected, by the host's own state (as the Hosts
+  panel shows it), and it names no project: "<host> is not connected: its agents are not listed" with
+  "Connect <host>". A host that is connected gets no line, even when a project's own session on it is
+  not open, and neither does this computer; those projects' agents are then not listed and the inbox
+  does not say so. Connect opens the projects that have agent tabs there without switching to them (a
+  presence on a host other than the project folder's through its own Reconnect). A row's host chip is the host the agent runs on.
 - Loading reads "Checking agent sessions…"; an error reads "Could not read the attention inbox"
   with Retry (there is no per-host error yet).
 - The docked panel marks items seen when focus enters it, not when it is shown, because a hidden
@@ -508,8 +508,8 @@ question's choices are not shown in the row either.
   dismiss them.
 
 **Coverage line.** When a host that has agent windows is not connected, the inbox ends with
-"<host> is not connected: its agents are not listed · Connect". The inbox never implies it is
-complete when it is not.
+"<host> is not connected: its agents are not listed · Connect". It goes by the host, not by a
+project: agents of a project that is not open on a connected host are not listed and get no line.
 
 **Empty state.** "Nothing needs you." and, under it, either "All N agent sessions are idle or
 working." or, with no agent windows at all, "Agent windows that ask for approval or finish while

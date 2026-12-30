@@ -58,6 +58,12 @@ export interface HarnessAvailability {
   /** The answer is not in yet (grok on a remote host): ask `availability` again for it. */
   pending?: boolean;
   /**
+   * Grok only, with `available`: the host's only grok is the older Cursor agent, which runs only in a terminal tab
+   * ("Open in terminal"). The sentence the dialog shows in place of Start; no earlier session is listed. Main and the
+   * helper refuse every native run of it whatever the renderer does.
+   */
+  terminalOnly?: string;
+  /**
    * Claude only, while Anthropic's Claude Agent SDK is not installed in the app's profile: why not, so the launcher
    * can offer Install (or Retry). Absent once it is installed, and for every other harness.
    */

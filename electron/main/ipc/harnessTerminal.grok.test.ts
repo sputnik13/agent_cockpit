@@ -13,6 +13,7 @@ import type { AppSettings } from '@shared/settings';
 import {
   GROK_HELD,
   GROK_HELD_NATIVE,
+  GROK_NO_EARLIER_SESSION,
   GROK_HOLDERS_UNREADABLE,
   GROK_LIST_UNREADABLE,
   GROK_NO_RESUME,
@@ -82,6 +83,32 @@ describe('a new grok session', () => {
     await expect(open({})).rejects.toThrow('grok was not found');
     deps.findExe.mockResolvedValue({ exe: '/w/a=b/grok' });
     await expect(open({})).rejects.toThrow('cannot launch');
+  });
+});
+
+describe("the older Cursor agent, the host's only grok", () => {
+  const AGENT = '/home/u/.local/bin/agent';
+  beforeEach(() => deps.findExe.mockResolvedValue({ exe: AGENT, legacyCursorAgent: true }));
+
+  it('opens a new session under the id main picks, marked for its own argv', async () => {
+    expect(await open({})).toEqual({ harness: 'grok', cwd: dir, exe: AGENT, legacyCursorAgent: true, newSessionId: NEW });
+    expect(deps.listSessions).not.toHaveBeenCalled();
+  });
+
+  it('is refused without the approval, before the executable is looked for', async () => {
+    await expect(open({}, store([]))).rejects.toThrow('agent-consent-required');
+    expect(deps.findExe).not.toHaveBeenCalled();
+  });
+
+  it('cannot be named by the request', async () => {
+    await expect(open({ legacyCursorAgent: true })).rejects.toThrow('names a directory');
+  });
+
+  it('refuses an earlier session: nothing can check that it exists, and a wrong id would open an empty chat', async () => {
+    await expect(open({ resume: ID })).rejects.toThrow(GROK_NO_EARLIER_SESSION);
+    expect(deps.listSessions).not.toHaveBeenCalled();
+    // Nothing is left counted as starting.
+    await expect(open({ resume: ID })).rejects.toThrow(GROK_NO_EARLIER_SESSION);
   });
 });
 

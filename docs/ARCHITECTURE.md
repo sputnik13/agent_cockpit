@@ -3054,7 +3054,15 @@ whose folder is elsewhere gets the app's scrubbed environment and no callback va
   asked for at once, nothing else is asked while the host is down, and when THAT presence connects
   (by any route) the folder is checked on that host, the approval is asked in the tab, and the
   session starts naming the host. A folder missing there, or a host no connect can reach (unknown),
-  ends the tab with the reason. A waiting tab is memory only.
+  ends the tab with the reason. A waiting tab is memory only. The New agent dialog's "Open in
+  terminal" on such a host opens the same waiting tab marked `view: 'terminal'`: after the same
+  folder check and approval it asks main for the harness window there (`windows:create` with
+  `harnessTerminal`, gated by `guardHarnessSpec` before anything is created) instead of
+  `agent:start`, and the terminal tab takes the waiting tab's place. A project's presence on a host
+  that holds no window, pin or agent window of it is attached by no project switch (see "Agents on
+  Any Host": the recorded hosts only) and, when the project is not the shown one, is aged out by the
+  idle reaper like any other remote session, so the dialog finds such a host not connected more
+  often than one with windows; it is never refused for that.
 
 **Inbox coverage and host labels go by the presence.** The attention inbox's coverage is read per
 presence (`inboxCoverageOf`, `electron/main/agent/inboxCoverage.ts`): the project's agent tabs
@@ -5515,7 +5523,10 @@ flowchart LR
   its items. Every project-list or status change re-reads coverage: each presence (a project on a
   host) that is not connected and has remembered agent tabs (main's window records) on that host is
   listed as uncovered with that host, so an agent presence that is down is named while the
-  project folder's host is up. `projects:connect` (`SessionManager.connect`) opens such a project's session without
+  project folder's host is up. The list then shows one line
+  per HOST that is not connected, by the host's own state in the Hosts list (`coverageByHost`,
+  `src/renderer/attention/InboxList.tsx`): an entry on a connected host or on this computer shows
+  nothing. `projects:connect` (`SessionManager.connect`) opens such a project's session without
   changing the active project; a cached session whose own state is `disconnected` or `failed` is
   evicted and built again first (as `reconnect` does, without its activation). A Connect that fails
   says why on the coverage line and offers Try again.

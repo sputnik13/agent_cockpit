@@ -1275,6 +1275,12 @@ grok's own allowlist row, and [GrokAdapter](../../electron/main/agent/host/grok/
 here is checked with a stand-in grok (a scripted ACP server on a test-only `PATH`) over the real helper, or with an
 in-memory proxy; no turn with a real grok has been run in the app.
 
+**The older Cursor agent has no native pane.** A host whose only grok is the older, date-versioned Cursor CLI (found
+as `agent` by its real path, see [unified-tabs.md](unified-tabs.md) "Creating a tab") has no `agent stdio` and takes
+an unknown word as a paid prompt. None of the controls below apply to it: it runs only in a terminal tab, the New
+agent dialog offers no Start, model, approval or effort for it and lists no earlier session, and the helper refuses
+every native run of it (a start, a restore, the earlier-sessions list) in fixed words.
+
 **One level, set by the process.** grok asks before it acts only when it starts with
 `GROK_AUTO_PERMISSION_MODE=false`; the helper sets that variable on every grok start (new, restart, restore, resume)
 after removing any value of it and of `GROK_CONFIG*` from the user's environment, and adds nothing else. So the level

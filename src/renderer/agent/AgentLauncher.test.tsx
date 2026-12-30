@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import '@testing-library/jest-dom/vitest';
 import type { AgentSessionInfo } from '@shared/agent/types';
 import { AGY_CONSENT_TEXT } from '@shared/agent/agy';
+import { CURSOR_AGENT_NO_LIST, cursorAgentTerminalOnly } from '@shared/agent/grok';
 import { AGY_LIST_CAVEAT, AGY_NO_SESSION_ACTIONS } from '@shared/agent/sessionActions';
 
 const api = vi.hoisted(() => {
@@ -1204,6 +1205,49 @@ describe('New agent dialog: the host (any listed host the project is connected t
     expect(there).not.toHaveBeenCalled();
   });
 
+  it('Open in terminal on a host that is not connected hands a waiting terminal tab to the caller, asking that host nothing', async () => {
+    const there = vi.fn().mockResolvedValue(undefined);
+    const waitInTerminal = vi.fn();
+    presence('disconnected');
+    show({
+      initialHost: 'h2',
+      initialDirectory: '/srv/app',
+      onOpenInTerminalOnHost: there,
+      onWaitInTerminal: waitInTerminal,
+      hosts: [HOSTS[0]!, { ...HOSTS[1]!, state: 'disconnected' }],
+    });
+    await waitFor(() => expect(document.querySelector('[data-agent-host-waits]')).toHaveTextContent(/in a terminal there/));
+    fireEvent.click(screen.getByRole('radio', { name: 'Codex' }));
+    const button = await screen.findByRole('button', { name: 'Open in terminal' });
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(button.getAttribute('title')).toMatch(/connects build-box/);
+    fireEvent.click(button);
+    expect(waitInTerminal).toHaveBeenCalledWith('codex', 'h2', '/srv/app');
+    expect(screen.queryByRole('dialog', { name: 'New agent' })).toBeNull();
+    // Nothing went to the host that is down, and no native wait or create was asked for.
+    expect(there).not.toHaveBeenCalled();
+    expect(wait).not.toHaveBeenCalled();
+    for (const call of [api.agent.availability, api.agent.listSessions, api.agent.consentCheck, api.agent.startChoices]) {
+      expect(call.mock.calls.filter((c) => c.includes('h2') || (c[3] as { hostId?: string } | undefined)?.hostId === 'h2')).toEqual([]);
+    }
+    expect(api.agent.consentRecord).not.toHaveBeenCalled();
+    expect(api.agent.startSession).not.toHaveBeenCalled();
+  });
+
+  it('grok on a host that is not connected: Open in terminal waits too, and grok is the harness used last', async () => {
+    const waitInTerminal = vi.fn();
+    presence('disconnected');
+    window.localStorage.setItem(AGENT_DIALOG_STORAGE_KEY, JSON.stringify({ harness: 'codex' }));
+    show({ initialHost: 'h2', initialDirectory: '/srv/app', onWaitInTerminal: waitInTerminal, hosts: [HOSTS[0]!, { ...HOSTS[1]!, state: 'disconnected' }] });
+    fireEvent.click(await screen.findByRole('radio', { name: /Grok/ }));
+    expect(screen.queryByText(/connect it first/)).toBeNull();
+    const button = screen.getByRole('button', { name: 'Open in terminal' });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    expect(waitInTerminal).toHaveBeenCalledWith('grok', 'h2', '/srv/app');
+    expect(JSON.parse(window.localStorage.getItem(AGENT_DIALOG_STORAGE_KEY)!)).toMatchObject({ harness: 'grok' });
+  });
+
   it('choosing another host drops what was chosen for the last one (its session, approval, model and effort are its own)', async () => {
     api.agent.startChoices.mockImplementation(async (_p: string, _h: string, hostId?: string) =>
       hostId === 'h2' ? { models: [], efforts: [] } : { models: [{ id: 'm-here', label: 'Here' }], efforts: [] },
@@ -1442,6 +1486,33 @@ describe('AgentLauncher: Grok, native by Start and in its terminal UI by Open in
     fireEvent.click(screen.getByRole('button', { name: 'Agent (experimental)' }));
     expect(await screen.findByText(/Could not list grok's earlier sessions: timed out/)).toBeInTheDocument();
     expect(screen.queryByText('No earlier sessions in this directory.')).toBeNull();
+  });
+
+  it('the older Cursor agent: Open in terminal only, Start unavailable with why, no list and no native option', async () => {
+    const why = cursorAgentTerminalOnly('This computer');
+    api.agent.availability.mockResolvedValue({ claude: { available: true }, grok: { available: true, terminalOnly: why } });
+    render(<AgentLauncher projectId="p1" onCreated={created} onOpenInTerminal={onOpen} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Agent (experimental)' }));
+    await waitFor(() => expect(document.querySelector('[data-agent-terminal-only]')).toHaveTextContent(why));
+    expect(screen.getByRole('radio', { name: 'Grok' })).toBeChecked();
+    const start = screen.getByRole('button', { name: 'Start' });
+    expect(start).toBeDisabled();
+    expect(start.getAttribute('title')).toBe(why);
+    expect(document.querySelector('[data-agent-terminal-only-list]')).toHaveTextContent(CURSOR_AGENT_NO_LIST);
+    expect(document.querySelector('[data-agent-sessions]')).toBeNull();
+    expect(document.querySelector('[data-agent-options]')).toBeNull();
+    expect(document.querySelector('[data-agent-grok-approval-note]')).toBeNull();
+    // ↵ never starts a native session of it.
+    fireEvent.keyDown(screen.getByRole('radio', { name: 'Grok' }), { key: 'Enter' });
+    // Past the approval check (the listing waits for it) and the listing's debounce.
+    await waitFor(() => expect(api.agent.consentCheck).toHaveBeenCalled());
+    await act(() => new Promise((r) => setTimeout(r, 1000)));
+    expect(api.agent.listSessions).not.toHaveBeenCalled();
+    expect(api.agent.startSession).not.toHaveBeenCalled();
+    await waitFor(() => expect(terminalButton()).toBeEnabled());
+    fireEvent.click(terminalButton());
+    await waitFor(() => expect(onOpen).toHaveBeenCalledExactlyOnceWith('grok', '/repo', null, 'Grok'));
+    expect(api.agent.startSession).not.toHaveBeenCalled();
   });
 
   it('says why where the backend cannot run a harness window; the native Start is still there', async () => {

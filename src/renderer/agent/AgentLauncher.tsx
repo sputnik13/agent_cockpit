@@ -18,6 +18,8 @@
  * - Grok has both: Start opens its native pane (always at Ask), "Open in terminal" runs Grok's own terminal UI in a
  *   terminal tab. A conversation is in one of the two at a time: main refuses the other while one holds it, and no
  *   switch between them is offered.
+ * - A host that is not connected is never read: Start and "Open in terminal" hand the caller a tab that waits for it
+ *   (`onWait`, `onWaitInTerminal`), which connects that presence and then asks main as a start from here would.
  */
 import { claudeSdkStateText, withoutSdkCode } from '@shared/agent/claudeSdk';
 import { ClaudeSdkAction } from './ClaudeSdkAction';
@@ -33,6 +35,7 @@ import {
 } from '@shared/agent/types';
 import { AGY_LIST_CAVEAT, AGY_NO_SESSION_ACTIONS, offersArchivedList, type AgentSessionAction } from '@shared/agent/sessionActions';
 import { harnessHasTerminalView, harnessSwitchesViews } from '@shared/agent/terminalCommand';
+import { CURSOR_AGENT_NO_LIST } from '@shared/agent/grok';
 import {
   NO_START_CHOICES,
   approvalChoicesFor,
@@ -166,6 +169,7 @@ export function AgentLauncher({
   initialHost = null,
   initialHarness = null,
   onWait,
+  onWaitInTerminal,
 }: {
   /**
    * The hosts a session can start on: the listed hosts, each with its state (the project folder's host is one of
@@ -182,6 +186,12 @@ export function AgentLauncher({
    * (the start fails with main's reason).
    */
   onWait?: (harness: HarnessId, hostId: string, cwd: string) => void;
+  /**
+   * "Open in terminal" on a host that is not connected: the caller opens a tab that waits for it in the same way
+   * (connects that presence only; then the folder check, the approval in the tab, and main's harness gate), which
+   * then opens the harness's own terminal UI in a terminal tab there. Absent: the button is shown disabled, with why.
+   */
+  onWaitInTerminal?: (harness: HarnessId, hostId: string, cwd: string) => void;
   /** The active tab's host and folder (the first quick pick), or null. */
   tabFolder?: HostFolder | null;
   /** The folders the project uses, on any host (quick picks). */
@@ -292,6 +302,11 @@ export function AgentLauncher({
    */
   const waits = !!onWait && (away ? awayState !== 'connected' : homeState !== null && homeState !== 'connected');
   const usable = waits || usableOnHost;
+  /**
+   * The host's only grok is the older Cursor agent (main's executable rule): it runs only in a terminal tab, so Start
+   * is unavailable with this sentence, no earlier session is listed and no native option is offered.
+   */
+  const terminalOnly = waits ? null : (availability?.[harness]?.terminalOnly ?? null);
 
   useEffect(() => {
     if (!open) return;
@@ -349,7 +364,7 @@ export function AgentLauncher({
     setSessions(null);
     setListError(null);
     const chosen = folder;
-    if (!open || waits || !usable || !chosen || !chosen.startsWith('/') || !offersSessionList(harness) || !listAllowed) return;
+    if (!open || waits || !usable || terminalOnly !== null || !chosen || !chosen.startsWith('/') || !offersSessionList(harness) || !listAllowed) return;
     let live = true;
     const timer = setTimeout(() => {
       (archivedView || away
@@ -373,7 +388,7 @@ export function AgentLauncher({
       live = false;
       clearTimeout(timer);
     };
-  }, [open, waits, usable, projectId, away, harness, folder, listAllowed, archivedView, listVersion]);
+  }, [open, waits, usable, terminalOnly, projectId, away, harness, folder, listAllowed, archivedView, listVersion]);
 
   /** Why main offers no action on any row (what holds sessions could not be read); the same on every row. */
   const actionsUnavailable = (sessions ?? []).find((s) => s.actionsUnavailable)?.actionsUnavailable ?? null;
@@ -509,7 +524,7 @@ export function AgentLauncher({
 
   const blocked = waits
     ? busy || !folder || !folderOk
-    : busy || acting || !folder || !usable || !folderOk || needsConfirm || (resume !== null && !!shownSessions[resume]);
+    : busy || acting || !folder || !usable || terminalOnly !== null || !folderOk || needsConfirm || (resume !== null && !!shownSessions[resume]);
 
   /** Record the approval of `chosen` for the harness on the chosen host (the disclosure was on screen). */
   const recordConsent = (chosen: string): Promise<void> =>
@@ -524,8 +539,9 @@ export function AgentLauncher({
     ? onOpenInTerminalOnHost && ((h: HarnessId, cwd: string, id: string | null, title: string) => onOpenInTerminalOnHost(h, away, cwd, id, title))
     : onOpenInTerminal;
   const canOpenInTerminal = !!openPath && !waits && harnessHasTerminalView(harness);
-  /** A host that is down has no terminal UI to wait in: the button is shown, disabled, with why. */
+  /** A host that is down: the terminal tab waits for it, as Start's tab does; with no caller to wait, disabled with why. */
   const hostDown = waits && harnessHasTerminalView(harness);
+  const waitsInTerminal = hostDown && !!onWaitInTerminal;
   const downReason = `${chosenHostName} is not connected: connect it first`;
   const heldTab = resume !== null ? shownSessions[resume] : undefined;
 
@@ -605,6 +621,14 @@ export function AgentLauncher({
   /** The terminal path of the same choice: approval is recorded as for Start, then main gates the window again. */
   const openInTerminal = (): void => {
     const chosen = folder;
+    if (waitsInTerminal) {
+      // Nothing is asked of a host that is down: the tab opens, connects it and waits (no earlier session is listed).
+      if (!chosen || busy || !folderOk) return;
+      if (grok) rememberHarness(harness);
+      setOpen(false);
+      onWaitInTerminal?.(harness, hostKey, chosen);
+      return;
+    }
     // Its button is disabled while busy or while an earlier-session action runs.
     if (!chosen || busy || !usable || !folderOk || !openPath || !canOpenInTerminal) return;
     if (grok && (acting || !!heldTab)) return;
@@ -643,12 +667,14 @@ export function AgentLauncher({
   const effortOptions = [{ value: DEFAULT_CHOICE, label: 'Default' }, ...choices.efforts.map((e) => ({ value: e.id, label: e.label }))];
   /** Why "Open in terminal" cannot be offered for grok here, or null. */
   const grokBlocked =
-    !grok || canOpenInTerminal
+    !grok || canOpenInTerminal || waitsInTerminal
       ? null
       : waits
         ? `${downReason}.`
         : 'This project cannot run a harness in a terminal tab.';
-  const startTitle = heldTab
+  const startTitle = terminalOnly
+    ? terminalOnly
+    : heldTab
     ? 'This session is already open in a tab: show it instead'
     : needsConfirm
       ? 'Confirm the approval below first'
@@ -709,9 +735,13 @@ export function AgentLauncher({
             {canOpenInTerminal || hostDown ? (
               <Button
                 variant="default"
-                disabled={hostDown || busy || acting || !folder || !usable || !folderOk || !!heldTab}
+                disabled={
+                  waitsInTerminal ? busy || !folder || !folderOk : hostDown || busy || acting || !folder || !usable || !folderOk || !!heldTab
+                }
                 title={
-                  hostDown
+                  waitsInTerminal
+                    ? `Opens a tab that connects ${chosenHostName} and then runs the harness’s own terminal UI there`
+                    : hostDown
                     ? downReason
                     : heldTab
                     ? harnessSwitchesViews(harness)
@@ -728,7 +758,10 @@ export function AgentLauncher({
             <Button
               variant="primary"
               // While the folder is still being checked, Start is pressable: it waits for the answer.
-              disabled={blocked && !(folderCheck?.state === 'checking' && !busy && !acting && !!folder && usable && !needsConfirm && !heldTab)}
+              disabled={
+                blocked &&
+                !(folderCheck?.state === 'checking' && !busy && !acting && !!folder && usable && terminalOnly === null && !needsConfirm && !heldTab)
+              }
               title={startTitle}
               onClick={start}
             >
@@ -819,10 +852,16 @@ export function AgentLauncher({
             <div className="text-dim" data-agent-host-waits>
               {chosenHostName} is not connected, so its folders, earlier sessions, models and approvals cannot be read. The
               tab opens and waits: once {chosenHostName} is connected the folder is checked there, any approval is asked in
-              the tab, and the session starts with {label}’s own model and effort.
+              the tab, and the session starts with {label}’s own model and effort
+              {waitsInTerminal ? ', in its own pane (Start) or in a terminal there (Open in terminal)' : ''}.
             </div>
           ) : null}
-          {!waits && offersSessionList(harness) ? (
+          {terminalOnly !== null ? (
+            <div className="text-dim" data-agent-terminal-only-list>
+              {CURSOR_AGENT_NO_LIST}
+            </div>
+          ) : null}
+          {!waits && terminalOnly === null && offersSessionList(harness) ? (
             <fieldset data-agent-sessions>
               <legend className="mb-[4px] text-[12px] font-medium text-fg">Session</legend>
               <div className="flex items-center gap-1">
@@ -909,7 +948,7 @@ export function AgentLauncher({
             </fieldset>
           ) : null}
 
-          {waits ? null : (
+          {waits || terminalOnly !== null ? null : (
           <div className="grid grid-cols-3 gap-[10px]" data-agent-options>
             <div className="flex min-w-0 flex-col gap-[4px]">
               <span className="text-[12px] font-medium text-fg">Model</span>
@@ -957,19 +996,24 @@ export function AgentLauncher({
             </div>
           </div>
           )}
-          {!waits && choices.models.length === 0 && choices.efforts.length === 0 ? (
+          {!waits && terminalOnly === null && choices.models.length === 0 && choices.efforts.length === 0 ? (
             <div className="-mt-[6px] text-dim" data-agent-options-note>
               The session starts with {label}’s own model and effort. A specific one is offered here once a {label} session
               has run on this host; until then, pick it in the pane.
             </div>
           ) : null}
-          {grok && !waits ? (
+          {grok && !waits && terminalOnly === null ? (
             <div className="-mt-[6px] text-dim" data-agent-grok-approval-note>
               {GROK_APPROVAL_NOTE}
             </div>
           ) : null}
           {grok ? (
             <div className="-mt-[6px] text-dim" data-agent-grok-note>
+              {terminalOnly !== null ? (
+                <div className="mb-[4px] text-warn" data-agent-terminal-only>
+                  {terminalOnly}
+                </div>
+              ) : null}
               <div>{GROK_TERMINAL_LINE}</div>
               {grokBlocked ? <div className="mt-[4px] text-warn">{grokBlocked}</div> : null}
             </div>

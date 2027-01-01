@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { RemoteProvider } from '../providers/remote';
 import { RemoteLocationReads, type LocationSftp } from '../providers/remote/locationReads';
 import type { HelperRpcClient } from '../providers/remote/rpcClient';
@@ -58,6 +58,19 @@ describe('sftpOnHostOf: the first connected lender on the host, in order', () =>
 
 describe('a location read with a borrowed SFTP', () => {
   const rpc = {} as HelperRpcClient;
+
+  it('reads an automatic image only if its canonical remote path is inside the worktree', async () => {
+    const transport = fakeSftp('image');
+    const createReadStream = vi.fn(transport.createReadStream);
+    const reads = new RemoteLocationReads('/srv/loc', () => rpc, () => ({
+      ...transport,
+      realpath: async (path) => path.endsWith('outside.png') ? '/srv/other/image.png' : path.replace('/srv/loc', '/srv/checkout'),
+      createReadStream,
+    }));
+    await expect(reads.readFileBytes('inside.png', { confineToWorktree: true })).resolves.toMatchObject({ reason: null });
+    await expect(reads.readFileBytes('outside.png', { confineToWorktree: true })).resolves.toMatchObject({ reason: 'missing' });
+    expect(createReadStream).toHaveBeenCalledExactlyOnceWith('/srv/checkout/inside.png');
+  });
 
   it('none connected: byte-exact reads refuse location-read-unsupported, naming why', async () => {
     const reads = new RemoteLocationReads('/srv/loc', () => rpc, () => null);

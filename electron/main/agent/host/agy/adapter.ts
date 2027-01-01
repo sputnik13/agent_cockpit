@@ -142,6 +142,8 @@ import { groupOf, limitsOfGroup, type AgyUsageSource } from './limits';
 
 export const SIGN_IN_MESSAGE =
   'Antigravity is not signed in on this host. In a terminal tab there, run `agy login` (on a host without a browser, `agy login --no-browser`), then start the session again.';
+const PROFILE_SIGN_IN_MESSAGE =
+  'Antigravity needs sign-in for this profile. Open New agent, select this host and profile, and sign in there before reloading this window.';
 /** The code at the start of the error when agy no longer has the conversation: main halts the tab (P3). */
 export const AGY_SESSION_GONE = 'agy-session-gone';
 export const SESSION_GONE_MESSAGE = `${AGY_SESSION_GONE}: agy no longer has this conversation on this host`;
@@ -710,9 +712,13 @@ export class AgyAdapter implements HarnessAdapter {
 
   /** What a refused `session/new` or `session/load` means to the user (a failed start stops the broker). */
   private async sessionError(err: unknown): Promise<Error> {
-    if (err instanceof AcpError && err.code === ACP_ERR.authRequired) return new Error(SIGN_IN_MESSAGE);
+    if (err instanceof AcpError && err.code === ACP_ERR.authRequired) return new Error(this.signInMessage());
     if (err instanceof AcpError && err.code === ACP_ERR.notFound) return new Error(SESSION_GONE_MESSAGE);
     return new Error(`agy did not open the session: ${shortReason(errorText(err)) || 'no reason given'}`);
+  }
+
+  private signInMessage(): string {
+    return this.broker?.client.profileBound ? PROFILE_SIGN_IN_MESSAGE : SIGN_IN_MESSAGE;
   }
 
   /** agy's `/goal` at any line start: the host refuses it before it is queued (see {@link send}). */
@@ -1121,7 +1127,7 @@ export class AgyAdapter implements HarnessAdapter {
     let why: string | undefined;
     if (err) {
       outcome = 'failed';
-      why = err['code'] === ACP_ERR.authRequired ? SIGN_IN_MESSAGE : `The turn failed: ${shortReason(str(err['message']) ?? 'agy reported an error') || 'agy reported an error'}`;
+      why = err['code'] === ACP_ERR.authRequired ? this.signInMessage() : `The turn failed: ${shortReason(str(err['message']) ?? 'agy reported an error') || 'agy reported an error'}`;
       this.emit({ type: 'error', message: clipAgentText(why) });
     } else if (stop === 'cancelled') outcome = 'interrupted';
     else if (stop === 'max_tokens') this.notice('warn', 'turn', 'The answer was cut off: the model reached its output limit');

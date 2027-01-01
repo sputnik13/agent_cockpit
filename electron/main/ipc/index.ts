@@ -59,6 +59,8 @@ import type { NoteRecord, ReviewTargetKind } from '@shared/ipc/channels';
 import { sameConnectionSpec } from '../store/connectionSpec';
 import { noteRecentFolderOn } from '../store/folders';
 import { getDb } from '../store/sqlite';
+import { getProjectMetaOn } from '../store/projectMeta';
+import { PromptHistoryService, registerPromptHistoryIpc } from './promptHistoryIpc';
 import { createNote, deleteNote, exportNotesMarkdown, listNotes, setNoteResolved, updateNote } from '../store/notes';
 import type { AppSettings } from '@shared/settings';
 import { configPath, loadSettings, onSettingsSaved, revealSettingsFile, saveSettings } from '../config';
@@ -88,6 +90,11 @@ import {
   agentPresenceEnded,
   agentPresenceProvider,
   agentWindows,
+  namedAgentWindowInfos,
+  previewAgentLaunchProfile,
+  resolveAgentLaunch,
+  ordinaryAgentReplacement,
+  assertOrdinaryTerminalSwitch,
   setAgentPanesPublisher,
   setAttentionWindowFocus,
   listHarnessSessions,
@@ -96,6 +103,7 @@ import {
   grokOpenDeps,
   harnessHostFor,
   agentHostGrokAvailability,
+  namedAgentRewindHolds,
   piLevelFor,
   claudeSdkIpc,
 } from '../agent';
@@ -104,6 +112,12 @@ import { destroyMuxSessionChecked, destroyMuxWindowChecked } from '../agent/muxP
 import { registerAgentIpc } from '../agent/ipc';
 import { createPermissionDefaultsNotice } from '../agent/permissionDefaultsNotice';
 import { MODEL_META_KEYS, getModelMetaOn, setModelMetaOn } from '../store/modelMeta';
+import {
+  readLaunchProfilesOn,
+  readProjectLaunchProfileOn,
+  writeLaunchProfilesOn,
+  writeProjectLaunchProfileOn,
+} from '../store/launchProfiles';
 import { createNeedNotifier, forgetOnEnd } from '../agent/notify';
 import { withoutConsent } from '../agent/consent';
 import { guardHarnessSpec, releaseHarnessSpec, resumeHarnessGuarded } from './harnessTerminal';
@@ -187,7 +201,7 @@ function agentPresenceEndedHere(
 /** The project's agent windows as main records them; none when they cannot be read now (a navigation never fails for it). */
 function recordedAgentWindows(projectId: string): Array<{ hostId: string; directory: string }> {
   try {
-    return agentWindows.list(projectId);
+    return [...agentWindows.list(projectId), ...namedAgentWindowInfos(projectId)];
   } catch (err) {
     logger.warn(`agent window records not read: ${err instanceof Error ? err.message : String(err)}`, 'ipc');
     return [];
@@ -498,6 +512,10 @@ export function registerIpc(
     }),
     probe: probeHarnesses,
     claudeSdk: claudeSdkIpc,
+    previewLaunchProfile: previewAgentLaunchProfile,
+    resolveLaunch: resolveAgentLaunch,
+    ordinaryReplacement: ordinaryAgentReplacement,
+    assertTerminalSwitch: assertOrdinaryTerminalSwitch,
     consentStore,
     listSessions: listHarnessSessions,
     sessionAction: localSessionAction,
@@ -520,6 +538,7 @@ export function registerIpc(
     notifier: needNotifier,
     restorer: agentRestorer,
     heldSessions: agentHeldSessions,
+    namedRewindHolds: namedAgentRewindHolds,
     terminalSessions: agentTerminalSessions,
     terminalCaveats: agentTerminalCaveats,
     hostTerminalSessions: agentHostTerminalSessions,
@@ -931,22 +950,18 @@ export function registerIpc(
       file: await readsFor(req, Channels.providerReadFile).readFile(requireString(req?.path, 'path'), req.opts),
     }),
   );
-  // Whitelists opts to { worktreePath, ref } ONLY — deliberately does not
-  // forward req.opts wholesale like providerReadFile above does. `ref` was
-  // added to FileBytesOptions by local_repo_explorer-bn8a (the image-diff
-  // baseline preview); extending this whitelist is the deliberate boundary
-  // enforcement for that addition, so an untyped renderer/IPC payload still
-  // cannot smuggle an arbitrary option through — only the two named fields
-  // ever cross this boundary.
+  // Forward only the named byte-read options. Automatic previews opt into
+  // worktree containment, while user-initiated file previews can be external.
   ipcMain.handle(
     Channels.providerReadFileBytes,
     async (
       _e,
-      req: { path: string; opts?: { worktreePath?: string; ref?: string }; projectId?: string; location?: unknown },
+      req: { path: string; opts?: { worktreePath?: string; ref?: string; confineToWorktree?: boolean }; projectId?: string; location?: unknown },
     ) => ({
       bytes: await readsFor(req, Channels.providerReadFileBytes).readFileBytes(requireString(req?.path, 'path'), {
         worktreePath: req?.opts?.worktreePath,
         ref: req?.opts?.ref,
+        ...(req?.opts?.confineToWorktree === true ? { confineToWorktree: true } : {}),
       }),
     }),
   );
@@ -1488,6 +1503,36 @@ export function registerIpc(
   ipcMain.handle(Channels.notesExport, (_e, req: { projectId: string }) => ({
     markdown: exportNotesMarkdown(withNoteLocations(listNotes(requireString(req?.projectId, 'projectId')))),
   }));
+
+  // ---- Sent-message history of the agent message box (store.db, per project; never logged) ----
+  registerPromptHistoryIpc(
+    ipcMain,
+    new PromptHistoryService({
+      db: getDb,
+      isProject: (id) => getProject(id) !== null || getProjectMetaOn(getDb(), id)?.homeless === true,
+    }),
+  );
+
+  // Keep launch profiles in the database so an older app's config.json save retains them.
+  const launchProfileProject = (input: unknown): string => {
+    const id = requireString(input, 'projectId');
+    if (!getProject(id) && getProjectMetaOn(getDb(), id)?.homeless !== true) throw new Error('Project does not exist');
+    return id;
+  };
+  ipcMain.handle(Channels.agentLaunchProfilesGet, () => readLaunchProfilesOn(getDb()));
+  ipcMain.handle(Channels.agentLaunchProfilesSet, (_e, input: { expected?: unknown } | null) => {
+    if (!input?.expected) throw new Error('Reload launch profiles before saving.');
+    return writeLaunchProfilesOn(getDb(), input);
+  });
+  ipcMain.handle(Channels.agentProjectProfileGet, (_e, req: { projectId?: unknown }) => ({
+    key: readProjectLaunchProfileOn(getDb(), launchProfileProject(req?.projectId)),
+  }));
+  ipcMain.handle(Channels.agentProjectProfileSet, (_e, req: { projectId?: unknown; key?: unknown; expected?: unknown; generation?: unknown }) => {
+    const projectId = launchProfileProject(req?.projectId);
+    if (req?.expected === undefined || (req.key !== null && typeof req.generation !== 'string')) throw new Error('Reload the project launch profile before saving.');
+    writeProjectLaunchProfileOn(getDb(), projectId, req.key, req.expected, req.generation);
+    return { key: readProjectLaunchProfileOn(getDb(), projectId) };
+  });
 
   // ---- Settings (persisted config file) ----
   ipcMain.handle(Channels.settingsGet, () => ({ settings: loadSettings() }));

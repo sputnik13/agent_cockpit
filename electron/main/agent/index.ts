@@ -19,9 +19,11 @@ import { grokTerminalStarting, type GrokOpenDeps, type HarnessExe, type HarnessH
 import { cleanHostPath, isLaunchableExe, unusableExe } from '@shared/agent/terminalCommand';
 import { cursorAgentTerminalOnly } from '@shared/agent/grok';
 import type { HarnessAvailability, HarnessId } from '@shared/agent/types';
+import { LAUNCH_PROFILE_CHANGED, supportsNamedLaunchProfile, type LaunchProfileBinding, type LaunchProfilePreview, type LaunchProfileSelection } from '@shared/agent/launchProfiles';
+import type { AgentWindowInfo } from '@shared/windows';
 import { adapterFor } from './host/adapters';
 import { scrubHostEnv } from './hostEnv';
-import { BrokerAgentManager } from './brokerManager';
+import { BrokerAgentManager, type ResolvedAgentLaunch } from './brokerManager';
 import { MuxAgentPanes } from './muxPanes';
 import { agentWindowFacts } from './agentWindowFacts';
 import { projectHomes, typedAddress } from './agentHome';
@@ -29,6 +31,10 @@ import { WindowRegistry } from './windowRegistry';
 import { getProject, listProjects } from '../store/projects';
 import { ensureHostRecords } from '../store/hosts';
 import { getDb } from '../store/sqlite';
+import { bindLaunchProfile, launchProfileLocations, recheckNamedWindow, requireNamedWindow } from './launchProfileBinding';
+import { readLaunchProfilesOn, resolveLaunchProfileOn } from '../store/launchProfiles';
+import { deleteNamedAgentWindowOn, heldNamedAgentSessionsOn, insertNamedAgentWindowOn, listNamedAgentWindowsOn, readNamedAgentWindowOn, withNamedAgentWindows } from '../store/namedAgentWindows';
+import { launchProfileBrokerNamespace } from './host/broker/profile';
 import { MODEL_META_KEYS, getModelMetaOn, setModelMetaOn } from '../store/modelMeta';
 import { hostLinkKey } from '../providers/remote/hostLink';
 import { SESSION_RECORD_LIMIT, filePermissionRecord } from './permissionRecord';
@@ -102,8 +108,8 @@ const environment = (callbackVars?: Record<string, string>): NodeJS.ProcessEnv =
   return env;
 };
 
-const localClient = (env?: NodeJS.ProcessEnv): BrokerClient =>
-  new BrokerClient(new LocalBrokerSpawn(helper(), env ?? environment()), profile());
+const localClient = (env?: NodeJS.ProcessEnv, assertCurrent?: () => void): BrokerClient =>
+  new BrokerClient(new LocalBrokerSpawn(helper(), env ?? environment()), profile(), undefined, undefined, assertCurrent);
 
 /** A project's presence on a host other than its folder's is not connected: nothing is asked or started there. */
 export const NOT_CONNECTED_THERE = 'the project is not connected to that host';
@@ -156,11 +162,143 @@ const requirePresence = (projectId: string, hostId?: string): void => {
 const client = (projectId: string, hostId?: string, env?: NodeJS.ProcessEnv): BrokerClient => {
   requirePresence(projectId, hostId);
   const remote = remoteProvider(projectId, hostId);
-  if (!remote) return localClient(env);
+  const assertCurrent = scopedPresenceGuard(projectId, hostId);
+  if (!remote) return localClient(env, assertCurrent);
   const spawn = remote.agentBrokerSpawn();
   if (!spawn) throw new Error(onProjectHost(projectId, hostId) ? 'the project is not connected' : NOT_CONNECTED_THERE);
-  return new BrokerClient(spawn, profile());
+  return new BrokerClient(spawn, profile(), undefined, undefined, assertCurrent);
 };
+
+export async function previewAgentLaunchProfile(projectId: string, hostId?: string, override?: string) {
+  if (!resolveLaunchProfileOn(getDb(), projectId, override)) return null;
+  const resolvedHost = hostId ?? agentHostOf(projectId);
+  const presence = launchProfileHost(projectId, resolvedHost);
+  const binding = await bindLaunchProfile(presence, override);
+  presence.assertCurrent();
+  if (!binding) return null;
+  const scoped = presence.helper.forLaunchProfile(binding, presence.assertCurrent);
+  const [codex, claude, pi, grok, agy] = await Promise.allSettled([
+    scoped.profileAccountStatus(), scoped.profileSubscriptionReady('claude'), scoped.profileSubscriptionReady('pi'),
+    scoped.profileSubscriptionReady('grok'), scoped.profileSubscriptionReady('agy'),
+  ]);
+  presence.assertCurrent();
+  if (presence.select(override)?.generation !== binding.generation) throw new Error(LAUNCH_PROFILE_CHANGED);
+  return {
+    ...launchPreview(binding, resolvedHost),
+    ...(codex.status === 'fulfilled' ? { codexAccountReady: codex.value.ready, codexHasChatGPT: codex.value.chatgpt } : {}),
+    ...(claude.status === 'fulfilled' ? { claudeAccountReady: claude.value } : {}),
+    ...(pi.status === 'fulfilled' ? { piAccountReady: pi.value } : {}),
+    ...(grok.status === 'fulfilled' ? { grokAccountReady: grok.value } : {}),
+    ...(agy.status === 'fulfilled' ? { agyAccountReady: agy.value } : {}),
+  };
+}
+
+function launchPreview(binding: LaunchProfileBinding, hostId: string): LaunchProfilePreview {
+  return {
+    hostId,
+    key: binding.key,
+    generation: binding.generation,
+    namespace: launchProfileBrokerNamespace(profile(), binding.home, binding.identity),
+  };
+}
+
+export async function resolveAgentLaunch(
+  projectId: string, hostId: string | undefined, harness: HarnessId, selection?: LaunchProfileSelection,
+): Promise<ResolvedAgentLaunch> {
+  const override = selection?.override;
+  const selected = () => resolveLaunchProfileOn(getDb(), projectId, override);
+  const entry = selected();
+  const resolvedHost = hostId ?? agentHostOf(projectId);
+  const expected = selection?.expected;
+  const changed = () => new Error(LAUNCH_PROFILE_CHANGED);
+  const checkSelection = (): void => {
+    const current = selected();
+    if (current?.key !== entry?.key || current?.generation !== entry?.generation || (hostId ?? agentHostOf(projectId)) !== resolvedHost) throw changed();
+  };
+  if (!entry) {
+    if (expected) throw changed();
+    return { revalidate: checkSelection };
+  }
+  if (!expected || expected.hostId !== resolvedHost || expected.key !== entry.key || expected.generation !== entry.generation) throw changed();
+  if (!supportsNamedLaunchProfile(harness)) throw new Error('This harness does not yet support named launch profiles.');
+  const presence = launchProfileHost(projectId, resolvedHost);
+  const locations = launchProfileLocations(presence.configured());
+  const binding = await bindLaunchProfile(presence, override);
+  if (!binding || launchPreview(binding, resolvedHost).namespace !== expected.namespace) throw changed();
+  const scoped = presence.helper.forLaunchProfile(binding, presence.assertCurrent);
+  const revalidate = (): void => {
+    presence.assertCurrent();
+    checkSelection();
+    if (locations !== launchProfileLocations(presence.configured())) throw changed();
+  };
+  revalidate();
+  return {
+    revalidate,
+    named: namedLaunchReservation(projectId, resolvedHost, harness, binding, scoped, revalidate),
+  };
+}
+
+function namedLaunchReservation(
+  projectId: string, hostId: string, harness: HarnessId, binding: LaunchProfileBinding, scoped: BrokerClient, revalidate: () => void,
+): NonNullable<ResolvedAgentLaunch['named']> {
+  return {
+    client: scoped,
+    reserve: (ref, facts) => {
+      revalidate();
+      if (ref.projectId !== projectId || ref.hostId !== hostId || facts.harness !== harness) throw new Error('The launch profile belongs to a different host or project.');
+      const record = { ...ref, binding, facts: { ...facts, sessionId: null } };
+      insertNamedAgentWindowOn(getDb(), record);
+      return async () => {
+        try {
+          // A launch response can be lost after spawn. Keep the binding until we know there is no broker or tab.
+          if ((await scoped.list()).some(({ id }) => id === ref.agentId)) return;
+          if (!readNamedAgentWindowOn(getDb(), ref.agentId)?.facts.tab) deleteNamedAgentWindowOn(getDb(), record);
+        } catch {
+          logger.warn('A named launch reservation could not be cleared', 'agent');
+        }
+      };
+    },
+  };
+}
+
+/** A named window can only be restored through its saved project and host. */
+export async function namedAgentWindowRestoreContext(projectId: string, agentId: string, hostId: string) {
+  const presence = launchProfileHost(projectId, hostId);
+  const locations = launchProfileLocations(presence.configured());
+  const read = () => readNamedAgentWindowOn(getDb(), agentId);
+  const { binding } = await recheckNamedWindow(presence, read, projectId, hostId);
+  const revalidate = () => {
+    presence.assertCurrent();
+    if (locations !== launchProfileLocations(presence.configured())) throw new Error('The configured profile homes changed. Try opening the window again.');
+    if (presence.select(binding.key)?.generation !== binding.generation) throw new Error('The saved launch profile has been replaced');
+    return requireNamedWindow(read(), projectId, hostId, binding);
+  };
+  return { record: revalidate(), client: presence.helper.forLaunchProfile(binding, presence.assertCurrent), revalidate };
+}
+
+function scopedPresenceGuard(projectId: string, hostId?: string): () => void {
+  const provider = presenceProvider(projectId, hostId);
+  const scope = provider instanceof RemoteProvider ? provider.agentListScope() : null;
+  return () => {
+    if (
+      !provider || presenceProvider(projectId, hostId) !== provider || !agentPresenceConnected(projectId, hostId) ||
+      (provider instanceof RemoteProvider && provider.agentListScope() !== scope)
+    ) {
+      throw new Error(NOT_CONNECTED_THERE);
+    }
+  };
+}
+
+function launchProfileHost(projectId: string, hostId?: string) {
+  const assertCurrent = scopedPresenceGuard(projectId, hostId);
+  assertCurrent();
+  return {
+    helper: client(projectId, hostId),
+    select: (key?: string) => resolveLaunchProfileOn(getDb(), projectId, key),
+    configured: () => readLaunchProfilesOn(getDb()).profiles,
+    assertCurrent,
+  };
+}
 
 /**
  * Where a presence's directories live, for the consent record: this machine, or its host (`remote:` and the typed
@@ -220,6 +358,47 @@ const sessionFacts = agentWindowFacts({
   warn: (message) => logger.warn(message, 'agent'),
 });
 
+const warnNamedFacts = (message: string): void => logger.warn(message, 'agent');
+const windowFactsChanged = (projectId: string): void => agentWindows.announce(projectId);
+const homeResumeFacts = withNamedAgentWindows(getDb, (projectId) => homeOf(projectId)?.hostId, sessionFacts, windowFactsChanged, warnNamedFacts);
+const resumeFactsOn = (hostId: string) => withNamedAgentWindows(getDb, () => hostId, sessionFacts.on(hostId), windowFactsChanged, warnNamedFacts);
+
+export function namedAgentWindowInfos(projectId: string): AgentWindowInfo[] {
+  return listNamedAgentWindowsOn(getDb(), projectId, warnNamedFacts)
+    .filter(({ facts }) => facts.tab && !facts.closed)
+    .map(({ agentId, hostId, facts, binding }) => ({
+      id: agentId, projectId, kind: 'agent', hostId, directory: facts.cwd, harness: facts.harness, title: facts.title ?? null,
+      launchProfile: binding.key,
+    }));
+}
+
+export function isNamedAgentWindow(agentId: string): boolean {
+  return readNamedAgentWindowOn(getDb(), agentId) !== null;
+}
+
+export function assertOrdinaryTerminalSwitch(projectId: string, agentId: string): void {
+  if (isNamedAgentWindow(agentId)) throw new Error('This launch profile is available in its native agent window.');
+  if (resolveLaunchProfileOn(getDb(), projectId)) throw new Error('View switching is unavailable while this project uses a named launch profile.');
+}
+
+export async function ordinaryAgentReplacement(
+  projectId: string, hostId: string | undefined, agentId: string, paneId: string, harness: HarnessId, cwd: string, resume?: string,
+): Promise<ResolvedAgentLaunch> {
+  await agentPanes.reconcile(projectId);
+  const revalidate = (): void => {
+    const old = sessionFacts.entry(projectId, agentId);
+    const source = agentManager.snapshot({ projectId, agentId });
+    if (hostId !== undefined || isNamedAgentWindow(agentId) || !old || sessionFacts.isClosed(projectId, agentId) ||
+      !agentPanes.isEndedPlacement(projectId, agentId, paneId) || agentRestorer.restoring({ projectId, agentId }) ||
+      source?.link === 'attached' || source?.link === 'connecting' ||
+      old.harness !== harness || old.cwd !== cwd || (resume !== undefined && old.sessionId !== resume)) {
+      throw new Error('The original agent pane is unavailable for replacement.');
+    }
+  };
+  revalidate();
+  return { revalidate, replaceAgentId: agentId };
+}
+
 let listedHostName: (hostId: string) => string | null = () => null;
 /** Install the Hosts list's name of a host (the IPC layer owns the hosts service), for a refusal that names it. */
 export const setAgentHostNames = (nameOf: (hostId: string) => string | null): void => {
@@ -276,12 +455,36 @@ export const agentHostMuxStopped = async (projectId: string, hostId?: string): P
 /** The host main's own window record of an agent names; undefined when it has none (or it cannot be read now). */
 const recordedHostOf = (agentId: string): string | undefined => {
   try {
-    return agentWindows.get(agentId)?.hostId;
+    return readNamedAgentWindowOn(getDb(), agentId)?.hostId ?? agentWindows.get(agentId)?.hostId;
   } catch (err) {
     logger.warn(`agent window record not read: ${err instanceof Error ? err.message : String(err)}`, 'agent');
     return undefined;
   }
 };
+
+/** A named window keeps its original conversation namespace even if the registry changed. */
+function windowLaunchNamespace(ref: { projectId: string; agentId: string; hostId?: string }): string | undefined {
+  const record = readNamedAgentWindowOn(getDb(), ref.agentId);
+  if (!record) return undefined;
+  if (record.projectId !== ref.projectId || record.hostId !== (ref.hostId ?? homeOf(ref.projectId)?.hostId)) {
+    throw new Error('Named agent window is unavailable on this host');
+  }
+  const { home, identity } = record.binding;
+  return launchProfileBrokerNamespace(profile(), home, identity);
+}
+
+export async function namedAgentRewindHolds(ref: { projectId: string; agentId: string; hostId?: string }) {
+  const record = readNamedAgentWindowOn(getDb(), ref.agentId);
+  if (!record) return undefined;
+  const hostId = ref.hostId ?? homeOf(ref.projectId)?.hostId;
+  if (!hostId) throw new Error('Named agent window is unavailable on this host');
+  const { record: window, client, revalidate } = await namedAgentWindowRestoreContext(ref.projectId, ref.agentId, hostId);
+  return {
+    namespace: client.namespace,
+    remembered: () => heldNamedAgentSessionsOn(getDb(), window),
+    revalidate,
+  };
+}
 
 /**
  * The host an agent runs on: the host main's window record of that agent id names (written by main when the session
@@ -323,9 +526,10 @@ const restoreSessions = sharedRestoreSessions({
 
 /** Starts a project's remembered agent sessions again on its connect; the manager's memory of the tabs. */
 export const agentRestorer: SessionRestorer = new SessionRestorer({
-  store: sessionFacts,
-  storeOn: (hostId) => sessionFacts.on(hostId),
+  store: homeResumeFacts,
+  storeOn: resumeFactsOn,
   presenceHost: presenceHostOf,
+  namespaceOf: windowLaunchNamespace,
   sessions: restoreSessions,
   // Consent is enforced here as for a restart from the tab: an unapproved directory starts nothing. The approval
   // asked is the one of the host the session runs on.
@@ -353,6 +557,45 @@ export const agentManager: BrokerAgentManager = new BrokerAgentManager({
   hostOf: agentHostOf,
   windows: agentWindows,
   client: (projectId, hostId) => client(projectId, hostId),
+  namedListings: async (projectId, hostId) => {
+    const rows = listNamedAgentWindowsOn(getDb(), projectId, warnNamedFacts).filter((row) => row.hostId === hostId && !row.facts.closed);
+    if (rows.length === 0) return [];
+    const presence = launchProfileHost(projectId, hostId);
+    const clients = rows.map(({ binding }) => presence.helper.forLaunchProfile(binding, presence.assertCurrent));
+    const byNamespace = new Map(clients.map((scoped) => [scoped.namespace, scoped]));
+    const listed = await Promise.allSettled([...byNamespace.values()].map((scoped) => scoped.list()));
+    presence.assertCurrent();
+    return listed.flatMap((result) => {
+      if (result.status === 'fulfilled') return result.value;
+      logger.warn('A named broker namespace could not be listed', 'agent');
+      return [];
+    });
+  },
+  scopeClient: (ref, base) => {
+    const record = readNamedAgentWindowOn(getDb(), ref.agentId);
+    if (!record) return base;
+    const saved = requireNamedWindow(record, ref.projectId, ref.hostId);
+    const presence = launchProfileHost(ref.projectId, ref.hostId);
+    return base.forLaunchProfile(saved.binding, presence.assertCurrent);
+  },
+  verifyScopedWindow: async (ref) => (await namedAgentWindowRestoreContext(ref.projectId, ref.agentId, ref.hostId)).revalidate,
+  namespaceOf: windowLaunchNamespace,
+  forkLaunchSelection: async (ref) => {
+    const { record, client: scoped, revalidate } = await namedAgentWindowRestoreContext(ref.projectId, ref.agentId, ref.hostId);
+    return {
+      revalidate,
+      named: namedLaunchReservation(ref.projectId, ref.hostId, record.facts.harness, record.binding, scoped, revalidate),
+    };
+  },
+  namedOwner: (hostId, broker) => {
+    const record = readNamedAgentWindowOn(getDb(), broker.id);
+    if (!record && !broker.launchProfile) return undefined;
+    return (
+      record && broker.launchProfile && !record.facts.closed && record.hostId === hostId &&
+      record.projectId === broker.projectId && record.facts.harness === broker.harness &&
+      record.binding.home === broker.launchProfile.home && record.binding.identity === broker.launchProfile.identity
+    ) ? record.projectId : null;
+  },
   isDirectory: async (projectId, root, hostId) => {
     requirePresence(projectId, hostId);
     const remote = remoteProvider(projectId, hostId);
@@ -570,7 +813,9 @@ export const setAttentionWindowFocus = (focused: () => boolean): void => {
 /** The host ids of the project's agent windows (records), one per tab; none when they cannot be read now. */
 const recordedAgentHosts = (projectId: string): string[] => {
   try {
-    return agentWindows.list(projectId).map((r) => r.hostId);
+    const ordinary = agentWindows.list(projectId).map((r) => r.hostId);
+    const named = namedAgentWindowInfos(projectId).map(({ hostId }) => hostId);
+    return [...new Set([...ordinary, ...named])];
   } catch (err) {
     logger.warn(`agent window records not read: ${err instanceof Error ? err.message : String(err)}`, 'agent');
     return [];
@@ -609,7 +854,7 @@ export const attentionLedger = new AttentionLedger({
   isWindowFocused: () => windowFocused(),
   describe: (ref) => {
     const away = agentAwayHost(ref);
-    const kept = (away === undefined ? sessionFacts : sessionFacts.on(away)).entry(ref.projectId, ref.agentId);
+    const kept = (away === undefined ? homeResumeFacts : resumeFactsOn(away)).entry(ref.projectId, ref.agentId);
     return {
       harness: agentManager.snapshot(ref)?.harness ?? kept?.harness ?? null,
       name: kept?.title ?? null,
@@ -633,7 +878,7 @@ export const agentPanes = new MuxAgentPanes({
     const provider = sessionManager.get(projectId);
     return provider instanceof LocalProvider ? provider.muxAgentPanes() : null;
   },
-  hosts: (projectId) => agentManager.list(projectId),
+  hosts: async (projectId) => (await agentManager.list(projectId)).filter(({ agentId }) => !readNamedAgentWindowOn(getDb(), agentId)),
   closeHost: (ref) => agentManager.close(ref),
   publish: (report) => publishPanes(report),
   // Kept across an app restart: an ended pane's resume path after the helper forgot the session.
@@ -641,6 +886,7 @@ export const agentPanes = new MuxAgentPanes({
   // An agent on another host than the project folder's is a tab only, remembered under its own host.
   awayFacts: (ref) => {
     const away = agentAwayHost(ref);
+    if (readNamedAgentWindowOn(getDb(), ref.agentId)) return away === undefined ? homeResumeFacts : resumeFactsOn(away);
     return away === undefined ? null : sessionFacts.on(away);
   },
   restoring: (ref) => agentRestorer.restoring(ref),

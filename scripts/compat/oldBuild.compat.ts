@@ -29,6 +29,7 @@ const NEW_TABLES = [
   'agent_cockpit_note_locations',
   'agent_cockpit_model_meta',
   'agent_cockpit_host_addresses',
+  'agent_cockpit_named_agent_windows',
 ];
 /** Must match OLD_OPS in electron/main/store/step4Migration.test.ts. */
 const OPS = {
@@ -99,6 +100,8 @@ for (const vintage of VINTAGES) {
 
     // ---- start-up: getDb (this build's migration list) and the start-up relabel ----
     const sqlite = (await import(/* @vite-ignore */ join(MAIN, 'store/sqlite.ts'))) as { getDb: () => DB; closeDb: () => void };
+    const schema = await optional<{ migrations: Array<{ version: string }> }>('store/migrations');
+    obs.knowsPromptHistory = schema?.migrations.some(({ version }) => version === '0022_agent_cockpit_prompt_history') ?? false;
     const P = (await import(/* @vite-ignore */ join(MAIN, 'store/projects.ts'))) as Record<string, Fn>;
     const listOn = P.listProjectsOn as (db: DB) => Array<{ id: string; label: string; runCommand?: string | null }>;
     const db = sqlite.getDb();

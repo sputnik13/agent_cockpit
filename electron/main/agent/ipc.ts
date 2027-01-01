@@ -60,9 +60,17 @@ import { cdTarget, realCdPath } from './changeDirectory';
 import { checkMentionFiles, MENTION_QUERY_LIMIT } from '@shared/agent/mention';
 import { checkStartApproval, startChoiceRefusal } from '@shared/agent/startOptions';
 import { claudeSdkReason, type ClaudeSdkState } from '@shared/agent/claudeSdk';
+import { LAUNCH_PROFILE_GENERATION, LAUNCH_PROFILE_KEY, supportsNamedLaunchProfile, type LaunchProfilePreview, type LaunchProfileSelection } from '@shared/agent/launchProfiles';
+import type { ResolvedAgentLaunch } from './brokerManager';
+import { ProfileSignIn, watchSignInOwner } from './profileSignIn';
+import { openUrlExternally } from './host/elicitation';
 
 export interface AgentIpcDeps {
   manager: BrokerAgentManager;
+  previewLaunchProfile?: (projectId: string, hostId?: string, override?: string) => Promise<LaunchProfilePreview | null>;
+  resolveLaunch?: (projectId: string, hostId: string | undefined, harness: HarnessId, selection?: LaunchProfileSelection) => Promise<ResolvedAgentLaunch>;
+  ordinaryReplacement?: (projectId: string, hostId: string | undefined, agentId: string, paneId: string, harness: HarnessId, cwd: string, resume?: string) => Promise<ResolvedAgentLaunch>;
+  assertTerminalSwitch?: (projectId: string, agentId: string) => void;
   /** Agent panes of a local cockpit-mux project: bind, reconcile, app-first close. */
   panes: MuxAgentPanes;
   getWindow: () => BrowserWindow | null;
@@ -106,6 +114,11 @@ export interface AgentIpcDeps {
   restorer: Pick<SessionRestorer, 'restore' | 'tabs'>;
   /** Every remembered, not closed agent session of this profile, any project and host (throws when not known). */
   heldSessions: () => Array<{ harness: string; sessionId: string; agentId?: string }>;
+  namedRewindHolds?: (ref: PaneRef) => Promise<{
+    namespace: string;
+    remembered: AgentIpcDeps['heldSessions'];
+    revalidate: () => void;
+  } | undefined>;
   /** Every harness window of this profile's cockpit-mux daemon, any project (rejects when it cannot be read). */
   terminalSessions: () => Promise<Array<{ harness: string; sessionId: string }>>;
   /** Which terminal tabs main did not read may hold the session (the delete dialog says so). */
@@ -304,6 +317,14 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
     if (at === null) throw new Error(`${AGENT_HOST_REFUSED}: the project is not connected to that host`);
     return at;
   };
+  ipcMain.handle(Channels.agentLaunchProfilePreview, async (_e, req: { projectId?: unknown; hostId?: unknown; override?: unknown }) => {
+    const projectId = str(req?.projectId, 'projectId');
+    const host = hostOf(projectId, req?.hostId);
+    deps.assertLiveProject(projectId, host);
+    if (!deps.previewLaunchProfile) throw new Error('Agent launch profiles are unavailable');
+    const override = req.override === undefined ? undefined : str(req.override, 'override');
+    return deps.previewLaunchProfile(projectId, host, override);
+  });
   manager.setListener(deps.send);
   manager.setStatusListener(deps.sendStatus);
   // A session's harness session id is kept for its resume path (Codex reports it only later).
@@ -427,14 +448,83 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
     (host: string | undefined) =>
     (id: string, h: HarnessId, dir: string, opts: { archived: boolean }) =>
       onHost(host, () => manager.hostSessions(id, h, dir, opts), (at) => manager.hostSessions(id, h, dir, opts, at));
+  const launchSelection = (value: unknown): LaunchProfileSelection | undefined => {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('Invalid launch profile selection');
+    const { override, expected } = value as Partial<LaunchProfileSelection>;
+    if (override !== undefined && (typeof override !== 'string' || !LAUNCH_PROFILE_KEY.test(override))) throw new Error('Invalid launch profile override');
+    if (expected !== null && (
+      typeof expected !== 'object' || !expected || typeof expected.hostId !== 'string' || typeof expected.key !== 'string' ||
+      !LAUNCH_PROFILE_KEY.test(expected.key) || typeof expected.generation !== 'string' || !LAUNCH_PROFILE_GENERATION.test(expected.generation) ||
+      typeof expected.namespace !== 'string' || !/^[0-9a-f]{64}$/u.test(expected.namespace)
+    )) throw new Error('Invalid launch profile preview');
+    return { ...(override === undefined ? {} : { override }), expected };
+  };
+  const resolveLaunch = (projectId: string, host: string | undefined, harness: HarnessId, value: unknown) => {
+    const selection = launchSelection(value);
+    if (selection && !deps.resolveLaunch) throw new Error('Agent launch profiles are unavailable');
+    return deps.resolveLaunch?.(projectId, host, harness, selection);
+  };
+  const profileSignIn = new ProfileSignIn();
+  ipcMain.handle(Channels.agentProfileSignInStart, async (event, req: { projectId?: unknown; hostId?: unknown; selection?: unknown; harness?: unknown; mode?: unknown }) => {
+    const projectId = str(req?.projectId, 'projectId');
+    const host = hostOf(projectId, req?.hostId);
+    const harness = req?.harness === undefined ? 'codex' : harnessId(req.harness);
+    if (!supportsNamedLaunchProfile(harness)) throw new Error('This harness does not support profile sign-in.');
+    if (req?.mode !== undefined && req.mode !== 'terminal') throw new Error('Unknown profile sign-in mode.');
+    deps.assertLiveProject(projectId, host);
+    let ownerGone = false;
+    const unwatch = watchSignInOwner(event.sender, () => { ownerGone = true; });
+    try {
+      const launch = await resolveLaunch(projectId, host, harness, req?.selection);
+      if (ownerGone) throw new Error('The launcher is closed.');
+      if (!launch?.named) throw new Error('Select a named launch profile first.');
+      return { id: profileSignIn.start(event.sender, launch, harness, req?.mode === 'terminal') };
+    } finally {
+      unwatch();
+    }
+  });
+  ipcMain.handle(Channels.agentProfileSignInStatus, (event, req: { id?: unknown }) => profileSignIn.status(event.sender, str(req?.id, 'id')));
+  ipcMain.handle(Channels.agentProfileSignInCancel, (event, req: { id?: unknown }) => profileSignIn.cancel(event.sender, str(req?.id, 'id')));
+  ipcMain.handle(Channels.agentProfileSignInOpen, async (event, req: { id?: unknown }) => {
+    await openUrlExternally(profileSignIn.page(event.sender, str(req?.id, 'id')));
+  });
+  ipcMain.handle(Channels.agentProfileSignInSubmit, (event, req: { id?: unknown; code?: unknown }) =>
+    profileSignIn.submit(event.sender, str(req?.id, 'id'), str(req?.code, 'code')));
+  ipcMain.handle(Channels.agentProfileSignInTerminalInput, (event, req: { id?: unknown; input?: { data?: unknown; cols?: unknown; rows?: unknown } }) => {
+    const id = str(req?.id, 'id');
+    const { data, cols, rows } = req?.input ?? {};
+    if (typeof data === 'string' && data.length > 0 && Buffer.byteLength(data) <= 4096 && cols === undefined && rows === undefined) {
+      profileSignIn.terminalInput(event.sender, id, { data });
+    } else if (data === undefined && typeof cols === 'number' && Number.isInteger(cols) && cols >= 10 && cols <= 300 &&
+      typeof rows === 'number' && Number.isInteger(rows) && rows >= 4 && rows <= 160) {
+      profileSignIn.terminalInput(event.sender, id, { cols, rows });
+    } else {
+      throw new Error('Invalid sign-in terminal input.');
+    }
+  });
   ipcMain.handle(
     Channels.agentListSessions,
-    async (_e, req: { projectId?: string; hostId?: unknown; harness?: string; cwd?: string; archived?: boolean }) => {
+    async (_e, req: { projectId?: string; hostId?: unknown; harness?: string; cwd?: string; archived?: boolean; launchProfile?: unknown }) => {
       const projectId = str(req?.projectId, 'projectId');
       const harness = harnessId(req?.harness);
       const cwd = str(req?.cwd, 'cwd');
       const host = hostOf(projectId, req?.hostId);
       deps.assertLiveProject(projectId, host);
+      const launch = await resolveLaunch(projectId, host, harness, req?.launchProfile);
+      if (launch?.named) {
+        const scoped = launch.named.client;
+        const root = harness === 'pi' || harness === 'grok' || harness === 'agy'
+          ? await consentedRoot(deps.consentStore, harness, cwd, deps.consentScope(projectId, host))
+          : cwd;
+        launch.revalidate();
+        const [sessions, brokers] = await Promise.all([scoped.threads(harness, root, { archived: req.archived === true }), scoped.list()]);
+        launch.revalidate();
+        const held = new Set(brokers.filter((broker) =>
+          broker.harness === harness && broker.live && !broker.exited && (harness !== 'pi' || broker.root === root),
+        ).map(({ sessionId }) => sessionId));
+        return { sessions: sessions.map((item) => ({ ...item, actions: [], ...(held.has(item.id) ? { fromCockpit: true } : {}) })) };
+      }
       const sessions = await listEarlierSessions(
         {
           isRemote: (id) => deps.isRemote(id, host),
@@ -447,6 +537,7 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
         },
         { projectId, harness, cwd, archived: req?.archived === true },
       );
+      launch?.revalidate();
       return { sessions };
     },
   );
@@ -463,6 +554,7 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
         sessionId?: unknown;
         action?: unknown;
         archived?: unknown;
+        launchProfile?: unknown;
       },
     ) => {
       const projectId = str(req?.projectId, 'projectId');
@@ -470,6 +562,8 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
       const cwd = str(req?.cwd, 'cwd');
       const host = hostOf(projectId, req?.hostId);
       deps.assertLiveProject(projectId, host);
+      const launch = await resolveLaunch(projectId, host, harness, req?.launchProfile);
+      if (launch?.named) throw new Error('This operation does not support named launch profiles.');
       const outcome = await runSessionAction(
         {
           isRemote: (id) => deps.isRemote(id, host),
@@ -481,8 +575,8 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
             deps.confirmSessionDelete ??
             (async (h, session, dir) =>
               confirmDeleteDialog(senderWindow(e) ?? deps.getWindow(), h, session, dir, await terminalCaveatsOn(projectId, host))),
-          actLocal: deps.sessionAction,
-          actHost: (id, r) => onHost(host, () => manager.hostSessionAction(id, r), (at) => manager.hostSessionAction(id, r, at)),
+          actLocal: (...args) => { launch?.revalidate(); return deps.sessionAction(...args); },
+          actHost: (id, r) => { launch?.revalidate(); return onHost(host, () => manager.hostSessionAction(id, r), (at) => manager.hostSessionAction(id, r, at)); },
         },
         { projectId, harness, cwd, sessionId: req?.sessionId, action: req?.action, archived: req?.archived },
       );
@@ -500,12 +594,15 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
 
   // What a start may name beside "Default": the models and efforts the harness reported on the project's host in
   // this run (the New agent dialog offers exactly these, and `agent:start` accepts exactly these).
-  ipcMain.handle(Channels.agentStartChoices, (_e, req: { projectId?: string; hostId?: unknown; harness?: string }) => {
+  ipcMain.handle(Channels.agentStartChoices, async (_e, req: { projectId?: string; hostId?: unknown; harness?: string; launchProfile?: unknown }) => {
     const projectId = str(req?.projectId, 'projectId');
     const host = hostOf(projectId, req?.hostId);
     deps.assertLiveProject(projectId, host);
     const harness = harnessId(req?.harness);
-    return { choices: onHost(host, () => manager.startChoices(projectId, harness), (h) => manager.startChoices(projectId, harness, h)) };
+    const launch = await resolveLaunch(projectId, host, harness, req?.launchProfile);
+    launch?.revalidate();
+    return { choices: launch?.named ? manager.startChoices(projectId, harness, host, launch.named.client.namespace)
+      : onHost(host, () => manager.startChoices(projectId, harness), (h) => manager.startChoices(projectId, harness, h)) };
   });
 
   ipcMain.handle(
@@ -524,6 +621,8 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
         approvalConfirmed?: unknown;
         model?: unknown;
         effort?: unknown;
+        launchProfile?: unknown;
+        replaceAgentId?: unknown;
       },
     ) => {
       const projectId = str(req?.projectId, 'projectId');
@@ -537,6 +636,11 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
       deps.assertLiveProject(projectId, host);
       const resume = req?.resume === undefined ? undefined : str(req.resume, 'resume');
       if (resume !== undefined && !/^[A-Za-z0-9_-]{8,128}$/.test(resume)) throw new Error('invalid resume id');
+      const replace = req?.replaceAgentId === undefined ? undefined : str(req.replaceAgentId, 'replaceAgentId');
+      const place = placeOf(req?.place);
+      if (replace && (req?.launchProfile !== undefined || !deps.ordinaryReplacement || !place?.paneId)) throw new Error('The original agent pane cannot be replaced.');
+      const launch = replace && place?.paneId ? await deps.ordinaryReplacement?.(projectId, host, replace, place.paneId, harness, cwd, resume)
+        : await resolveLaunch(projectId, host, harness, req?.launchProfile);
       // The start options are checked before consent and before anything spawns: an approval the harness does not
       // offer (any for Pi), a dangerous one that is not the Preferences default and was not confirmed, and a model
       // or effort the harness has not reported on this host are refused. A Claude or Codex resume that names no
@@ -552,7 +656,8 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
         resume !== undefined,
       );
       if (!approved.ok) throw new Error(approved.message);
-      const choices = onHost(host, () => manager.startChoices(projectId, harness), (h) => manager.startChoices(projectId, harness, h));
+      const choices = launch?.named ? manager.startChoices(projectId, harness, host, launch.named.client.namespace)
+        : onHost(host, () => manager.startChoices(projectId, harness), (h) => manager.startChoices(projectId, harness, h));
       const refusal = startChoiceRefusal(choices, {
         ...(model !== undefined ? { model } : {}),
         ...(effort !== undefined ? { effort } : {}),
@@ -562,8 +667,8 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
       const root = await consentedRoot(deps.consentStore, harness, cwd, deps.consentScope(projectId, host));
       // The session may have gone while the directory was checked.
       deps.assertLiveProject(projectId, host);
+      launch?.revalidate();
       const title = (typeof req?.title === 'string' ? req.title : '').replace(/\s+/g, ' ').trim().slice(0, 200);
-      const place = placeOf(req?.place);
       const { agentId, unapplied, attached } = await manager.startWith({
         projectId,
         ...(host !== undefined ? { hostId: host } : {}),
@@ -574,6 +679,7 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
         ...(approved.permissions ? { permissions: approved.permissions } : {}),
         ...(model !== undefined ? { model } : {}),
         ...(effort !== undefined ? { effort } : {}),
+        ...(launch ? { launchSelection: launch } : {}),
       });
       // A folder something was started in is a recent folder of its host (never fails the start).
       try {
@@ -659,8 +765,9 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
   });
 
   /** A person closed the tab: the only request that ends a session for good. */
-  ipcMain.handle(Channels.agentClose, async (_e, req: Partial<PaneRef>) => {
+  ipcMain.handle(Channels.agentClose, async (_e, req: Partial<PaneRef> & { switchToTerminal?: unknown }) => {
     const ref = paneRef(req);
+    if (req?.switchToTerminal === true) deps.assertTerminalSwitch?.(ref.projectId, ref.agentId);
     // App-first: the session is stopped before its pane is destroyed.
     await deps.panes.close(ref);
     return { ok: true as const };
@@ -1006,15 +1113,25 @@ export function registerAgentIpc(deps: AgentIpcDeps): void {
     const ref = paneRef(req);
     deps.assertLiveProject(ref.projectId, ref.hostId);
     if (!isRewindPoint(req?.point)) throw new Error('invalid point');
+    const named = await deps.namedRewindHolds?.(ref);
+    const checkConnection = named ? manager.pinRewindConnection(ref) : undefined;
     return runRewind(ref, req.point, {
       snapshot: (r) => manager.snapshot(r),
-      command: (r, point, mode, expect) => manager.rewind(r, point, mode, expect),
+      command: (r, point, mode, expect) => {
+        named?.revalidate();
+        checkConnection?.();
+        return manager.rewind(r, point, mode, expect);
+      },
       authorize: (harness, root) => consentedRoot(deps.consentStore, harness, root, deps.consentScope(ref.projectId, ref.hostId)),
       otherHolders: (r, harness, sessionId) => manager.otherHolders(r, harness, sessionId),
-      remembered: () => deps.heldSessions(),
-      starting: (harness, sessionId) => manager.resumeStarting(harness, sessionId),
-      terminals: () => terminalsOn(ref.projectId, ref.hostId),
-      caveats: () => terminalCaveatsOn(ref.projectId, ref.hostId),
+      remembered: named?.remembered ?? deps.heldSessions,
+      starting: (harness, sessionId) => named
+        ? manager.resumeStarting(harness, sessionId, named.namespace)
+        : manager.resumeStarting(harness, sessionId),
+      terminals: () => named ? Promise.resolve([]) : terminalsOn(ref.projectId, ref.hostId),
+      caveats: () => named
+        ? Promise.resolve(['Close any other terminal running this conversation in the same profile before continuing.'])
+        : terminalCaveatsOn(ref.projectId, ref.hostId),
       remote: deps.isRemote(ref.projectId, ref.hostId),
       confirm: deps.confirmRewind ?? ((text) => confirmRewindDialog(senderWindow(e) ?? deps.getWindow(), text)),
     });

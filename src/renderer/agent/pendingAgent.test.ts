@@ -14,7 +14,7 @@ vi.mock('../providerClient', () => ({
 import { useHarnessStore } from './harnessStore';
 import { useDraftStore } from './draftStore';
 import { useWorkspaceTabsStore } from '../workspace/workspaceTabsStore';
-import { cancelPending, openPendingAgent, resolvePending } from './pendingAgent';
+import { cancelPending, openPendingAgent, resolvePending, startPending } from './pendingAgent';
 import { installFakeLocalStorage } from '../testing/fakeLocalStorage';
 
 const P = 'p1';
@@ -37,6 +37,21 @@ function deferred<T>(): { promise: Promise<T>; resolve(v: T): void } {
 }
 
 describe('pending agent flow', () => {
+  it('confirms the displayed project profile before a quick start even with existing directory consent', async () => {
+    const profile = { hostId: 'local', key: 'CONTENT', generation: 'new', namespace: 'named', codexAccountReady: true };
+    const previewLaunchProfile = vi.fn().mockResolvedValue(profile);
+    Object.assign(api, { previewLaunchProfile });
+    try {
+      const id = openPendingAgent(P, 'codex', '/r');
+      await vi.waitFor(() => expect(tabs()[0]?.pending).toMatchObject({ phase: 'asking', launchProfile: profile }));
+      expect(api.start).not.toHaveBeenCalled();
+      await startPending(P, id);
+      expect(api.start).toHaveBeenCalledWith(expect.objectContaining({ launchProfile: { expected: profile } }));
+    } finally {
+      Reflect.deleteProperty(api, 'previewLaunchProfile');
+    }
+  });
+
   it('a double Try again starts exactly one host', async () => {
     api.start.mockRejectedValueOnce(new Error('spawn failed'));
     const id = openPendingAgent(P, 'claude', '/r');
@@ -66,7 +81,6 @@ describe('pending agent flow', () => {
     const id = openPendingAgent(P, 'claude', '/r');
     await vi.waitFor(() => expect(tabs()[0]?.pending?.phase).toBe('asking'));
     useDraftStore.getState().append(P, id, 'quoted block');
-    const { startPending } = await import('./pendingAgent');
     await startPending(P, id);
     await vi.waitFor(() => expect(tabs()[0]?.agentId).toBe('host-1'));
     expect(useDraftStore.getState().byKey).toEqual({ [`${P} host-1`]: 'quoted block' });

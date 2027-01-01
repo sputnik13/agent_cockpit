@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -69,21 +70,22 @@ type brokerConfig struct {
 }
 
 type brokerMeta struct {
-	ID          string    `json:"id"`
-	Pid         int       `json:"pid"`
-	Child       int       `json:"child"`
-	Harness     string    `json:"harness"`
-	ProjectID   string    `json:"projectId"`
-	ProjectRoot string    `json:"projectRoot"`
-	SessionID   string    `json:"sessionId"`
-	ProfileHash string    `json:"profileHash"`
-	Title       string    `json:"title,omitempty"`
-	TrustKeys   []string  `json:"trustKeys,omitempty"`
-	TrustLevel  string    `json:"trustLevel,omitempty"`
-	AllowBypass bool      `json:"allowBypass,omitempty"`
-	DataDir     string    `json:"dataDir,omitempty"` // agy: its data directory on this host, for the environment it started with
-	Binary      string    `json:"binary,omitempty"`  // grok: the real path of the binary it started (a self-update shows as a change)
-	StartedAt   time.Time `json:"startedAt"`
+	ID            string             `json:"id"`
+	Pid           int                `json:"pid"`
+	Child         int                `json:"child"`
+	Harness       string             `json:"harness"`
+	ProjectID     string             `json:"projectId"`
+	ProjectRoot   string             `json:"projectRoot"`
+	SessionID     string             `json:"sessionId"`
+	ProfileHash   string             `json:"profileHash"`
+	LaunchProfile *launchProfileHome `json:"launchProfile,omitempty"`
+	Title         string             `json:"title,omitempty"`
+	TrustKeys     []string           `json:"trustKeys,omitempty"`
+	TrustLevel    string             `json:"trustLevel,omitempty"`
+	AllowBypass   bool               `json:"allowBypass,omitempty"`
+	DataDir       string             `json:"dataDir,omitempty"` // agy: its data directory on this host, for the environment it started with
+	Binary        string             `json:"binary,omitempty"`  // grok: the real path of the binary it started (a self-update shows as a change)
+	StartedAt     time.Time          `json:"startedAt"`
 }
 
 type broker struct {
@@ -263,7 +265,7 @@ func startBroker(cfg brokerConfig) (b *broker, err error) {
 	meta := brokerMeta{
 		ID: filepath.Base(cfg.Dir), Pid: os.Getpid(), Child: cmd.Process.Pid, Harness: cfg.Spec.Harness,
 		ProjectID: cfg.Spec.ProjectID, ProjectRoot: cfg.Spec.ProjectRoot, SessionID: cfg.Spec.SessionID,
-		ProfileHash: cfg.Spec.ProfileHash, Title: cfg.Spec.Title, TrustKeys: cfg.Spec.TrustKeys, TrustLevel: cfg.Spec.TrustLevel, AllowBypass: cfg.Spec.AllowBypass, StartedAt: time.Now().UTC(),
+		ProfileHash: cfg.Spec.brokerNamespace(), LaunchProfile: cfg.Spec.LaunchProfile, Title: cfg.Spec.Title, TrustKeys: cfg.Spec.TrustKeys, TrustLevel: cfg.Spec.TrustLevel, AllowBypass: cfg.Spec.AllowBypass, StartedAt: time.Now().UTC(),
 	}
 	if b.acp != nil {
 		meta.DataDir = b.acp.dataDir
@@ -513,6 +515,7 @@ type brokerRequest struct {
 	Key       string `json:"key"`
 	From      uint64 `json:"from"`
 	SessionID string `json:"sessionId"`
+	StartedAt string `json:"startedAt,omitempty"`
 }
 
 type brokerReply struct {
@@ -547,7 +550,7 @@ func (b *broker) serve(conn net.Conn) {
 	case "status":
 		writeReply(conn, b.status())
 	case "session":
-		writeReply(conn, b.setSession(req.SessionID))
+		writeReply(conn, b.setSession(req.SessionID, req.StartedAt))
 	case "attach":
 		b.attach(conn, r, req.From)
 	default:
@@ -558,7 +561,10 @@ func (b *broker) serve(conn net.Conn) {
 // setSession records the harness's own session id (Codex only learns its thread id once the
 // thread exists) so a later attach, by any process, can resume it. The file is replaced, never
 // rewritten in place, so a reader never sees half of it.
-func (b *broker) setSession(id string) brokerReply {
+func (b *broker) setSession(id string, startedAt ...string) brokerReply {
+	if err := b.verifyLaunchProfile(); err != nil {
+		return brokerReply{Error: err.Error()}
+	}
 	if !agentSessionIDRE.MatchString(id) {
 		return brokerReply{Error: "session id is not valid"}
 	}
@@ -575,12 +581,22 @@ func (b *broker) setSession(id string) brokerReply {
 	default:
 	}
 	m := b.meta
+	if len(startedAt) > 0 && startedAt[0] != "" && m.StartedAt.Format(time.RFC3339Nano) != startedAt[0] {
+		return brokerReply{Error: "the broker was replaced"}
+	}
 	m.SessionID = id
 	if err := writePrivateJSON(b.metaPath, m); err != nil {
 		return brokerReply{Error: "could not record the session id"}
 	}
 	b.meta = m
 	return brokerReply{OK: true}
+}
+
+func (b *broker) verifyLaunchProfile() error {
+	if b.cfg.Spec.LaunchProfile != nil {
+		return verifyLaunchProfileHome(*b.cfg.Spec.LaunchProfile)
+	}
+	return nil
 }
 
 func writeReply(w net.Conn, rep brokerReply) {
@@ -641,6 +657,10 @@ const (
 // whose channel dropped silently) can never lock the session out; an attach that is
 // refused changes nothing. A client going away never closes the binary's stdin.
 func (b *broker) attach(conn net.Conn, r *bufio.Reader, from uint64) {
+	if err := b.verifyLaunchProfile(); err != nil {
+		writeReply(conn, brokerReply{Error: err.Error()})
+		return
+	}
 	if next := b.ring.nextSeq(); from >= next {
 		writeReply(conn, brokerReply{Error: fmt.Sprintf("from %d is ahead of the broker (next %d)", from, next)})
 		return
@@ -688,6 +708,9 @@ func (b *broker) attach(conn net.Conn, r *bufio.Reader, from uint64) {
 			// Only a whole line goes on: a fragment from a dropped client would
 			// otherwise be glued onto the next client's first message.
 			if err != nil {
+				return
+			}
+			if err := b.verifyLaunchProfile(); err != nil {
 				return
 			}
 			// Replaced-or-not and the enqueue are one step, so a replaced client's line
@@ -1036,7 +1059,7 @@ func runAgentBroker(args []string, stdin io.Reader, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "agent-broker:", err)
 		return 2
 	}
-	root, err := brokerRoot(spec.ProfileHash, true)
+	root, err := brokerRoot(spec.brokerNamespace(), true)
 	if err != nil {
 		fmt.Fprintln(stderr, "agent-broker:", err)
 		return 1
@@ -1055,6 +1078,71 @@ func runAgentBroker(args []string, stdin io.Reader, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, "agent-broker:", err)
 		return 2
+	}
+	if spec.LaunchProfile != nil {
+		stateDir := "." + spec.Harness
+		if spec.Harness == "agy" {
+			stateDir = agyProfileData
+		}
+		if spec.Harness == "pi" {
+			stateDir = piProfileAgentDir
+			if err := checkPiProfileSessionFiles(*spec.LaunchProfile, spec.Dir); err != nil {
+				fmt.Fprintln(stderr, "agent-broker:", err)
+				return 2
+			}
+		}
+		lock, err := lockProfileCredentials(filepath.Join(spec.LaunchProfile.Home, stateDir), syscall.LOCK_SH)
+		if err != nil {
+			fmt.Fprintln(stderr, "agent-broker:", err)
+			return 2
+		}
+		defer lock.Close()
+		probe, name, subscription := readClaudeProfileSubscription, "Claude", "Claude"
+		switch spec.Harness {
+		case "pi":
+			probe, name, subscription = readPiProfileChatGPT, "Pi", "ChatGPT for Pi"
+		case "agy":
+			probe, name, subscription = readAgyProfileAccount, "Antigravity", "Google for Antigravity"
+		case "grok":
+			if err := checkGrokProfileVersion(context.Background(), real, spec.LaunchProfile.Home, env); err != nil {
+				fmt.Fprintln(stderr, "agent-broker:", err)
+				return 2
+			}
+			bin = real
+			probe = func(ctx context.Context, profile launchProfileHome, env []string) (bool, error) {
+				return readGrokProfileAccount(ctx, bin, profile, env)
+			}
+			name, subscription = "Grok", "Grok Build"
+		case "codex":
+			probe = nil
+		}
+		if probe != nil {
+			ready, err := probe(context.Background(), *spec.LaunchProfile, env)
+			if err != nil {
+				fmt.Fprintf(stderr, "agent-broker: could not check the %s account in this profile home\n", name)
+				return 2
+			}
+			if !ready {
+				fmt.Fprintf(stderr, "agent-broker: sign in with %s for this launch profile before starting a session\n", subscription)
+				return 2
+			}
+		}
+	}
+	if spec.LaunchProfile != nil && spec.Harness == "codex" {
+		// Resolve again at spawn so a lookup made by the app before confirmation
+		// cannot carry an outdated trust decision into the named home.
+		plan, err := planProfileTrust(spec.Dir, *spec.LaunchProfile, env)
+		if err != nil {
+			fmt.Fprintln(stderr, "agent-broker:", err)
+			return 2
+		}
+		if len(plan.Keys) > 0 {
+			spec.TrustKeys, spec.TrustLevel = plan.Keys, plan.Level
+			if err := spec.validateTrust(); err != nil {
+				fmt.Fprintln(stderr, "agent-broker:", err)
+				return 2
+			}
+		}
 	}
 	b, err := startBroker(brokerConfig{Dir: filepath.Join(root, id), Spec: spec, Binary: bin, BinaryReal: real, Env: env, Idle: idle, NoIdle: never})
 	if err != nil {

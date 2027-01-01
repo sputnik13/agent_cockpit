@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react
 import '@testing-library/jest-dom/vitest';
 import { defaultSchema } from 'rehype-sanitize';
 import { RenderedMarkdown } from './markdown';
+import { markdownImagePath } from './markdownImages';
 import { useNotesStore } from '../notes';
 import {
   extractBlockquoteChildren,
@@ -289,6 +290,37 @@ describe('RenderedMarkdown — structure (regression net)', () => {
     expect(imgs.length).toBe(1);
     expect(imgs[0].getAttribute('src')).toBe('https://img.example.com/x.png');
     expect(container.querySelectorAll('span[data-image-blocked="true"]').length).toBe(2);
+  });
+
+  it('loads matching Markdown and HTML relative images once and preserves unavailable alt text', async () => {
+    const url = 'data:image/png;base64,YQ==';
+    const loadRelativeImage = vi.fn(async (source: string) => source === '../assets/demo.png' ? url : null);
+    const { container } = setup([
+      '![Screenshot](../assets/demo.png)',
+      '',
+      '<picture><source srcset="../assets/variant.png"><img src="../assets/demo.png" alt="Same screenshot"></picture>',
+      '',
+      '![Missing](missing.png)',
+      '',
+      '![Absolute](file:///unrelated.png)',
+    ].join('\n'), { loadRelativeImage });
+    await waitFor(() => expect(container.querySelectorAll('img')).toHaveLength(2));
+    expect([...container.querySelectorAll('img')].map((img) => [img.alt, img.getAttribute('src')])).toEqual([
+      ['Screenshot', url],
+      ['Same screenshot', url],
+    ]);
+    expect(container).toHaveTextContent('Missing');
+    expect(container).toHaveTextContent('Absolute');
+    expect(container.querySelector('picture source')).toBeNull();
+    expect(loadRelativeImage.mock.calls).toEqual([['../assets/demo.png'], ['missing.png']]);
+  });
+
+  it('keeps decoded relative image paths inside the Markdown worktree', () => {
+    expect(markdownImagePath('docs/guide.md', '../images/demo%20shot.png#preview')).toBe('images/demo shot.png');
+    expect(markdownImagePath('README.md', 'docs/images/workspace.png')).toBe('docs/images/workspace.png');
+    for (const source of ['../../outside.png', '../../worktree/image.png', '%2e%2e/%2e%2e/outside.png', '//other/image.png', '/images/x.png', 'file%3Aother.png']) {
+      expect(markdownImagePath('docs/guide.md', source)).toBeNull();
+    }
   });
 });
 

@@ -52,6 +52,7 @@ const MATRIX: readonly (readonly [string, readonly string[]])[] = [
     'Sessions and history',
     [
       'Start a new session',
+    'Named launch profile',
       'Resume an earlier session',
       'Restart, restore after reconnect',
       'Restart in place (`/restart`)',
@@ -76,6 +77,7 @@ const MATRIX: readonly (readonly [string, readonly string[]])[] = [
       'Audio or documents in a message',
       '`@` file mentions',
       'Shell escape (`!command`)',
+      'Message box keys and sent-message recall',
       'Streamed text and thinking',
       'Errors, retries, refusals',
     ],
@@ -384,9 +386,9 @@ describe('agent-harness-inventory.md "At a glance"', () => {
     expect(matrixProblems(DOC)).toEqual([]);
   });
 
-  it('pins the matrix: 9 tables, 71 capability families, each with a cell for all five harnesses', () => {
+  it('pins the matrix: 9 tables, 73 capability families, each with a cell for all five harnesses', () => {
     expect(MATRIX).toHaveLength(9);
-    expect(MATRIX.flatMap(([, rows]) => rows)).toHaveLength(71);
+    expect(MATRIX.flatMap(([, rows]) => rows)).toHaveLength(73);
   });
 
   describe('each rule fails on a broken copy', () => {

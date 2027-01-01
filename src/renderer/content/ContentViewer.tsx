@@ -34,6 +34,7 @@ import { ImageCompare } from './ImageCompare';
 import { ImageView } from './ImageView';
 import { HtmlPreview } from './HtmlPreview';
 import { RenderedMarkdown } from './markdown';
+import { readMarkdownImage } from './markdownImages';
 import {
   ModeSwitcher,
   classOf,
@@ -242,6 +243,10 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
   // independently re-reads too. `stale` is a passive indicator only — it
   // never triggers a reload by itself.
   const [refreshToken, setRefreshToken] = useState(0);
+  const loadMarkdownImage = useMemo(
+    () => external ? undefined : (src: string) => readMarkdownImage(readAt, worktreePath, path, src),
+    [external, readAt, worktreePath, path],
+  );
   const [stale, setStale] = useState(false);
   // This state belongs to the currently mounted Content panel instance: a
   // selection change remounts FileContent, while switching modes preserves a
@@ -662,6 +667,8 @@ function FileContent({ selection }: { selection: ContentSelection }): JSX.Elemen
                   changedLineSet={renderedDiffHighlighting ? changedLineSet : undefined}
                   linkContext={{ projectId: activeId, base: linkBase }}
                   filePath={path}
+                  loadRelativeImage={loadMarkdownImage}
+                  imageRevision={refreshToken}
                   oldSource={
                     renderedDiffHighlighting && diff.kind === 'ready' ? diff.oldContent : null
                   }

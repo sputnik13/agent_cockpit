@@ -34,7 +34,7 @@ func historyOf(t *testing.T, content string) historyResult {
 	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	r, err := claudeHistory(p)
+	r, err := claudeHistory(transcriptFile{path: p})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestAgentHistoryFollowsAChainBackBeyondTheWindow(t *testing.T) {
 	withHistoryLimits(t, 64, 1024, 1<<30)
 	p := filepath.Join(t.TempDir(), "s.jsonl")
 	_ = os.WriteFile(p, []byte(content), 0o644)
-	if _, err := claudeHistory(p); err == nil || err.(*historyFailure).code != historyTooLarge {
+	if _, err := claudeHistory(transcriptFile{path: p}); err == nil || err.(*historyFailure).code != historyTooLarge {
 		t.Fatalf("err %v", err)
 	}
 }
@@ -338,7 +338,7 @@ func TestAgentHistoryOfALargeTranscript(t *testing.T) {
 		t.Fatalf("only %d bytes", st.Size())
 	}
 	withHistoryLimits(t, 1<<20, 1<<30, 0)
-	r, err := claudeHistory(p)
+	r, err := claudeHistory(transcriptFile{path: p})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +347,7 @@ func TestAgentHistoryOfALargeTranscript(t *testing.T) {
 	}
 	// With the default count budget the whole chain is counted exactly.
 	withHistoryLimits(t, 1<<20, 1<<30, 256<<20)
-	r, err = claudeHistory(p)
+	r, err = claudeHistory(transcriptFile{path: p})
 	if err != nil || r.total != n || !r.exact || !bytes.Contains(r.messages[0].Message, []byte("lorem")) {
 		t.Fatalf("total %d exact %v err %v", r.total, r.exact, err)
 	}

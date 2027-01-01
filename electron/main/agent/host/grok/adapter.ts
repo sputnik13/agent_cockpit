@@ -102,6 +102,10 @@ export const GROK_HARNESS_ID: HarnessId = GROK_HARNESS;
 export const GROK_SIGN_IN_MESSAGE = 'grok is not signed in on this host: run `grok` in a terminal there to sign in, then start the session again';
 export const GROK_TRUST_MESSAGE =
   "grok asks for this folder to be trusted. The cockpit does not trust folders for grok: run grok in this folder in a terminal to decide, then start the session again";
+const PROFILE_TRUST_MESSAGE =
+  "Open Grok Build on this host with this window's profile home and working directory. Review and approve its folder trust prompt, then reload this window.";
+const PROFILE_SIGN_IN_MESSAGE =
+  'Grok Build needs sign-in for this profile. Open New agent, select this host and profile, and sign in there before reloading this window.';
 export const GROK_SESSION_GONE = 'grok-session-gone';
 export const GROK_SESSION_GONE_MESSAGE = `${GROK_SESSION_GONE}: grok no longer has this conversation on this host`;
 export const GROK_NO_STATE_MESSAGE = 'the helper did not report the grok session state';
@@ -551,11 +555,17 @@ export class GrokAdapter implements HarnessAdapter {
     if (err instanceof AcpError) {
       const holder = heldBy(err.data);
       if (holder !== null) return new Error(heldText(holder));
-      if (err.code === ACP_ERR.authRequired) return new Error(GROK_SIGN_IN_MESSAGE);
+      if (err.code === ACP_ERR.authRequired) return new Error(this.signInMessage());
       if (err.code === ACP_ERR.notFound) return new Error(GROK_SESSION_GONE_MESSAGE);
-      if (/workspace trust required/i.test(err.message)) return new Error(GROK_TRUST_MESSAGE);
+      if (/workspace trust required/i.test(err.message)) {
+        return new Error(this.broker?.client.profileBound ? PROFILE_TRUST_MESSAGE : GROK_TRUST_MESSAGE);
+      }
     }
     return new Error(`grok did not open the session: ${shortReason(errorText(err)) || 'no reason given'}`);
+  }
+
+  private signInMessage(): string {
+    return this.broker?.client.profileBound ? PROFILE_SIGN_IN_MESSAGE : GROK_SIGN_IN_MESSAGE;
   }
 
   send(text: string, images?: AgentImage[]): void {
@@ -988,7 +998,7 @@ export class GrokAdapter implements HarnessAdapter {
       this.notice('warn', 'rate-limit', why);
     } else if (err) {
       outcome = 'failed';
-      why = err['code'] === ACP_ERR.authRequired ? GROK_SIGN_IN_MESSAGE : `The turn failed: ${shortReason(str(err['message']) ?? 'grok reported an error') || 'grok reported an error'}`;
+      why = err['code'] === ACP_ERR.authRequired ? this.signInMessage() : `The turn failed: ${shortReason(str(err['message']) ?? 'grok reported an error') || 'grok reported an error'}`;
       this.emit({ type: 'error', message: clipAgentText(why) });
     } else if (stop === 'cancelled') {
       // A denial the user gave ends grok's turn `cancelled` [P1]: that is the user's answer, not an Interrupt.

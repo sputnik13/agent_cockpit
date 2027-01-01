@@ -163,6 +163,28 @@ describe('Manage projects', () => {
     return screen.getByRole('dialog', { name: 'Manage projects' });
   };
 
+  it('changes only the selected project’s launch profile and can recover an unavailable override', async () => {
+    const launchProfiles = vi.fn().mockResolvedValue({ defaultKey: 'ENGINEERING', profiles: [{ key: 'ENGINEERING', label: 'Engineering' }] });
+    const projectLaunchProfile = vi.fn().mockResolvedValue('CONTENT');
+    const setProjectLaunchProfile = vi.fn().mockResolvedValue(null);
+    Object.assign(api.agent, { launchProfiles, projectLaunchProfile, setProjectLaunchProfile });
+    const browser = HTMLElement.prototype;
+    browser.scrollIntoView ??= () => {};
+    try {
+      fireEvent.click(within(openManage()).getByRole('button', { name: 'Launch profile for alpha' }));
+      const dialog = within(await screen.findByRole('dialog', { name: 'Project launch profile' }));
+      expect(await dialog.findByText('Choose an available profile or use the app default.')).toBeInTheDocument();
+      fireEvent.keyDown(dialog.getByRole('combobox'), { key: 'Enter' });
+      fireEvent.click(await screen.findByRole('option', { name: 'Use app default (Engineering)' }));
+      fireEvent.click(dialog.getByRole('button', { name: 'Save default' }));
+      await waitFor(() => expect(setProjectLaunchProfile).toHaveBeenCalledWith('p1', null, 'CONTENT'));
+    } finally {
+      Reflect.deleteProperty(api.agent, 'launchProfiles');
+      Reflect.deleteProperty(api.agent, 'projectLaunchProfile');
+      Reflect.deleteProperty(api.agent, 'setProjectLaunchProfile');
+    }
+  });
+
   it('lists the projects, then the name-only ones apart; the footer has New project… and the deleted projects’ windows', () => {
     useOrphansStore.setState({ windows: [{ id: 'o1' } as never, { id: 'o2' } as never] });
     const dialog = openManage();

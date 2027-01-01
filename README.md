@@ -9,7 +9,7 @@ A lightweight Electron desktop **cockpit for driving a CLI coding agent** agains
 a single active repository — local or remote over SSH — while you watch the work
 through first-class review surfaces.
 
-The agent runs in an embedded terminal and performs every repository write. The
+The agent works in a native pane or an embedded terminal. The
 surrounding review surfaces — workgraph, change list, diff/preview content viewer,
 and notes — are read-only projections sourced through a transport-agnostic provider
 seam. The exception is **task detail**, which can also act on the beads issue graph
@@ -20,14 +20,18 @@ seam. The exception is **task detail**, which can also act on the beads issue gr
 - **One active project at a time**, shown in a top tab strip; background projects
   stay fully live, so switching back is instant.
 - **Two operating modes** behind one workspace-provider abstraction: **Local**
-  (filesystem) and **Remote** (SSH, via an auto-provisioned static Go helper that
-  serves a narrow read-only RPC — no bulk transfer or filesystem mount).
+  (filesystem) and **Remote** (SSH, via an auto-provisioned static Go helper).
 - **First-class terminal** whose sessions persist across app restarts and
   disconnects, run by **Cockpit mux** (the bundled `cockpit-mux` daemon, the only
   terminal backend; nothing to install on the client or a remote host). Native
-  agent tabs (Claude, Codex, Pi, agy) sit in the same tab strip as terminals.
+  agent tabs for Claude Code, Codex, Pi, Antigravity, and Grok Build share the
+  tab strip with terminals.
   Upgrading from a build that offered other terminal backends needs no step
   (see [docs/BUILD.md](docs/BUILD.md) "Running an isolated instance").
+- **Launch profiles:** give a harness a separate home for personal instructions,
+  skills, sign-in, and session history. Set a project default, override it for a
+  new window, or use the harness’s usual configuration.
+  [Launch profile guide](docs/design/agent-launch-profiles.md)
 - **Review surfaces:** workgraph, changes list, a content viewer (unified diff,
   rendered Markdown with changed-block callouts, Mermaid, image compare), and
   notes are read-only; **task detail** can also act on the beads graph
@@ -41,42 +45,48 @@ See [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) for what changed in each rele
 
 ## Screenshots
 
-The workspace — agent terminal in the center, the beads workgraph on the left,
-and the changes list + content viewer on the right:
+The Edit workspace shows a native Codex pane, the beads workgraph and task
+detail, and the changes list with a file diff.
 
-![Agent Cockpit workspace](docs/images/workspace.png)
+![Native Codex pane beside the workgraph, task detail, and file diff](docs/images/workspace.png)
 
-The content viewer rendering a unified diff of a changed file:
+**New agent** lets you choose the harness, host, folder, launch profile, and
+an earlier session.
+
+![New agent dialog with the Engineering profile and a saved conversation](docs/images/launch-profiles.png)
+
+The content viewer showing a unified diff of a changed file.
 
 ![Content viewer diff](docs/images/content-diff.png)
 
 The Review layout, content viewer centered — a rendered Markdown file with
 intraline (word-level) diff highlighting on the edited sentence, and both a
-Mermaid and a Graphviz diagram rendered inline:
+Mermaid and a Graphviz diagram rendered inline.
 
 ![Review layout with intraline diff and diagram rendering](docs/images/review-diagrams.png)
 
-Task detail — beads issue state with inline lifecycle actions (the one app-side
-write surface; everything else is read-only):
+Task detail shows a beads issue with its status, dependencies, comments, and
+lifecycle actions.
 
 ![Task detail](docs/images/workgraph-task-detail.png)
 
-> Screenshots use a throwaway demo project and are regenerated with
-> `npm run screenshots` (see [scripts/screenshots/](scripts/screenshots/)).
+> Screenshots use an isolated demo project and sample agent data. With the
+> beads CLI (`br`) installed, regenerate them with `npm run screenshots`.
+> [Screenshot scripts](scripts/screenshots/)
 
 ## Installation
 
-**Prerequisites:** Node.js ≥ 20 (26, the current LTS, is the tested version) and a Go toolchain (≥ 1.21) on macOS or Linux.
-The native modules (`better-sqlite3`, `ssh2`) are rebuilt against
-Electron's ABI automatically, and the remote-helper binaries are cross-compiled
-from source by the `predev`/`prebuild` npm hooks (they are not checked in). Go is
-a **build-time** requirement only — users of a packaged app do not need it.
+**Prerequisites:** macOS or Linux, Node.js (see [`.nvmrc`](.nvmrc)), Go ≥ 1.21,
+and Zig for building Cockpit mux. `bin/setup` prepares Electron, rebuilds
+`better-sqlite3` for Electron’s ABI, and builds mux and the remote helper.
+Packaged builds include the mux and helper binaries.
 
 Run from source (dev mode, hot-reload, nothing installed system-wide):
 
 ```sh
 bin/run        # installs deps if needed, then `npm run dev`
-# or
+# or, on a fresh checkout:
+bin/setup
 npm run dev
 ```
 
@@ -95,17 +105,17 @@ See [docs/BUILD.md](docs/BUILD.md) for details.
 1. Launch the app (`npm run dev`, or a packaged build).
 2. Add a project — a **Local** path or a **Remote** SSH target — from the project
    tab strip.
-3. The center terminal attaches to a persistent Cockpit mux session;
-   run your CLI coding agent there, or open a native agent tab. The agent performs all repository writes.
+3. Run a CLI agent in the persistent Cockpit mux terminal or choose **New agent**
+   to start or resume a conversation in a native pane. Choose a launch profile
+   there if you want a separate home, and use the launcher’s sign-in options
+   when prompted.
 4. Watch the work through the read-only panels (workgraph, changes, content
    viewer). Switch projects with the tab strip or `Cmd/Ctrl+1..9`; flip between
    the Edit and Review layout presets as needed.
 5. From a terminal pane, `"$COCKPIT_CLI" open <path>` opens a file as a tab in the
    Content panel of that pane's own project, without taking the keyboard from the
-   terminal (keep the quotes: the path of the CLI can contain a space). It is
-   verified live on local projects; remote projects are implemented but not yet
-   live-verified. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) ("Terminal Callback
-   Socket") for what it does not cover.
+   terminal. Keep the quotes in case the CLI path contains spaces.
+   [Terminal callback socket](docs/ARCHITECTURE.md#terminal-callback-socket)
 
 Common scripts:
 
@@ -136,5 +146,5 @@ npm run typecheck    # tsc
 Licensed under the [Apache License 2.0](LICENSE). Third-party components bundled in the packaged
 app keep their own terms: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Anthropic's Claude Agent SDK is not
 bundled: the first time a Claude session needs it, the app asks, then downloads it from the npm registry into its own
-profile, under Anthropic's terms. The app ships no harness CLI: install Claude Code, Codex, Pi or Antigravity on each host you run its sessions on (on
-that host's login PATH).
+profile, under Anthropic's terms. Install your harness CLI on the login PATH of
+each host that will run its sessions.

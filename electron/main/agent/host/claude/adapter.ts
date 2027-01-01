@@ -551,8 +551,8 @@ export class ClaudeAdapter implements HarnessAdapter {
       // The earlier conversation, so the pane is not empty. A session that cannot be read still
       // resumes, with a notice saying why; one with no transcript yet has nothing to show.
       try {
-        if (opts.broker?.client.remote) {
-          // The transcript is on the host: its helper reads it (this machine has no such file).
+        if (opts.broker && (opts.broker.client.remote || opts.broker.client.profileBound)) {
+          // The host helper reads the transcript in the broker's home.
           const { messages, total, totalExact } = await opts.broker.client.claudeHistory(opts.cwd, shown);
           const omitted = Math.max(0, total - messages.length);
           for (const event of historyEvents(messages as StoredMessage[], omitted, totalExact === false, live)) emit(event);
@@ -566,7 +566,7 @@ export class ClaudeAdapter implements HarnessAdapter {
         if (live) this.mapper = new ClaudeMapper();
       }
     }
-    const rejected = rejectedMcpServers(opts.cwd);
+    const rejected = opts.broker?.client.profileBound ? [] : rejectedMcpServers(opts.cwd);
     this.setup = { ...this.setup, notLoaded: rejected.map((n) => `MCP server ${n}: rejected in your settings`) };
     this.cwd = opts.cwd;
     this.sessionId = opts.resume ?? opts.broker?.sessionId ?? randomUUID();
@@ -699,7 +699,7 @@ export class ClaudeAdapter implements HarnessAdapter {
   private writeTitle(name: string): Promise<boolean> {
     const broker = this.broker;
     const write = (): Promise<boolean> =>
-      broker?.client.remote
+      broker && (broker.client.remote || broker.client.profileBound)
         ? broker.client.claudeRename(this.cwd, this.sessionId, name)
         : this.sessions.rename(this.sessionId, this.cwd, name);
     const run = this.titleWrites.then(write, write);

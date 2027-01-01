@@ -21,7 +21,15 @@ import (
 // fixtures/grok-broker-argv.json.
 var grokArgvTable = []string{"agent", "stdio"}
 
-func grokArgv(agentSpec) []string { return append([]string(nil), grokArgvTable...) }
+func grokArgv(s agentSpec) []string {
+	if s.LaunchProfile != nil {
+		return grokProfileArgv()
+	}
+	return append([]string(nil), grokArgvTable...)
+}
+
+// A configured shared leader could already be using another home's state.
+func grokProfileArgv() []string { return []string{"agent", "--no-leader", "stdio"} }
 
 // grokAskEnv is the one variable the cockpit adds to grok's environment: with it grok asks before
 // it acts (`session/request_permission`), whatever a user's Claude `defaultMode` or grok's own

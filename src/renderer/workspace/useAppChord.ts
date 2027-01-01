@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { isModalDialogOpen } from '../terminal/keyboardScope';
 import { isMacPlatform } from './tabShortcuts';
+import { composerClaims } from '../agent/composerKeys/composerClaims';
 
 /**
  * One app-wide chord: `match` says which key event it is, `run` does it. Registered on the window in the capture phase,
@@ -33,6 +34,8 @@ export function useAppChord(
     const isMac = isMacPlatform();
     const onKey = (e: KeyboardEvent): void => {
       if (e.defaultPrevented || e.isComposing || !matchRef.current(e, isMac)) return;
+      // The agent message box's own keys stand first (composerKeys/composerClaims.ts).
+      if (composerClaims(e)) return;
       const { inInput = false, behindModal = false } = scopeRef.current;
       if (!inInput && e.target instanceof HTMLInputElement) return;
       if (!behindModal && isModalDialogOpen()) return;

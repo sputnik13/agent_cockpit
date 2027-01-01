@@ -320,7 +320,7 @@ export function toDiffBundle(res: GitDiffBundleResult): DiffBundle {
 }
 
 /** The SFTP primitives the byte-exact reads use. */
-export type LocationSftp = Pick<RemoteTransport, 'stat' | 'createReadStream'>;
+export type LocationSftp = Pick<RemoteTransport, 'stat' | 'createReadStream' | 'realpath'>;
 
 /** Reads of one remote location (see the module comment). */
 export class RemoteLocationReads implements LocationReads {
@@ -493,7 +493,19 @@ export class RemoteLocationReads implements LocationReads {
       const res = await this.rpcOf().readFileBytes(this.repoRelative(path), opts.ref, base);
       return toFileBytesResult(res);
     }
-    return readFileBytesOverTransport(this.sftp(), this.resolveIn(base, path));
+    const transport = this.sftp();
+    let absPath = this.resolveIn(base, path);
+    if (opts?.confineToWorktree === true) {
+      const [root, target] = transport.realpath
+        ? await Promise.all([transport.realpath(base), transport.realpath(absPath)]).catch(() => [null, null])
+        : [null, null];
+      const rel = root && target && posix.isAbsolute(root) && posix.isAbsolute(target) ? posix.relative(root, target) : '';
+      if (!target || !rel || rel === '..' || rel.startsWith('../') || posix.isAbsolute(rel)) {
+        return { bytesBase64: null, sizeBytes: 0, exists: false, reason: 'missing' };
+      }
+      absPath = target;
+    }
+    return readFileBytesOverTransport(transport, absPath);
   }
 
   // Filesystem (bounded export — the one write, OUT of the repo only). Goes

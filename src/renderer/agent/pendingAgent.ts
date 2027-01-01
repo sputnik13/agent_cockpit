@@ -25,6 +25,7 @@
  * tab's place in the strip. It is always a new session: the dialog lists no earlier one while the host is down.
  */
 import { HARNESS_LABELS, isConsentRequired, type HarnessId } from '@shared/agent/types';
+import { namedProfileAccountReady, supportsNamedLaunchProfile } from '@shared/agent/launchProfiles';
 import type { AgentPanePlace } from '@shared/agent/panes';
 import { agentCockpit, useSessionStore } from '../providerClient';
 import { FOLDER_CHECK_DEFERRED } from '@shared/folders';
@@ -156,7 +157,7 @@ export async function resolvePending(projectId: string, id: string): Promise<voi
     return;
   }
   inFlight.add(key);
-  useHarnessStore.getState().patchPending(projectId, id, { phase: 'checking', error: '' });
+  useHarnessStore.getState().patchPending(projectId, id, { phase: 'checking', error: '', launchProfile: null });
   try {
     if (tab.pending.waited) {
       // The dialog could not check the folder while the host was down: it is checked now, before any approval is asked.
@@ -164,6 +165,20 @@ export async function resolvePending(projectId: string, id: string): Promise<voi
       if (!pendingTab(projectId, id)) return;
       if (!checked.ok && !FOLDER_CHECK_DEFERRED.includes(checked.reason)) {
         useHarnessStore.getState().patchPending(projectId, id, { phase: 'error', error: checked.message });
+        return;
+      }
+    }
+    if (typeof agentCockpit.agent.previewLaunchProfile === 'function') {
+      const profile = await agentCockpit.agent.previewLaunchProfile(projectId, hostId);
+      if (!pendingTab(projectId, id)) return;
+      if (profile) {
+        const label = HARNESS_LABELS[tab.harness];
+        const ready = namedProfileAccountReady(profile, tab.harness);
+        const error = tab.pending.view === 'terminal' ? 'This project now uses a named launch profile. Open a native session from New agent.'
+          : !supportsNamedLaunchProfile(tab.harness) ? `${label} does not yet use named launch profiles.`
+          : ready === false ? `Sign in to ${label} in ${profile.key} on the launch host, then try again.`
+          : ready === undefined ? `Could not check the ${label} account in ${profile.key} on the launch host.` : '';
+        useHarnessStore.getState().patchPending(projectId, id, { phase: error ? 'error' : 'asking', error, launchProfile: profile });
         return;
       }
     }
@@ -184,7 +199,7 @@ export async function resolvePending(projectId: string, id: string): Promise<voi
 export async function startPending(projectId: string, id: string): Promise<void> {
   const tab = pendingTab(projectId, id);
   const key = flightKey(projectId, id);
-  if (!tab?.pending || !tab.harness || tab.pending.phase === 'starting' || inFlight.has(key)) return;
+  if (!tab?.pending || !tab.harness || tab.pending.phase !== 'asking' || inFlight.has(key)) return;
   inFlight.add(key);
   useHarnessStore.getState().patchPending(projectId, id, { phase: 'starting', error: '' });
   try {
@@ -205,15 +220,26 @@ async function launchPending(projectId: string, id: string): Promise<void> {
   const tab = pendingTab(projectId, id);
   if (!tab?.pending || !tab.harness) return;
   const { harness, title, hostId } = tab;
-  const { cwd, place } = tab.pending;
+  const { cwd, place, launchProfile } = tab.pending;
   useHarnessStore.getState().patchPending(projectId, id, { phase: 'starting', error: '' });
   if (tab.pending.view === 'terminal') {
+    try {
+      if (typeof agentCockpit.agent.previewLaunchProfile === 'function' && await agentCockpit.agent.previewLaunchProfile(projectId, hostId)) {
+        throw new Error('This project now uses a named launch profile. Open a native session from New agent.');
+      }
+    } catch (err) {
+      useHarnessStore.getState().patchPending(projectId, id, { phase: 'error', error: ipcErrorText(err) });
+      return;
+    }
+    if (!pendingTab(projectId, id)) return;
     await launchTerminal(projectId, id, harness, hostId ?? projectFolderHostOf(projectId), cwd, title);
     return;
   }
   let agentId: string;
   try {
-    agentId = await agentCockpit.agent.start({ projectId, ...(hostId ? { hostId } : {}), cwd, harness, title, ...(place ? { place } : {}) });
+    agentId = await agentCockpit.agent.start({ projectId, ...(hostId ? { hostId } : {}), cwd, harness, title,
+      ...(place ? { place } : {}), ...(launchProfile ? { launchProfile: { expected: launchProfile } } : {}),
+    });
   } catch (e) {
     // Main refused: the approval is not (or no longer) on record, so ask again instead of failing.
     if (isConsentRequired(e)) useHarnessStore.getState().patchPending(projectId, id, { phase: 'asking', error: '' });

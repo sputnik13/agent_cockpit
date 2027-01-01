@@ -59,8 +59,10 @@ export function EndedAgentBody({ projectId, agentId }: { projectId: string; agen
         harness,
         ...(resumeId ? { resume: resumeId } : {}),
         title,
+        replaceAgentId: agentId,
         place: { paneId, direction: 'horizontal' },
       });
+      if (newId === agentId) return;
       const next = { agentId: newId, title, harness, sessionId: resumeId, cwd };
       try {
         await agentCockpit.agent.close({ projectId, agentId });

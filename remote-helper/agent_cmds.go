@@ -25,7 +25,7 @@ const (
 )
 
 type agentArgs struct {
-	profile, id, session string
+	profile, id, session, startedAt string
 }
 
 // parseAgentArgs reads `--profile <hash>` and `--id <id>`; an argument it does not know
@@ -47,6 +47,15 @@ func parseAgentArgs(args []string, needProfile, needID bool, needSession ...bool
 				return a, fmt.Errorf("unknown argument %q", args[i])
 			}
 			a.session = args[i+1]
+		case "--started-at":
+			if !withSession {
+				return a, fmt.Errorf("unknown argument %q", args[i])
+			}
+			stamp, err := time.Parse(time.RFC3339Nano, args[i+1])
+			if err != nil {
+				return a, errors.New("--started-at is not a valid broker start time")
+			}
+			a.startedAt = stamp.UTC().Format(time.RFC3339Nano)
 		default:
 			return a, fmt.Errorf("unknown argument %q", args[i])
 		}
@@ -106,14 +115,22 @@ func runAgentStart(args []string, stdin io.Reader, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "agent-start:", err)
 		return 2
 	}
-	if _, err = resolveSpecPaths(spec); err != nil {
+	if spec, err = resolveSpecPaths(spec); err != nil {
 		fmt.Fprintln(stderr, "agent-start:", err)
 		return 2
+	}
+	var profileEnv []string
+	if spec.LaunchProfile != nil {
+		profileEnv, err = harnessEnv(spec, os.Environ())
+		if err != nil {
+			fmt.Fprintln(stderr, "agent-start:", err)
+			return 2
+		}
 	}
 	// The version floor of a harness the app checks it for (Pi, Claude), before anything else looks for the binary:
 	// a missing or older binary is refused in fixed words, never with a path. An attach to a broker that already
 	// runs never comes here: its binary keeps running whatever its version.
-	if refusal := checkHarnessVersion(spec); refusal != "" {
+	if refusal := checkHarnessVersion(spec, profileEnv); refusal != "" {
 		fmt.Fprintln(stderr, "agent-start:", refusal)
 		return 1
 	}
@@ -121,7 +138,7 @@ func runAgentStart(args []string, stdin io.Reader, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "agent-start:", err)
 		return 1
 	}
-	root, err := brokerRoot(spec.ProfileHash, true)
+	root, err := brokerRoot(spec.brokerNamespace(), true)
 	if err != nil {
 		fmt.Fprintln(stderr, "agent-start:", err)
 		return 1
@@ -158,7 +175,16 @@ func runAgentStart(args []string, stdin io.Reader, out, stderr io.Writer) int {
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-	deadline := time.After(startTimeout)
+	wait := startTimeout
+	if spec.LaunchProfile != nil && spec.Harness == "codex" {
+		// Let the broker complete and clean up its scoped trust process before
+		// the launcher kills it. Stay within the client's 30-second command bound.
+		wait = preflightTimeout + 8*time.Second
+	}
+	if spec.LaunchProfile != nil && spec.Harness == "agy" {
+		wait = 22 * time.Second
+	}
+	deadline := time.After(wait)
 	for {
 		select {
 		case <-exited:
@@ -213,18 +239,19 @@ type listedBroker struct {
 	TrustLevel string   `json:"trustLevel"`
 	// Claude: the binary was started allowing bypass mode. agy: it was started with
 	// --dangerously-skip-permissions (what the app shows for a live agy session).
-	AllowBypass bool      `json:"allowBypass"`
-	Harness     string    `json:"harness"`
-	StartedAt   time.Time `json:"startedAt"`
-	Pid         int       `json:"pid"`
-	Live        bool      `json:"live"`
-	Reachable   bool      `json:"reachable"`
-	Attached    bool      `json:"attached"`
-	Exited      bool      `json:"exited"`
-	ExitCode    int       `json:"exitCode"`
-	NextSeq     uint64    `json:"nextSeq"`
-	DataDir     string    `json:"dataDir,omitempty"` // agy: its data directory on this host; absent from an older helper
-	Binary      string    `json:"binary,omitempty"`  // grok: the real path of the binary it started; absent for the others
+	AllowBypass   bool               `json:"allowBypass"`
+	Harness       string             `json:"harness"`
+	StartedAt     time.Time          `json:"startedAt"`
+	Pid           int                `json:"pid"`
+	Live          bool               `json:"live"`
+	Reachable     bool               `json:"reachable"`
+	Attached      bool               `json:"attached"`
+	Exited        bool               `json:"exited"`
+	ExitCode      int                `json:"exitCode"`
+	NextSeq       uint64             `json:"nextSeq"`
+	DataDir       string             `json:"dataDir,omitempty"` // agy: its data directory on this host; absent from an older helper
+	Binary        string             `json:"binary,omitempty"`  // grok: the real path of the binary it started; absent for the others
+	LaunchProfile *launchProfileHome `json:"launchProfile,omitempty"`
 }
 
 // runAgentList is `helper agent-list --profile <hash>`: one JSON object with this
@@ -249,6 +276,7 @@ func runAgentList(args []string, out, stderr io.Writer) int {
 				ID: b.Meta.ID, SessionID: b.Meta.SessionID, ProjectID: b.Meta.ProjectID, Root: b.Meta.ProjectRoot, Title: b.Meta.Title, TrustKeys: b.Meta.TrustKeys, TrustLevel: b.Meta.TrustLevel, AllowBypass: b.Meta.AllowBypass, DataDir: b.Meta.DataDir, Binary: b.Meta.Binary, Harness: b.Meta.Harness,
 				StartedAt: b.Meta.StartedAt, Pid: b.Meta.Pid, Live: b.Live, Reachable: b.Reachable,
 				Attached: b.Reply.Attached, Exited: b.Reply.Exited, ExitCode: b.Reply.ExitCode, NextSeq: b.Reply.NextSeq,
+				LaunchProfile: b.Meta.LaunchProfile,
 			})
 		}
 	} else if !os.IsNotExist(err) {
@@ -345,7 +373,7 @@ func runAgentSession(args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "agent-session:", err)
 		return 1
 	}
-	conn, _, rep, err := dialBroker(dir, brokerRequest{Op: "session", SessionID: a.session})
+	conn, _, rep, err := dialBroker(dir, brokerRequest{Op: "session", SessionID: a.session, StartedAt: a.startedAt})
 	if err != nil {
 		fmt.Fprintln(stderr, "agent-session: no such broker:", err)
 		return 1
@@ -382,11 +410,17 @@ var (
 
 // checkHarnessVersion is the version check of a start, for the harnesses whose spec names a floor (validate requires
 // one for Pi and Claude), and "" for any other harness.
-func checkHarnessVersion(spec agentSpec) string {
+func checkHarnessVersion(spec agentSpec, profileEnv []string) string {
 	switch spec.Harness {
 	case "pi":
+		if profileEnv != nil {
+			return checkVersion("pi", profileEnv, spec.MinVersion, piVersionRefusals)
+		}
 		return checkPi(spec.MinVersion)
 	case "claude":
+		if profileEnv != nil {
+			return checkVersion("claude", profileEnv, spec.MinVersion, claudeVersionRefusals)
+		}
 		return checkClaude(spec.MinVersion)
 	}
 	return ""

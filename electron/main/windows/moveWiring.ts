@@ -3,7 +3,7 @@
  * agent registry and tab memory, and the terminal recorder. Built once in main's `whenReady`, after the store is open.
  */
 import { parseTerminalScopeId } from '@shared/hostProject/scope';
-import { agentManager, agentPanes, agentWindows, attentionLedger, forgetOrphanAgentTab, moveAgentTab } from '../agent';
+import { agentManager, agentPanes, agentWindows, attentionLedger, forgetOrphanAgentTab, moveAgentTab, namedAgentWindowInfos } from '../agent';
 import { destroyMuxWindowChecked } from '../agent/muxPanes';
 import { logger } from '../logger';
 import { callbackBroker, sessionManager } from '../providers';
@@ -118,7 +118,7 @@ export function createWindowMoveDeps(opts: {
   const windowsOf = (projectId: string) =>
     listProjectWindows(
       {
-        agentWindowIds: (id) => agentWindows.list(id).map((r) => r.id),
+        agentWindowIds: (id) => [...agentWindows.list(id), ...namedAgentWindowInfos(id)].map((r) => r.id),
         homeTopology: async (id) => {
           const home = sessionManager.homeLocationOf(id);
           if (!home) throw new Error('the project has no home');
@@ -153,7 +153,7 @@ export function createWindowMoveDeps(opts: {
     },
     openRecordCount: (projectId) => {
       const listing = listWindowsOn(getDb(), { projectId });
-      return listing.records.filter((r) => r.closedAt === null).length + listing.unreadable.length;
+      return listing.records.filter((r) => r.closedAt === null).length + listing.unreadable.length + namedAgentWindowInfos(projectId).length;
     },
     removeListed: async (projectId) => {
       // As projects:remove: sessions closed in the app, attachments closed, records kept.
@@ -173,11 +173,14 @@ export function createWindowMoveDeps(opts: {
         destroyMuxWindowChecked(provider, agentPanes, projectId, sessionId, windowId, (win) => destroyed(win.panes.map((p) => p.key))),
       recordClosed: (scopeId, keys) => opts.recorder.closed(scopeId, keys),
     }),
-    recordHomeWindows: recordKeptHomeWindows({
-      homeOf: (projectId) => sessionManager.homeLocationOf(projectId),
-      specOf: (projectId) => (getProject(projectId)?.connection as ConnectionSpec | undefined) ?? null,
-      recorder: opts.recorder,
-    }),
+    recordHomeWindows: (projectId, windows) => {
+      if (namedAgentWindowInfos(projectId).length > 0) throw new Error('Close this project’s named agent windows before removing the project.');
+      recordKeptHomeWindows({
+        homeOf: (id) => sessionManager.homeLocationOf(id),
+        specOf: (id) => (getProject(id)?.connection as ConnectionSpec | undefined) ?? null,
+        recorder: opts.recorder,
+      })(projectId, windows);
+    },
     orphanRecords: () => {
       const db = getDb();
       return orphanWindowsOn(db)

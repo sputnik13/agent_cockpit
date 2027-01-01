@@ -129,11 +129,15 @@ func agyOneShot(dir, need string, work func(call agyCaller) error) error {
 // its input cannot block a call past it); agy is then asked to end (stdin closed), and its process
 // group is killed if it does not, at once when the time limit passed.
 func acpOneShot(h acpOneShotHarness, dir, need string, work func(call agyCaller) error) error {
+	return acpOneShotContext(context.Background(), h, dir, need, work)
+}
+
+func acpOneShotContext(parent context.Context, h acpOneShotHarness, dir, need string, work func(call agyCaller) error) error {
 	bin, err := h.find()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), agyOneShotTimeout)
+	ctx, cancel := context.WithTimeout(parent, agyOneShotTimeout)
 	defer cancel()
 	cmd := exec.Command(bin, h.argv...)
 	cmd.Dir = dir
@@ -362,8 +366,12 @@ func plainText(s string, n int) string {
 // agyThreads is the directory's agy sessions through session/list: only those whose own `cwd` is
 // the directory (as given, or resolved), with an id agy makes (a lowercase UUID).
 func agyThreads(root string, dirs []string) ([]threadInfo, error) {
+	return agyThreadsWithHarness(agyOneShotHarness, root, dirs)
+}
+
+func agyThreadsWithHarness(h acpOneShotHarness, root string, dirs []string) ([]threadInfo, error) {
 	var list []threadInfo
-	err := agyOneShot(root, "list", func(call agyCaller) error {
+	err := acpOneShot(h, root, "list", func(call agyCaller) error {
 		cursor := ""
 		for page := 0; page < agyListPages && len(list) < maxThreads; page++ {
 			params := map[string]any{"cwd": root}
@@ -439,9 +447,12 @@ func runAgentFork(args []string, out, stderr io.Writer) int {
 	if !ok {
 		return 2
 	}
-	source := args[2]
+	return agyForkAnswer(agyOneShotHarness, root, args[2], nil, out, stderr)
+}
+
+func agyForkAnswer(h acpOneShotHarness, root, source string, profile *launchProfileHome, out, stderr io.Writer) int {
 	var forked string
-	err := agyOneShot(root, "fork", func(call agyCaller) error {
+	err := acpOneShot(h, root, "fork", func(call agyCaller) error {
 		raw, err := call("session/fork", map[string]any{"sessionId": source, "cwd": root, "mcpServers": []any{}})
 		if err != nil {
 			return err
@@ -455,6 +466,9 @@ func runAgentFork(args []string, out, stderr io.Writer) int {
 		forked = res.SessionID
 		return nil
 	})
+	if err == nil && profile != nil {
+		err = verifyLaunchProfileHome(*profile)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "agent-fork:", err)
 		return 1
@@ -483,12 +497,19 @@ func runAgentUsage(args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "usage: agent-usage agy")
 		return 2
 	}
-	raw, err := agyUsageOutput()
+	return agyUsageAnswer(agyEnv(os.Environ()), nil, out, stderr)
+}
+
+func agyUsageAnswer(env []string, profile *launchProfileHome, out, stderr io.Writer) int {
+	raw, err := agyUsageOutput(env)
 	if err != nil {
 		fmt.Fprintln(stderr, "agent-usage:", err)
 		return 1
 	}
 	groups, err := agyUsageGroupsOf(raw)
+	if err == nil && profile != nil {
+		err = verifyLaunchProfileHome(*profile)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "agent-usage:", err)
 		return 1
@@ -500,7 +521,7 @@ func runAgentUsage(args []string, out, stderr io.Writer) int {
 // agyUsageOutput runs `agy usage --json` in an empty directory of its own, removed after: whether
 // agy leaves a conversation for it is not known, and one would name that directory, which no
 // project lists.
-func agyUsageOutput() ([]byte, error) {
+func agyUsageOutput(env []string) ([]byte, error) {
 	bin, err := exec.LookPath("agy")
 	if err != nil {
 		return nil, errors.New("agy was not found on this host")
@@ -514,7 +535,7 @@ func agyUsageOutput() ([]byte, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "usage", "--json")
 	cmd.Dir = dir
-	cmd.Env = agyEnv(os.Environ())
+	cmd.Env = env
 	cmd.Stdin = nil
 	cmd.Stderr = io.Discard
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

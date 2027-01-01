@@ -19,6 +19,8 @@ export interface AgentWindowInfo {
   /** Null for a harness this build does not know. */
   harness: HarnessId | null;
   title: string | null;
+  /** Stable profile key when the window is bound to a named home. */
+  launchProfile?: string;
   /**
    * The location the window resolves to (`windowLocationOf`), which the panels follow to; absent from
    * an older main or when the project's home cannot be keyed.

@@ -38,6 +38,7 @@ import {
 } from './permissions';
 import { THINKING_SETTING, unknownHarness, type HarnessId } from './types';
 import type { AgentPanePlace } from './panes';
+import type { LaunchProfileSelection } from './launchProfiles';
 
 /**
  * The options a start may carry. Each is optional: absent means the harness's own (model, effort); an absent approval
@@ -78,6 +79,9 @@ export interface AgentStartRequest extends AgentStartOptions {
   harness: HarnessId;
   resume?: string;
   title?: string;
+  launchProfile?: LaunchProfileSelection;
+  /** Replace a recorded ordinary mux pane in its original launch environment. */
+  replaceAgentId?: string;
   /** Local mux only: a split of this daemon pane instead of a new window. */
   place?: AgentPanePlace;
 }

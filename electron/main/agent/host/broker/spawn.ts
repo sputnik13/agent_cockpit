@@ -51,8 +51,7 @@ export class LocalBrokerSpawn implements BrokerSpawn {
 }
 
 /**
- * Only `agent-start`, `agent-trust`, `agent-threads`, `agent-thread-action`, `agent-fork`, `agent-usage` and
- * `agent-which` need the
+ * Only the commands in LOGIN_COMMANDS need the
  * user's login PATH (it is what resolves `claude`, `codex` and `agy`, and holds a Pi directory the profile sets; an
  * exec channel's own PATH is minimal). Every other subcommand runs the
  * helper directly, so a profile that prints a banner or reads stdin cannot touch an
@@ -64,6 +63,19 @@ const LOGIN_COMMANDS = new Set([
   'agent-start',
   'agent-trust',
   'agent-threads',
+  'agent-profile-resolve',
+  'agent-profile-threads',
+  'agent-profile-trust',
+  'agent-profile-account',
+  'agent-profile-login',
+  'agent-profile-claude-login',
+  'agent-profile-claude-terminal',
+  'agent-profile-terminal',
+  'agent-profile-pi-login',
+  'agent-profile-grok-login',
+  'agent-profile-agy-login',
+  'agent-profile-agy-fork',
+  'agent-profile-agy-usage',
   'agent-thread-action',
   'agent-fork',
   'agent-usage',

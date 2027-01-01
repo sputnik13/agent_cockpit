@@ -35,7 +35,6 @@ import {
   addProjectOn,
   getProjectOn,
   listProjectsOn,
-  removeProjectOn,
   reorderProjectsOn,
   setActiveProjectIdOn,
   setProjectRunCommandOn,
@@ -57,6 +56,17 @@ import {
 import { getNoteLocationOn, listNotesAtLocationOn, setNoteLocationOn, sweepOrphanNoteLocationsOn } from './noteLocations';
 import { computeProjectsShadowOn, diffProjectsShadow, readProjectsShadowOn, writeProjectsShadowOn } from './compat';
 import { MODEL_META_KEYS, getModelMetaOn, setModelMetaOn } from './modelMeta';
+import { readLaunchProfilesOn, readProjectLaunchProfileOn, writeLaunchProfilesOn, writeProjectLaunchProfileOn } from './launchProfiles';
+import { insertNamedAgentWindowOn, readNamedAgentWindowOn } from './namedAgentWindows';
+import {
+  addPromptOn,
+  composerKeySetOn,
+  listPromptsOn,
+  pruneOrphanPromptHistoryOn,
+  rememberSentMessagesOn,
+  setComposerKeySetOn,
+  setRememberSentMessagesOn,
+} from './promptHistory';
 import { adoptPanelLocations } from '../locations/panelLocations';
 import { shownLocationOf } from '@shared/hostProject/panelLocation';
 import { BACKUP_MANIFEST } from './backup';
@@ -99,6 +109,8 @@ const NEW_TABLES = [
   'agent_cockpit_host_addresses', // 0019 (package H5): create-only, checked with the step-4 rules
   'agent_cockpit_recent_folders', // 0020: the folders last used per host, create-only
   'agent_cockpit_terminal_folders', // 0021: the folder of each terminal on its project folder's host, create-only
+  'agent_cockpit_prompt_history', // 0022: sent messages of the agent message box, per project, create-only
+  'agent_cockpit_named_agent_windows',
 ];
 
 function dbUsable(): boolean {
@@ -209,6 +221,7 @@ const BUILD = { user: 'dev', host: 'build', port: 2222 };
 
 /** Note ids of the fixture (inserted in this order into an AUTOINCREMENT table). */
 const NOTE = { project: 1, worktree: 2, line: 3, hunk: 4, block: 5, bead: 6, removedProject: 7 } as const;
+const NAMED_AGENT = { agentId: 'agent-named', projectId: 'p-local-1', hostId: 'local' } as const;
 
 function useNewTables(db: DB, manifest: FixtureManifest): void {
   const local1 = manifest.projects.find((p) => p.id === 'p-local-1')!;
@@ -224,8 +237,29 @@ function useNewTables(db: DB, manifest: FixtureManifest): void {
   createHomelessProjectOn(db, 'Empty project');
   setNoteLocationOn(db, NOTE.line, locationKey('h-build', '/home/dev/scratch'));
   setNoteLocationOn(db, NOTE.hunk, locationKey('h-box', '/srv/app'));
+  // Sent-message history (0022) of a project that stays and of the one the older build removes, and "Remember sent
+  // messages" turned off and the System key set (model_meta): an older build's settings save cannot undo either.
+  for (const { projectId, texts } of PROMPTS) for (const text of texts) addPromptOn(db, projectId, text);
+  setRememberSentMessagesOn(db, false);
+  setComposerKeySetOn(db, 'system');
+  const { profiles: [profile] } = writeLaunchProfilesOn(db, {
+    profiles: [{ key: 'CONTENT', label: 'Content' }],
+    defaultKey: 'CONTENT',
+  });
+  writeProjectLaunchProfileOn(db, NAMED_AGENT.projectId, profile!.key);
+  insertNamedAgentWindowOn(db, {
+    ...NAMED_AGENT,
+    binding: { key: profile!.key, generation: profile!.generation, home: '/fixture/profiles/CONTENT', identity: '1:2' },
+    facts: { harness: 'codex', cwd: homeRoot(local1), sessionId: 'thr-named-001', tab: true },
+  });
   writeProjectsShadowOn(db);
 }
+
+/** The sent messages the new build keeps before an older build runs (`p-remote-4` is the project it removes). */
+const PROMPTS = [
+  { projectId: 'p-local-1', texts: ['first message', 'second message'] },
+  { projectId: 'p-remote-4', texts: ['of a project an older build removes'] },
+] as const;
 
 // ---- the agent tab memory (T14 and T15 for agent tabs) ------------------------------------------------
 
@@ -384,6 +418,7 @@ const OLD_OPS = {
 
 /** What an older build did, as its observation file reports it (the hermetic run fills the same shape). */
 interface OldBuildReport {
+  tag?: string;
   /** The fact updates the older build made on the new build's fresh tabs (absent: none at that commit). */
   agentFacts?: string[];
   /** The older build's tab listing per project after its own open (absent before tab memory, or simulated). */
@@ -392,6 +427,8 @@ interface OldBuildReport {
   added: string | null;
   done: string[];
   noteCreated: number | null;
+  /** Whether this build's own migrations include sent-message history and its project deletion supports it. */
+  knowsPromptHistory?: boolean;
   /**
    * How the older build showed the fixture's panel pin on another host (p-local-2): what its own store code read and
    * what its own `shownLocationOf` answered. A string when that build has no panel locations; absent when simulated.
@@ -446,7 +483,9 @@ function simulateOlderBuild(file: string, profile: string): OldBuildReport {
       updateProjectOn(db, OLD_OPS.connectionEdited.id, { connection: OLD_OPS.connectionEdited.connection });
       setProjectRunCommandOn(db, OLD_OPS.runCommand.id, OLD_OPS.runCommand.command);
       reorderProjectsOn(db, [...OLD_OPS.order, added.id]);
-      removeProjectOn(db, OLD_OPS.removed);
+      // An older build's removal: its row only (this build's removeProjectOn also deletes the sent-message history,
+      // which no older build knows of).
+      db.prepare('DELETE FROM agent_cockpit_projects WHERE id = ?').run(OLD_OPS.removed);
       setActiveProjectIdOn(db, OLD_OPS.active);
       const created = createNoteOn(db, { projectId: 'p-local-1', targetKind: 'file', targetId: 'b.ts', body: 'by old' });
       updateNoteOn(db, OLD_OPS.noteEdited, 'edited by old');
@@ -551,8 +590,30 @@ function assertAfterOlderBuild(dir: string, before: Before, old: OldBuildReport,
     const projects = listProjectsOn(db);
     const byId = new Map(projects.map((p) => [p.id, p]));
 
-    // "What an older build cannot do": the new tables are exactly as the new build left them.
-    for (const t of NEW_TABLES) expect(all[t], t).toEqual(before.newTables[t]);
+    // Unknown tables survive unchanged. Builds with prompt history also clean it up when they delete a project.
+    for (const table of NEW_TABLES) {
+      const rows = before.newTables[table]!;
+      const expected = table === 'agent_cockpit_prompt_history' && old.knowsPromptHistory && old.done.includes('removed')
+        ? rows.filter((row) => (row as { project_id: string }).project_id !== OLD_OPS.removed)
+        : rows;
+      expect(all[table], table).toEqual(expected);
+    }
+    const registry = readLaunchProfilesOn(db);
+    expect(registry.defaultKey).toBe('CONTENT');
+    expect(readProjectLaunchProfileOn(db, NAMED_AGENT.projectId)).toBe('CONTENT');
+    expect(readNamedAgentWindowOn(db, NAMED_AGENT.agentId)).toMatchObject({
+      ...NAMED_AGENT,
+      binding: { key: 'CONTENT', generation: registry.profiles[0]!.generation, home: '/fixture/profiles/CONTENT', identity: '1:2' },
+      facts: { harness: 'codex', sessionId: 'thr-named-001', tab: true },
+    });
+    // Remembering stays off, and the history is there; the rows of a project the older build removed leave at the
+    // new build's first read (the orphan prune), every other project's stay.
+    expect(rememberSentMessagesOn(db)).toBe(false);
+    expect(composerKeySetOn(db)).toBe('system');
+    expect(listPromptsOn(db, 'p-local-1')).toEqual([...PROMPTS[0].texts].reverse());
+    pruneOrphanPromptHistoryOn(db);
+    expect(listPromptsOn(db, 'p-local-1')).toEqual([...PROMPTS[0].texts].reverse());
+    expect(listPromptsOn(db, OLD_OPS.removed)).toEqual(old.done.includes('removed') ? [] : [...PROMPTS[1].texts]);
     expect(listHomelessProjectsOn(db).map((m) => m.projectId)).toEqual(before.homeless);
 
     // "Renames, reorders, sets a run command": the shared columns read back, no import, no conflict.
@@ -571,20 +632,20 @@ function assertAfterOlderBuild(dir: string, before: Before, old: OldBuildReport,
       expect(getProjectMetaOn(db, 'p-local-2')!.panelLocation).toEqual({ mode: 'pinned', hostId: 'h-build', root: '/home/dev/svc' });
     }
 
-    // A panel pin on another host: an older build with panel locations read the same stored setting and showed the
-    // PROJECT FOLDER for it, with or without a window at the pinned location (it acts on nothing there); the pin is
-    // still stored, and this build shows the pinned location itself.
+    // Builds preserve the stored pin. The immediate predecessor already shows the off-host location.
     {
       const stored = getProjectMetaOn(db, FAR_PIN.projectId)!.panelLocation;
       expect(stored).toEqual(FAR_PIN.setting);
       const spec = byId.get(FAR_PIN.projectId)!.connection;
       const home = { hostId: 'local', root: spec.kind === 'local' ? spec.rootPath : spec.remotePath };
-      expect(shownLocationOf(stored, home, null)).toEqual({ hostId: FAR_PIN.setting.hostId, root: FAR_PIN.setting.root });
+      const pinned = { hostId: FAR_PIN.setting.hostId, root: FAR_PIN.setting.root };
+      expect(shownLocationOf(stored, home, null)).toEqual(pinned);
       if (typeof old.panelPin === 'object') {
         expect(old.panelPin.stored).toEqual(FAR_PIN.setting);
         expect(old.panelPin.home).toEqual(home);
-        expect(old.panelPin.shown).toEqual(home);
-        expect(old.panelPin.shownWithWindowThere).toEqual(home);
+        const olderLocation = old.tag?.startsWith('048104b') ? pinned : home;
+        expect(old.panelPin.shown).toEqual(olderLocation);
+        expect(old.panelPin.shownWithWindowThere).toEqual(olderLocation);
       }
     }
 

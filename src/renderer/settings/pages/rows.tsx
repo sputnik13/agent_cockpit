@@ -49,7 +49,7 @@ export function SelectRow({
 }
 
 /** The select of a row; named by the row's own name (Radix's trigger takes a label, not labelledby). */
-function SelectFor({
+export function SelectFor({
   id,
   value,
   options,

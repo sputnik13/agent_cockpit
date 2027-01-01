@@ -5,6 +5,7 @@ import { CheckIcon, ChevronDownIcon } from './icons';
 export interface SelectOption {
   value: string;
   label: string;
+  disabled?: boolean;
 }
 
 export interface SelectProps {
@@ -13,25 +14,26 @@ export interface SelectProps {
   options: SelectOption[];
   placeholder?: string;
   className?: string;
+  disabled?: boolean;
   'aria-label'?: string;
   /** A word shown inside the control before the value, in the secondary colour ("Worktree main"). */
   label?: string;
 }
 
 /** Compact select. Radix owns keyboard/typeahead/focus/ARIA. */
-export function Select({ value, onValueChange, options, placeholder, className, label, ...rest }: SelectProps) {
+export function Select({ value, onValueChange, options, placeholder, className, label, disabled, ...rest }: SelectProps) {
   // De-dupe by value: callers can pass lists with repeats (e.g. system fonts
   // that report the same family twice), which would collide React keys and let
   // Radix churn the selected item between renders.
   const seen = new Set<string>();
   const uniqueOptions = options.filter((o) => (seen.has(o.value) ? false : (seen.add(o.value), true)));
   return (
-    <RSelect.Root value={value} onValueChange={onValueChange}>
+    <RSelect.Root value={value} onValueChange={onValueChange} disabled={disabled}>
       <RSelect.Trigger
         aria-label={rest['aria-label']}
         className={cn(
           'inline-flex h-[28px] min-w-0 max-w-full items-center gap-[4px] overflow-hidden rounded border border-control-edge bg-panel px-[8px] text-[12px] text-fg',
-          'outline-none hover:border-accent focus-ring',
+          'outline-none hover:border-accent focus-ring disabled:opacity-50',
           className,
         )}
       >
@@ -54,9 +56,10 @@ export function Select({ value, onValueChange, options, placeholder, className, 
               <RSelect.Item
                 key={o.value}
                 value={o.value}
+                disabled={o.disabled}
                 className={cn(
                   'flex min-h-[26px] max-w-full cursor-pointer select-none items-center gap-[8px] rounded-sm px-[8px] py-[4px] outline-none',
-                  'data-[highlighted]:bg-elev data-[highlighted]:text-fg-strong data-[state=checked]:text-fg-strong',
+                  'data-[highlighted]:bg-elev data-[highlighted]:text-fg-strong data-[state=checked]:text-fg-strong data-[disabled]:opacity-50',
                 )}
               >
                 {/* The chosen option is marked by a check, not by colour alone. */}

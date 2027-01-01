@@ -196,7 +196,7 @@ describe('native -> TUI', () => {
     // The tab is listed 40 ms after create returned, and the strip's snapshot lags the stores by 25 ms.
     const { strip, specs } = fakeStrip(['term:mux:e:t0', 'agent:a1', 'term:mux:e:t1'], { lagMs: 25, listedAfterMs: 40 });
     expect(await switchToTui(host(strip), 'a1')).toEqual({ ok: true });
-    expect(api.close).toHaveBeenCalledWith({ projectId: P, agentId: 'a1' });
+    expect(api.close).toHaveBeenCalledWith({ projectId: P, agentId: 'a1', switchToTerminal: true });
     expect(specs).toEqual([{ harness: 'claude', cwd: '/repo', resume: SID }]);
     // The native tab is gone; the terminal tab is labelled so it is recognisable, linked, and takes the slot.
     expect(useHarnessStore.getState().byProject[P]!.tabs).toEqual([]);

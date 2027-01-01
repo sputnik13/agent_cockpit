@@ -28,6 +28,8 @@ type agentSpec struct {
 	Resume      bool   `json:"resume"`
 	ProjectID   string `json:"projectId"`
 	ProfileHash string `json:"profileHash"`
+	// LaunchProfile is a checked harness home, independent of the app profile.
+	LaunchProfile *launchProfileHome `json:"launchProfile,omitempty"`
 	// A label the app shows for the session; the helper only stores and lists it.
 	Title string `json:"title"`
 	// Codex only: the project paths to trust for this process alone (`-c projects=...`),
@@ -55,7 +57,7 @@ type agentSpec struct {
 	ForkFrom string `json:"forkFrom"`
 }
 
-var agentSpecKeys = map[string]bool{"harness": true, "projectRoot": true, "dir": true, "sessionId": true, "resume": true, "projectId": true, "profileHash": true, "title": true, "trustKeys": true, "trustLevel": true, "allowBypass": true, "idleMinutes": true, "toolAccess": true, "minVersion": true, "forkFrom": true}
+var agentSpecKeys = map[string]bool{"harness": true, "projectRoot": true, "dir": true, "sessionId": true, "resume": true, "projectId": true, "profileHash": true, "launchProfile": true, "title": true, "trustKeys": true, "trustLevel": true, "allowBypass": true, "idleMinutes": true, "toolAccess": true, "minVersion": true, "forkFrom": true}
 
 const (
 	piToolsConfigured = "tools-configured"
@@ -118,6 +120,9 @@ func parseAgentSpec(raw []byte) (agentSpec, error) {
 			return agentSpec{}, fmt.Errorf("agent spec: unknown field %q", k)
 		}
 	}
+	if value, present := keys["launchProfile"]; present && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		return agentSpec{}, fmt.Errorf("agent spec: launch profile must be a binding when present")
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&spec); err != nil {
@@ -133,6 +138,18 @@ func parseAgentSpec(raw []byte) (agentSpec, error) {
 }
 
 func (s agentSpec) validate() error {
+	if s.LaunchProfile != nil {
+		if s.Harness != "codex" && s.Harness != "claude" && s.Harness != "pi" && s.Harness != "grok" && s.Harness != "agy" {
+			return fmt.Errorf("agent spec: launch profiles are unavailable for %q", s.Harness)
+		}
+		if !launchProfileIdentity.MatchString(s.LaunchProfile.Identity) {
+			return fmt.Errorf("agent spec: launch profile binding is not valid")
+		}
+		// A named home must never receive trust computed against the unprofiled home.
+		if len(s.TrustKeys) != 0 || s.TrustLevel != "" {
+			return fmt.Errorf("agent spec: launch profile trust is resolved by the helper")
+		}
+	}
 	if s.Harness != "pi" && s.ToolAccess != "" {
 		return fmt.Errorf("agent spec: tool access belongs to pi")
 	}
@@ -243,6 +260,13 @@ func (s agentSpec) validate() error {
 	return nil
 }
 
+func (s agentSpec) brokerNamespace() string {
+	if s.LaunchProfile != nil {
+		return profileBrokerNamespace(s.ProfileHash, *s.LaunchProfile)
+	}
+	return s.ProfileHash
+}
+
 func (s agentSpec) validateTrust() error {
 	if len(s.TrustKeys) == 0 {
 		if s.TrustLevel != "" {
@@ -281,6 +305,9 @@ func resolveSpecPaths(s agentSpec) (agentSpec, error) {
 	dir, err := filepath.EvalSymlinks(s.Dir)
 	if err != nil {
 		return s, fmt.Errorf("agent spec: dir: %w", err)
+	}
+	if s.LaunchProfile != nil {
+		root, dir = onDiskPath(root), onDiskPath(dir)
 	}
 	for _, p := range []string{root, dir} {
 		if st, err := os.Stat(p); err != nil || !st.IsDir() {
@@ -331,6 +358,9 @@ func claudeArgv(s agentSpec) []string {
 // fixture src/shared/agent/fixtures/codex-broker-argv.json is checked on both sides.
 func codexArgv(s agentSpec) []string {
 	argv := []string{"app-server"}
+	if s.LaunchProfile != nil {
+		argv = codexProfileStateArgs(filepath.Join(s.LaunchProfile.Home, ".codex"))
+	}
 	if len(s.TrustKeys) == 0 {
 		return argv
 	}
@@ -371,6 +401,36 @@ func brokerArgv(s agentSpec) ([]string, error) {
 
 // harnessEnv is the environment the harness binary starts with.
 func harnessEnv(s agentSpec, base []string) ([]string, error) {
+	if s.LaunchProfile != nil {
+		var env []string
+		var err error
+		switch s.Harness {
+		case "claude":
+			env, err = claudeProfileEnv(*s.LaunchProfile, base)
+			env = claudeEnv(env)
+		case "codex":
+			env, err = codexProfileEnv(*s.LaunchProfile, base)
+		case "pi":
+			env, err = piProfileEnv(*s.LaunchProfile, base, s.Dir)
+		case "grok":
+			env, err = grokProfileEnv(*s.LaunchProfile, base)
+		case "agy":
+			env, err = agyProfileEnv(*s.LaunchProfile, base)
+		default:
+			return nil, fmt.Errorf("agent spec: launch profiles are unavailable for %q", s.Harness)
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range base {
+			key, _, _ := strings.Cut(item, "=")
+			switch key {
+			case "COCKPIT_CLI", "COCKPIT_CALLBACK_SOCK", "COCKPIT_CALLBACK_VERSION":
+				env = append(env, item)
+			}
+		}
+		return env, nil
+	}
 	switch s.Harness {
 	case "claude":
 		return claudeEnv(base), nil
@@ -398,6 +458,9 @@ const agySkipPermissions = "--dangerously-skip-permissions"
 // Checked against fixtures/agy-broker-argv.json.
 func agyArgv(s agentSpec) []string {
 	argv := []string{"acp"}
+	if s.LaunchProfile != nil {
+		argv = agyProfileArgs()
+	}
 	if s.AllowBypass {
 		argv = append(argv, agySkipPermissions)
 	}
@@ -454,11 +517,14 @@ var piReadOnlyArgs = []string{"--tools", "read,grep,find,ls", "--no-mcp", "--exc
 // piArgv is `pi --mode rpc --session-id <uuid>` for every start (new, restart, restore), plus the
 // read-only flags at that level. --session-id opens exactly that id in the current directory or
 // creates it; --session is never used (it matches a partial id, looks in other directories and can
-// offer to fork, a prompt nobody can answer over RPC). Nothing else is passed: never
-// --no-extensions, --approve, --agent-dir, --session-dir, --api-key or --model, so the user's Pi
-// setup stays as configured. Checked against fixtures/pi-broker-argv.json on both sides.
+// offer to fork, a prompt nobody can answer over RPC). For a named home, --session-dir keeps
+// Pi's lookup and writes in the home even if a project or global setting supplies another path.
+// The ordinary launch is checked against fixtures/pi-broker-argv.json on both sides.
 func piArgv(s agentSpec) []string {
 	argv := []string{"--mode", "rpc", "--session-id", s.SessionID}
+	if s.LaunchProfile != nil {
+		argv = append(argv, "--session-dir", filepath.Join(s.LaunchProfile.Home, piProfileSessionDir(s.Dir)))
+	}
 	if s.ToolAccess == piToolsReadOnly {
 		argv = append(argv, piReadOnlyArgs...)
 	}

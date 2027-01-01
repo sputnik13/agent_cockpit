@@ -626,6 +626,29 @@ export class Ssh2Transport implements RemoteTransport {
     });
   }
 
+  /** Resolve a path over a fresh SFTP channel, closing it after the response. */
+  realpath(remotePath: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const conn = this.tryClient(reject);
+      if (!conn) return;
+      conn.sftp((err, sftp) => {
+        if (err) {
+          reject(channelOpenError('open SFTP', err));
+          return;
+        }
+        sftp.realpath(remotePath, (error, resolved) => {
+          try {
+            sftp.end();
+          } catch {
+            // Already closed.
+          }
+          if (error) reject(error);
+          else resolve(resolved);
+        });
+      });
+    });
+  }
+
   /**
    * Stat a remote path over a fresh, single-use SFTP channel (D2: opened per
    * call, ended in this callback before resolving — matching `beginProvision`'s

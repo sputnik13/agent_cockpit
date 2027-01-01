@@ -3005,6 +3005,34 @@ panels never touch a real transport.
 
 ## Integration Scope
 
+- **Agent message box keys** (`src/renderer/agent/composerKeys/*.test.ts(x)`,
+  `electron/main/store/promptHistory.test.ts`, `electron/main/ipc/promptHistoryIpc.test.ts`, the composer cases
+  of `useAppChord.test.tsx` and `callbackOpenWorkspace.test.tsx`, `step4Migration.test.ts` and
+  `transcriptRenders.test.tsx`). Covered: every text command (line, character and word moves and kills, the
+  newline rules of `C-k` and `C-u`, transpose, delete on an empty box), the kill ring (a run of kills joins,
+  `M-y` cycles, a kill in another box starts a new entry), recall (the top and bottom edge, the set-aside draft
+  restored exactly, an edited recall kept), the search (smart case, older and newer, no match, accept, accept and
+  send, cancel restoring the draft), the conflict matrix (every binding per platform and key set against the
+  app's chords and the terminal keyboard scope, which it never matches; no module of the layer imports a
+  terminal or multiplexer module), `composerClaims` in each window handler, the queued-message take-back
+  winning Up, the history table (bounded, a repeat moves to newest, the recordable rule, deleted with the
+  project and with a name-only project, orphan prune, the remember flag absent, on, off and unknown) and its
+  IPC (a project named and existing, nothing stored while off, Clear one or all), the key set in the store
+  (absent Readline, unknown System, kept across an older build in `npm run test:compat`), the set-aside draft
+  across a remount (after Up and after an accepted match; ended by an edit, a send, a tab close and the project's
+  removal; a hand-off appended to the user's own draft) and, while a match is previewed, no send of the hidden
+  draft (Send off, Enter and primary+Enter in the box) and no `/` list. Mutation-checked: each
+  window handler's `composerClaims`, both project deletes, the remember check, the prune, the flag read, `C-w`
+  off off macOS, the queue rule, the kill ring's prepend, the search guards, the `C-k` newline rule, the
+  disabled Send while previewing, the box's early return while previewing, the hidden list, the accepted match
+  set aside, the store's end of a set-aside draft on other text, the draft given back after primary+Enter in the
+  search, and the search field's `C-e` claim. Two survive their removal: the `Control+Alt` unclaimable guard
+  (exact modifier matching already refuses it) and the previewing check inside `submit` (the Send button and the
+  box's keys already stop every route to it).
+  Built app on macOS with real keys: `scripts/screenshots/verify-composer-keys.mjs` (isolated profile, faked
+  agent IPC; every editing key, undo after a kill, a yank and a recall, Up on a wrapped line, the search's
+  focus, no send of the hidden draft while a match is previewed, an accepted match setting the draft aside, the
+  set-aside draft across a project switch, F1, history kept across a relaunch).
 - **Previous-build round trip** (`npm run test:compat`, `scripts/compat/previous-build.mjs`;
   T15 without launching Electron). It builds the three fixture vintages from the migration lists
   of older commits (`scripts/fixtures/make-profile.mjs`), migrates each with this build, then for
@@ -3901,6 +3929,17 @@ real helper (`grokManager.test.ts`, the helper's Go tests), and an in-memory pro
 - **Not run:** a real remote host (the other-host case ran through the real IPC with two stand-in helpers), a
   launched app.
 
+### Known Verification Gaps: Agent Message Box Keys
+
+- **Off macOS not run in a built app.** The Linux and Windows defaults (`C-a`, `C-t`, `C-w` off; Alt as
+  Meta) are covered by unit tests in jsdom only; whether an Alt chord opens a menu mnemonic there, and
+  whether Control+Y meets a Redo accelerator, was not checked.
+- **jsdom has no layout,** so "the caret is on the top or bottom row of a wrapped line" is checked only in
+  the built-app run on macOS.
+- **No real harness** sent a recalled message; the built-app run fakes the agent IPC.
+- **Not built, not tested:** terminal pass-through, the `C-c` rule, first-use notices, the per-key table,
+  Option as Meta (docs/design/ui-pane-keybindings.md "What is built").
+
 ### Quality Gates
 
 - `npm run typecheck` (project references for main + renderer).
@@ -4535,6 +4574,8 @@ real grok. Each rule below fails a test when broken in the code.
 | T-GK13 | Live: an isolated cockpit with a real grok at Ask | not-executed |
 
 ## Linked Documents
+
+- [Native agent launch profiles test matrix](test/agent-launch-profiles.md) — FR-25, fixture and live results.
 
 - [docs/REQUIREMENTS.md](REQUIREMENTS.md) — acceptance criteria the tests map
   to.

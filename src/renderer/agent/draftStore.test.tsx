@@ -7,7 +7,7 @@ import { emptyAgentView, foldAgentEvent, type AgentSnapshot } from '@shared/agen
 
 import { resetAgentStoreForTest } from './agentStore';
 import { AgentPane } from './AgentPane';
-import { selectDraft, useDraftStore } from './draftStore';
+import { ownDraftOf, selectBrowse, selectDraft, useDraftStore } from './draftStore';
 import { useHarnessStore } from './harnessStore';
 
 const snap = (agentId: string): AgentSnapshot => {
@@ -22,7 +22,7 @@ beforeEach(() => {
   api.agent.attach.mockResolvedValue(undefined);
   api.agent.send.mockResolvedValue(undefined);
   resetAgentStoreForTest();
-  useDraftStore.setState({ byKey: {} });
+  useDraftStore.setState({ byKey: {}, browseByKey: {} });
   useHarnessStore.setState({ byProject: {}, listFailed: {} });
 });
 afterEach(cleanup);
@@ -109,5 +109,51 @@ describe('composer draft store', () => {
     s.set('p', 'a', '');
     s.append('p', 'a', '');
     expect(useDraftStore.getState().byKey).toEqual({});
+  });
+});
+
+describe('the set-aside draft (recall position) beside a draft', () => {
+  const recalled = { index: 0, saved: 'my draft', shown: 'sent before' };
+  const browsing = (): void => {
+    const s = useDraftStore.getState();
+    s.setBrowse('p', 'a', recalled);
+    s.set('p', 'a', 'sent before');
+  };
+
+  it('is kept while the box holds the recalled message unedited, and ends on any other text', () => {
+    browsing();
+    expect(selectBrowse('p', 'a')(useDraftStore.getState())).toEqual(recalled);
+    expect(ownDraftOf('p', 'a')).toBe('my draft');
+    useDraftStore.getState().set('p', 'a', 'sent before!');
+    expect(useDraftStore.getState().browseByKey).toEqual({});
+    expect(ownDraftOf('p', 'a')).toBe('sent before!');
+  });
+
+  it("a send's clear, a tab close and the project's removal end it", () => {
+    browsing();
+    useDraftStore.getState().set('p', 'a', '');
+    expect(useDraftStore.getState().browseByKey).toEqual({});
+    browsing();
+    useDraftStore.getState().clear('p', 'a');
+    expect(useDraftStore.getState().browseByKey).toEqual({});
+    browsing();
+    useDraftStore.getState().clearProject('p');
+    expect(useDraftStore.getState()).toMatchObject({ byKey: {}, browseByKey: {} });
+  });
+
+  it("a hand-off appended over an unedited recall goes after the user's own draft", () => {
+    browsing();
+    useDraftStore.getState().append('p', 'a', 'handed off');
+    expect(useDraftStore.getState().byKey).toEqual({ 'p a': 'my draft\n\nhanded off' });
+    expect(useDraftStore.getState().browseByKey).toEqual({});
+  });
+
+  it('follows a moved draft onto a tab with none of its own, and ends where the texts are joined', () => {
+    browsing();
+    useDraftStore.getState().move('p', 'a', 'b');
+    expect(selectBrowse('p', 'b')(useDraftStore.getState())).toEqual(recalled);
+    useDraftStore.getState().set('p', 'c', 'own');
+    useDraftStore.getState().move('p', 'b', 'c');
+    expect(useDraftStore.getState().browseByKey).toEqual({});
   });
 });

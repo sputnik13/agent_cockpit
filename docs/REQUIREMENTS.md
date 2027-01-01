@@ -608,6 +608,15 @@ noreferrer"`; relative links route through the local-file resolver, while
   [docs/design/ui-subagents-area.md](design/ui-subagents-area.md) and
   [docs/reference/harness-yaml.md](reference/harness-yaml.md).
 
+- **FR-25 Native agent launch profiles.** Preferences lists named profile homes and lets the user choose
+  a named default or **No launch profile**. A project may override the app default and a new agent window
+  may override the project. Resolve the selected home on the launch host. A named window uses its bound
+  home for harness configuration, personal instructions and skills, account sign-in, earlier sessions,
+  and subsequent session operations. Preserve that binding on reattach, restart, restore, and fork. A
+  missing or changed home leaves the window recoverable. With no profile, use ordinary harness locations
+  and preserve existing windows. Sign-in uses the harness's account flow without requiring API keys.
+  [Design](design/agent-launch-profiles.md) · [Tests](test/agent-launch-profiles.md)
+
 ## Non-Functional Requirements
 
 - **NFR-1 Security boundary.** The renderer stays sandboxed

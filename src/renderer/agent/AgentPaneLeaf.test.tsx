@@ -86,6 +86,7 @@ describe('AgentPaneLeaf', () => {
       harness: 'claude',
       resume: 'sess-12345678',
       title: 'rev',
+      replaceAgentId: 'a1',
       place: { paneId: 'pa1', direction: 'horizontal' },
     });
     // The new session is placed before the old pane is closed, so its neighbour takes the space.
@@ -115,7 +116,8 @@ describe('AgentPaneLeaf', () => {
     );
     // The level it resumes at is main's record of the session: the pane names no approval and no level of its own.
     const sent = h.start.mock.calls.at(-1)![0] as Record<string, unknown>;
-    expect(Object.keys(sent).sort()).toEqual(['cwd', 'harness', 'place', 'projectId', 'resume', 'title']);
+    expect(sent.replaceAgentId).toBe('a1');
+    expect(Object.keys(sent).sort()).toEqual(['cwd', 'harness', 'place', 'projectId', 'replaceAgentId', 'resume', 'title']);
   });
 
   it('facts without a session id (the harness never reported one) offer a new session here, never a resume', async () => {
@@ -130,6 +132,7 @@ describe('AgentPaneLeaf', () => {
       cwd: '/repo',
       harness: 'claude',
       title: 'Claude',
+      replaceAgentId: 'a1',
       place: { paneId: 'pa1', direction: 'horizontal' },
     });
     expect(useHarnessStore.getState().byProject['p1']!.tabs.map((t) => [t.agentId, t.sessionId])).toEqual([['a2', null]]);

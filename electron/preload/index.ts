@@ -368,6 +368,21 @@ const api: RendererApi = {
       invoke<{ markdown: string }>(Channels.notesExport, { projectId }).then((r) => r.markdown),
   },
 
+  promptHistory: {
+    list: (projectId) => invoke<{ entries: string[] }>(Channels.promptHistoryList, { projectId }).then((r) => r.entries),
+    add: (projectId, text) => invoke<{ ok: true }>(Channels.promptHistoryAdd, { projectId, text }).then(() => undefined),
+    clear: (target) => invoke<{ ok: true }>(Channels.promptHistoryClear, target).then(() => undefined),
+    remember: () => invoke<{ remember: boolean }>(Channels.promptHistoryRemember).then((r) => r.remember),
+    setRemember: (remember) =>
+      invoke<{ remember: boolean }>(Channels.promptHistorySetRemember, { remember }).then((r) => r.remember),
+  },
+
+  composer: {
+    keySet: () => invoke<{ keySet: 'readline' | 'system' }>(Channels.composerKeySet).then((r) => r.keySet),
+    setKeySet: (keySet) =>
+      invoke<{ keySet: 'readline' | 'system' }>(Channels.composerSetKeySet, { keySet }).then((r) => r.keySet),
+  },
+
   settings: {
     get: () => invoke<{ settings: never }>(Channels.settingsGet).then((r) => r.settings),
     set: (patch) =>
@@ -379,6 +394,21 @@ const api: RendererApi = {
   },
 
   agent: {
+    launchProfiles: () => invoke<never>(Channels.agentLaunchProfilesGet),
+    previewLaunchProfile: (projectId, hostId, override) =>
+      invoke<never>(Channels.agentLaunchProfilePreview, { projectId, hostId, override }),
+    startProfileSignIn: (projectId, hostId, selection, harness, mode) =>
+      invoke<{ id: string }>(Channels.agentProfileSignInStart, { projectId, hostId, selection, harness, ...(mode ? { mode } : {}) }).then(({ id }) => id),
+    profileSignInStatus: (id) => invoke<never>(Channels.agentProfileSignInStatus, { id }),
+    openProfileSignInPage: (id) => invoke<void>(Channels.agentProfileSignInOpen, { id }),
+    cancelProfileSignIn: (id) => invoke<void>(Channels.agentProfileSignInCancel, { id }),
+    submitProfileSignInCode: (id, code) => invoke<void>(Channels.agentProfileSignInSubmit, { id, code }),
+    sendProfileTerminalInput: (id, input) => invoke<void>(Channels.agentProfileSignInTerminalInput, { id, input }),
+    setLaunchProfiles: (config, expected) => invoke<never>(Channels.agentLaunchProfilesSet, { ...config, expected }),
+    projectLaunchProfile: (projectId) =>
+      invoke<{ key: string | null }>(Channels.agentProjectProfileGet, { projectId }).then(({ key }) => key),
+    setProjectLaunchProfile: (projectId, key, expected, generation) =>
+      invoke<{ key: string | null }>(Channels.agentProjectProfileSet, { projectId, key, expected, generation }).then((result) => result.key),
     chooseDir: (defaultPath) =>
       invoke<{ path: string | null }>(Channels.agentChooseDir, { defaultPath }).then((r) => r.path),
     // A host is sent only when one is named: a call for the project folder's host is sent exactly as before.
@@ -398,13 +428,14 @@ const api: RendererApi = {
         cwd,
         ...(opts?.archived ? { archived: true } : {}),
         ...(opts?.hostId ? { hostId: opts.hostId } : {}),
+        ...(opts?.launchProfile ? { launchProfile: opts.launchProfile } : {}),
       }).then((r) => r.sessions),
     sessionAction: (req) =>
       invoke<{ ok: true; cancelled?: true }>(Channels.agentSessionAction, req).then((r) => ({ cancelled: r.cancelled === true })),
     start: (req) => invoke<{ agentId: string }>(Channels.agentStart, req).then((r) => r.agentId),
     startSession: (req) => invoke<never>(Channels.agentStart, req),
-    startChoices: (projectId, harness, hostId) =>
-      invoke<{ choices: never }>(Channels.agentStartChoices, { projectId, harness, ...(hostId ? { hostId } : {}) }).then((r) => r.choices),
+    startChoices: (projectId, harness, hostId, launchProfile) =>
+      invoke<{ choices: never }>(Channels.agentStartChoices, { projectId, harness, ...(hostId ? { hostId } : {}), ...(launchProfile ? { launchProfile } : {}) }).then((r) => r.choices),
     consentCheck: (harness, dir, projectId, hostId) =>
       invoke<{ consented: boolean; path: string | null }>(Channels.agentConsentCheck, {
         harness,

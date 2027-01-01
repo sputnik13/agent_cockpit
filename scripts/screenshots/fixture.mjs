@@ -15,13 +15,13 @@ import { join } from 'node:path';
 export const FIXTURE_DIR = join(tmpdir(), 'agent-cockpit-demo');
 
 /** Run a command in the fixture dir, returning trimmed stdout. */
-function run(cmd, args, cwd = FIXTURE_DIR) {
+function runAt(cwd, cmd, args) {
   return execFileSync(cmd, args, { cwd, encoding: 'utf8' }).trim();
 }
 
 /** Create a bead and return its id (parsed from `✓ Created <id>: ...`). */
-function bead(args) {
-  const out = run('br', args);
+function beadAt(cwd, args) {
+  const out = runAt(cwd, 'br', args);
   const m = out.match(/Created\s+(\S+):/);
   if (!m) throw new Error(`could not parse bead id from: ${out}`);
   return m[1];
@@ -36,9 +36,9 @@ function bead(args) {
  * is produced: real bytes built in-repo via `makeSolidPng`/`makeBinaryBlob`
  * (never fetched, never a committed binary blob in this repo's own history).
  */
-function writeFiles(files) {
+function writeFilesAt(cwd, files) {
   for (const [rel, body] of Object.entries(files)) {
-    const abs = join(FIXTURE_DIR, rel);
+    const abs = join(cwd, rel);
     mkdirSync(join(abs, '..'), { recursive: true });
     writeFileSync(abs, body);
   }
@@ -317,9 +317,12 @@ export const CONTENT_MODE_FIXTURES = {
   jsonWayOversized: 'oversized-huge.json',
 };
 
-export function generateFixture() {
-  rmSync(FIXTURE_DIR, { recursive: true, force: true });
-  mkdirSync(FIXTURE_DIR, { recursive: true });
+export function generateFixture(directory = FIXTURE_DIR) {
+  if (directory === FIXTURE_DIR) rmSync(directory, { recursive: true, force: true });
+  mkdirSync(directory);
+  const run = (cmd, args) => runAt(directory, cmd, args);
+  const bead = (args) => beadAt(directory, args);
+  const writeFiles = (files) => writeFilesAt(directory, files);
 
   // --- committed baseline -------------------------------------------------
   writeFiles({
@@ -361,7 +364,7 @@ export function generateFixture() {
     // (see the uncommitted-changes stage below) triggers intraline diff
     // highlighting, while both diagram fence languages render underneath in the
     // same view without scrolling.
-    'guide.md': `# Review Demo\n\nA short guide covering the create and search flows.\n\n\`\`\`mermaid\ngraph LR\n  Create --> Tag --> Save\n\`\`\`\n\n\`\`\`dot\ndigraph { Search -> Filter -> Results }\n\`\`\`\n`,
+    'guide.md': `# Review Demo\n\nA short guide covering the create and search flows.\n\n\`\`\`mermaid\ngraph LR\n  Create --> Tag --> Save\n\`\`\`\n\n\`\`\`dot\ndigraph { rankdir=LR; Search -> Filter -> Results }\n\`\`\`\n`,
   });
 
   run('git', ['init', '-q', '-b', 'main']);
@@ -423,7 +426,7 @@ export function generateFixture() {
     // (a single-word intro-sentence reword, same shape as the README.md edit
     // above) — both diagram fences stay byte-identical, so only the intro
     // paragraph gets intraline diff decoration in the Rendered view.
-    'guide.md': `# Review Demo\n\nA short guide covering the create and search workflows.\n\n\`\`\`mermaid\ngraph LR\n  Create --> Tag --> Save\n\`\`\`\n\n\`\`\`dot\ndigraph { Search -> Filter -> Results }\n\`\`\`\n`,
+    'guide.md': `# Review Demo\n\nA short guide covering the create and search workflows.\n\n\`\`\`mermaid\ngraph LR\n  Create --> Tag --> Save\n\`\`\`\n\n\`\`\`dot\ndigraph { rankdir=LR; Search -> Filter -> Results }\n\`\`\`\n`,
   });
 
   // --- beads issue graph (varied states for the workgraph) ----------------
@@ -490,6 +493,8 @@ export function generateFixture() {
   run('br', ['close', model, '-q']);
   run('br', ['update', search, '--status', 'in_progress', '-q']);
   run('br', [
+    '--actor',
+    'Demo Reviewer',
     'comments',
     'add',
     search,
@@ -500,7 +505,7 @@ export function generateFixture() {
 
   run('br', ['sync', '--flush-only', '-q']);
 
-  return FIXTURE_DIR;
+  return directory;
 }
 
 // Run directly: generate and print the path for the capture harness / manual use.

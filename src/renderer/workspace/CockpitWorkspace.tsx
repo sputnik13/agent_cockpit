@@ -13,6 +13,7 @@ import { useProjectsStore } from '../providerClient';
 import { focusPanel, focusPanelForce, setFocusSuppressed } from './panelFocus';
 import { useWorkspaceControlsStore } from './workspaceControlsStore';
 import { isFocusInGlobalArea } from '../globalArea/areaFocus';
+import { composerClaims } from '../agent/composerKeys/composerClaims';
 
 /** Last view used for a project (defaults to edit). */
 function readView(projectId: string): PresetName {
@@ -210,6 +211,8 @@ export function CockpitWorkspace(): JSX.Element {
       const primary = isMac ? e.metaKey : e.ctrlKey;
       const other = isMac ? e.ctrlKey : e.metaKey;
       if (!primary || other || e.altKey || e.shiftKey) return;
+      // Off macOS Ctrl+E and Ctrl+R typed in an agent message box are its end of line and search.
+      if (composerClaims(e)) return;
       if (e.key === 'e' || e.key === 'E') {
         e.preventDefault();
         choosePresetRef.current('edit');

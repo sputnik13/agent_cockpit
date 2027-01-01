@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -40,6 +41,30 @@ func repoDir(t *testing.T) (top, sub string) {
 		t.Fatal(err)
 	}
 	return top, sub
+}
+
+func TestPlanTrustIgnoresOversizedOrNonRegularGitPointers(t *testing.T) {
+	top := realPathOf(t.TempDir())
+	gitDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(top, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pointer := filepath.Join(gitDir, "commondir")
+	if err := syscall.Mkfifo(pointer, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if layout := repoLayoutOf(top); layout.common != gitDir || layout.main != "" {
+		t.Fatalf("unexpected layout for non-regular pointer: %+v", layout)
+	}
+	if err := os.Remove(pointer); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pointer, []byte(strings.Repeat("a", 32*1024)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if layout := repoLayoutOf(top); layout.common != gitDir || layout.main != "" {
+		t.Fatalf("unexpected layout for oversized pointer: %+v", layout)
+	}
 }
 
 func TestPlanTrustTrustsTheProjectWhenNothingRejectsIt(t *testing.T) {

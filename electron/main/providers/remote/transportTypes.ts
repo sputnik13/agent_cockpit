@@ -205,6 +205,9 @@ export interface RemoteTransport {
    */
   stat(remotePath: string): Promise<StatResult>;
 
+  /** Resolve a path on the host, including symlinks, over SFTP. */
+  realpath?(remotePath: string): Promise<string>;
+
   /**
    * Open a byte-exact read stream over SFTP. `start`/`end` are INCLUSIVE byte
    * offsets (`fs.createReadStream` semantics).

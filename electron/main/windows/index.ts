@@ -16,6 +16,7 @@ import { RemoteProvider } from '../providers/remote';
 import type { ConnectionSpec } from '../providers/types';
 import { listRecentFoldersOn, noteRecentFolderOn } from '../store/folders';
 import { listHostRecords } from '../store/hosts';
+import { resolveLaunchProfileOn } from '../store/launchProfiles';
 import { demoteToHomelessProjectOn, getProjectMetaOn, promoteHomelessProjectOn } from '../store/projectMeta';
 import { getDb } from '../store/sqlite';
 import type { HostsService } from '../hosts';
@@ -122,6 +123,9 @@ export function createTerminalWindows(
     createTerminal: terminalCreator({
       provider: (scopeId) => sessionManager.get(scopeId),
       callbackReady: (projectId) => sessionManager.callbackReady(projectId),
+      assertOrdinaryHarnessLaunch: (projectId) => {
+        if (resolveLaunchProfileOn(getDb(), projectId)) throw new Error('This project now uses a named launch profile. Open a native session from New agent.');
+      },
       recorder,
       windowsOf: (projectId) => terminalWindowsOf({ recorder, homeOf }, projectId),
       homeHostOf,

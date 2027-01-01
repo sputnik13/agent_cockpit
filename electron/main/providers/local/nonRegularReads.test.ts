@@ -103,6 +103,15 @@ async function within<T>(p: Promise<T>, ms = 2000): Promise<T> {
 }
 
 describe('readFileBytes (the capped byte read)', () => {
+  it('keeps automatic image reads in the canonical worktree', async () => {
+    writeFileSync(join(sub, 'image.png'), 'image bytes');
+    symlinkSync(plain, join(sub, 'outside.png'));
+    const opts = { worktreePath: sub, confineToWorktree: true };
+    expect(await localReadFileBytes(dir, 'image.png', opts)).toMatchObject({ reason: null, exists: true });
+    expect(await localReadFileBytes(dir, 'outside.png', opts)).toMatchObject({ reason: 'missing', bytesBase64: null });
+    expect(await localReadFileBytes(dir, '../plain.txt', opts)).toMatchObject({ reason: 'missing', bytesBase64: null });
+  });
+
   it('refuses a named pipe and a link to one with reason not-regular', async () => {
     for (const p of [fifo, fifoLink]) {
       expect(await within(localReadFileBytes(dir, p))).toEqual({ bytesBase64: null, sizeBytes: 0, exists: true, reason: 'not-regular' });

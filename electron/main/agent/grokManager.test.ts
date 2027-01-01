@@ -69,10 +69,18 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const args = process.argv.slice(2);
+if (args.join(' ') === '--version') {
+  console.log('grok 2.0.31 [unified]');
+  process.exit(0);
+}
+if (args.join(' ') === 'whoami --format json') {
+  console.log(JSON.stringify({ isAuthenticated: fs.existsSync(path.join(process.env.GROK_HOME, 'account-fixture')) }));
+  process.exit(0);
+}
 const cwd = process.cwd();
 const me = process.pid;
 const log = (o) => fs.appendFileSync(path.join(cwd, 'grok.log'), JSON.stringify({ pid: me, ...o }) + '\\n');
-log({ kind: 'start', argv: args, ask: process.env.GROK_AUTO_PERMISSION_MODE === undefined ? null : process.env.GROK_AUTO_PERMISSION_MODE });
+log({ kind: 'start', argv: args, scoped: !!process.env.GROK_HOME, ask: process.env.GROK_AUTO_PERMISSION_MODE === undefined ? null : process.env.GROK_AUTO_PERMISSION_MODE });
 const store = path.join(process.env.HOME, 'fake-grok-sessions');
 fs.mkdirSync(store, { recursive: true });
 const out = (o) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o }) + '\\n');
@@ -367,6 +375,7 @@ interface LogLine {
   pid: number;
   kind: 'start' | 'cmd';
   argv?: string[];
+  scoped?: boolean;
   ask?: string | null;
   method?: string | null;
   keys?: string;
@@ -568,6 +577,48 @@ describe('a new grok session (GT20)', () => {
 });
 
 describe('an earlier session from `start` under a new agent id (the picker, an ended pane)', () => {
+  it('resumes named Grok through its scoped listing and ignores terminal holds from the ordinary home', async () => {
+    const root = newRoot();
+    const home = join(work, 'named-grok');
+    const state = join(home, '.grok');
+    const transcripts = join(home, 'fake-grok-sessions');
+    mkdirSync(state, { mode: 0o700, recursive: true });
+    mkdirSync(transcripts, { mode: 0o700 });
+    writeFileSync(join(state, 'account-fixture'), '');
+    const sid = randomUUID();
+    writeFileSync(join(transcripts, `${sid}.cwd`), root);
+    writeFileSync(join(transcripts, `${sid}.json`), JSON.stringify([{ role: 'agent', text: 'named Grok history' }]));
+    const binding = await client.resolveLaunchProfile('CONTENT', home);
+    const scoped = client.forLaunchProfile(binding);
+    const grokTerminals = vi.fn().mockResolvedValue([{ harness: 'grok', sessionId: sid }]);
+    const launch = { revalidate: vi.fn(), named: { client: scoped, reserve: vi.fn() } };
+    const m = new BrokerAgentManager({
+      profileHash: () => hash, client: () => client, startClient: async () => client,
+      adapter: () => new GrokAdapter(),
+      scopeClient: (_ref, base) => base.forLaunchProfile(binding),
+      namespaceOf: () => scoped.namespace,
+      namedOwner: (_host, broker) => broker.launchProfile ? 'p1' : undefined,
+      verifyScopedWindow: async () => () => undefined,
+      grokTerminals,
+    });
+    managers.push(m);
+    try {
+      const id = await m.start({ projectId: 'p1', harness: 'grok', root, title: 'Named Grok', resume: sid, launchSelection: launch });
+      await until(() => up(m, ref(id)) && texts(m, ref(id)).includes('grok:named Grok history'), 'scoped transcript replay');
+      expect(grokTerminals).not.toHaveBeenCalled();
+      expect(await scoped.list()).toMatchObject([{ id, sessionId: sid, launchProfile: binding }]);
+      expect((await client.list()).find((item) => item.id === id)).toBeUndefined();
+      expect(startLines(root).every(({ argv }) => JSON.stringify(argv) === JSON.stringify(['agent', '--no-leader', 'stdio']))).toBe(true);
+      unlinkSync(join(state, 'account-fixture'));
+      await expect(m.reload(ref(id), async (_harness, cwd) => cwd)).rejects.toThrow(/sign in with Grok Build/i);
+      expect((await scoped.list()).find((item) => item.id === id)?.live).toBe(true);
+      await m.close(ref(id));
+    } finally {
+      await stopBrokers(scoped);
+      removeBrokerState(scoped.namespace);
+    }
+  });
+
   it('with no holder: grok lists it for the directory, so it is loaded at Ask under the new agent id, with its history', async () => {
     const { root, sid } = await closed();
     const b = app({ prefs: LOOSE_PREFS });
@@ -1259,7 +1310,7 @@ describe('what grok was sent, and what was written and logged, over every test a
     expect(lines.filter((l) => l.kind === 'start').length).toBeGreaterThan(20);
     for (const l of lines) {
       if (l.kind === 'start') {
-        expect(l.argv).toEqual(ARGV);
+        expect(l.argv).toEqual(l.scoped ? ['agent', '--no-leader', 'stdio'] : ARGV);
         expect(l.ask).toBe('false');
         continue;
       }

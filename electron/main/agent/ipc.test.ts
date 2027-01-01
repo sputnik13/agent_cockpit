@@ -95,6 +95,7 @@ const manager = {
     ok: true,
     rewind: { kind: 'files', files: [`${snapshotCwd}/a.ts`], ...(mode === 'apply' ? { skippedLinks: 0 } : {}) },
   })),
+  pinRewindConnection: vi.fn((): (() => void) => () => undefined),
   otherHolders: vi.fn(async () => 0),
   stopSubagent: vi.fn(async (_ref: unknown, itemId: string) => (itemId === 'a' ? { ok: true } : { ok: false, error: 'Could not stop the subagent: gone' })),
   stopBackgroundTask: vi.fn(async (_ref: unknown, itemId: string) => (itemId === 'a' ? { ok: true } : { ok: false, error: 'Could not stop the background command: gone' })),
@@ -235,6 +236,81 @@ beforeEach(() => {
   manager.listed.mockClear();
   handlers.clear();
   registerAgentIpc(ipcDeps());
+});
+
+it('previews a launch profile only through an authorized project presence', async () => {
+  const binding = { key: 'CONTENT', generation: 'generation', namespace: 'scoped-namespace' };
+  const previewLaunchProfile = vi.fn().mockResolvedValue(binding);
+  const assertLiveProject = vi.fn();
+  registerAgentIpc({
+    ...ipcDeps(),
+    previewLaunchProfile,
+    assertLiveProject,
+    namedHost: (_project, host) => host === 'remote' ? host : null,
+  });
+  await expect(call(Channels.agentLaunchProfilePreview, {
+    projectId: 'project', hostId: 'unknown', override: 'CONTENT',
+  })).rejects.toThrow(/not connected/u);
+  expect(previewLaunchProfile).not.toHaveBeenCalled();
+  await expect(call(Channels.agentLaunchProfilePreview, {
+    projectId: 'project', hostId: 'remote', override: 'CONTENT',
+  })).resolves.toEqual(binding);
+  expect(assertLiveProject).toHaveBeenCalledWith('project', 'remote');
+  expect(previewLaunchProfile).toHaveBeenCalledWith('project', 'remote', 'CONTENT');
+});
+
+it('uses the selected namespace for listing and passes the checked launch to the manager', async () => {
+  const cwd = join(base, 'named');
+  mkdirSync(cwd);
+  await recordConsent(store, 'codex', cwd);
+  const selection = { override: 'CONTENT', expected: { hostId: 'local', key: 'CONTENT', generation: '8dd97543-7204-4a55-a25f-04d6de1467aa', namespace: 'a'.repeat(64) } };
+  const scoped = {
+    namespace: selection.expected.namespace,
+    threads: vi.fn().mockResolvedValue([{ id: 'thread-1234', title: 'Content', updatedAt: 2 }]),
+    list: vi.fn().mockResolvedValue([{ sessionId: 'thread-1234', harness: 'codex', live: true }]),
+  };
+  const launch = { revalidate: vi.fn(), named: { client: scoped, reserve: vi.fn() } };
+  const resolveLaunch = vi.fn().mockResolvedValue(launch);
+  registerAgentIpc({ ...ipcDeps(), resolveLaunch });
+  const req = { projectId: 'p1', cwd, harness: 'codex', launchProfile: selection };
+  await expect(call(Channels.agentListSessions, req)).resolves.toMatchObject({ sessions: [{ id: 'thread-1234', fromCockpit: true, actions: [] }] });
+  expect(listed).toEqual([]);
+  expect(resolveLaunch).toHaveBeenCalledWith('p1', undefined, 'codex', selection);
+  await expect(call(Channels.agentStart, req)).resolves.toMatchObject({ agentId: 'agent-1' });
+  expect(manager.startWith).toHaveBeenCalledWith(expect.objectContaining({ launchSelection: launch }));
+  launch.revalidate.mockImplementation(() => { throw new Error('The launch profile or host changed'); });
+  await expect(call(Channels.agentStart, req)).rejects.toThrow('launch profile or host changed');
+  expect(manager.startWith).toHaveBeenCalledTimes(1);
+});
+
+it('requires consent before listing named Pi sessions and marks only a holder in the same folder', async () => {
+  const cwd = join(base, 'named-pi');
+  mkdirSync(cwd);
+  const selection = { expected: { hostId: 'local', key: 'CONTENT', generation: '8dd97543-7204-4a55-a25f-04d6de1467aa', namespace: 'a'.repeat(64) } };
+  const threads = vi.fn().mockResolvedValue([{ id: 'pi-session-matching' }, { id: 'pi-session-other-dir' }]);
+  const list = vi.fn().mockResolvedValue([
+    { sessionId: 'pi-session-matching', harness: 'pi', root: realpathSync(cwd), live: true },
+    { sessionId: 'pi-session-other-dir', harness: 'pi', root: '/another/project', live: true },
+  ]);
+  const resolveLaunch = vi.fn().mockResolvedValue({ revalidate: vi.fn(), named: { client: { threads, list } } });
+  registerAgentIpc({ ...ipcDeps(), resolveLaunch });
+  const req = { projectId: 'p1', cwd, harness: 'pi', launchProfile: selection };
+  await expect(call(Channels.agentListSessions, req)).rejects.toThrow(/consent/i);
+  expect(threads).not.toHaveBeenCalled();
+  await recordConsent(store, 'pi', cwd);
+  await expect(call(Channels.agentListSessions, req)).resolves.toEqual({ sessions: [
+    { id: 'pi-session-matching', fromCockpit: true, actions: [] },
+    { id: 'pi-session-other-dir', actions: [] },
+  ] });
+});
+
+it('refuses a terminal switch before closing a named window', async () => {
+  registerAgentIpc({ ...ipcDeps(), assertTerminalSwitch: (_projectId, agentId) => {
+    if (agentId === 'agent-named') throw new Error('This launch profile is available in its native agent window.');
+  } });
+  await expect(call(Channels.agentClose, { projectId: 'p1', agentId: 'agent-named', switchToTerminal: true })).rejects.toThrow(/native agent window/u);
+  expect(panes.close).not.toHaveBeenCalled();
+  await expect(call(Channels.agentClose, { projectId: 'p1', agentId: 'agent-named' })).resolves.toEqual({ ok: true });
 });
 
 function ipcDeps(): Parameters<typeof registerAgentIpc>[0] {
@@ -2089,6 +2165,45 @@ describe('agent:rewind', () => {
     queue: [],
     entries: [{ key: 'u:1', type: 'user', text: 'fix it', point: 'P1' }],
     session: { type: 'session', sessionId: 'S', harness: 'claude', capabilities: { rewind: 'files' }, setup: {} },
+  });
+
+  it('checks a named rewind against the saved profile holds, without reading ordinary terminals or tabs', async () => {
+    snapshotCwd = join(base, 'named-rewind');
+    mkdirSync(snapshotCwd);
+    await recordConsent(store, 'claude', snapshotCwd);
+    const remembered = vi.fn((): ReturnType<typeof heldSessions> => []);
+    const revalidate = vi.fn();
+    registerAgentIpc({ ...ipcDeps(), namedRewindHolds: async () => ({ namespace: 'content', remembered, revalidate }) });
+    manager.snapshot.mockReturnValue(rewindable() as never);
+    manager.rewind.mockClear();
+    manager.rewind.mockImplementation(async () => ({ ok: true, rewind: { kind: 'files', files: [`${snapshotCwd}/a.ts`] } }));
+    const rewind = () => call(Channels.agentRewind, { ...ref, point: 'P1' });
+    try {
+      remembered.mockReturnValueOnce([{ harness: 'claude', sessionId: 'S', agentId: 'named-other' }]);
+      await expect(rewind()).rejects.toThrow(/Another tab holds this session/u);
+      expect(manager.rewind).not.toHaveBeenCalled();
+      native.showMessageBox.mockResolvedValueOnce({ response: 0, checkboxChecked: false });
+      await expect(rewind()).resolves.toMatchObject({ status: 'cancelled' });
+      expect(manager.resumeStarting).toHaveBeenCalledWith('claude', 'S', 'content');
+      expect(terminalSessions).not.toHaveBeenCalled();
+      expect(heldSessions).not.toHaveBeenCalled();
+      expect(terminalCaveats).not.toHaveBeenCalled();
+      expect((native.showMessageBox.mock.calls.at(-1)!.at(-1) as Electron.MessageBoxOptions).detail).toContain('same profile');
+      manager.rewind.mockClear();
+      registerAgentIpc({
+        ...ipcDeps(),
+        namedRewindHolds: async () => ({ namespace: 'content', remembered, revalidate }),
+        confirmRewind: async () => {
+          revalidate.mockImplementation(() => { throw new Error('The saved launch profile has been replaced'); });
+          return true;
+        },
+      });
+      await expect(rewind()).rejects.toThrow(/saved launch profile has been replaced/u);
+      expect(manager.rewind.mock.calls.map(([, , mode]) => mode)).toEqual(['preview']);
+    } finally {
+      manager.snapshot.mockReset();
+      manager.snapshot.mockImplementation(() => ({ harness: 'claude', cwd: snapshotCwd }));
+    }
   });
 
   it("refuses a bad point or an unconsented directory before anything is sent, and asks with main's own dialog", async () => {

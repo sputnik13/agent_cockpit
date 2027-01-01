@@ -75,8 +75,8 @@ func customTitleLine(id, title string) []byte {
 
 // appendTitle appends the line to an existing, non-empty, regular transcript (no symlink is
 // followed, nothing is created). found is false when there is no such transcript.
-func appendTitle(path string, line []byte) (found bool, err error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|syscall.O_NOFOLLOW, 0)
+func appendTitle(transcript transcriptFile, line []byte) (found bool, err error) {
+	f, err := transcript.open(os.O_WRONLY | os.O_APPEND | syscall.O_NOFOLLOW)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -115,13 +115,16 @@ func runAgentRename(args []string, out, stderr io.Writer) int {
 	if !ok {
 		return 2
 	}
-	id := args[2]
+	return claudeRenameAnswer(claudeTranscripts(root), args[2], title, out, stderr)
+}
+
+func claudeRenameAnswer(files []transcriptFile, id, title string, out, stderr io.Writer) int {
 	line := customTitleLine(id, title)
-	for _, f := range claudeTranscripts(root) {
+	for _, f := range files {
 		if f.id != id {
 			continue
 		}
-		found, err := appendTitle(f.path, line)
+		found, err := appendTitle(f, line)
 		if err != nil {
 			fmt.Fprintln(stderr, "agent-rename:", err)
 			return 1

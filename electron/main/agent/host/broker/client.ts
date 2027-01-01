@@ -1,8 +1,10 @@
+import { createInterface } from 'node:readline';
 import type { AgentSessionInfo, HarnessId, MentionSearch } from '@shared/agent/types';
+import type { NamedProfileHarness } from '@shared/agent/launchProfiles';
 import { isAgySessionId } from '@shared/agent/agy';
 import { checkMentionFiles } from '@shared/agent/mention';
 import { HELPER_TOO_OLD_FOR_SESSION_ACTIONS, isSessionAction, withActions, type AgentSessionAction } from '@shared/agent/sessionActions';
-import { BROKER_ID_RE, PROFILE_HASH_RE } from './profile';
+import { BROKER_ID_RE, PROFILE_HASH_RE, launchProfileBrokerNamespace } from './profile';
 import { FrameError, FrameParser, type BrokerEvent, type BrokerReply } from './frames';
 import type { BrokerChannel, BrokerSpawn } from './spawn';
 import { HistoryReadError } from '../historyFailure';
@@ -41,6 +43,12 @@ export interface BrokerSpec {
   forkFrom?: string;
 }
 
+/** The launch host's directory binding. This is separate from the broker app-profile hash. */
+export interface BrokerLaunchProfileHome {
+  home: string;
+  identity: string;
+}
+
 export interface BrokerListing {
   id: string;
   sessionId: string;
@@ -61,6 +69,7 @@ export interface BrokerListing {
   exited: boolean;
   exitCode: number;
   nextSeq: number;
+  launchProfile?: BrokerLaunchProfileHome;
 }
 
 /**
@@ -212,23 +221,89 @@ export interface BrokerAttach {
 
 const COMMAND_TIMEOUT_MS = 30_000;
 const MAX_OUTPUT = 8 << 20;
+const SCOPED_COMMANDS = new Set([
+  'agent-start', 'agent-list', 'agent-stop', 'agent-session', 'agent-bridge', 'agent-collect',
+  'agent-profile-trust', 'agent-profile-threads', 'agent-profile-account', 'agent-profile-login',
+  'agent-profile-claude-session', 'agent-profile-claude-login', 'agent-profile-pi-history', 'agent-profile-pi-login',
+  'agent-profile-grok-login', 'agent-profile-agy-login', 'agent-profile-claude-terminal', 'agent-profile-terminal',
+  'agent-profile-agy-fork', 'agent-profile-agy-usage', 'agent-files',
+]);
 /** After a detach, how long the bridge has to finish on its own before it is ended. */
 const CLOSE_GRACE_MS = 2000;
+
+function validProfileLoginUrl(value: string, origin: string, pathname: string): boolean {
+  if (value.length > 4096 || !/^[!-~]+$/u.test(value) || !value.startsWith(`${origin}${pathname}?`)) return false;
+  try {
+    const url = new URL(value);
+    return url.origin === origin && url.pathname === pathname && !!url.search && !url.hash;
+  } catch {
+    return false;
+  }
+}
+
+function validAntigravityLoginUrl(value: string): boolean {
+  if (!validProfileLoginUrl(value, 'https://accounts.google.com', '/o/oauth2/auth')) return false;
+  const query = new URL(value).searchParams;
+  const scopes = [
+    'https://www.googleapis.com/auth/aicode',
+    'https://www.googleapis.com/auth/cclog',
+    'https://www.googleapis.com/auth/cloud-platform',
+    'https://www.googleapis.com/auth/experimentsandconfigs',
+    'https://www.googleapis.com/auth/userinfo.email',
+    'https://www.googleapis.com/auth/userinfo.profile',
+    'openid',
+  ];
+  // Match the public request parameters checked by the host helper.
+  const required = {
+    redirect_uri: 'https://antigravity.google/oauth-callback',
+    client_id: '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com',
+    response_type: 'code',
+  };
+  const foundScopes = query.get('scope')?.trim().split(/\s+/u).sort();
+  return Object.entries(required).every(([key, expected]) => query.getAll(key).length === 1 && query.get(key) === expected) &&
+    query.getAll('scope').length === 1 && foundScopes?.length === scopes.length &&
+    scopes.every((scope, index) => scope === foundScopes[index]);
+}
+
+function validGrokLoginUrl(value: string): boolean {
+  const origin = 'https://cursor.com';
+  if (!validProfileLoginUrl(value, origin, '/api/auth/login')) return false;
+  const fields = new URL(value).searchParams;
+  const redirects = fields.getAll('redirect_uri');
+  const route = redirects[0];
+  if (redirects.length !== 1 || !route?.startsWith('/loginDeepControl?') || fields.size !== 1 + fields.getAll('force_authkit').length ||
+    fields.getAll('force_authkit').length > 1) return false;
+  const redirect = new URL(route, origin);
+  const target = redirect.searchParams.getAll('redirectTarget');
+  const allowed = ['challenge', 'mode', 'redirectTarget', 'signInStarted', 'supportsSelectedTeamLogin', 'surface', 'uuid'];
+  const fixedFields = [...redirect.searchParams.keys()].every((name) => allowed.includes(name) && redirect.searchParams.getAll(name).length === 1);
+  return fixedFields && redirect.origin === origin && redirect.pathname === '/loginDeepControl' && !redirect.hash && target.length === 1 && target[0] === 'cli';
+}
 
 /**
  * Stateless: every call asks the helper, which owns the sessions (H12). Nothing is kept
  * between calls except an open attach the caller holds.
  */
 export class BrokerClient {
+  readonly namespace: string;
+
   constructor(
     private readonly spawn: BrokerSpawn,
     readonly profile: string,
     private readonly timeoutMs = COMMAND_TIMEOUT_MS,
+    private readonly launchProfile?: BrokerLaunchProfileHome,
+    private readonly assertCurrent?: () => void,
   ) {
     if (!PROFILE_HASH_RE.test(profile)) throw new BrokerError('protocol', 'bad profile hash');
+    this.namespace = launchProfile ? launchProfileBrokerNamespace(profile, launchProfile.home, launchProfile.identity) : profile;
   }
 
-  async start(id: string, spec: BrokerSpec): Promise<{ id: string; pid: number }> {
+  /** Restrict a profile-bound client to operations that have a scoped host path. */
+  forLaunchProfile({ home, identity }: BrokerLaunchProfileHome, assertCurrent?: () => void): BrokerClient {
+    return new BrokerClient(this.spawn, this.profile, this.timeoutMs, { home, identity }, this.assertCurrent ?? assertCurrent);
+  }
+
+  async start(id: string, spec: BrokerSpec, beforeWrite?: () => void): Promise<{ id: string; pid: number }> {
     this.checkId(id);
     if (spec.profileHash !== this.profile) throw new BrokerError('protocol', 'the spec belongs to another profile');
     // Only the known fields: the helper refuses a spec with anything else.
@@ -240,9 +315,10 @@ export class BrokerClient {
       resume: spec.resume,
       projectId: spec.projectId,
       profileHash: spec.profileHash,
+      ...(this.launchProfile ? { launchProfile: this.launchProfile } : {}),
       ...(spec.title ? { title: spec.title } : {}),
-      ...(spec.trustKeys ? { trustKeys: spec.trustKeys } : {}),
-      ...(spec.trustLevel ? { trustLevel: spec.trustLevel } : {}),
+      ...(!this.launchProfile && spec.trustKeys ? { trustKeys: spec.trustKeys } : {}),
+      ...(!this.launchProfile && spec.trustLevel ? { trustLevel: spec.trustLevel } : {}),
       ...(spec.allowBypass === true ? { allowBypass: true } : {}),
       ...(typeof spec.idleMinutes === 'number' && Number.isInteger(spec.idleMinutes) && spec.idleMinutes !== 0
         ? { idleMinutes: spec.idleMinutes }
@@ -252,7 +328,7 @@ export class BrokerClient {
       // A Claude fork: the helper builds `--resume=<forkFrom> --fork-session --session-id=<sessionId>`.
       ...(spec.forkFrom ? { forkFrom: spec.forkFrom } : {}),
     };
-    const r = await this.run(['agent-start', '--id', id], JSON.stringify(body));
+    const r = await this.run(['agent-start', '--id', id], JSON.stringify(body), beforeWrite);
     if (r.ok !== true || r.id !== id || !Number.isInteger(r.pid)) throw new BrokerError('protocol', 'agent-start answered with something else');
     return { id, pid: r.pid as number };
   }
@@ -278,14 +354,14 @@ export class BrokerClient {
 
   /** {@link list}, with the stop records the helper keeps (`stopRecords`; none from a helper older than them). */
   async listing(): Promise<{ brokers: BrokerListing[]; stopRecords: BrokerStopRecord[] }> {
-    const r = await this.run(['agent-list', '--profile', this.profile]);
+    const r = await this.run(['agent-list', '--profile', this.namespace]);
     if (!Array.isArray(r.brokers)) throw new BrokerError('protocol', 'agent-list returned no list');
     return { brokers: r.brokers as BrokerListing[], stopRecords: parseStopRecords(r.stopRecords) };
   }
 
   async stop(id: string): Promise<void> {
     this.checkId(id);
-    await this.run(['agent-stop', '--profile', this.profile, '--id', id]);
+    await this.run(['agent-stop', '--profile', this.namespace, '--id', id]);
   }
 
   /**
@@ -299,7 +375,9 @@ export class BrokerClient {
     level: 'trusted' | 'untrusted';
     rejection?: string;
   }> {
-    const r = await this.run(['agent-trust', '--root', root]);
+    const r = this.launchProfile
+      ? await this.runProfileCommand('agent-profile-trust', { profile: this.launchProfile, cwd: root })
+      : await this.run(['agent-trust', '--root', root]);
     const level = r.level;
     const override = r.override as { key?: unknown; level?: unknown } | null;
     const okLevel = (v: unknown): v is 'trusted' | 'untrusted' => v === 'trusted' || v === 'untrusted';
@@ -322,6 +400,10 @@ export class BrokerClient {
     return this.spawn.remote === true;
   }
 
+  get profileBound(): boolean {
+    return this.launchProfile !== undefined;
+  }
+
   /**
    * The earlier sessions of a directory on the helper's machine (newest first, at most 50), read
    * there: Codex asks a throwaway app-server for its thread list, Claude reads its transcripts.
@@ -329,6 +411,16 @@ export class BrokerClient {
    */
   async threads(harness: HarnessId, cwd: string, opts?: { archived?: boolean }): Promise<AgentSessionInfo[]> {
     const archived = opts?.archived === true;
+    if (this.launchProfile) {
+      if (harness === 'claude' || harness === 'pi' || harness === 'grok' || harness === 'agy') {
+        const result = await this.runProfileCommand('agent-profile-threads', {
+          profile: this.launchProfile, harness, cwd, archived,
+        });
+        return this.readThreadList(result, archived);
+      }
+      if (harness !== 'codex') throw new BrokerError('refused', 'The helper does not support this harness in a launch profile');
+      return this.profileCodexThreads(this.launchProfile, cwd, archived);
+    }
     let r: Record<string, unknown>;
     try {
       r = await this.run(['agent-threads', harness, cwd, ...(archived ? ['archived'] : [])]);
@@ -342,7 +434,205 @@ export class BrokerClient {
       if (harness !== 'grok' && (isUnknownCommand(err) || (harness === 'pi' && isThreadsUsage(err)))) return [];
       throw err;
     }
-    if (!Array.isArray(r.sessions)) throw new BrokerError('protocol', 'agent-threads returned no list');
+    return this.readThreadList(r, archived);
+  }
+
+  async resolveLaunchProfile(key: string, location?: string, others?: Array<{ key: string; location?: string }>): Promise<BrokerLaunchProfileHome> {
+    const { home, identity } = await this.runProfileCommand('agent-profile-resolve', { key, location, ...(others?.length ? { others } : {}) });
+    if (
+      typeof home !== 'string' ||
+      !home.startsWith('/') ||
+      ['\0', '\r', '\n'].some((char) => home.includes(char)) ||
+      typeof identity !== 'string' ||
+      !/^[0-9a-f]+:[0-9a-f]+$/u.test(identity)
+    ) {
+      throw new BrokerError('protocol', 'agent-profile-resolve returned no valid home binding');
+    }
+    return { home, identity };
+  }
+
+  async profileAccountStatus(): Promise<{ ready: boolean; chatgpt: boolean }> {
+    if (!this.launchProfile) throw new BrokerError('refused', 'A named launch profile is required.');
+    const { ready, chatgpt } = await this.runProfileCommand('agent-profile-account', this.launchProfile);
+    if (typeof ready !== 'boolean' || typeof chatgpt !== 'boolean') throw new BrokerError('protocol', 'The helper returned no account status.');
+    return { ready, chatgpt };
+  }
+
+  async profileSubscriptionReady(harness: 'claude' | 'pi' | 'grok' | 'agy'): Promise<boolean> {
+    if (!this.launchProfile) throw new BrokerError('refused', 'A named launch profile is required.');
+    const { ready } = await this.runProfileCommand('agent-profile-account', { ...this.launchProfile, harness });
+    if (typeof ready !== 'boolean') throw new BrokerError('protocol', 'The helper returned no account status.');
+    return ready;
+  }
+
+  async signInToProfile(signal: AbortSignal, revalidate: () => void, onCode: (code: string) => void, harness: 'codex' | 'pi' = 'codex'): Promise<void> {
+    let pending = false;
+    const command = harness === 'pi' ? 'agent-profile-pi-login' : 'agent-profile-login';
+    await this.runProfileLogin(command, signal, revalidate, (reply) => {
+      if (reply.state === 'pending' && !pending && typeof reply.code === 'string' && /^[A-Z0-9-]{5,32}$/u.test(reply.code)) {
+        pending = true;
+        onCode(reply.code);
+      }
+      return reply.state === 'complete' && pending;
+    }, 'Could not complete device sign-in. Check that device-code sign-in is enabled for your ChatGPT account.');
+  }
+
+  async signInToProfileWithCode(
+    signal: AbortSignal,
+    revalidate: () => void,
+    onChallenge: (url: string, submit: (code: string) => void) => void,
+    harness: 'claude' | 'agy' = 'claude',
+  ): Promise<void> {
+    let pending = false;
+    let submitted = false;
+    const command = harness === 'agy' ? 'agent-profile-agy-login' : 'agent-profile-claude-login';
+    const provider = harness === 'agy' ? 'Google' : 'Claude';
+    const valid = (value: string): boolean => {
+      if (harness === 'claude') return validProfileLoginUrl(value, 'https://claude.ai', '/oauth/authorize');
+      return validAntigravityLoginUrl(value);
+    };
+    await this.runProfileLogin(command, signal, revalidate, (reply, send) => {
+      if (reply.state === 'pending' && !pending && typeof reply.url === 'string' && valid(reply.url)) {
+        pending = true;
+        onChallenge(reply.url, (code) => {
+          signal.throwIfAborted();
+          revalidate();
+          if (submitted || !/^[A-Za-z0-9_.#~+/=-]{4,2048}$/u.test(code)) throw new Error(`Enter the one-time code shown by ${provider}.`);
+          submitted = true;
+          send({ code });
+        });
+      }
+      return reply.state === 'complete' && submitted;
+    }, `${provider} could not complete subscription sign-in.`);
+  }
+
+  async signInToGrokProfile(signal: AbortSignal, revalidate: () => void, onChallenge: (url: string) => void): Promise<void> {
+    let pending = false;
+    await this.runProfileLogin('agent-profile-grok-login', signal, revalidate, (reply) => {
+      if (reply.state === 'pending' && !pending && typeof reply.url === 'string' && validGrokLoginUrl(reply.url)) {
+        pending = true;
+        onChallenge(reply.url);
+      }
+      return reply.state === 'complete' && pending;
+    }, 'Grok Build could not complete browser sign-in.');
+  }
+
+  async signInThroughProfileTerminal(
+    harness: NamedProfileHarness,
+    signal: AbortSignal, revalidate: () => void, onReady: (send: (request: object) => void) => void,
+    onOutput: (data: string) => void, onBrowser: (url: string) => void,
+  ): Promise<void> {
+    let ready = false;
+    const command = harness === 'claude' ? 'agent-profile-claude-terminal' : 'agent-profile-terminal';
+    const valid = (url: string): boolean => {
+      if (harness === 'claude') return validProfileLoginUrl(url, 'https://claude.ai', '/oauth/authorize');
+      if (harness === 'agy') return validAntigravityLoginUrl(url);
+      if (harness === 'grok') return validGrokLoginUrl(url);
+      return url === 'https://auth.openai.com/codex/device' || validProfileLoginUrl(url, 'https://auth.openai.com', '/oauth/authorize');
+    };
+    await this.runProfileLogin(command, signal, revalidate, (reply, send) => {
+      if (reply.state === 'terminal' && !ready) {
+        ready = true;
+        onReady((request) => {
+          signal.throwIfAborted();
+          revalidate();
+          send(request);
+        });
+      } else if (ready && reply.state === 'output' && typeof reply.data === 'string' &&
+          /^[A-Za-z0-9+/]+={0,2}$/u.test(reply.data) && reply.data.length % 4 === 0) {
+        onOutput(reply.data);
+      } else if (ready && reply.state === 'browser' && typeof reply.url === 'string' &&
+          valid(reply.url)) {
+        onBrowser(reply.url);
+      }
+      return ready && reply.state === 'complete';
+    }, 'The harness could not complete sign-in in the terminal.', 16 * 1024 * 1024, harness === 'claude' ? [] : [harness]);
+  }
+
+  private async runProfileLogin(
+    command: string,
+    signal: AbortSignal,
+    revalidate: () => void,
+    receive: (reply: Record<string, unknown>, send: (request: object) => void) => boolean,
+    failure: string,
+    totalLimit = 16384,
+    args: string[] = [],
+  ): Promise<void> {
+    if (!this.launchProfile) throw new BrokerError('refused', 'A named launch profile is required.');
+    signal.throwIfAborted();
+    const channel = await this.open([command, ...args]);
+    const lines = createInterface({ input: channel.stdout, crlfDelay: Infinity });
+    const cancel = (): void => {
+      lines.close();
+      channel.stdin.end();
+      channel.kill();
+    };
+    let bytes = 0;
+    const limit = (chunk: Buffer | string): void => {
+      bytes += Buffer.byteLength(chunk);
+      if (bytes > totalLimit) cancel();
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+    channel.stdout.on('data', limit);
+    channel.stderr.resume();
+    try {
+      signal.throwIfAborted();
+      revalidate();
+      channel.stdin.write(`${JSON.stringify(this.launchProfile)}\n`);
+      for await (const line of lines) {
+        if (line.length > 8192) break;
+        let reply: Record<string, unknown>;
+        try {
+          reply = JSON.parse(line);
+        } catch {
+          continue; // A host's login shell can have a banner.
+        }
+        if (!reply || typeof reply !== 'object') continue;
+        signal.throwIfAborted();
+        revalidate();
+        if (receive(reply, (request) => channel.stdin.write(`${JSON.stringify(request)}\n`))) return;
+      }
+      throw new BrokerError('refused', failure);
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      channel.stdout.off('data', limit);
+      cancel();
+    }
+  }
+
+  async profileCodexThreads(
+    { home, identity }: BrokerLaunchProfileHome,
+    cwd: string,
+    archived = false,
+  ): Promise<AgentSessionInfo[]> {
+    if (this.launchProfile && (home !== this.launchProfile.home || identity !== this.launchProfile.identity)) {
+      throw new BrokerError('refused', 'The requested sessions belong to a different launch profile.');
+    }
+    const result = await this.runProfileCommand('agent-profile-threads', {
+      profile: { home, identity },
+      cwd,
+      archived,
+    });
+    return this.readThreadList({ sessions: result.sessions }, archived);
+  }
+
+  private async runProfileCommand(
+    command: string,
+    request: object,
+    beforeWrite?: () => void,
+  ): Promise<Record<string, unknown>> {
+    try {
+      return await this.run([command], JSON.stringify(request), beforeWrite);
+    } catch (err) {
+      if (isUnknownCommand(err))
+        throw new BrokerError('refused', 'the host helper does not support agent launch profiles');
+      throw err;
+    }
+  }
+
+  private readThreadList(r: Record<string, unknown>, archived: boolean): AgentSessionInfo[] {
+    if (!Array.isArray(r.sessions))
+      throw new BrokerError('protocol', 'helper returned no session list');
     // The actions this helper can do; one that predates them sends none, so its sessions offer none.
     const supported = Array.isArray(r.actions) ? (r.actions as unknown[]).filter(isSessionAction) : [];
     const sessions = (r.sessions as Array<Record<string, unknown>>).flatMap((s) =>
@@ -391,7 +681,11 @@ export class BrokerClient {
   ): Promise<{ messages: unknown[]; total: number; totalExact: boolean; found: boolean }> {
     let r: Record<string, unknown>;
     try {
-      r = await this.run(['agent-history', 'claude', cwd, sessionId]);
+      r = this.launchProfile
+        ? await this.runProfileCommand('agent-profile-claude-session', {
+          profile: this.launchProfile, cwd, sessionId, operation: 'history',
+        })
+        : await this.run(['agent-history', 'claude', cwd, sessionId]);
     } catch (err) {
       if (isLegacyNoSession(err)) return { messages: [], total: 0, totalExact: true, found: false };
       throw legacyHistoryFailure(err);
@@ -419,7 +713,11 @@ export class BrokerClient {
   ): Promise<{ messages: unknown[]; total: number; totalExact: boolean; found: boolean }> {
     let r: Record<string, unknown>;
     try {
-      r = await this.run(['agent-history', 'pi', cwd, sessionId, sessionFile]);
+      r = this.launchProfile
+        ? await this.runProfileCommand('agent-profile-pi-history', {
+          profile: this.launchProfile, cwd, sessionId, sessionFile,
+        })
+        : await this.run(['agent-history', 'pi', cwd, sessionId, sessionFile]);
     } catch (err) {
       if (isUnknownCommand(err) || (err instanceof BrokerError && err.code === 'refused' && /usage: agent-history claude/.test(err.message))) {
         throw new HistoryReadError('helper-too-old', 'the helper does not know agent-history pi');
@@ -449,7 +747,11 @@ export class BrokerClient {
     }).join('');
     let r: Record<string, unknown>;
     try {
-      r = await this.run(['agent-rename', 'claude', cwd, sessionId, word]);
+      r = this.launchProfile
+        ? await this.runProfileCommand('agent-profile-claude-session', {
+          profile: this.launchProfile, cwd, sessionId, operation: 'rename', title: word,
+        })
+        : await this.run(['agent-rename', 'claude', cwd, sessionId, word]);
     } catch (err) {
       if (isUnknownCommand(err)) throw new BrokerError('refused', HELPER_TOO_OLD_TO_RENAME);
       throw err;
@@ -492,11 +794,13 @@ export class BrokerClient {
    * with the source's whole history, which a new broker then loads. A helper that predates it is refused with
    * {@link HELPER_TOO_OLD_FOR_AGY_FORK}; agy's refusal comes by its code only (its text may name the account).
    */
-  async agyFork(dir: string, sessionId: string): Promise<string> {
+  async agyFork(dir: string, sessionId: string, beforeWrite?: () => void): Promise<string> {
     if (!isAgySessionId(sessionId)) throw new BrokerError('protocol', 'not an Antigravity session id');
     let r: Record<string, unknown>;
     try {
-      r = await this.run(['agent-fork', 'agy', dir, sessionId]);
+      r = this.launchProfile
+        ? await this.runProfileCommand('agent-profile-agy-fork', { profile: this.launchProfile, cwd: dir, sessionId }, beforeWrite)
+        : await this.run(['agent-fork', 'agy', dir, sessionId]);
     } catch (err) {
       if (isUnknownCommand(err)) throw new BrokerError('refused', HELPER_TOO_OLD_FOR_AGY_FORK);
       if (err instanceof BrokerError && err.code === 'refused') throw new BrokerError('refused', err.message.replace(/^agent-fork: /, ''));
@@ -515,7 +819,9 @@ export class BrokerClient {
   async agyUsage(): Promise<AgyUsageGroup[]> {
     let r: Record<string, unknown>;
     try {
-      r = await this.run(['agent-usage', 'agy']);
+      r = this.launchProfile
+        ? await this.runProfileCommand('agent-profile-agy-usage', this.launchProfile)
+        : await this.run(['agent-usage', 'agy']);
     } catch (err) {
       // Only the helper's own banner says it is too old: a channel that ended without output may be a drop, which must
       // not turn the limits off for the view's life (the next read, after the bound, tries again).
@@ -529,15 +835,17 @@ export class BrokerClient {
   }
 
   /** Records the harness's own session id with the helper, so any later attach can resume it. */
-  async setSession(id: string, sessionId: string): Promise<void> {
+  async setSession(id: string, sessionId: string, startedAt?: string): Promise<void> {
     this.checkId(id);
-    const r = await this.run(['agent-session', '--profile', this.profile, '--id', id, '--session', sessionId]);
+    const r = await this.run(['agent-session', '--profile', this.namespace, '--id', id, '--session', sessionId,
+      ...(startedAt === undefined ? [] : ['--started-at', startedAt]),
+    ]);
     if (r.ok !== true) throw new BrokerError('protocol', 'agent-session answered with something else');
   }
 
   /** Removes this profile's brokers whose binary has ended; returns their ids. */
   async collect(): Promise<string[]> {
-    const r = await this.run(['agent-collect', '--profile', this.profile]);
+    const r = await this.run(['agent-collect', '--profile', this.namespace]);
     if (!Array.isArray(r.collected)) throw new BrokerError('protocol', 'agent-collect returned no list');
     return r.collected as string[];
   }
@@ -546,7 +854,7 @@ export class BrokerClient {
   async attach(id: string, from: number, handlers: AttachHandlers): Promise<BrokerAttach> {
     this.checkId(id);
     if (!Number.isSafeInteger(from) || from < 0) throw new BrokerError('protocol', 'bad sequence number');
-    const ch = await this.open(['agent-bridge', '--profile', this.profile, '--id', id, '--from', String(from)]);
+    const ch = await this.open(['agent-bridge', '--profile', this.namespace, '--id', id, '--from', String(from)]);
     const parser = new FrameParser();
     const stderr = collect(ch.stderr);
     type State = 'pending' | 'open' | 'dead';
@@ -645,8 +953,12 @@ export class BrokerClient {
   }
 
   private async open(argv: readonly string[]): Promise<BrokerChannel> {
+    if (this.launchProfile && !SCOPED_COMMANDS.has(argv[0] ?? '')) {
+      throw new BrokerError('refused', 'This operation does not support named launch profiles.');
+    }
     let timer: NodeJS.Timeout | undefined;
     try {
+      if (this.launchProfile) this.assertCurrent?.();
       // A remote channel that never opens must not hang the caller.
       const opened = await Promise.race([
         this.spawn.open(argv),
@@ -654,7 +966,13 @@ export class BrokerClient {
           timer = setTimeout(() => reject(new Error('the helper channel did not open')), this.timeoutMs);
         }),
       ]);
-      return opened;
+      try {
+        if (this.launchProfile) this.assertCurrent?.();
+        return opened;
+      } catch (err) {
+        opened.kill();
+        throw err;
+      }
     } catch (e) {
       throw new BrokerError('spawn', (e as Error).message);
     } finally {
@@ -663,10 +981,16 @@ export class BrokerClient {
   }
 
   /** Runs one helper subcommand and returns the JSON object it printed. */
-  private async run(argv: readonly string[], stdin?: string): Promise<Record<string, unknown>> {
+  private async run(argv: readonly string[], stdin?: string, beforeWrite?: () => void): Promise<Record<string, unknown>> {
     const ch = await this.open(argv);
     const out = collect(ch.stdout);
     const err = collect(ch.stderr);
+    try {
+      beforeWrite?.();
+    } catch (error) {
+      ch.kill();
+      throw error;
+    }
     if (stdin !== undefined) ch.stdin.write(stdin);
     ch.stdin.end();
     let timer: NodeJS.Timeout | undefined;

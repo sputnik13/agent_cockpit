@@ -21,17 +21,17 @@
  * (src/shared/providers/types.ts) for the full name/cap/no-range/`ref`
  * rationale.
  */
-import { readFile } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { readFile, realpath } from 'node:fs/promises';
+import { isAbsolute, join, relative } from 'node:path';
 import { simpleGit } from 'simple-git';
 import { FILE_BYTES_CAP } from '@shared/providers/fileBytesCap';
-import type { FileBytesResult } from '../types';
+import type { FileBytesOptions, FileBytesResult } from '../types';
 import { localStat } from './reads';
 
 export async function localReadFileBytes(
   rootPath: string,
   path: string,
-  opts?: { worktreePath?: string; ref?: string },
+  opts?: FileBytesOptions,
 ): Promise<FileBytesResult> {
   // Resolve against the worktree root when supplied; empty/absent = project
   // root (mirrors localReadFile/localExportFile's base resolution). Also the
@@ -53,7 +53,15 @@ export async function localReadFileBytes(
     return { bytesBase64: buf.toString('base64'), sizeBytes: buf.length, exists: true, reason: null };
   }
 
-  const abs = isAbsolute(path) ? path : join(base, path);
+  let abs = isAbsolute(path) ? path : join(base, path);
+  if (opts?.confineToWorktree === true) {
+    const [root, target] = await Promise.all([realpath(base), realpath(abs)]).catch(() => [null, null]);
+    const within = root && target ? relative(root, target) : '';
+    if (!target || !within || within === '..' || within.startsWith('../') || isAbsolute(within)) {
+      return { bytesBase64: null, sizeBytes: 0, exists: false, reason: 'missing' };
+    }
+    abs = target;
+  }
   // localStat (not LocalProvider.stat(), which is root-anchored only) so a
   // linked-worktree-only path resolves correctly.
   const st = localStat(abs);

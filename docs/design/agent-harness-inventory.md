@@ -18,7 +18,9 @@ comparison and a column in the matrix. How the matrix is kept true: [Keeping thi
 
 ## At a glance
 
-Matrix as of 2026-12-30, against `main` at `5640285c` for the Grok column's older Cursor agent note (the change that finds `agent` when no `grok` is found: from the code and its stand-in tests over the real helper; no real `agent` or `cursor-agent` was run), otherwise against `6d745e6f` (the Restart in place row: the change that added the typed `/restart`, from the code and its stand-in tests over the real helper, every harness; the other rows as of 2026-12-29 at `e8ed3ace`; the Grok column: the change that gave grok its native pane and the one that added its background and Send now controls, from the code and its stand-in tests; no grok was run for it): every cell was derived from the per-harness rows below and
+Matrix as of 2026-12-30, against `main` at `9861d97f` for the Message box keys row (the change that added the
+message box's command-line keys and sent-message recall: the pane's own, the same for every harness, from the code
+and its renderer tests), against `5640285c` for the Grok column's older Cursor agent note (the change that finds `agent` when no `grok` is found: from the code and its stand-in tests over the real helper; no real `agent` or `cursor-agent` was run), otherwise against `6d745e6f` (the Restart in place row: the change that added the typed `/restart`, from the code and its stand-in tests over the real helper, every harness; the other rows as of 2026-12-29 at `e8ed3ace`; the Grok column: the change that gave grok its native pane and the one that added its background and Send now controls, from the code and its stand-in tests; no grok was run for it): every cell was derived from the per-harness rows below and
 checked against the code (each adapter's `capabilities()` under `electron/main/agent/host/<harness>/`, the shared
 types in `src/shared/agent/`, the pane under `src/renderer/agent/`). Where the two disagreed the code won and the row
 below was corrected. One row per capability family; the detail and the evidence stay in the harness sections.
@@ -75,13 +77,14 @@ What the cockpit refuses below, per harness. The test compares each floor with i
 | Capability | Claude | Codex | Pi | agy | Grok | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | Start a new session | plumbing L | plumbing F | plumbing F | plumbing F | plumbing F | session id chosen by the cockpit; Grok: none where the host has only the older Cursor agent (a terminal tab only) |
+| Named launch profile | control F | control F | control F | control F | control F | New agent resolves the profile on the launch host. Preferences can default to the ordinary harness configuration while retaining named choices. Session setup shows the saved profile key and launch host, even before the harness connects. All five harnesses offer sign-in through a dedicated terminal dialog. Claude also accepts browser codes. Antigravity accepts browser codes. Codex and Pi offer ChatGPT device sign-in. Grok opens the vendor's browser sign-in page. |
 | Resume an earlier session | control L | control F | control F | control F | control F | one writer per session; agy and Grok resume at Ask |
 | Restart, restore after reconnect | control L | control F | control F | control F | control F | same agent id; Claude revived live |
 | Restart in place (`/restart`) | pane F | pane F | pane F | pane F | pane F | the running harness stopped and resumed in the same tab: [restart in place](agent-pane-controls.md#restart-in-place) |
-| List earlier sessions | control T | control F | control F | control F | control F | Pi and agy through the helper |
+| List earlier sessions | control T | control F | control F | control F | control F | Pi and agy through the helper. Antigravity can approve the selected folder for listing without starting a session. |
 | History on resume | plumbing T | control T | plumbing F | plumbing F | plumbing F | only Codex pages back ("Show earlier items") |
 | Fork into a new tab | control F | control F | gap - | control F | gap - | Pi: [rank 26](#gaps-worth-building) |
-| Archive, unarchive, delete | control T | control F | n/a - | n/a P | gap - | Claude on this computer only |
+| Archive, unarchive, delete | control T | control F | n/a - | n/a P | gap - | Claude through the local SDK in the ordinary home; named-profile session actions are withheld |
 | Rename (`/rename`) | pane T | pane T | pane T | n/a P | n/a - | agy and Grok: the tab only |
 | Rewind | control T | control T | gap - | n/a - | gap - | Claude files, Codex history; Pi `/tree` is TUI only |
 | Change directory (`/cd`) | pane T | pane T | n/a - | gap - | gap - | agy: [open item](agent-pane-controls.md#open-items) |
@@ -99,6 +102,7 @@ What the cockpit refuses below, per harness. The test compares each floor with i
 | Audio or documents in a message | gap - | gap - | n/a - | gap P | n/a - | Claude documents; Codex and agy audio |
 | `@` file mentions | control T | control T | n/a - | control F | control - | the helper's `agent-files`, over a helper only |
 | Shell escape (`!command`) | n/a - | pane P | pane P | n/a - | n/a - | confirmed per command, `danger` |
+| Message box keys and sent-message recall | pane T | pane T | pane T | pane T | pane T | the pane's own line editor and per-project history, nothing sent to the harness: [ui-pane-keybindings](ui-pane-keybindings.md) |
 | Streamed text and thinking | pane T | pane T | pane T | pane F | pane F | Codex streams a reasoning summary |
 | Errors, retries, refusals | pane T | pane T | pane T | pane T | pane T | notices in the transcript |
 
@@ -314,6 +318,8 @@ flowchart LR
 Inventoried on 2026-12-19 against `main` at `91afde4`.
 The [At a glance](#at-a-glance) matrix, the agy column of the comparison and rank 43 are as of 2026-12-29 against
 `main` at `e8ed3ace`, from these rows and the code (no harness was run for them).
+The Message box keys rows (At a glance, Claude's Turns and input, the comparison) are as of 2026-12-30 against `main`
+at `9861d97f` plus that change: the pane's own keys and history, harness independent, from the code and renderer tests.
 The Grok rows for the older Cursor agent (its terminal tab, no native start, no list) are as of 2026-12-30 against
 `main` at `5640285c` plus that change, from the code and stand-in tests; the older CLI's behaviour is the owner's
 probe of build 2026.12.29 (Linux, partly macOS); no real `agent` or `cursor-agent` was run for this document.
@@ -423,6 +429,7 @@ project, local`); the cockpit writes none of them.
 | Turn and budget caps | options `maxTurns`, `maxBudgetUsd`, `taskBudget` (S) | not offered | | |
 | Image or file content in a message | `SDKUserMessage.message` content blocks (S) | control (images: attach, paste, drop) | CA `send`, `promptContent` | `image` blocks (base64) before the text block; documents not offered; see [Images in a prompt](agent-pane-controls.md#images-in-a-prompt) |
 | Pasted content | `pasted_content`, `inline_pastes` (S) | not offered | | plain paste goes in as text |
+| Message box keys, sent-message recall | none (the cockpit's own) | handled by the pane | `composerKeys/` | command-line editing keys, Up and Ctrl+R over the project's sent messages; nothing reaches the harness but the message sent: [ui-pane-keybindings](ui-pane-keybindings.md) |
 | Control request progress | `system/control_request_progress` (S) | not applicable | | only for side questions, which are not offered |
 
 ### Permissions and sandbox
@@ -656,6 +663,7 @@ experimental API they are callable, but they may change without notice.
 | Fuzzy file search | `fuzzyFileSearch` (TS only); exp: `fuzzyFileSearch/sessionStart`, `fuzzyFileSearch/sessionUpdate`, `fuzzyFileSearch/sessionStop`; notifications `fuzzyFileSearch/sessionUpdated`, `fuzzyFileSearch/sessionCompleted` (P) | not offered | | probed: follows a linked directory out of the root and lists `.git` internals, so `@` mentions use the helper's `agent-files` instead |
 | Experimental turn controls | exp: `turn/settings/update`, `thread/settings/update`, `thread/queue/add`, `thread/queue/delete`, `thread/queue/list`, `thread/queue/reorder`, `thread/queue/start`, `thread/queue/update`, notification `thread/queue/changed` (P) | not offered | | the cockpit queues in HS |
 | Realtime voice | exp: `thread/realtime/start`, `thread/realtime/stop`, `thread/realtime/list`, `thread/realtime/listVoices`, `thread/realtime/appendAudio`, `thread/realtime/appendSpeech`, `thread/realtime/appendText`; notifications (exp) `thread/realtime/started`, `thread/realtime/itemAdded`, `thread/realtime/item/started`, `thread/realtime/item/transcript/delta`, `thread/realtime/item/completed`, `thread/realtime/transcript/delta`, `thread/realtime/transcript/done`, `thread/realtime/outputAudio/delta`, `thread/realtime/sdp`, `thread/realtime/error`, `thread/realtime/closed` (P) | not offered | | |
+| Message box keys, sent-message recall | none (the cockpit's own) | handled by the pane | `composerKeys/` | as for Claude: the pane's line editor and the project's sent messages, nothing reaches the harness but the message sent |
 
 ### Permissions and sandbox
 
@@ -875,6 +883,7 @@ written by four RPC setters (`set_auto_compaction`, `set_auto_retry`, `set_steer
 | Pi's queue state | `queue_update` (D) | not offered | | dropped; the cockpit's queue is HS's |
 | Images | `images` (base64 `ImageContent`) on `prompt`, `steer`, `follow_up` (S, D) | control (`prompt`, `steer`) | PA `send`, `steer`; `piImages` | only for a model whose `input` lists `image`; `follow_up` is not sent; see [Images in a prompt](agent-pane-controls.md#images-in-a-prompt) |
 | Extension commands | a `prompt` naming one runs it, even while a run streams (D) | typed command (listed) | PA `send`; PA `loadCommands` | answers `handled`, which ends the pane's turn; the bundled `/mcp` and `/llama` are not listed |
+| Message box keys, sent-message recall | none (the cockpit's own) | handled by the pane | `composerKeys/` | as for Claude: the pane's line editor and the project's sent messages, nothing reaches the harness but the message sent |
 
 ### Permissions and tool access
 
@@ -1237,6 +1246,7 @@ cell, with how it was verified, is [At a glance](#at-a-glance); this table names
 | Images in prompt | content blocks | `image`, `localImage` | `images` on `prompt` | `image` block | `image` block | control / control (`image`) / control / control / control | built (ranks 6, 24, 33) |
 | File mention | `@path` text (U) | `@path` text (`mention`, `fuzzyFileSearch` not used) | none over RPC | `resource_link` | `resource_link` | control / control / n/a / control / control | built (ranks 11, 36) |
 | Shell escape | CLI only | `thread/shellCommand` | `bash` | none over ACP | none over ACP | n/a / pane / pane / n/a / n/a | built (ranks 15, 27); n/a C, A |
+| Message box keys, sent-message recall | none (the cockpit's own) | none (the cockpit's own) | none (the cockpit's own) | none (the cockpit's own) | none (the cockpit's own) | pane / pane / pane / pane / pane | same (the pane's line editor and per-project history, harness independent) |
 | Output style | `outputStyle` + list | none | none | none | none | control / n/a / n/a / n/a / n/a | n/a X, P, A |
 | Reasoning summary, personality | none | `summary`, `personality` | none | none | none | n/a / control / n/a / n/a / n/a | same (X summary only; personality is deprecated in 0.178 and not offered) |
 | Usage, context, cost | `result`, `getContextUsage` | `thread/tokenUsage/updated` (no cost) | `get_session_stats` | `usage_update` (no cost) | not read | pane / pane / pane / pane / not offered | same (cost C and P only; P's cost only when `harness.yaml` asks) |
@@ -1360,7 +1370,7 @@ to from `AGENTS.md`, so no copy is the only one; the wiring checklist of
 **Machine-checked** by [`harnessInventory.static.test.ts`](../../electron/main/agent/harnessInventory.static.test.ts),
 which reads this document: under Matrix every `|` block is a well-formed table (a stray row after a blank line, or
 a block with no delimiter row, fails); every matrix table has exactly the columns Capability, Claude, Codex, Pi, agy,
-Grok, Notes; the tables and their capability names, in order, equal the test's pinned list (9 tables, 71 rows: adding,
+Grok, Notes; the tables and their capability names, in order, equal the test's pinned list (9 tables, 72 rows: adding,
 removing, renaming or moving a row edits that list in the same change); every row names a capability once and has a
 cell per column; every cell is a status and a mark of the closed sets, and those sets are the ones the two tables
 above define; a `decided-against` cell's row links its rationale; every link to an anchor of this document in At a

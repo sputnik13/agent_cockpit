@@ -82,6 +82,12 @@ The durable architectural boundaries are:
   unguarded `window[name]` lookup; none was observed). Do not remove
   `clobberPrefix: ''` to restore the default without solving the footnote
   id/href mismatch another way.
+  The Content panel resolves relative image references against the viewed
+  file's directory. It requests image bytes from the selected local or SSH
+  worktree. Before the read, the provider resolves both paths and checks
+  that the image target is inside the worktree at the time of resolution.
+  Successful reads render as image data
+  URLs. Unavailable paths retain their alt text.
   **The schema deliberately does NOT extend to this app's own
   `data-start-line`/`data-end-line`/`data-mermaid-id`/`data-graphviz-id`
   anchor/placeholder attributes** — an earlier version did, and that was a
@@ -4942,6 +4948,30 @@ input. Preferences does not open behind another modal dialog; Logs opens regardl
 `inInput`, `behindModal`). The labels shown in tooltips come from `tabShortcuts.ts` (and
 `useHostsShortcut.ts` for Hosts).
 
+### Agent message box keys
+
+The message box of a native agent pane has its own line editor (readline keys, recall of sent messages,
+reverse search), the same for every harness. It lives in `src/renderer/agent/composerKeys/`: a binding
+table (`bindings.ts`, per platform and key set), pure text commands (`commands.ts`, `history.ts`), one
+kill ring for the window (`killRing.ts`), and one edit seam (`editSeam.ts`) that applies every edit with
+`execCommand` so the platform's undo keeps working (a `setRangeText` plus `input` event where it is
+missing). `useComposerKeys` runs from the composer's own `onKeyDown`; it adds no native listener.
+
+Window-level capture handlers run before the message box sees a key, so each one that could take a key
+the box claims asks `composerClaims(event)` (`composerClaims.ts`) first and stands down: the view switch
+(`CockpitWorkspace`), the create chords (`TerminalWorkspace`) and `useAppChord`. The predicate is true
+only for a key the current key set binds, pressed in a message box (`data-composer-input`) or its search
+field (`data-composer-search`), so it never matches a terminal pane and the terminal keyboard scope,
+`muxKeyboard.ts` and the Byobu prefix are unchanged.
+
+Sent messages are main's, per project (`prompt-history:*`, every call naming its project; see DESIGN.md
+"Sent-message history (persisted data)"); the renderer reads them through a cache and records a message
+as it is sent. The key set (`readline` or `system`) is main's too, in the profile's database (`composer:*`), so an
+older build's settings save cannot drop it. The draft a recall sets aside is kept beside the draft in the renderer's
+draft store, per project and agent, so a remount keeps it. While a search previews a match the box is read-only and
+nothing sends the draft under it. Interaction
+design and what is not built: [design/ui-pane-keybindings.md](design/ui-pane-keybindings.md).
+
 ## Panel Focus
 
 Activating a panel has **two distinct concerns** that are deliberately separated:
@@ -5196,6 +5226,56 @@ flowchart TB
   is also done there: `agent-rename` appends the SDK's custom-title line to the host's existing transcript
   (its only write; a session with no transcript yet keeps the title until a turn has been saved). See
   [docs/design/unified-tabs.md](design/unified-tabs.md) "Launch and consent".
+- **Scoped Codex discovery uses a separate helper command.** `agent-profile-resolve` resolves a private
+  home on the host and returns its canonical path and directory identity. `agent-profile-threads`
+  rechecks that binding before starting a short Codex app-server. The subprocess gets the bound
+  `HOME`, `CODEX_HOME`, and XDG roots, plus a small allowlist of host environment variables.
+  The helper pins Codex's SQLite and log locations within the profile, requests only `thread/list`,
+  verifies the binding again before returning sessions, and advertises no session actions. The existing
+  `agent-threads` command uses the unprofiled environment.
+- **Native launch profiles scope harness state on the selected host.** Local and SSH launches use
+  the same host-side profile resolution. The named binding scopes the harness-specific account and
+  session paths, including earlier-session discovery. An unprofiled launch keeps the ordinary host
+  paths. See [Native agent launch profiles](design/agent-launch-profiles.md) for selection,
+  provisioning, and the five harnesses' sign-in paths.
+- **Launch profile settings live in the app database.** The registry stores definitions, the app default,
+  and a generation that changes when an entry's home changes or the entry is recreated. Project
+  overrides use project-scoped metadata. This keeps the settings outside the preferences JSON rewritten
+  by older apps. A stored override whose profile was removed remains visible for recovery and never
+  resolves to a different profile. Preferences edits the registry and Manage projects selects the
+  project default. A save compares the values shown by the editor with the current database values.
+  For an explicit project choice it also compares the selected profile's generation.
+- **Named-window facts use separate SQLite storage.** Each record pins the project, host, profile
+  generation, canonical home, and host directory identity. The ordinary window table and the legacy
+  resume files stay outside this path. The scoped binding resolver uses the selected host helper
+  and rechecks the settings after that request. On restore it verifies the saved profile generation
+  and directory identity before reusing the binding. Turns, session IDs, and close records for a named
+  window update SQLite. Named windows use the project tab strip without legacy mux placement.
+- **Codex brokers can be scoped by launch home.** A scoped broker start carries the host's previously
+  resolved home binding. The helper rechecks it and applies the same state locations as scoped discovery.
+  It derives its broker namespace from the app profile, canonical path, and directory identity. Scoped
+  list, attach, stop, and collection use that derived namespace. Legacy clients continue to address the
+  unprofiled namespace. The broker rechecks the home binding before attach, session-ID updates, and
+  incoming requests. Session-ID updates from a named view carry the broker's start time so a delayed
+  update cannot reach its replacement. Stop remains available if the home was moved. A running harness owns its process
+  state, so stop the broker before moving its trusted profile home. Restore and attachment use broker
+  namespaces from saved windows. Duplicate-session checks, recorded approvals, and model choices use
+  those namespaces. For a named Codex start, the launcher previews the selected host and home and main
+  checks that preview again before starting the broker. The broker's window binding is reserved in SQLite
+  first. A fork reserves another window using the source binding, even if the project's default changed.
+- **Codex account readiness is read inside the named home.** The preview asks `account/read` through
+  a short-lived app-server in that home. The helper reports readiness and whether a ChatGPT account
+  is present. The renderer uses that status for the selected home. Scoped app-server
+  processes select Codex's file credential store under their bound `CODEX_HOME`. [Codex credential storage](https://learn.chatgpt.com/docs/auth#credential-storage)
+- **Named Codex sign-in runs on the selected host.** New agent starts Codex's ChatGPT device flow
+  in the bound home. The requesting window receives the one-time display code and opens the fixed
+  ChatGPT verification page. Codex stores the subscription credentials in its profile. The host
+  coordinates sign-in and Codex processes through a shared profile lock. The launcher checks for a
+  ChatGPT account in a new scoped app-server after device sign-in completes. [Codex device authentication](https://learn.chatgpt.com/docs/auth#preferred-device-code-authentication-beta)
+- **Codex trust follows the named home.** `agent-profile-trust` reads the selected home's effective
+  Codex configuration. The broker recomputes that plan before launch and honors a recorded rejection
+  in the selected profile. The attached view uses the trust record from the broker that launched Codex.
+  The named start specification carries no caller-supplied trust override.
 - **A resume reattaches to the live session that holds the harness session (one writer).** Codex lets
   one `codex app-server` write a thread, Claude refuses nothing (two processes would interleave one
   transcript), and a session's broker keeps running after its view detaches, so `BrokerAgentManager.start`

@@ -74,6 +74,17 @@ describe('main creates a terminal window', () => {
     expect(s.provider.createMuxWindow).toHaveBeenCalledWith('t-new', '/work/api', spec);
   });
 
+  it('checks the effective profile after waiting for callbacks and before making a harness terminal', async () => {
+    let named = false;
+    const s = setup({
+      callbackReady: async () => { named = true; },
+      assertOrdinaryHarnessLaunch: () => { if (named) throw new Error('named default'); },
+    });
+    await expect(s.create(HOME, '/work/api', { harness: 'codex', cwd: '/work/api' })).rejects.toThrow('named default');
+    expect(s.provider.createMuxWindow).not.toHaveBeenCalled();
+    await expect(s.create(HOME, '/work/api')).resolves.toMatchObject({ terminalId: 't-new' });
+  });
+
   it("waits for a local project's callback socket before the pane exists", async () => {
     const s = setup();
     await s.create(HOME, '/work/api');

@@ -75,8 +75,9 @@ const entryOf = (raw: unknown): RecordEntry => {
   return permissions ? { state: 'valid', permissions } : { state: 'unreadable' };
 };
 
-/** The by-session record's key: the harness, its own session id, and the host the session is on. Built, never parsed. */
-export const sessionRecordKey = (hostId: string, harness: string, sessionId: string): string => `${harness} ${sessionId} ${hostId}`;
+/** Keep the existing key for ordinary sessions. Named sessions also carry their broker namespace. */
+export const sessionRecordKey = (hostId: string, harness: string, sessionId: string, namespace?: string): string =>
+  namespace === undefined ? `${harness} ${sessionId} ${hostId}` : JSON.stringify([namespace, hostId, harness, sessionId]);
 
 /**
  * How many harness sessions the by-session record keeps. Past it the entry written longest ago leaves, and a resume

@@ -84,18 +84,17 @@ func runAgentHistory(args []string, out, stderr io.Writer) int {
 	if !ok {
 		return 2
 	}
-	var path string
-	for _, f := range claudeTranscripts(root) {
-		if f.id == args[2] {
-			path = f.path
-			break
+	return claudeHistoryAnswer(claudeTranscripts(root), args[2], out, stderr)
+}
+
+func claudeHistoryAnswer(files []transcriptFile, id string, out, stderr io.Writer) int {
+	for _, f := range files {
+		if f.id == id {
+			res, err := claudeHistory(f)
+			return historyAnswer(out, stderr, res, err)
 		}
 	}
-	if path == "" {
-		return historyFail(out, stderr, &historyFailure{historyNoSession, "no such session: " + args[2]})
-	}
-	res, err := claudeHistory(path)
-	return historyAnswer(out, stderr, res, err)
+	return historyFail(out, stderr, &historyFailure{historyNoSession, "no such session: " + id})
 }
 
 func historyAnswer(out, stderr io.Writer, res historyResult, err error) int {
@@ -125,8 +124,8 @@ func shortIOError(err error) string {
 	return err.Error()
 }
 
-func claudeHistory(path string) (historyResult, error) {
-	f, err := os.Open(path)
+func claudeHistory(transcript transcriptFile) (historyResult, error) {
+	f, err := transcript.open(os.O_RDONLY)
 	if err != nil {
 		return historyResult{}, err
 	}
@@ -527,6 +526,29 @@ func openPiSession(path, id string, dirs []string) (*os.File, int64, *historyFai
 		f.Close()
 		return nil, 0, piUnreadable("changed while it was opened")
 	}
+	return validateOpenPiSession(f, st.Size(), id, dirs)
+}
+
+func openScopedPiSession(file transcriptFile, id string, dirs []string) (*os.File, int64, *historyFailure) {
+	if !strings.HasSuffix(file.path, "_"+id+".jsonl") {
+		return nil, 0, piUnreadable("is not named for this session")
+	}
+	f, err := file.open(os.O_RDONLY)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, 0, &historyFailure{historyNoSession, "no session file"}
+	}
+	if err != nil {
+		return nil, 0, piUnreadable("could not be opened in this profile")
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, 0, piUnreadable("cannot be read")
+	}
+	return validateOpenPiSession(f, st.Size(), id, dirs)
+}
+
+func validateOpenPiSession(f *os.File, size int64, id string, dirs []string) (*os.File, int64, *historyFailure) {
 	head := make([]byte, piHeaderMax)
 	n, _ := f.ReadAt(head, 0)
 	first, _, _ := bytes.Cut(head[:n], []byte("\n"))
@@ -547,7 +569,7 @@ func openPiSession(path, id string, dirs []string) (*os.File, int64, *historyFai
 		f.Close()
 		return nil, 0, piUnreadable("belongs to another directory")
 	}
-	return f, st.Size(), nil
+	return f, size, nil
 }
 
 // ownRegularFile refuses a link, a directory or a device, and a file another user owns.

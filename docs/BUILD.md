@@ -269,10 +269,11 @@ packaged app, a `npm run dev` Electron and an isolated run are separate
 applications to it. If it fails this way, open System Settings > Privacy &
 Security > Local Network and turn the permission on for the app that is running
 (`Agent Cockpit`, or `Electron` in development; relaunch it afterwards). A
-connection to a host with a public address is not affected. This is operating
-system behavior that this project has not reproduced or changed; there is no
-code workaround, and a host that stays unreachable after the permission is on is
-a network problem, not this one.
+connection to a host with a public address is not affected. In a test against
+container endpoints on a private Linux guest interface, the development Electron
+build received `EHOSTUNREACH` while OpenSSH and Cockpit's transport under Node
+reached the same endpoints. Electron reached the containers through explicit
+loopback SSH forwards without a change to the system permission.
 
 ## Enabling real signing + notarization (later)
 

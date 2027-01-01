@@ -20,6 +20,7 @@
 import { create } from 'zustand';
 import type { AgentHostInfo, HarnessId } from '@shared/agent/types';
 import type { AgentPanePlace } from '@shared/agent/panes';
+import type { LaunchProfilePreview } from '@shared/agent/launchProfiles';
 import { agentCockpit } from '../providerClient';
 import { agentPresenceConnected, recordedAwayHost } from './agentPresence';
 import { useDraftStore } from './draftStore';
@@ -43,6 +44,8 @@ export interface PendingAgent {
    */
   phase: 'waiting' | 'checking' | 'asking' | 'starting' | 'error';
   error?: string;
+  /** The named home shown when a quick-start tab asks the user to confirm its launch. */
+  launchProfile?: LaunchProfilePreview | null;
   /** The tab was accepted while its host was not connected: its folder is checked on that host before approval is asked. */
   waited?: true;
   /** Cockpit mux only: the started session takes a split of this daemon pane instead of a new window. */

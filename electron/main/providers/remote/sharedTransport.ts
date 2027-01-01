@@ -311,6 +311,15 @@ export class SharedHostTransport implements RemoteTransport, LinkConsumer {
     return value;
   }
 
+  async realpath(remotePath: string): Promise<string> {
+    const { value, slot } = await this.open('short', async (transport) => {
+      if (!transport.realpath) throw new Error('This transport cannot resolve symbolic links');
+      return transport.realpath(remotePath);
+    }, () => undefined);
+    slot.release();
+    return value;
+  }
+
   async createReadStream(
     remotePath: string,
     opts?: { start?: number; end?: number },

@@ -17,10 +17,12 @@ import {
   useAgentStore,
 } from './agentStore';
 import { AgentPane } from './AgentPane';
+import { useAgentWindowsStore } from './agentWindowsStore';
 import { DANGER_DESCRIPTION } from './SessionPickers';
 import { useDraftStore } from './draftStore';
 import { useHarnessStatusStore } from './harnessStatusStore';
 import { locationKey } from '@shared/hostProject/keys';
+import { useHostsStore } from '../hosts/hostsStore';
 
 const OTHER = 'p-other-local';
 const REMOTE = 'p-remote';
@@ -296,12 +298,15 @@ describe('local-file links in assistant messages', () => {
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     api.agent.snapshot.mockResolvedValue(snapshotOf('agent-l', [message('See [x](docs/x.md#L12).')], { cwd: '/repo' }));
     const view = renderAgent(LOCAL, 'agent-l');
-    await waitFor(() => expect(view.getByRole('link', { name: 'x' })).toBeInTheDocument());
+    const link = await view.findByRole('link', { name: 'x' });
+    // Opening the pane gives its composer focus on the next animation frame.
+    await waitFor(() => expect(view.getByRole('textbox', { name: /Message to/ })).toHaveFocus());
     // The platform's own context menu is suppressed.
-    expect(fireEvent.contextMenu(view.getByRole('link', { name: 'x' }))).toBe(false);
-    fireEvent.click(await screen.findByRole('menuitem', { name: 'Copy path' }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith('/repo/docs/x.md'));
+    expect(fireEvent.contextMenu(link, { clientX: 20, clientY: 30 })).toBe(false);
     expect(api.provider.resolvePath).toHaveBeenCalledWith('docs/x.md', { base: '/repo' }, LOCAL);
+    const copy = await screen.findByRole('menuitem', { name: 'Copy path' });
+    await act(async () => fireEvent.click(copy));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('/repo/docs/x.md'));
     expect(await selection()).toBeNull();
     expect(view.container.querySelector('[data-agent-link-notice]')).toBeNull();
   });
@@ -590,6 +595,37 @@ describe('agent view', () => {
   it('offers no setup control before the harness reports its setup', async () => {
     const view = await mount([{ type: 'status', state: 'idle' }]);
     expect(view.queryByRole('button', { name: /^Session setup/ })).toBeNull();
+  });
+
+  it('shows a restored window’s saved launch profile and host before the harness reports its setup', async () => {
+    const previousHosts = useHostsStore.getState().hosts;
+    useHostsStore.setState({
+      hosts: [{
+        hostId: 'h-finance', kind: 'remote', name: 'Finance host', named: true, shortCode: 'fin', hue: 1,
+        address: 'user@finance:22', addressFields: { user: 'user', host: 'finance', port: 22 },
+        target: null, identityFile: null, state: 'disconnected', detail: null, since: null, projectIds: [], uses: null,
+      }],
+    });
+    useAgentWindowsStore.getState().set(LOCAL, new Set([ref.agentId]), undefined, {
+      [ref.agentId]: { hostId: 'h-finance', directory: '/repo', harness: 'claude', title: 'Fixture', launchProfile: 'FINANCE' },
+    });
+    try {
+      const view = await mount([{ type: 'status', state: 'idle' }], { link: 'not-running' });
+      const toggle = view.getByRole('button', { name: 'Session setup' });
+      fireEvent.click(toggle);
+      const panel = view.getByRole('region', { name: 'Session setup' });
+      const profile = within(panel).getByText('Launch profile', { selector: 'dt' }).nextElementSibling;
+      expect(profile).toHaveTextContent('FINANCE on Finance host');
+      expect(panel).toHaveTextContent('Harness setup details appear after the agent connects.');
+      fireEvent.keyDown(panel, { key: 'Escape' });
+      expect(toggle).toHaveFocus();
+      expect(view.queryByRole('region', { name: 'Session setup' })).toBeNull();
+    } finally {
+      act(() => {
+        useAgentWindowsStore.getState().evict(LOCAL);
+        useHostsStore.setState({ hosts: previousHosts });
+      });
+    }
   });
 
   it('restarts a host that is not running in the same tab; main starts the new host', async () => {

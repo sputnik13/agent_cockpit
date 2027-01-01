@@ -15,6 +15,8 @@ import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import type Database from 'better-sqlite3';
 import type { ConnectionSpec, ProjectKind, RemoteConnectionSpec } from '@shared/providers/types';
+import { deletePromptHistoryOfProjectOn } from './promptHistory';
+import { writeProjectLaunchProfileOn } from './launchProfiles';
 import { getDb } from './sqlite';
 
 type DB = Database.Database;
@@ -176,11 +178,14 @@ export function reorderProjectsOn(db: DB, orderedIds: string[]): void {
 /**
  * Remove a cockpit project. App-local only — this never touches the underlying
  * repository or remote host. If the removed project was active, the active
- * pointer is cleared atomically.
+ * pointer is cleared atomically, and its sent-message history is deleted with it.
  */
 export function removeProjectOn(db: DB, id: string): void {
   db.transaction(() => {
     db.prepare('DELETE FROM agent_cockpit_projects WHERE id = ?').run(id);
+    // Its sent-message history goes with it (no foreign key: deleted here, docs/DESIGN.md "Sent-message history").
+    deletePromptHistoryOfProjectOn(db, id);
+    writeProjectLaunchProfileOn(db, id, null);
     const active = getActiveProjectIdOn(db);
     if (active === id) {
       setActiveProjectIdOn(db, null);

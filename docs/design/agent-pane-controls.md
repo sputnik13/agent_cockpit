@@ -1651,6 +1651,15 @@ remembers no defaults and stores no model or approval choice; the one stored val
 itself took, which main keeps in `agent-efforts.json` by agent id and sets again on a start of the same agent id
 (below, "The effort a tab had comes back when its agent id starts again"). No setting is added for any of it.
 
+For a named launch, **Session setup** shows the saved profile key and launch host. It reads the window's stored
+binding, so the row is available before the harness reports its own setup and after the project default changes.
+See [Native agent launch profiles](agent-launch-profiles.md) for selection and provisioning.
+
+**Sign in in terminal** opens a dedicated terminal dialog for Claude, Codex, Pi, Antigravity, or Grok Build
+using the selected profile on the launch host. Follow the harness's prompts and exit the CLI if it stays open.
+Cockpit checks the account in that profile when the CLI exits. The launcher owns the temporary terminal and
+closes it on cancellation, profile change, or disconnect. It stores neither a Cockpit window nor mux scrollback.
+
 | Option | What is offered | Default | Where it is enforced |
 | --- | --- | --- | --- |
 | Approval | The harness's own choices in its picker's order (`approvalChoicesFor`): Claude's permission modes, Codex's presets, agy's levels. Pi has no approval step, so none. With an earlier Claude or Codex session selected, also "As this session had it". | A new session: the per-harness Preferences default (`defaultApprovalOf`), listed and marked; a stored Codex pair that is no preset is listed as itself. An earlier Claude or Codex session: "As this session had it" (main's record of the session, else the Preferences default). | `agent:start`, before consent and before anything spawns (`checkStartApproval`); the session's own level is read by the manager from main's record (`resumePermissions`). |
@@ -1737,6 +1746,11 @@ in `electron/main/agent/agentsOnAnyHost.test.ts` (two real helpers) and the "New
 `src/renderer/agent/AgentLauncher.test.tsx`.
 
 ## Earlier sessions: archive, delete and Pi's list
+
+Antigravity lists earlier sessions for the folder selected in **New agent** after Cockpit verifies the
+folder is approved. For an unapproved folder, **Approve folder and list sessions** records the approval
+shown in the disclosure and loads history for that folder on the selected host and profile without
+starting a session.
 
 The launcher's resume list (`src/renderer/agent/AgentLauncher.tsx`, the row buttons in `EarlierSessionActions.tsx`)
 lists the earlier sessions of the chosen harness for the chosen directory, through `agent:list-sessions`

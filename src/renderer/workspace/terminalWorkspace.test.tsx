@@ -2035,7 +2035,7 @@ describe('two views of one session (UT10)', () => {
       fireEvent.click(screen.getByLabelText('two views a1'));
     });
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(h.agentClose).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'a1' });
+    expect(h.agentClose).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'a1', switchToTerminal: true });
     expect(h.termCreate).toHaveBeenCalledWith('/repo', { harness: 'claude', cwd: '/repo', resume: SID });
   });
 
@@ -2057,7 +2057,7 @@ describe('two views of one session (UT10)', () => {
       await act(async () => {
         fireEvent.click(await screen.findByRole('button', { name: 'Switch and end the native session' }));
       });
-      expect(h.agentClose).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'a1' });
+      expect(h.agentClose).toHaveBeenCalledWith({ projectId: 'p1', agentId: 'a1', switchToTerminal: true });
     },
   );
 

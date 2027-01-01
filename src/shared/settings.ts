@@ -92,6 +92,13 @@ export interface DevEnvConfig {
  */
 export type ContentMode = 'diff' | 'rendered' | 'raw';
 
+/**
+ * The key set of the agent message box: readline-style editing and recall, or the platform's own keys only. Not an
+ * {@link AppSettings} key: main keeps it in the profile's database (`composer:*`), where an older build's settings save
+ * cannot drop it.
+ */
+export type ComposerKeySet = 'readline' | 'system';
+
 export interface AppSettings {
   /** Legacy mirror of {@link colorScheme}'s kind, for older builds ({@link LEGACY_MIRROR_KEYS}). */
   theme: ThemeId;
@@ -385,6 +392,11 @@ export const AGENT_IDLE_OPTIONS: SelectOptionDef[] = [
   { value: '1440', label: '24 hours' },
   { value: String(AGENT_IDLE_MAX_MIN), label: '7 days' },
   { value: String(AGENT_IDLE_NEVER), label: 'Never' },
+];
+
+export const COMPOSER_KEY_SET_OPTIONS: SelectOptionDef[] = [
+  { value: 'readline', label: 'Readline (command-line keys)' },
+  { value: 'system', label: 'System (plain text field)' },
 ];
 
 export const DEV_ENV_MODE_OPTIONS: SelectOptionDef[] = [

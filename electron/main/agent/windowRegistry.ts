@@ -236,7 +236,8 @@ export class WindowRegistry implements AgentWindowSink {
     this.announce(toProjectId);
   }
 
-  private announce(projectId: string): void {
+  /** Current-build window membership changed, including a change in the named-window table. */
+  announce(projectId: string): void {
     for (const listener of this.listeners) {
       try {
         listener(projectId);

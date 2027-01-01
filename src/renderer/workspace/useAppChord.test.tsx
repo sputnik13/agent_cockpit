@@ -72,3 +72,20 @@ describe('useAppChord', () => {
     expect(run).not.toHaveBeenCalled();
   });
 });
+
+describe('useAppChord and the agent message box', () => {
+  it('stands down for a key the message box takes, and acts from any other text field', () => {
+    const run = vi.fn();
+    render(<Probe run={run} />);
+    const box = document.createElement('textarea');
+    box.setAttribute('data-composer-input', '');
+    const plain = document.createElement('textarea');
+    document.body.append(box, plain);
+    // Ctrl+K is the message box's cut to the end of the line.
+    const fromBox = press(box);
+    expect(run).not.toHaveBeenCalled();
+    expect(fromBox.defaultPrevented).toBe(false);
+    press(plain);
+    expect(run).toHaveBeenCalledOnce();
+  });
+});

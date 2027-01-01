@@ -118,6 +118,9 @@ describe('model bookkeeping names', () => {
       orphansAcknowledged: 'windows.orphans-acknowledged',
       agentPermissionsAutoDefault: 'agent_permissions_auto_default_v1',
       agentPermissionsAutoDefaultNotice: 'agent_permissions_auto_default_notice_v1',
+      rememberSentMessages: 'composer.remember-sent-messages',
+      composerKeySet: 'composer.key-set',
+      agentLaunchProfiles: 'agent.launch-profiles.v1',
     });
     expect(STEP4_FIRST_MIGRATION).toBe('0015_agent_cockpit_windows');
     expect([...STEP4_MIGRATIONS]).toEqual([
@@ -128,6 +131,8 @@ describe('model bookkeeping names', () => {
       '0019_agent_cockpit_host_addresses',
       '0020_agent_cockpit_recent_folders',
       '0021_agent_cockpit_terminal_folders',
+      '0022_agent_cockpit_prompt_history',
+      '0023_agent_cockpit_named_agent_windows',
     ]);
     expect(BACKUP_DIR_PREFIX).toBe('pre-host-project-model-');
     expect([...BACKUP_FILES]).toEqual(['config.json', 'agent-pane-resume.json', 'agent-permissions.json']);

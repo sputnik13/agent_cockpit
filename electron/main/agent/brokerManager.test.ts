@@ -15,6 +15,7 @@ import type { AgentStatusPush } from '@shared/agent/attention';
 import type { AgentPushEvent } from '@shared/agent/types';
 import type { AgentApproval } from '@shared/agent/fold';
 import { DEFAULT_AGENT_PERMISSIONS, type AgentPermissions } from '@shared/agent/permissions';
+import { CLAUDE_MIN_VERSION } from '@shared/agent/claude';
 import { BrokerClient, LocalBrokerSpawn, type AttachHandlers, type BrokerListing } from './host/broker';
 import { buildHelper, FAKE_CLAUDE_VERSION_NODE, installFake, removeBrokerState, stopBrokers, until } from './testing/brokerRig';
 import { CodexAdapter } from './host/codex/adapter';
@@ -32,6 +33,7 @@ import {
   effortNotRestoredText,
   movedText,
   restartedText,
+  NAMED_THREAD_HELD,
   resumeWithheldText,
   type SessionEndObserver,
   type SessionMemory,
@@ -95,12 +97,12 @@ class SpyClient extends BrokerClient {
     this.onList?.();
     return super.list();
   }
-  override start(id: string, spec: Parameters<BrokerClient['start']>[1]): ReturnType<BrokerClient['start']> {
+  override start(id: string, spec: Parameters<BrokerClient['start']>[1], beforeWrite?: () => void): ReturnType<BrokerClient['start']> {
     if (this.failStarts > 0) {
       this.failStarts--;
       return Promise.reject(new Error('the helper could not start it now'));
     }
-    return super.start(id, spec);
+    return super.start(id, spec, beforeWrite);
   }
   override trustPlan(root: string): ReturnType<BrokerClient['trustPlan']> {
     trustPlans++;
@@ -183,6 +185,12 @@ rl.on('line', (l) => {
 const FAKE_CLAUDE = `#!/usr/bin/env node
 ${FAKE_CLAUDE_VERSION_NODE}
 const fs = require('fs');
+if (process.argv.slice(2).join(' ') === 'auth status --json') {
+  const configDirectory = process.env.CLAUDE_CONFIG_DIR;
+  const loggedIn = fs.existsSync(configDirectory + '/subscription-fixture');
+  console.log(JSON.stringify({ loggedIn, authMethod: loggedIn ? 'claude.ai' : 'none', configDirectory }));
+  process.exit(loggedIn ? 0 : 1);
+}
 fs.appendFileSync('claude-argv.log', JSON.stringify(process.argv.slice(2)) + '\\n');
 const arg = (name) => (process.argv.find((a) => a.startsWith(name + '=')) || '').slice(name.length + 1);
 const sid = arg('--session-id') || arg('--resume');
@@ -315,6 +323,198 @@ const fakeLog = (root: string): string[] => {
 const ref = (agentId: string) => ({ projectId: 'p1', agentId });
 
 describe('BrokerAgentManager (sessions in the helper, a view in the app)', () => {
+  it('reserves a new scoped window before spawn and forks into the same namespace', async () => {
+    const root = newRoot();
+    const location = join(work, 'fresh-content');
+    mkdirSync(location, { mode: 0o700 });
+    const binding = await client.resolveLaunchProfile('CONTENT', location);
+    const scoped = client.forLaunchProfile(binding);
+    const ids = new Set<string>();
+    let selected = true;
+    const revalidate = () => { if (!selected) throw new Error('stale displayed profile'); };
+    const reserve = vi.fn(({ agentId }: { agentId: string }) => {
+      ids.add(agentId);
+      return async () => { ids.delete(agentId); };
+    });
+    const selection = { revalidate, named: { client: scoped, reserve } };
+    const m = new BrokerAgentManager({
+      profileHash: () => hash, client: () => client, startClient: async () => client,
+      adapter: () => new CodexAdapter({ version: async () => '0.173.0' }),
+      scopeClient: (pane, base) => ids.has(pane.agentId) ? base.forLaunchProfile(binding) : base,
+      namespaceOf: (pane) => ids.has(pane.agentId) ? scoped.namespace : undefined,
+      namedOwner: (_host, broker) => ids.has(broker.id) && broker.launchProfile ? 'p1' : undefined,
+      forkLaunchSelection: async () => selection,
+    });
+    managers.push(m);
+    const req = { projectId: 'p1', harness: 'codex' as const, root, title: 'Content', launchSelection: selection };
+    try {
+      selected = false;
+      await expect(m.startWith(req)).rejects.toThrow('stale displayed profile');
+      expect(reserve).not.toHaveBeenCalled();
+      selected = true;
+      const id = await m.start(req);
+      await until(() => m.snapshot(ref(id))?.state === 'idle', 'the named window to attach');
+      expect((await scoped.list()).map((b) => b.id)).toEqual([id]);
+      const joining = m.startWith({ ...req, resume: 'thread-1' });
+      expect(m.resumeStarting('codex', 'thread-1', scoped.namespace)).toBe(true);
+      expect(m.resumeStarting('codex', 'thread-1')).toBe(false);
+      await expect(joining).resolves.toMatchObject({ agentId: id, attached: true });
+      expect(m.resumeStarting('codex', 'thread-1', scoped.namespace)).toBe(false);
+      await m.send(ref(id), 'fork source');
+      await until(() => m.snapshot(ref(id))?.state === 'idle' && (m.snapshot(ref(id))?.entries.length ?? 0) > 0, 'the source turn to finish');
+      const forked = await m.fork(ref(id), 'Fork', async (_h, cwd) => cwd);
+      expect(reserve).toHaveBeenCalledTimes(2);
+      expect((await scoped.list()).map((b) => b.id)).toEqual(expect.arrayContaining([id, forked.agentId]));
+      expect(await client.list()).toEqual([]);
+    } finally {
+      await stopBrokers(scoped);
+      removeBrokerState(scoped.namespace);
+    }
+  });
+
+  it('restores a saved window through its named broker while an ordinary broker holds the same session ID', async () => {
+    const root = newRoot();
+    const location = join(work, 'restore-content');
+    mkdirSync(location, { mode: 0o700 });
+    const binding = await client.resolveLaunchProfile('CONTENT', location);
+    const savedBinding = { ...binding, key: 'CONTENT', generation: 'fixture-generation' };
+    const scoped = client.forLaunchProfile(savedBinding);
+    const namedId = 'named-restore-1';
+    const namedRef = ref(namedId);
+    let current = false;
+    const approvals = memoryPermissionRecord();
+    const m = new BrokerAgentManager({
+      profileHash: () => hash, client: () => client, startClient: async () => client,
+      adapter: () => new CodexAdapter({ version: async () => '0.173.0' }),
+      sessionPermissionRecord: approvals,
+      scopeClient: (pane, base) => pane.agentId === namedId ? base.forLaunchProfile(savedBinding) : base,
+      namespaceOf: (pane) => pane.agentId === namedId ? scoped.namespace : undefined,
+      verifyScopedWindow: async () => () => {
+        if (!current) throw new Error('The saved launch profile changed');
+      },
+      namedOwner: (hostId, broker) => broker.id !== namedId ? undefined : hostId === LOCAL_HOST_ID && broker.launchProfile ? 'p1' : null,
+    });
+    managers.push(m);
+    const ordinaryId = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'Ordinary' });
+    try {
+      await until(async () => (await client.list()).some((b) => b.id === ordinaryId && b.sessionId === 'thread-1'), 'ordinary thread');
+      const kept = { harness: 'codex' as const, root, sessionId: 'thread-1', title: 'Named' };
+      const other = 'named-other-project';
+      await scoped.start(other, { harness: 'codex', projectRoot: root, dir: root, sessionId: 'pending-other', resume: false, projectId: 'p2', profileHash: hash });
+      await scoped.setSession(other, kept.sessionId);
+      await expect(m.otherHolders(namedRef, kept.harness, kept.sessionId)).resolves.toBe(1);
+      await expect(m.revive(namedRef, kept)).rejects.toThrow(NAMED_THREAD_HELD);
+      expect((await scoped.list()).map(({ id }) => id)).toEqual([other]);
+      await scoped.stop(other);
+      await expect(m.revive(namedRef, kept)).rejects.toThrow('saved launch profile changed');
+      expect(await scoped.list()).toEqual([]);
+      current = true;
+      writeFileSync(join(root, 'only-c'), '');
+      await expect(m.revive(namedRef, kept)).resolves.toBe('started');
+      await until(() => m.snapshot(namedRef)?.state === 'idle', 'the named window to attach');
+      await until(() => m.startChoices('p1', 'codex', LOCAL_HOST_ID, scoped.namespace).models.some(({ id }) => id === 'gpt-c'), 'named model choices');
+      expect(m.startChoices('p1', 'codex').models).toEqual([]);
+      expect(await scoped.list()).toMatchObject([{ id: namedId, launchProfile: binding, sessionId: 'thread-1' }]);
+      await until(() => m.snapshot(ref(ordinaryId))?.state === 'idle', 'ordinary view to attach');
+      await expect(m.otherHolders(namedRef, kept.harness, kept.sessionId)).resolves.toBe(0);
+      await expect(m.otherHolders(ref(ordinaryId), kept.harness, kept.sessionId)).resolves.toBe(0);
+      const namedApproval = sessionRecordKey(LOCAL_HOST_ID, 'codex', 'thread-1', scoped.namespace);
+      const ordinaryApproval = sessionRecordKey(LOCAL_HOST_ID, 'codex', 'thread-1');
+      const ordinary = approvals.get(ordinaryApproval);
+      expect(ordinary).toBeDefined();
+      expect(await m.setSetting(namedRef, 'permissions', 'read-only')).toMatchObject({ ok: true });
+      await until(() => approvals.get(namedApproval)?.sandbox === 'read-only', 'the named permission record');
+      expect(approvals.get(ordinaryApproval)).toEqual(ordinary);
+      expect((await client.list()).map(({ id }) => id)).toContain(ordinaryId);
+      expect((await client.list()).map(({ id }) => id)).not.toContain(namedId);
+      const checkRewindConnection = m.pinRewindConnection(namedRef);
+      expect(checkRewindConnection).not.toThrow();
+      m.detach(namedRef);
+      m.attach(namedRef);
+      await until(() => m.snapshot(namedRef)?.link === 'attached', 'the named window to reattach');
+      expect(checkRewindConnection).toThrow(/session reconnected/u);
+      await m.close(namedRef);
+      expect(await scoped.list()).toEqual([]);
+    } finally {
+      await m.close(ref(ordinaryId)).catch(() => undefined);
+      await stopBrokers(scoped);
+      removeBrokerState(scoped.namespace);
+    }
+  });
+
+  it('revives a named Claude window and replays only its profile transcript while the ordinary session runs', async () => {
+    const root = newRoot();
+    const home = join(work, 'claude-restore-profile');
+    const config = join(home, '.claude');
+    const project = join(config, 'projects', root.replace(/[^a-zA-Z0-9]/gu, '-'));
+    mkdirSync(project, { recursive: true, mode: 0o700 });
+    const binding = await client.resolveLaunchProfile('CLAUDE', home);
+    const scoped = client.forLaunchProfile(binding);
+    const namedRef = ref('claude-restore-named');
+    const ordinaryId = 'claude-restore-ordinary';
+    const sid = randomUUID();
+    const ordinaryHistory = vi.fn(async () => []);
+    const m = new BrokerAgentManager({
+      profileHash: () => hash, client: () => client, startClient: async () => client,
+      adapter: () => new ClaudeAdapter({ auth: async () => null, statusDelayMs: 0,
+        sessions: { list: async () => [], history: ordinaryHistory, rename: async () => true },
+      }),
+      scopeClient: (pane, base) => pane.agentId === namedRef.agentId ? base.forLaunchProfile(binding) : base,
+      namespaceOf: (pane) => pane.agentId === namedRef.agentId ? scoped.namespace : undefined,
+      verifyScopedWindow: async () => () => undefined,
+      namedOwner: (_host, broker) => broker.id === namedRef.agentId && broker.launchProfile ? 'p1' : undefined,
+    });
+    managers.push(m);
+    const kept = { harness: 'claude' as const, root, sessionId: sid, title: 'Named Claude' };
+    writeFileSync(join(project, `${sid}.jsonl`), JSON.stringify({
+      type: 'user', uuid: randomUUID(), parentUuid: null, message: { role: 'user', content: 'Profile-only restored message' },
+    }) + '\n');
+    try {
+      await client.start(ordinaryId, {
+        harness: 'claude', projectRoot: root, dir: root, sessionId: sid, resume: true,
+        projectId: 'p1', profileHash: hash, minVersion: CLAUDE_MIN_VERSION,
+      });
+      await expect(m.revive(namedRef, kept)).rejects.toThrow(/sign in with Claude/u);
+      expect(await scoped.list()).toEqual([]);
+      writeFileSync(join(config, 'subscription-fixture'), '');
+      await expect(m.revive(namedRef, kept)).resolves.toBe('started');
+      await until(() => JSON.stringify(m.snapshot(namedRef)?.entries ?? []).includes('Profile-only restored message'), 'scoped Claude history');
+      expect(ordinaryHistory).not.toHaveBeenCalled();
+      expect(await scoped.list()).toMatchObject([{ id: namedRef.agentId, sessionId: sid, launchProfile: binding }]);
+      expect(await client.list()).toMatchObject([{ id: ordinaryId, sessionId: sid }]);
+    } finally {
+      await m.close(namedRef).catch(() => undefined);
+      await client.stop(ordinaryId).catch(() => undefined);
+      await stopBrokers(scoped);
+      removeBrokerState(scoped.namespace);
+    }
+  });
+
+  it('uses the named broker trust record on first attach even when the prepared plan differs', async () => {
+    const root = newRoot();
+    const adapter = new CodexAdapter({ version: async () => '0.173.0' });
+    const attach = vi.spyOn(adapter, 'start');
+    const normalList = client.list.bind(client);
+    const list = vi.spyOn(client, 'list').mockImplementation(async () => (await normalList()).map((broker) =>
+      broker.root === root
+        ? { ...broker, launchProfile: { home: '/profiles/content', identity: '1:2' }, trustKeys: null, trustLevel: '' }
+        : broker,
+    ));
+    const m = new BrokerAgentManager({
+      profileHash: () => hash, client: () => client, startClient: async () => client, adapter: () => adapter,
+      namedOwner: (hostId, broker) => broker.launchProfile === undefined ? undefined : hostId === LOCAL_HOST_ID && broker.root === root ? 'p1' : null,
+    });
+    managers.push(m);
+    try {
+      const id = await m.start({ projectId: 'p1', harness: 'codex', root, title: 'Named broker fixture' });
+      await until(() => attach.mock.calls.length > 0, 'the attached view to start');
+      expect(attach.mock.calls[0]?.[0].broker?.override).toBeNull();
+      await m.close(ref(id));
+    } finally {
+      list.mockRestore();
+    }
+  });
+
   it('starts a session, runs a turn, lists it with its root and title, and records the thread id in the helper', async () => {
     const { m } = app();
     // The thread id, known only once the thread exists, also reaches the agent pane's resume facts.

@@ -190,6 +190,14 @@ export const SETTINGS: SettingDef[] = [
     tags: ['new-sessions'],
   }),
   row({
+    id: 'agentLaunchProfiles',
+    category: 'agents',
+    section: 'Sessions',
+    name: 'Launch profiles',
+    description: 'Choose the default home for agent configuration, skills, sign-in and sessions. Projects can set a different default.',
+    resettable: false,
+  }),
+  row({
     id: 'agentPermissions',
     category: 'agents',
     section: 'Sessions',
@@ -318,6 +326,36 @@ export const SETTINGS: SettingDef[] = [
     name: 'Keyboard shortcuts',
     description: "The app's shortcuts. They cannot be changed.",
     formerNames: ['Keybindings', 'Hotkeys'],
+    resettable: false,
+  }),
+  row({
+    id: 'composerKeys',
+    category: 'keyboard',
+    section: 'Agent message box',
+    name: 'Message box keys',
+    description:
+      'Readline: command-line editing keys in an agent message box (Ctrl+K, Ctrl+Y, Ctrl+R and more; F1 lists them). System: a plain text field. Terminal panes are unchanged either way.',
+    formerNames: ['Composer keys', 'Readline', 'Emacs keys'],
+    // Kept in the profile's database, not the settings file (an older build's save would drop it).
+    resettable: false,
+  }),
+  row({
+    id: 'rememberSentMessages',
+    category: 'keyboard',
+    section: 'Agent message box',
+    name: 'Remember sent messages',
+    description:
+      "Keep the messages you send from an agent message box in this app's profile, per project, for Up and Ctrl+R after a restart. Off: kept only until the app quits. A message starting with a space is never kept.",
+    formerNames: ['Prompt history', 'Message history'],
+    resettable: false,
+  }),
+  row({
+    id: 'clearSentMessages',
+    category: 'keyboard',
+    section: 'Agent message box',
+    name: 'Clear sent-message history',
+    description: 'Forget the sent messages kept for Up and Ctrl+R: of the project on screen, or of every project.',
+    formerNames: ['Clear history', 'Clear prompt history'],
     resettable: false,
   }),
 

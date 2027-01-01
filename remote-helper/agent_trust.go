@@ -37,9 +37,21 @@ func realPathOf(p string) string {
 	return p
 }
 
-func readTrim(path string) string {
-	raw, err := os.ReadFile(path)
+func readGitPointer(path string) string {
+	// A trust check only needs a path. Opening nonblocking prevents a named pipe
+	// in a checkout from stalling the broker before it starts.
+	const maxPointerBytes = 16 * 1024
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, maxPointerBytes+1))
+	if err != nil || len(raw) > maxPointerBytes {
 		return ""
 	}
 	return strings.TrimSpace(string(raw))
@@ -71,9 +83,9 @@ func repoLayoutOf(cwd string) repoLayout {
 			info.common = dot
 		}
 		if st.Mode().IsRegular() {
-			if m := gitdirRE.FindStringSubmatch(readTrim(dot)); m != nil {
+			if m := gitdirRE.FindStringSubmatch(readGitPointer(dot)); m != nil {
 				abs := resolveFrom(dir, strings.TrimSpace(m[1]))
-				common := readTrim(filepath.Join(abs, "commondir"))
+				common := readGitPointer(filepath.Join(abs, "commondir"))
 				if common != "" {
 					info.common = resolveFrom(abs, common)
 				} else {
@@ -253,11 +265,10 @@ func planTrust(cwd string, cfg codexConfig) trustPlanReply {
 
 const preflightTimeout = 20 * time.Second
 
-// codexCall runs one request against a throwaway `codex app-server` started in cwd (no trust
-// override, nothing started or resumed) and returns the raw result.
-func codexCall(cwd, method string, params map[string]any) (json.RawMessage, error) {
+// codexCallWithProcess runs one request against a throwaway app-server without a trust override.
+func codexCallWithProcess(cwd, method string, params map[string]any, options codexProcessOptions) (json.RawMessage, error) {
 	var raw json.RawMessage
-	err := codexSession(cwd, func(call codexCaller) error {
+	err := codexSessionWithProcess(cwd, options, func(call codexCaller) error {
 		var err error
 		raw, err = call(method, params)
 		return err
@@ -274,14 +285,55 @@ type codexCaller func(method string, params map[string]any) (json.RawMessage, er
 // of the one before (a lookup, then a change). The whole session shares one preflightTimeout; the
 // process group is killed when work returns.
 func codexSession(cwd string, work func(call codexCaller) error) error {
+	return codexSessionWithProcess(cwd, codexProcessOptions{}, work)
+}
+
+type codexProcessOptions struct {
+	env           []string
+	stateHome     string // Nonempty only for a validated launch profile.
+	ctx           context.Context
+	notify        func(string, json.RawMessage)
+	closed        func()
+	accountLocked bool
+}
+
+func codexProfileStateArgs(stateHome string) []string {
+	return append(append([]string{"app-server"}, codexProfileConfigArgs(stateHome)...), "--log-dir", filepath.Join(stateHome, "log"))
+}
+
+func codexProfileConfigArgs(stateHome string) []string {
+	// JSON string literals are valid TOML basic strings for normalized paths.
+	sqliteHome, _ := json.Marshal(stateHome)
+	return []string{
+		"-c", "sqlite_home=" + string(sqliteHome), "-c", `cli_auth_credentials_store="file"`,
+	}
+}
+
+func codexSessionWithProcess(cwd string, options codexProcessOptions, work func(call codexCaller) error) error {
 	bin, err := exec.LookPath("codex")
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), preflightTimeout)
-	defer cancel()
-	cmd := exec.Command(bin, "app-server")
+	ctx := options.ctx
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), preflightTimeout)
+		defer cancel()
+	}
+	args := []string{"app-server"}
+	if options.stateHome != "" {
+		args = codexProfileStateArgs(options.stateHome)
+		if !options.accountLocked {
+			lock, err := lockProfileCredentials(options.stateHome, syscall.LOCK_SH)
+			if err != nil {
+				return err
+			}
+			defer lock.Close()
+		}
+	}
+	cmd := exec.Command(bin, args...)
 	cmd.Dir = cwd
+	cmd.Env = options.env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -306,6 +358,7 @@ func codexSession(cwd string, work func(call codexCaller) error) error {
 	type msg struct {
 		ID     *int            `json:"id"`
 		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
 		Result json.RawMessage `json:"result"`
 		Error  *struct {
 			Message string `json:"message"`
@@ -316,16 +369,23 @@ func codexSession(cwd string, work func(call codexCaller) error) error {
 	answers := make(chan msg, 8)
 	ended := make(chan error, 1)
 	go func() {
+		if options.closed != nil {
+			defer options.closed()
+		}
 		r := bufio.NewReaderSize(io.LimitReader(out, 16<<20), 1<<20)
 		for {
 			line, err := r.ReadBytes('\n')
 			if len(line) > 0 {
 				var m msg
-				if json.Unmarshal(line, &m) == nil && m.ID != nil && m.Method == "" {
-					select {
-					case answers <- m:
-					case <-ctx.Done():
-						return
+				if json.Unmarshal(line, &m) == nil {
+					if m.ID != nil && m.Method == "" {
+						select {
+						case answers <- m:
+						case <-ctx.Done():
+							return
+						}
+					} else if m.ID == nil && options.notify != nil {
+						options.notify(m.Method, m.Params)
 					}
 				}
 			}
@@ -373,7 +433,11 @@ func codexSession(cwd string, work func(call codexCaller) error) error {
 
 // readCodexConfig asks a throwaway `codex app-server` (no override) for the user's configuration.
 func readCodexConfig(cwd string) (codexConfig, error) {
-	raw, err := codexCall(cwd, "config/read", map[string]any{"cwd": cwd, "includeLayers": true})
+	return readCodexConfigWithProcess(cwd, codexProcessOptions{})
+}
+
+func readCodexConfigWithProcess(cwd string, options codexProcessOptions) (codexConfig, error) {
+	raw, err := codexCallWithProcess(cwd, "config/read", map[string]any{"cwd": cwd, "includeLayers": true}, options)
 	if err != nil {
 		return codexConfig{}, err
 	}

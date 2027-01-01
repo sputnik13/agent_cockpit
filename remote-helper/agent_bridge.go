@@ -124,6 +124,36 @@ func agentInvocation(argv []string, in io.Reader, out, stderr io.Writer) (int, b
 		return runAgentTrust(argv[2:], out, stderr), true
 	case "agent-threads":
 		return runAgentThreads(argv[2:], out, stderr), true
+	case "agent-profile-resolve":
+		return runAgentProfileResolve(argv[2:], in, out, stderr), true
+	case "agent-profile-threads":
+		return runAgentProfileThreads(argv[2:], in, out, stderr), true
+	case "agent-profile-claude-session":
+		return runAgentProfileClaudeSession(argv[2:], in, out, stderr), true
+	case "agent-profile-pi-history":
+		return runAgentProfilePiHistory(argv[2:], in, out, stderr), true
+	case "agent-profile-pi-login":
+		return runAgentProfilePiLogin(argv[2:], in, out, stderr), true
+	case "agent-profile-grok-login":
+		return runAgentProfileGrokLogin(argv[2:], in, out, stderr), true
+	case "agent-profile-agy-login":
+		return runAgentProfileAgyLogin(argv[2:], in, out, stderr), true
+	case "agent-profile-agy-fork":
+		return runAgentProfileAgyFork(argv[2:], in, out, stderr), true
+	case "agent-profile-agy-usage":
+		return runAgentProfileAgyUsage(argv[2:], in, out, stderr), true
+	case "agent-profile-trust":
+		return runAgentProfileTrust(argv[2:], in, out, stderr), true
+	case "agent-profile-account":
+		return runAgentProfileAccount(argv[2:], in, out, stderr), true
+	case "agent-profile-login":
+		return runAgentProfileLogin(argv[2:], in, out, stderr), true
+	case "agent-profile-claude-login":
+		return runAgentProfileClaudeLogin(argv[2:], in, out, stderr), true
+	case "agent-profile-claude-terminal":
+		return runAgentProfileClaudeTerminal(argv[2:], in, out, stderr), true
+	case "agent-profile-terminal":
+		return runAgentProfileTerminal(argv[2:], in, out, stderr), true
 	case "agent-which":
 		return runAgentWhich(argv[2:], out, stderr), true
 	case "agent-thread-action":

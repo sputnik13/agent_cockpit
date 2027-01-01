@@ -3,11 +3,17 @@
  * "Shortcuts", docs/ARCHITECTURE.md "Keyboard Shortcuts"). Nothing here changes a key. "Primary" is Command on
  * macOS and Control elsewhere.
  */
-import { Fragment } from 'react';
+import { Fragment, useEffect, useState } from 'react';
+import { COMPOSER_KEY_SET_OPTIONS } from '@shared/settings';
+import { Button } from '../../ui';
+import { agentCockpit, useProjectsStore } from '../../providerClient';
+import { ipcErrorText } from '../../providerClient/ipcError';
+import { usePromptHistoryStore } from '../../agent/composerKeys/promptHistoryStore';
+import { useComposerKeySetStore } from '../../agent/composerKeys/keySetStore';
 import { isMacPlatform } from '../../workspace/tabShortcuts';
 import { useSettingsStore } from '../settingsStore';
-import { SettingRow } from '../SettingRow';
-import type { RowComponents } from './rows';
+import { SettingRow, Switch } from '../SettingRow';
+import { SelectFor, type RowComponents } from './rows';
 
 interface Chord {
   primary?: boolean;
@@ -30,6 +36,10 @@ interface ShortcutGroup {
   items: Shortcut[];
 }
 
+/** Off macOS Ctrl+E and Ctrl+R in an agent message box are its end of line and search (Readline keys). */
+const EDIT_REVIEW_NOTE =
+  typeof navigator !== 'undefined' && !isMacPlatform() ? 'not from an agent message box with Readline keys' : null;
+
 const P = (key: string, more: Omit<Chord, 'key' | 'primary'> = {}): Chord => ({ primary: true, key, ...more });
 
 export const SHORTCUT_GROUPS: ShortcutGroup[] = [
@@ -39,8 +49,8 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { action: 'Open Preferences', chords: [P(',')], note: 'also while typing; not behind another dialog' },
       { action: 'Open the Logs window', chords: [P('L', { shift: true })], note: 'also while typing or behind a dialog' },
       { action: 'Go to project 1 to 9', chords: [P('1–9')] },
-      { action: 'Edit view', chords: [P('E')] },
-      { action: 'Review view', chords: [P('R')] },
+      { action: 'Edit view', chords: [P('E')], ...(EDIT_REVIEW_NOTE ? { note: EDIT_REVIEW_NOTE } : {}) },
+      { action: 'Review view', chords: [P('R')], ...(EDIT_REVIEW_NOTE ? { note: EDIT_REVIEW_NOTE } : {}) },
       { action: 'Focus the terminal', chords: [{ ctrl: true, key: '`' }] },
       { action: 'New terminal', chords: [P('T')], note: 'at once, on the active tab’s host and in its folder' },
       { action: 'New agent…', chords: [P('T', { shift: true })], note: 'opens the New agent dialog' },
@@ -141,6 +151,123 @@ function ShortcutsRow(): JSX.Element {
   );
 }
 
+/** Not a setting of `config.json`: main keeps it in the profile's database (an older build's save cannot drop it). */
+function ComposerKeysRow(): JSX.Element {
+  const value = useComposerKeySetStore((s) => s.keySet);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    void useComposerKeySetStore.getState().load();
+  }, []);
+  return (
+    <SettingRow id="composerKeys" below={error ? <p className="text-[12px] text-removed">{error}</p> : null}>
+      {() => (
+        <SelectFor
+          id="composerKeys"
+          value={value}
+          options={COMPOSER_KEY_SET_OPTIONS}
+          onChange={(v) => {
+            setError(null);
+            useComposerKeySetStore
+              .getState()
+              .set(v === 'system' ? 'system' : 'readline')
+              .catch((e: unknown) => setError(`Could not save the setting: ${ipcErrorText(e)}`));
+          }}
+          width="w-[240px]"
+        />
+      )}
+    </SettingRow>
+  );
+}
+
+/** Not a setting of `config.json`: main keeps it in the profile's database (an older build's save cannot turn it on). */
+function RememberSentMessagesRow(): JSX.Element {
+  const [remember, setRemember] = useState<boolean | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    Promise.resolve()
+      .then(() => agentCockpit.promptHistory.remember())
+      .then((r) => {
+        if (live) setRemember(r);
+      })
+      .catch((e: unknown) => {
+        if (live) setError(`Could not read the setting: ${ipcErrorText(e)}`);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+  return (
+    <SettingRow id="rememberSentMessages" below={error ? <p className="text-[12px] text-removed">{error}</p> : null}>
+      {(ids) => (
+        <Switch
+          ids={ids}
+          checked={remember ?? false}
+          onChange={(v) => {
+            setError(null);
+            setRemember(v);
+            void Promise.resolve()
+              .then(() => agentCockpit.promptHistory.setRemember(v))
+              .then(setRemember)
+              .catch((e: unknown) => {
+                setRemember(!v);
+                setError(`Could not save the setting: ${ipcErrorText(e)}`);
+              });
+          }}
+        />
+      )}
+    </SettingRow>
+  );
+}
+
+function ClearSentMessagesRow(): JSX.Element {
+  const projectId = useProjectsStore((s) => s.activeId);
+  const label = useProjectsStore((s) => s.projects?.find((p) => p.id === s.activeId)?.label ?? null);
+  const [done, setDone] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const clear = (target: { projectId: string } | { all: true }, what: string): void => {
+    setDone(null);
+    setError(null);
+    void Promise.resolve()
+      .then(() => agentCockpit.promptHistory.clear(target))
+      .then(() => {
+        usePromptHistoryStore.getState().forget('all' in target ? undefined : target.projectId);
+        setDone(`Cleared ${what}.`);
+      })
+      .catch((e: unknown) => setError(`Could not clear: ${ipcErrorText(e)}`));
+  };
+  return (
+    <SettingRow
+      id="clearSentMessages"
+      below={
+        error ? (
+          <p className="text-[12px] text-removed">{error}</p>
+        ) : done ? (
+          <p role="status" className="text-[12px] text-dim">
+            {done}
+          </p>
+        ) : null
+      }
+    >
+      {() => (
+        <span className="flex flex-wrap justify-end gap-[8px]">
+          <Button
+            disabled={!projectId}
+            title={projectId ? undefined : 'No project is on screen'}
+            onClick={() => projectId && clear({ projectId }, label ? `the history of ${label}` : "this project's history")}
+          >
+            {label ? `Clear ${label}` : 'Clear this project'}
+          </Button>
+          <Button onClick={() => clear({ all: true }, 'the history of every project')}>Clear all projects</Button>
+        </span>
+      )}
+    </SettingRow>
+  );
+}
+
 export const KEYBOARD_ROWS: RowComponents = {
   shortcuts: ShortcutsRow,
+  composerKeys: ComposerKeysRow,
+  rememberSentMessages: RememberSentMessagesRow,
+  clearSentMessages: ClearSentMessagesRow,
 };

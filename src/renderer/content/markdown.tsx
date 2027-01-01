@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { NoteRecord } from '@shared/ipc/channels';
+import { FILE_BYTES_CAP } from '@shared/providers/fileBytesCap';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
@@ -122,6 +123,9 @@ interface RenderMarkdownProps {
    *  anchors (add via a hover affordance; existing line notes render inline).
    *  Omitted for non-file uses (e.g. TaskDetail), which keep no notes UI. */
   filePath?: string;
+  loadRelativeImage?: (source: string) => Promise<string | null>;
+  /** Refresh image reads even if the Markdown text has not changed. */
+  imageRevision?: number;
   /** The file's pre-change source (git baseline), when available. Enables
    *  per-`<li>` change classification for `list` top-level nodes, and
    *  intraline word-diff for top-level `paragraph`/`heading` nodes (see
@@ -186,8 +190,8 @@ export function fenceClosed(source: string, node: Code): boolean {
  * gate before the pattern is ever consulted. The correct combination: add
  * `'data'` to `protocols.src` (opens the scheme gate) AND replace `img`'s
  * bare `'src'` attribute entry with a SINGLE pattern-only entry matching
- * `/^(https?:|data:image\/)/i` (the only entry — no bare `'src'` alongside
- * it, or the bare entry's "any value" permission silently defeats the
+ * HTTP(S), image data URLs, and relative paths (no bare `'src'` alongside
+ * the pattern, or the bare entry's "any value" permission silently defeats the
  * pattern restriction). This combination was confirmed to accept
  * `http:`/`https:`/`data:image/*` and reject `data:text/html`/
  * `javascript:` — see `markdown.test.tsx`'s protocol-widening tests. The
@@ -245,7 +249,7 @@ const inlineHtmlSchema: typeof defaultSchema = {
     ...defaultSchema.attributes,
     img: [
       ...(defaultSchema.attributes?.img ?? []).filter((entry) => entry !== 'src'),
-      ['src', /^(https?:|data:image\/)/i],
+      ['src', /^(?:https?:|data:image\/|(?!\/)[^:]+$)/i],
     ],
   },
   protocols: {
@@ -305,6 +309,13 @@ interface PreparedDoc {
   html: string;
   mermaidById: Map<string, MermaidEntry>;
   graphvizById: Map<string, MermaidEntry>;
+}
+
+interface RelativeMarkdownImage {
+  src: string;
+  alt: string;
+  title?: string;
+  picture?: HastElement;
 }
 
 /** One node's trusted annotation, recorded from the ORIGINAL mdast tree
@@ -424,7 +435,15 @@ function applyTrustedAnnotations(annotations: Map<string, TrustedAnnotation>) {
   };
 }
 
-async function renderDoc(source: string, streaming = false): Promise<PreparedDoc> {
+async function renderDoc(
+  source: string,
+  streaming: boolean,
+  images?: {
+    load: NonNullable<RenderMarkdownProps['loadRelativeImage']>;
+    showInitial(doc: PreparedDoc): void;
+    cancelled(): boolean;
+  },
+): Promise<PreparedDoc> {
   const tree = unified().use(remarkParse).use(remarkGfm).parse(source) as Root;
 
   // Record (never write to the tree) every block-level node's source line
@@ -546,6 +565,7 @@ async function renderDoc(source: string, streaming = false): Promise<PreparedDoc
   // TypeScript correctly rejects assigning either back into one shared
   // variable. The shared tail (applyTrustedAnnotations..rehypeStringify) is
   // duplicated rather than factored out for the same reason.
+  const relativeImages = new Map<HastElement, RelativeMarkdownImage>();
   const processor = hasInlineHtml
     ? unified()
         .use(remarkRehype, { allowDangerousHtml: true })
@@ -554,18 +574,38 @@ async function renderDoc(source: string, streaming = false): Promise<PreparedDoc
         .use(applyTrustedAnnotations, annotations)
         .use(rehypeHighlight, { detect: false, ignoreMissing: true })
         .use(rehypeHeadingIds)
-        .use(rehypeSafeLinksImages)
+        .use(rehypeSafeLinksImages, images ? relativeImages : undefined)
         .use(rehypeStringify)
     : unified()
         .use(remarkRehype, { allowDangerousHtml: true })
         .use(applyTrustedAnnotations, annotations)
         .use(rehypeHighlight, { detect: false, ignoreMissing: true })
         .use(rehypeHeadingIds)
-        .use(rehypeSafeLinksImages)
+        .use(rehypeSafeLinksImages, images ? relativeImages : undefined)
         .use(rehypeStringify);
   const hast = await processor.run(tree);
-  const html = processor.stringify(hast) as string;
-  return { html: sanitize(html), mermaidById, graphvizById };
+  const snapshot = () => ({ html: sanitize(processor.stringify(hast)), mermaidById, graphvizById });
+  if (!images || relativeImages.size === 0 || images.cancelled()) return snapshot();
+  images.showInitial(snapshot());
+  const loaded = new Map<string, string | null>();
+  let remaining = Math.ceil(FILE_BYTES_CAP * 4 / 3);
+  for (const [node, { src, alt, title, picture }] of relativeImages) {
+    if (images.cancelled()) break;
+    if (!loaded.has(src)) {
+      const url = remaining > 0 ? await images.load(src).catch(() => null) : null;
+      loaded.set(src, url?.startsWith('data:image/') && url.length <= remaining ? url : null);
+    }
+    const url = loaded.get(src);
+    if (url && url.length <= remaining) {
+      remaining -= url.length;
+      // Source variants would take priority over the approved fallback image.
+      if (picture) picture.children = picture.children.filter((child) => child.type !== 'element' || child.tagName !== 'source');
+      node.tagName = 'img';
+      node.properties = { src: url, alt, title };
+      node.children = [];
+    }
+  }
+  return snapshot();
 }
 
 // rehype transform: give Markdown headings deterministic, in-document anchor
@@ -622,11 +662,11 @@ function rehypeHeadingIds() {
 //  - In-document fragments get data-fragment so the renderer can resolve them
 //    only inside this Markdown preview. Relative paths remain distinct links
 //    for the shared local-file router; empty/unsafe anchors stay inert.
-//  - Images with non-http(s)/data: src are dropped to a plain alt text span so
-//    sanitizer can't fight a `javascript:` slip-through later.
-function rehypeSafeLinksImages() {
+//  - Relative images stay as inert alt text until the Content panel loads their bytes.
+//    Other unsupported sources remain alt text.
+function rehypeSafeLinksImages(relativeImages?: Map<HastElement, RelativeMarkdownImage>) {
   return (tree: HastRoot): void => {
-    visit(tree, 'element', (node: HastElement) => {
+    visit(tree, 'element', (node: HastElement, _index, parent) => {
       if (node.tagName === 'a') {
         const href = String((node.properties?.href as string | undefined) ?? '');
         const lower = href.toLowerCase();
@@ -663,6 +703,11 @@ function rehypeSafeLinksImages() {
         if (!safe) {
           // Convert to alt text so we don't trigger broken-image chrome.
           const alt = String((node.properties?.alt as string | undefined) ?? '');
+          const title = node.properties?.title;
+          if (relativeImages && relativeImages.size < 24 && src && !src.startsWith('/') && !src.includes(':')) {
+            const picture = parent?.type === 'element' && parent.tagName === 'picture' ? parent : undefined;
+            relativeImages.set(node, { src, alt, ...(typeof title === 'string' ? { title } : {}), picture });
+          }
           node.tagName = 'span';
           node.properties = { 'data-image-blocked': 'true' };
           node.children = alt ? [{ type: 'text', value: alt }] : [];
@@ -751,11 +796,18 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
     let cancelled = false;
     void (async () => {
       try {
-        const next = await renderDoc(props.source, props.streaming === true);
-        if (!cancelled) {
-          setDoc(next);
-          setRenderError(null);
-        }
+        const show = (next: PreparedDoc) => {
+          if (!cancelled) {
+            setDoc(next);
+            setRenderError(null);
+          }
+        };
+        const next = await renderDoc(props.source, props.streaming === true, props.loadRelativeImage ? {
+          load: props.loadRelativeImage,
+          showInitial: show,
+          cancelled: () => cancelled,
+        } : undefined);
+        show(next);
       } catch (err) {
         // renderDoc can throw — e.g. rehype-raw's parse5 tree reconstruction
         // stack-overflows on pathological input (thousands of unclosed
@@ -773,7 +825,7 @@ export function RenderedMarkdown(props: RenderMarkdownProps): JSX.Element {
     return () => {
       cancelled = true;
     };
-  }, [props.source, props.streaming]);
+  }, [props.source, props.streaming, props.loadRelativeImage, props.imageRevision]);
 
   const topLevel = useMemo<HTMLElement[]>(() => {
     if (!doc) return [];

@@ -10,7 +10,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react';
-import { useProjectsStore, useSessionStore, selectStatus } from '../providerClient';
+import { agentCockpit, useProjectsStore, useSessionStore, selectStatus } from '../providerClient';
 import type { ProjectInfo } from '@shared/ipc/channels';
 import type { ConnectionSpec, ConnectionState } from '@shared/providers/types';
 import {
@@ -44,6 +44,7 @@ import {
 } from './ProjectLifecycleDialogs';
 import { EditLocalProjectFolderDialog, PROJECT_FOLDER_CHANGE_NOTE, ProjectFolderDialog, uniqueProjectLabel } from './ProjectFolderDialog';
 import { ProjectFolders } from './ProjectFolders';
+import { ProjectLaunchProfileDialog } from './ProjectLaunchProfileDialog';
 import { LOCAL_HOST_ID, LOCAL_HOST_NAME } from '@shared/hosts';
 import { summarizePresences } from '../presence/presence';
 import { useProjectPresences } from '../presence/usePresences';
@@ -803,6 +804,8 @@ function ManageProjectsDialog({
   const [deleting, setDeleting] = useState<LifecycleProject | null>(null);
   const [merging, setMerging] = useState<LifecycleProject | null>(null);
   const [renaming, setRenaming] = useState<Pick<LifecycleProject, 'id' | 'label'> | null>(null);
+  const [profileProject, setProfileProject] = useState<Pick<LifecycleProject, 'id' | 'label'> | null>(null);
+  const profilesAvailable = typeof agentCockpit?.agent?.projectLaunchProfile === 'function';
   /** The project with no tab yet whose folder is being chosen (Choose folder…); null while closed. */
   const [placing, setPlacing] = useState<{ id: string; label: string } | null>(null);
   const none = projects.length === 0 && nameOnly.length === 0;
@@ -839,6 +842,7 @@ function ManageProjectsDialog({
                     onDelete={() => setDeleting({ id: p.id, label: p.label, nameOnly: false })}
                     onMerge={() => setMerging({ id: p.id, label: p.label, nameOnly: false })}
                     onRename={() => setRenaming({ id: p.id, label: p.label })}
+                    {...(profilesAvailable ? { onLaunchProfile: () => setProfileProject({ id: p.id, label: p.label }) } : {})}
                     details={<ProjectFolders project={p} onEdit={() => onEdit(p)} />}
                   />
                 ))}
@@ -857,7 +861,7 @@ function ManageProjectsDialog({
                   {nameOnly.map((p) => (
                     <li
                       key={p.id}
-                      className="flex items-center gap-2 rounded border border-edge bg-bg px-2 py-1.5 text-[13px]"
+                      className="flex flex-wrap items-center gap-2 rounded border border-edge bg-bg px-2 py-1.5 text-[13px]"
                       data-name-only-project
                     >
                       <span className="min-w-0 flex-1 truncate">{p.label}</span>
@@ -867,6 +871,9 @@ function ManageProjectsDialog({
                       <Button size="sm" variant="ghost" aria-label={`Rename ${p.label}`} onClick={() => setRenaming({ id: p.id, label: p.label })}>
                         Rename…
                       </Button>
+                      {profilesAvailable ? <Button size="sm" variant="ghost" aria-label={`Launch profile for ${p.label}`} onClick={() => setProfileProject({ id: p.id, label: p.label })}>
+                        Launch profile…
+                      </Button> : null}
                       <Button
                         size="sm"
                         variant="ghost"
@@ -886,6 +893,7 @@ function ManageProjectsDialog({
       <DeleteProjectDialog project={deleting} onOpenChange={(o) => !o && setDeleting(null)} />
       <MergeProjectDialog project={merging} onOpenChange={(o) => !o && setMerging(null)} />
       <RenameProjectDialog project={renaming} onOpenChange={(o) => !o && setRenaming(null)} />
+      <ProjectLaunchProfileDialog project={profileProject} onOpenChange={(o) => !o && setProfileProject(null)} />
       {/* A project with no tab yet: the folder chosen becomes its project folder and its first tab, a terminal main
           creates, opens there. The project is then shown, so Manage projects closes with the dialog. */}
       <ProjectFolderDialog
@@ -906,11 +914,13 @@ export function ManageProjectRow({
   onMerge,
   canMerge = true,
   onRename,
+  onLaunchProfile,
   details,
 }: {
   project: ProjectInfo;
   /** Opens the rename dialog. */
   onRename?: () => void;
+  onLaunchProfile?: () => void;
   /** Opens the delete dialog (what happens to the windows is chosen there). */
   onDelete: () => void;
   /** Opens the merge dialog. */
@@ -924,7 +934,7 @@ export function ManageProjectRow({
   const tone = status ? STATE_TONE[status.state] : 'neutral';
   return (
     <li className="flex flex-col gap-1 rounded border border-edge bg-bg px-2 py-1.5 text-[13px]" data-manage-project={project.id}>
-      <div className="flex items-center gap-2" data-manage-project-line>
+      <div className="flex flex-wrap items-center gap-2" data-manage-project-line>
         <StatusDot tone={tone} pulse={status?.state === 'connecting'} />
         <span className="min-w-0 flex-1 truncate">{project.label}</span>
         {onRename && (
@@ -932,6 +942,9 @@ export function ManageProjectRow({
             Rename…
           </Button>
         )}
+        {onLaunchProfile ? <Button size="sm" variant="ghost" aria-label={`Launch profile for ${project.label}`} onClick={onLaunchProfile}>
+          Launch profile…
+        </Button> : null}
         {onMerge && (
           <Button
             size="sm"

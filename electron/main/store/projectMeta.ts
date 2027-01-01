@@ -26,6 +26,8 @@ import type { ConnectionSpec } from '@shared/providers/types';
 import { canonicalRoot } from '@shared/hostProject/keys';
 import type { PanelLocation } from '@shared/hostProject/panelLocation';
 import { getProjectOn, type CockpitProject } from './projects';
+import { deletePromptHistoryOfProjectOn } from './promptHistory';
+import { writeProjectLaunchProfileOn } from './launchProfiles';
 
 type DB = Database.Database;
 
@@ -215,9 +217,19 @@ export function renameHomelessProjectOn(db: DB, projectId: string, label: string
   );
 }
 
-/** Delete a homeless project (it has no window by definition). Returns false when there is no such project. */
+/**
+ * Delete a homeless project (it has no window by definition), with its sent-message history. Returns false when there
+ * is no such project.
+ */
 export function deleteHomelessProjectOn(db: DB, projectId: string): boolean {
-  return db.prepare('DELETE FROM agent_cockpit_project_meta WHERE project_id = ? AND homeless = 1').run(projectId).changes > 0;
+  return db.transaction(() => {
+    const gone = db.prepare('DELETE FROM agent_cockpit_project_meta WHERE project_id = ? AND homeless = 1').run(projectId).changes > 0;
+    if (gone) {
+      deletePromptHistoryOfProjectOn(db, projectId);
+      writeProjectLaunchProfileOn(db, projectId, null);
+    }
+    return gone;
+  })();
 }
 
 /**

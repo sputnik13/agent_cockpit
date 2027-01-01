@@ -79,6 +79,30 @@ afterEach(() => {
 });
 
 const tab = (name: string) => screen.getByRole('tab', { name });
+
+it('creates a launch profile and saves the registry independently of Preferences JSON', async () => {
+  const initial = { profiles: [], defaultKey: null };
+  const launchProfiles = vi.fn().mockResolvedValue(initial);
+  const setLaunchProfiles = vi.fn().mockResolvedValue(initial);
+  Object.assign(api.agent, { launchProfiles, setLaunchProfiles });
+  try {
+    start({}, 'agents');
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure launch profiles…' }));
+    const editor = within(await screen.findByRole('dialog', { name: 'Agent launch profiles' }));
+    fireEvent.click(await editor.findByRole('button', { name: 'Add profile' }));
+    fireEvent.change(editor.getByRole('textbox', { name: 'Profile key' }), { target: { value: 'ENGINEERING' } });
+    fireEvent.change(editor.getByRole('textbox', { name: 'Display name' }), { target: { value: 'Engineering' } });
+    expect(editor.getByRole('radio', { name: /No launch profile/ })).toBeChecked();
+    fireEvent.click(editor.getByRole('button', { name: 'Save profiles' }));
+    await waitFor(() => expect(setLaunchProfiles).toHaveBeenCalledWith({
+      defaultKey: null, profiles: [{ key: 'ENGINEERING', label: 'Engineering' }],
+    }, initial));
+    expect(api.settings.set).not.toHaveBeenCalled();
+  } finally {
+    Reflect.deleteProperty(api.agent, 'launchProfiles');
+    Reflect.deleteProperty(api.agent, 'setLaunchProfiles');
+  }
+});
 const row = (id: string) => {
   const el = document.querySelector(`[data-setting="${id}"]`);
   if (!(el instanceof HTMLElement)) throw new Error(`no row ${id}`);

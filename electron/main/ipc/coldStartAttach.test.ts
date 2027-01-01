@@ -89,10 +89,19 @@ vi.mock('../config', () => ({
   saveSettings: () => h.settings,
 }));
 vi.mock('../fonts', () => ({ listSystemFonts: async () => [] }));
+vi.mock('../store/sqlite', async (importOriginal) => {
+  const sqlite = await importOriginal<typeof import('../store/sqlite')>();
+  const { default: Database } = await import('better-sqlite3');
+  const db = new Database(':memory:');
+  sqlite.runMigrations(db);
+  return { ...sqlite, getDb: () => db };
+});
 
 import { sessionManager } from '../providers';
 import { agentWindows } from '../agent';
 import { logger } from '../logger';
+import { getDb } from '../store/sqlite';
+import { deleteNamedAgentWindowOn, insertNamedAgentWindowOn, type NamedAgentWindow } from '../store/namedAgentWindows';
 import { registerIpc } from './index';
 
 const call = (channel: string, req?: unknown): Promise<unknown> => {
@@ -147,6 +156,26 @@ registerIpc(
 );
 
 describe('the cold-start restore attaches the hosts of the restored project’s windows', () => {
+  it('attaches the host of a saved named-profile window without a legacy window record', async () => {
+    h.persisted = 'p';
+    const named: NamedAgentWindow = {
+      agentId: 'named-away-agent',
+      projectId: 'p',
+      hostId: 'host-named',
+      binding: { key: 'CONTENT', generation: '8dd97543-7204-4a55-a25f-04d6de1467aa', home: '/profiles/content', identity: 'a:1' },
+      facts: { harness: 'codex', cwd: '/srv/named', sessionId: 'thread-fixture', tab: true },
+    };
+    const db = getDb();
+    insertNamedAgentWindowOn(db, named);
+    try {
+      await expect(call(Channels.projectsGetActive)).resolves.toEqual({ id: 'p' });
+      expect(attach.mock.calls).toEqual([['p', 'host-named', '/srv/named']]);
+      await vi.waitFor(() => expect(sessionManager.statusOf('p\0host-named')?.state).toBe('connected'));
+    } finally {
+      deleteNamedAgentWindowOn(db, named);
+    }
+  });
+
   it('a project restored as active gets the hosts its terminal and agent windows are recorded on, with no nav:set', async () => {
     h.persisted = 'p';
     terminals.p = [

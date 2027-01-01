@@ -130,6 +130,13 @@ vi.mock('../agent', async (importOriginal) => {
     },
   };
 });
+vi.mock('../store/sqlite', async (importOriginal) => {
+  const sqlite = await importOriginal<typeof import('../store/sqlite')>();
+  const { default: Database } = await import('better-sqlite3');
+  const db = new Database(':memory:');
+  sqlite.runMigrations(db);
+  return { ...sqlite, getDb: () => db };
+});
 import { sessionManager } from '../providers';
 import type { FakeProvider } from '@shared/providers/fakeProvider';
 import type { MuxTopologySnapshot } from '../providers/types';

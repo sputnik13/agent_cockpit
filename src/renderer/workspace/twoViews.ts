@@ -36,7 +36,7 @@ import { agentCockpit, usePresenceStore } from '../providerClient';
 import { createTerminalAt, tabWhenListed } from '../windows/createTerminal';
 import { agentSlotKey, useAgentStore } from '../agent/agentStore';
 import { useAttentionStore } from '../agent/attentionStore';
-import { draftKey, useDraftStore } from '../agent/draftStore';
+import { ownDraftOf, useDraftStore } from '../agent/draftStore';
 import { useHarnessStore } from '../agent/harnessStore';
 import { useHarnessTabsStore, wasEvicted, type HarnessTabLink } from './harnessTabsStore';
 import { muxSliceOf, useMuxTopologyStore } from '../terminal/muxTopologyStore';
@@ -357,6 +357,9 @@ async function checkReady(projectId: string, harness: HarnessId, cwd: string, ne
   if (!consented) {
     return `${HARNESS_LABELS[harness]} is no longer approved to run in ${cwd}. Start a ${HARNESS_LABELS[harness]} session there from the + menu to approve it again.`;
   }
+  if (typeof agentCockpit.agent.previewLaunchProfile === 'function' && await agentCockpit.agent.previewLaunchProfile(projectId)) {
+    return 'View switching is unavailable while this project uses a named launch profile. The current session stays open.';
+  }
   return null;
 }
 
@@ -405,10 +408,11 @@ async function toTui(
     return refused(ipcErrorText(e));
   }
   const at = strip.tabs.findIndex((t) => t.id === `agent:${agentId}`);
-  const draft = useDraftStore.getState().byKey[draftKey(projectId, agentId)] ?? '';
+  // The user's own draft: a sent message recalled into the box is not carried, the draft it set aside is.
+  const draft = ownDraftOf(projectId, agentId);
   // Leave the native view: the session ends for good (the transcript stays with the harness).
   try {
-    await agentCockpit.agent.close({ projectId, agentId });
+    await agentCockpit.agent.close({ projectId, agentId, switchToTerminal: true });
   } catch (e) {
     return refused(`The native session did not end, so nothing changed: ${ipcErrorText(e)}`);
   }

@@ -20,11 +20,11 @@ const flush = async (): Promise<void> => {
 const of = <T extends AgentEvent['type']>(events: AgentEvent[], type: T): Extract<AgentEvent, { type: T }>[] =>
   events.filter((e): e is Extract<AgentEvent, { type: T }> => e.type === type);
 
-function startGrok(opts: GrokFakeOptions = {}, sessionId = '') {
+function startGrok(opts: GrokFakeOptions = {}, sessionId = '', profileBound = false) {
   const t = new FakeGrokProxy(opts);
   const events: AgentEvent[] = [];
   const stop = vi.fn(async () => {});
-  const client = { stop } as unknown as BrokerClient;
+  const client = { stop, profileBound } as unknown as BrokerClient;
   const adapter = new GrokAdapter({ transport: () => t, settleWaitMs: 50, stateTimeoutMs: 200 });
   const so = { cwd: '/w', broker: { client, id: 'broker-1', from: 0, sessionId } } as StartOptions;
   const started = adapter.start(so, (e) => events.push(e));
@@ -107,6 +107,15 @@ describe('GrokAdapter start', () => {
   it("a trust request is the user's to answer in grok, never the cockpit's", async () => {
     const { started, t } = startGrok({ newError: { code: -32600, message: 'Invalid request: Workspace Trust Required: /w is not trusted' } });
     await expect(started).rejects.toThrow(/does not trust folders for grok/);
+    expect(t.methods()).not.toContain('_x.ai/hooks/trust');
+  });
+
+  it.each([
+    [-32600, 'Workspace Trust Required', /this window's profile home and working directory/u],
+    [-32000, 'Authentication required', /Open New agent, select this host and profile/u],
+  ] as const)('keeps named Grok recovery in the profile after a %s refusal', async (code, message, recovery) => {
+    const { started, t } = startGrok({ newError: { code, message } }, '', true);
+    await expect(started).rejects.toThrow(recovery);
     expect(t.methods()).not.toContain('_x.ai/hooks/trust');
   });
 });

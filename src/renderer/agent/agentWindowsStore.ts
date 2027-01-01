@@ -22,7 +22,7 @@ import { withoutKey } from '../lib/recordOps';
 export type AgentWindowLocations = Readonly<Record<string, Location>>;
 
 /** What main's record says of one agent tab: the host its session runs on, its folder, harness and name. */
-export type AgentWindowFacts = Pick<AgentWindowInfo, 'hostId' | 'directory' | 'harness' | 'title'>;
+export type AgentWindowFacts = Pick<AgentWindowInfo, 'hostId' | 'directory' | 'harness' | 'title' | 'launchProfile'>;
 /** Per agent id, its record's facts. */
 export type AgentWindowFactsById = Readonly<Record<string, AgentWindowFacts>>;
 
@@ -51,7 +51,7 @@ const sameFacts = (a: AgentWindowFactsById | undefined, b: AgentWindowFactsById)
   Object.keys(a).length === Object.keys(b).length &&
   Object.entries(b).every(([id, f]) => {
     const h = a[id];
-    return h !== undefined && h.hostId === f.hostId && h.directory === f.directory && h.harness === f.harness && h.title === f.title;
+    return h !== undefined && h.hostId === f.hostId && h.directory === f.directory && h.harness === f.harness && h.title === f.title && h.launchProfile === f.launchProfile;
   });
 
 const sameIds = (a: ReadonlySet<string> | undefined, b: ReadonlySet<string>): boolean =>
@@ -111,7 +111,7 @@ export async function refreshAgentWindows(projectId: string): Promise<ReadonlySe
     ids = new Set(windows.map((w) => w.id));
     for (const w of windows) {
       if (w.location) locations[w.id] = w.location;
-      if (typeof w.hostId === 'string') facts[w.id] = { hostId: w.hostId, directory: w.directory, harness: w.harness, title: w.title };
+      if (typeof w.hostId === 'string') facts[w.id] = { hostId: w.hostId, directory: w.directory, harness: w.harness, title: w.title, ...(w.launchProfile ? { launchProfile: w.launchProfile } : {}) };
     }
   } catch {
     return null;

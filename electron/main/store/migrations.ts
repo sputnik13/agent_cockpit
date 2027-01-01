@@ -353,6 +353,36 @@ export const migrations: Migration[] = [
       );
     `,
   },
+  {
+    version: '0022_agent_cockpit_prompt_history',
+    sql: `
+      -- The messages sent from an agent message box, per project (docs/DESIGN.md "Sent-message history (persisted
+      -- data)"): what Up and Ctrl+R recall. project_id is an agent_cockpit_projects id or a name-only project's id
+      -- (no foreign key, as for every table from 0015 on); its rows are deleted in code with the project. One row per
+      -- distinct text, seq orders them (a repeat takes a new seq). Bounded per project; the user can clear it.
+      -- Written only by this build; an older build ignores the table.
+      CREATE TABLE IF NOT EXISTS agent_cockpit_prompt_history (
+        project_id TEXT NOT NULL,
+        text TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        sent_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, text)
+      );
+    `,
+  },
+  {
+    version: '0023_agent_cockpit_named_agent_windows',
+    sql: `
+      -- Named homes never appear as ordinary windows in an older app.
+      CREATE TABLE IF NOT EXISTS agent_cockpit_named_agent_windows (
+        agent_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        host_id TEXT NOT NULL,
+        binding_json TEXT NOT NULL,
+        facts_json TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 /** The first step-4 migration: a verified backup is taken before it is applied (store/backup.ts). */
@@ -360,8 +390,8 @@ export const STEP4_FIRST_MIGRATION = '0015_agent_cockpit_windows';
 
 /**
  * The step-4 migrations and every create-only one after them (asserted by a static test). `0019` (host addresses,
- * package H5) and `0020`/`0021` (recent folders, a terminal's folder) follow the same rules, so they are listed here
- * and checked with them.
+ * package H5), `0020`/`0021` (recent folders, a terminal's folder) and `0022` (sent-message history) follow the same
+ * rules, so they are listed here and checked with them.
  */
 export const STEP4_MIGRATIONS = [
   STEP4_FIRST_MIGRATION,
@@ -371,4 +401,6 @@ export const STEP4_MIGRATIONS = [
   '0019_agent_cockpit_host_addresses',
   '0020_agent_cockpit_recent_folders',
   '0021_agent_cockpit_terminal_folders',
+  '0022_agent_cockpit_prompt_history',
+  '0023_agent_cockpit_named_agent_windows',
 ] as const;

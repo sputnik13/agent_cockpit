@@ -265,6 +265,10 @@ export class MuxAgentPanes {
     this.lastReport.delete(projectId);
   }
 
+  isEndedPlacement(projectId: string, agentId: string, paneId: string): boolean {
+    return this.lastReport.get(projectId)?.panes.some((pane) => pane.agentId === agentId && pane.paneId === paneId && pane.state === 'ended') === true;
+  }
+
   /** The `unsupported` answer: placements are not this daemon's, so no earlier report is re-published either. */
   private unsupported(projectId: string): AgentPanesReport {
     this.lastReport.delete(projectId);

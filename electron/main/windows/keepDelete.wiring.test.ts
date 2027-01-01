@@ -17,6 +17,7 @@ const h = vi.hoisted(() => ({
   /** When set, the home location resolves only this many more times (then null). */
   homeReads: null as number | null,
   calls: [] as string[],
+  named: [] as Array<{ id: string }>,
 }));
 
 vi.mock('electron', () => ({ app: { getPath: () => '/nonexistent' }, ipcMain: { handle: () => undefined } }));
@@ -37,6 +38,7 @@ vi.mock('../agent', () => ({
   agentManager: { moveView: () => undefined },
   agentPanes: { close: async () => undefined, reconcile: async () => undefined },
   agentWindows: { list: () => [], get: () => null, move: () => undefined },
+  namedAgentWindowInfos: () => h.named,
   attentionLedger: { removeProject: (id: string) => void h.calls.push(`attention ${id}`) },
   forgetOrphanAgentTab: () => true,
   moveAgentTab: () => true,
@@ -119,6 +121,7 @@ describeDb('delete with "Keep windows" through the production deps and the real 
     h.home = { hostId: 'local', root: '/repo/p' };
     h.homeReads = null;
     h.calls = [];
+    h.named = [];
     const recorder = new TerminalRecorder({ db: () => h.db, specOf: () => undefined, scopeConnected: () => false, changed: () => undefined });
     ({ lifecycle } = createWindowMoveDeps({ hosts: { list: () => [] }, recorder, windowsChanged: () => undefined, projectsChanged: () => undefined }));
   });
@@ -130,6 +133,13 @@ describeDb('delete with "Keep windows" through the production deps and the real 
       { project: 'p', host: 'local', ref: 'k2', dir: '/repo/p' },
     ]);
     expect(h.calls).toEqual(['close p', 'closeAttachments p', 'removeProject p', 'attention p']);
+  });
+
+  it('refuses Keep windows when a named agent window cannot be kept by that operation', async () => {
+    h.named = [{ id: 'named-fixture' }];
+    expect(await keep()).toMatchObject({ ok: false, message: expect.stringContaining('named agent windows') });
+    expect(h.calls).toEqual([]);
+    expect(records()).toEqual([]);
   });
 
   it('a failed insert refuses the delete: nothing is removed or closed, and no window is half recorded', async () => {

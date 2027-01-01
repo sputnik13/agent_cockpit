@@ -6,12 +6,15 @@
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { RemoteTransport } from '../../../providers/remote/transportTypes';
+import { HostKeyTrust } from '../../../providers/remote/knownHosts';
+import { startTestSshServer } from '../../../providers/remote/ssh2TestServer';
+import { Ssh2Transport } from '../../../providers/remote/transport';
 import { BrokerClient, BrokerError, HELPER_TOO_OLD_FOR_FILES, HELPER_TOO_OLD_TO_RENAME, type BrokerSpec } from './client';
 import type { BrokerEvent } from './frames';
 import { LocalBrokerSpawn, RemoteBrokerSpawn, remoteCommand, type BrokerSpawn } from './spawn';
@@ -83,7 +86,29 @@ beforeAll(() => {
   buildHelper(helper);
   // The harness: echoes each input line as a frame; `quit` ends it with code 3.
   const claude = join(bin, 'claude');
-  writeFileSync(claude, `#!/bin/sh\n${FAKE_CLAUDE_VERSION_SH}\n` + 'while IFS= read -r l; do\n  echo "echo:$l"\n  [ "$l" = quit ] && exit 3\ndone\n');
+  writeFileSync(claude, `#!/bin/sh
+${FAKE_CLAUDE_VERSION_SH}
+if [ "$*" = 'auth status --json' ]; then
+  if [ -f "$CLAUDE_CONFIG_DIR/subscription-fixture" ]; then
+    printf '{"loggedIn":true,"authMethod":"claude.ai","configDirectory":"%s"}\\n' "$CLAUDE_CONFIG_DIR"
+    exit 0
+  fi
+  printf '{"loggedIn":false,"authMethod":"none","configDirectory":"%s"}\\n' "$CLAUDE_CONFIG_DIR"
+  exit 1
+fi
+if [ "$*" = 'auth login --claudeai' ]; then
+  [ -t 0 ] && [ -t 1 ] && [ "$BROWSER" = '/usr/bin/false' ] || exit 2
+  echo 'https://claude.ai/oauth/authorize?fixture-challenge'
+  IFS= read -r code
+  [ "$code" = 'fixture#code' ] || exit 4
+  touch "$CLAUDE_CONFIG_DIR/subscription-fixture"
+  exit 0
+fi
+while IFS= read -r l; do
+  echo "echo:$l"
+  [ "$l" = quit ] && exit 3
+done
+`);
   chmodSync(claude, 0o755);
   // A "login shell" that records it was asked to be one, then runs the command.
   const shell = join(work, 'fakeshell');
@@ -304,6 +329,56 @@ describe('earlier sessions and history on the helper\'s machine', () => {
     mkdirSync(join(cfg, 'projects', SLUG(cwd)), { recursive: true });
     return { cfg, cwd };
   };
+
+  it('signs into a scoped Claude profile and launches, lists, replays and renames on both helper transports', async () => {
+    const { cfg, cwd } = fixture();
+    chmodSync(cfg, 0o700);
+    const ordinaryConfig = mkdtempSync(join(work, 'ordinary-'));
+    const named = join(cfg, '.claude', 'projects', SLUG(cwd));
+    const ordinary = join(ordinaryConfig, 'projects', SLUG(cwd));
+    mkdirSync(named, { recursive: true, mode: 0o700 });
+    mkdirSync(ordinary, { recursive: true, mode: 0o700 });
+    const file = `${SESSION}.jsonl`;
+    const transcript = (content: string) => JSON.stringify({
+      type: 'user', uuid: '1', parentUuid: null, message: { role: 'user', content },
+    }) + '\n';
+    writeFileSync(join(named, file), transcript('profile prompt'));
+    writeFileSync(join(ordinary, file), transcript('ordinary prompt'));
+    const local = new BrokerClient(new LocalBrokerSpawn(helper, claudeEnv(ordinaryConfig)), newHash());
+    const remote = new BrokerClient(new RemoteBrokerSpawn(fakeTransport(), helper), newHash());
+    for (const [index, client] of [local, remote].entries()) {
+      const bound = client.forLaunchProfile(await client.resolveLaunchProfile('CLAUDE', cfg));
+      expect(bound.profileBound).toBe(true);
+      const brokerId = newId();
+      try {
+        const spec = specFor(bound.profile, { projectRoot: cwd, dir: cwd });
+        await expect(bound.start(brokerId, spec)).rejects.toThrow(/sign in with Claude/u);
+        await expect(bound.profileSubscriptionReady('claude')).resolves.toBe(false);
+        const challenge = vi.fn((url: string, submit: (code: string) => void) => {
+          expect(url).toBe('https://claude.ai/oauth/authorize?fixture-challenge');
+          submit('fixture#code');
+        });
+        await bound.signInToProfileWithCode(AbortSignal.timeout(5000), () => undefined, challenge);
+        expect(challenge).toHaveBeenCalledOnce();
+        await expect(bound.profileSubscriptionReady('claude')).resolves.toBe(true);
+        await bound.start(brokerId, spec);
+        expect(await bound.list()).toEqual([expect.objectContaining({ id: brokerId, live: true, harness: 'claude' })]);
+        expect(await client.list()).toEqual([]);
+      } finally {
+        await bound.stop(brokerId).catch(() => undefined);
+        removeBrokerState(bound.namespace);
+        rmSync(join(cfg, '.claude', 'subscription-fixture'), { force: true });
+      }
+      expect(await bound.threads('claude', cwd)).toEqual([expect.objectContaining({ id: SESSION })]);
+      expect(await bound.claudeHistory(cwd, SESSION)).toMatchObject({
+        found: true, messages: [expect.objectContaining({ message: { role: 'user', content: 'profile prompt' } })],
+      });
+      const title = `Updated in profile ${index}`;
+      await expect(bound.claudeRename(cwd, SESSION, title)).resolves.toBe(true);
+      expect(await bound.threads('claude', cwd)).toEqual([expect.objectContaining({ id: SESSION, title })]);
+      expect(readFileSync(join(ordinary, file), 'utf8')).toBe(transcript('ordinary prompt'));
+    }
+  });
 
   it("lists a directory's Claude transcripts and replays one, over a remote command", async () => {
     const { cfg, cwd } = fixture();
@@ -544,6 +619,307 @@ describe('earlier sessions and history on the helper\'s machine', () => {
     const odd = recording(() => ({ stdout: '{"done":1}\n' })).client;
     await expect(odd.threadAction('codex', '/srv/app', 't-0000001', 'archive', false)).rejects.toMatchObject({ code: 'protocol' });
   });
+});
+
+describe('profile-scoped Codex discovery', () => {
+  it('resolves conventional and explicit locations inside the selected SSH login home over the wire', async () => {
+    const loginHome = realpathSync(mkdtempSync(join(work, 'ssh-home-')));
+    const conventional = join(loginHome, '.agent-cockpit', 'profiles', 'CONTENT');
+    const explicit = join(loginHome, 'finance profile');
+    mkdirSync(conventional, { recursive: true, mode: 0o700 });
+    mkdirSync(explicit, { mode: 0o700 });
+    const server = await startTestSshServer(join(loginHome, 'wire-keys'), {
+      compress: false,
+      onExec: (command, channel) => {
+        if (!command.endsWith(" 'agent-profile-resolve'")) return false;
+        const child = spawn('/bin/sh', ['-c', command], {
+          env: { ...env, HOME: loginHome, SHELL: '/bin/sh' },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        channel.pipe(child.stdin);
+        child.stdout.pipe(channel, { end: false });
+        child.stderr.pipe(channel.stderr, { end: false });
+        channel.once('close', () => child.kill());
+        child.once('close', (code) => {
+          channel.exit(code ?? 1);
+          channel.end();
+        });
+        return true;
+      },
+    });
+    const transport = new class extends Ssh2Transport {
+      protected override userKnownHostsFiles(): string[] {
+        return [server.knownHostsPath];
+      }
+      protected override hostKeyTrust(): HostKeyTrust {
+        return new HostKeyTrust({
+          pinnedPath: () => join(loginHome, 'profile-host-pins'),
+          confirm: async () => false,
+          notify: () => undefined,
+        });
+      }
+    }();
+    try {
+      await transport.connect(server.spec(), { target: server.target(), readyTimeoutMs: 10_000 });
+      const client = new BrokerClient(new RemoteBrokerSpawn(transport, helper), newHash());
+      await expect(client.resolveLaunchProfile('CONTENT')).resolves.toMatchObject({ home: conventional });
+      await expect(client.resolveLaunchProfile('FINANCE', '~/finance profile')).resolves.toMatchObject({ home: explicit });
+      await expect(client.resolveLaunchProfile('FINANCE', '~/finance profile', [
+        { key: 'COPY', location: explicit },
+      ])).rejects.toThrow(/homes overlap/u);
+    } finally {
+      await transport.disconnect();
+      await server.close();
+    }
+  });
+
+  it('opens only the Antigravity OAuth client and scopes advertised by the scoped helper', async () => {
+    const channel = manual();
+    const client = new BrokerClient(channel.spawnFake, newHash())
+      .forLaunchProfile({ home: '/home/content', identity: '1:2' });
+    const url = new URL('https://accounts.google.com/o/oauth2/auth');
+    const clientId = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com';
+    url.search = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: 'https://antigravity.google/oauth-callback',
+      response_type: 'code',
+      scope: ['aicode', 'cclog', 'cloud-platform', 'experimentsandconfigs', 'userinfo.email', 'userinfo.profile']
+        .map((scope) => `https://www.googleapis.com/auth/${scope}`).concat('openid').join(' '),
+    }).toString();
+    const browser = vi.fn((_url: string, submit: (code: string) => void) => submit('fixture-code'));
+    const run = client.signInToProfileWithCode(new AbortController().signal, () => undefined, browser, 'agy');
+    const pending = (value: string) => channel.stdout.write(JSON.stringify({ state: 'pending', url: value }) + '\n');
+    pending(url.href.replace(clientId, 'different-client'));
+    pending(url.href + '&scope=extra');
+    pending(url.href + '&response_type=token');
+    pending(url.href);
+    channel.stdout.end('{"state":"complete"}\n');
+    await run;
+    expect(browser).toHaveBeenCalledExactlyOnceWith(url.href, expect.any(Function));
+    expect(JSON.parse(channel.written[1]!)).toEqual({ code: 'fixture-code' });
+  });
+
+  it('streams a scoped device challenge through the real helper and checks its readiness separately', async () => {
+    const location = join(work, 'codex-login-home');
+    mkdirSync(location, { mode: 0o700 });
+    writeFileSync(join(work, 'bin', 'codex'), [
+      '#!/bin/sh',
+      '[ "$CODEX_HOME" = "$HOME/.codex" ] || exit 2',
+      'read init; echo \'{"id":1,"result":{}}\'',
+      'read initialized',
+      'read request',
+      'case "$request" in',
+      '  *account/login/start*)',
+      '    echo \'{"id":2,"result":{"type":"chatgptDeviceCode","loginId":"fixture","userCode":"TEST-ONLY","verificationUrl":"https://auth.openai.com/codex/device"}}\'',
+      '    echo \'{"method":"account/login/completed","params":{"loginId":"fixture","success":true}}\' ;;',
+      '  *account/read*) echo \'{"id":2,"result":{"requiresOpenaiAuth":true,"account":{"type":"chatgpt"}}}\' ;;',
+      'esac',
+      'while read line; do :; done',
+    ].join('\n'), { mode: 0o700 });
+    const host = new BrokerClient(new LocalBrokerSpawn(helper, env), newHash());
+    const scoped = host.forLaunchProfile(await host.resolveLaunchProfile('CONTENT', location));
+    const codes = vi.fn();
+    await scoped.signInToProfile(new AbortController().signal, () => {}, codes);
+    expect(codes.mock.calls).toEqual([['TEST-ONLY']]);
+    await expect(scoped.profileAccountStatus()).resolves.toEqual({ ready: true, chatgpt: true });
+  });
+
+  it('does not transmit an agent start spec when its selection changes while opening the channel', async () => {
+    const channel = manual();
+    const kill = vi.fn();
+    const sent = vi.fn();
+    channel.stdin.on('data', sent);
+    let stale = false;
+    const hash = newHash();
+    const client = new BrokerClient({ open: async () => {
+      stale = true;
+      return { ...channel, kill };
+    } }, hash);
+    await expect(client.start(newId(), specFor(hash), () => {
+      if (stale) throw new Error('stale selection');
+    })).rejects.toThrow('stale selection');
+    expect(sent).not.toHaveBeenCalled();
+    expect(kill).toHaveBeenCalledOnce();
+  });
+
+  it('does not send a named Antigravity fork after its source binding changes during channel open', async () => {
+    const channel = manual();
+    const kill = vi.fn();
+    const sent = vi.fn();
+    channel.stdin.on('data', sent);
+    let stale = false;
+    const open = vi.fn(async (_argv: readonly string[]) => {
+      stale = true;
+      return { ...channel, kill };
+    });
+    const scoped = new BrokerClient({ open }, newHash())
+      .forLaunchProfile({ home: '/home/content', identity: '1:2' });
+    await expect(scoped.agyFork('/project', SESSION, () => {
+      if (stale) throw new Error('stale source');
+    })).rejects.toThrow('stale source');
+    expect(open.mock.calls).toEqual([[['agent-profile-agy-fork']]]);
+    expect(sent).not.toHaveBeenCalled();
+    expect(kill).toHaveBeenCalledOnce();
+  });
+
+  it('closes a scoped helper channel delivered after its presence changed', async () => {
+    const channel = manual();
+    const kill = vi.fn();
+    let current = true;
+    const open = vi.fn(async () => {
+      current = false;
+      return { ...channel, kill };
+    });
+    const originalPresence = () => {
+      if (!current) throw new Error('presence changed');
+    };
+    const base = new BrokerClient({ open }, newHash(), undefined, undefined, originalPresence);
+    const scoped = base.forLaunchProfile({ home: '/home/content', identity: '1:2' }, () => undefined);
+    await expect(scoped.list()).rejects.toThrow('presence changed');
+    expect(kill).toHaveBeenCalledOnce();
+    await expect(scoped.list()).rejects.toThrow('presence changed');
+    expect(open).toHaveBeenCalledOnce();
+  });
+
+  it('uses the real helper over both launch transports and refuses a replaced home', async () => {
+    const home = join(work, 'content profile');
+    mkdirSync(home, { mode: 0o700 });
+    writeFileSync(
+      join(work, 'bin', 'codex'),
+      [
+        '#!/bin/sh',
+        '[ "$CODEX_HOME" = "$HOME/.codex" ] && [ -z "$OPENAI_API_KEY" ] || exit 3',
+        'read init',
+        'echo \'{"id":1,"result":{}}\'',
+        'read initialized',
+        'read request',
+        'echo \'{"id":2,"result":{"data":[{"id":"thread-1234","name":"Profile fixture","updatedAt":2}]}}\'',
+        'read done',
+      ].join('\n'),
+      { mode: 0o700 },
+    );
+    const local = new BrokerClient(
+      new LocalBrokerSpawn(helper, { ...env, OPENAI_API_KEY: 'fixture' }),
+      newHash(),
+    );
+    const remote = new BrokerClient(new RemoteBrokerSpawn(fakeTransport(), helper), newHash());
+    const binding = await local.resolveLaunchProfile('CONTENT', home);
+    expect(binding.home).toBe(realpathSync(home));
+    expect(await remote.resolveLaunchProfile('CONTENT', '~/content profile')).toEqual(binding);
+    for (const client of [local, remote]) {
+      await expect(client.profileCodexThreads(binding, work)).resolves.toEqual([
+        { id: 'thread-1234', title: 'Profile fixture', updatedAt: 2000 },
+      ]);
+      await expect(
+        client.profileCodexThreads({ ...binding, identity: '1:1' }, work),
+      ).rejects.toThrow(/binding has changed/u);
+    }
+  });
+
+  it('refuses an old helper without falling back to unprofiled session listing', async () => {
+    const calls: string[][] = [];
+    const client = new BrokerClient(
+      {
+        async open(argv) {
+          calls.push([...argv]);
+          const c = manual();
+          c.stdout.end();
+          c.stderr.end();
+          return { ...c, kill: () => undefined };
+        },
+      },
+      newHash(),
+    );
+    await expect(
+      client.profileCodexThreads({ home: '/home/profile', identity: '1:2' }, '/project'),
+    ).rejects.toThrow(/does not support agent launch profiles/u);
+    expect(calls).toEqual([['agent-profile-threads']]);
+  });
+
+  it('isolates persistent brokers and their lifecycle from other homes and from the legacy namespace', async () => {
+    const locations = [join(work, 'broker-content'), join(work, 'broker-finance')];
+    for (const location of locations) mkdirSync(location, { mode: 0o700 });
+    writeFileSync(
+      join(work, 'bin', 'codex'),
+      [
+        '#!/bin/sh',
+        'printf "%s\\n" "$CODEX_HOME" "$COCKPIT_CALLBACK_SOCK" "$@" > "$HOME/broker-test"',
+        'while IFS= read -r line; do',
+        '  id=$(printf "%s\\n" "$line" | /usr/bin/sed -nE \'s/.*"id":("[^"]*"|[0-9]+).*/\\1/p\')',
+        '  [ -n "$id" ] || continue',
+        '  case "$line" in',
+        '    *config/read*)',
+        '      if [ -f "$HOME/trust-fixture" ]; then',
+        '        printf \'{"id":%s,"result":%s}\\n\' "$id" "$(/bin/cat "$HOME/trust-fixture")"',
+        '      else',
+        '        printf \'{"id":%s,"result":{"config":{"projects":{}}}}\\n\' "$id"',
+        '      fi ;;',
+        '    *) printf \'{"id":%s,"result":{"userAgent":"profile-fixture"}}\\n\' "$id" ;;',
+        '  esac',
+        'done',
+      ].join('\n'),
+      { mode: 0o700 },
+    );
+    const hash = newHash();
+    const host = new BrokerClient(new LocalBrokerSpawn(helper, { ...env, COCKPIT_CALLBACK_SOCK: '/fixture/socket' }), hash);
+    const bindings = await Promise.all(locations.map((location, index) => host.resolveLaunchProfile(`PROFILE_${index}`, location)));
+    const [content, finance] = bindings.map((binding) => host.forLaunchProfile(binding));
+    const id = newId();
+    const spec = specFor(hash, { harness: 'codex', minVersion: undefined });
+    try {
+      await expect(content.threadAction('codex', work, 'thread-fixture', 'archive', false)).rejects.toThrow(/does not support named launch profiles/u);
+      await expect(content.trustPlan(work)).resolves.toMatchObject({ level: 'trusted' });
+      writeFileSync(join(locations[0], 'trust-fixture'), JSON.stringify({
+        config: { projects: { [realpathSync(work)]: { trust_level: 'untrusted' } } },
+      }));
+      await content.start(id, spec);
+      await expect(host.list()).resolves.toEqual([]);
+      await expect(finance.list()).resolves.toEqual([]);
+      await expect(host.stop(id)).rejects.toThrow();
+      await expect(finance.attach(id, 0, listener().handlers)).rejects.toThrow();
+      await finance.start(id, spec);
+      for (const [index, client] of [content, finance].entries()) {
+        const [{ startedAt }] = await client.list();
+        await expect(client.setSession(id, 'thread-stale', '2000-01-01T00:00:00Z')).rejects.toThrow(/broker was replaced/u);
+        await client.setSession(id, 'thread-fixture', startedAt);
+        await expect(client.list()).resolves.toMatchObject([{ id, sessionId: 'thread-fixture', launchProfile: bindings[index] }]);
+        const seen = listener();
+        const channel = await client.attach(id, 0, seen.handlers);
+        try {
+          channel.send(JSON.stringify({ id: 1, method: 'initialize', params: { clientInfo: { name: 'fixture', version: '1' } } }));
+          await seen.until((events) => events.some((event) => event.type === 'direct' && event.line.includes('profile-fixture')), 2000);
+        } finally {
+          channel.close();
+        }
+        const recorded = readFileSync(join(locations[index], 'broker-test'), 'utf8');
+        expect(recorded).toContain(`${join(bindings[index].home, '.codex')}\n/fixture/socket\napp-server\n`);
+        expect(recorded).toContain(`sqlite_home="${join(bindings[index].home, '.codex')}"`);
+        if (index === 0) expect(recorded).not.toContain('trust_level="trusted"');
+        else expect(recorded).toContain('trust_level="trusted"');
+      }
+      const existing = listener();
+      const existingChannel = await content.attach(id, 0, existing.handlers);
+      try {
+        renameSync(locations[0], locations[0] + '-original');
+        mkdirSync(locations[0], { mode: 0o700 });
+        existingChannel.send(JSON.stringify({ id: 2, method: 'thread/list' }));
+        await existing.until(() => existing.isClosed(), 2000);
+        expect(existing.events).toEqual([]);
+      } finally {
+        existingChannel.close();
+      }
+      await expect(content.attach(id, 0, listener().handlers)).rejects.toThrow(/binding has changed/u);
+      await expect(content.setSession(id, 'thread-rebound')).rejects.toThrow(/binding has changed/u);
+      await content.stop(id);
+      await expect(content.list()).resolves.toEqual([]);
+      await expect(finance.list()).resolves.toMatchObject([{ id, sessionId: 'thread-fixture' }]);
+    } finally {
+      for (const client of [content, finance]) {
+        await client.stop(id).catch(() => undefined);
+        removeBrokerState(client.namespace);
+      }
+    }
+  }, 12000);
 });
 
 /** Fake channels the test drives by hand. */

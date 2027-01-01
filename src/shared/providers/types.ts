@@ -335,6 +335,8 @@ export type FileBytesUnavailableReason = 'missing' | 'too-large' | 'is-dir' | 'n
  *  the byte-safe counterpart to `FileReadOptions.ref` — see the method's doc
  *  comment for the full byte-source/routing rationale. */
 export interface FileBytesOptions {
+  /** Check that the image's canonical path is inside the worktree before reading. */
+  confineToWorktree?: boolean;
   /** Resolve the path against this worktree root instead of the project root;
    *  empty/absent = project root. Also selects the git context (cwd) a `ref`
    *  read resolves against, so a linked worktree on another branch reads that

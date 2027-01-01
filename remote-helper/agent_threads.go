@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -89,6 +91,11 @@ func runAgentThreads(args []string, out, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "agent-threads:", err)
 		return 1
 	}
+	printAgentThreads(out, list, threadActions[args[0]])
+	return 0
+}
+
+func printAgentThreads(out io.Writer, list []threadInfo, actions []string) {
 	sort.SliceStable(list, func(i, j int) bool { return list[i].UpdatedAt > list[j].UpdatedAt })
 	if len(list) > maxThreads {
 		list = list[:maxThreads]
@@ -96,22 +103,24 @@ func runAgentThreads(args []string, out, stderr io.Writer) int {
 	if list == nil {
 		list = []threadInfo{}
 	}
-	actions := threadActions[args[0]]
 	if actions == nil {
 		actions = []string{}
 	}
 	printJSON(out, map[string]any{"sessions": list, "actions": actions})
-	return 0
 }
 
 // ---- Codex ----
 
 func codexThreads(cwd string, archived bool) ([]threadInfo, error) {
+	return codexThreadsWithProcess(cwd, archived, codexProcessOptions{})
+}
+
+func codexThreadsWithProcess(cwd string, archived bool, options codexProcessOptions) ([]threadInfo, error) {
 	params := map[string]any{"cwd": cwd, "limit": maxThreads, "sortKey": "updated_at"}
 	if archived {
 		params["archived"] = true
 	}
-	raw, err := codexCall(cwd, "thread/list", params)
+	raw, err := codexCallWithProcess(cwd, "thread/list", params, options)
 	if err != nil {
 		return nil, err
 	}
@@ -162,17 +171,16 @@ var slugRE = regexp.MustCompile(`[^a-zA-Z0-9]`)
 // claudeSlugDirs is the directories under ~/.claude/projects that hold a directory's sessions:
 // the path with every non-alphanumeric byte replaced by "-". Claude shortens a slug past 200
 // characters with a hash suffix this does not reproduce, so a long one matches by its prefix.
-func claudeSlugDirs(cwd string) []string {
+func claudeSlugDirs(base fs.FS, cwd string) []string {
 	slug := slugRE.ReplaceAllString(cwd, "-")
-	base := claudeProjectsDir()
 	if len(slug) <= 200 {
-		return []string{filepath.Join(base, slug)}
+		return []string{slug}
 	}
 	var dirs []string
-	entries, _ := os.ReadDir(base)
+	entries, _ := fs.ReadDir(base, ".")
 	for _, e := range entries {
 		if e.IsDir() && strings.HasPrefix(e.Name(), slug[:200]+"-") {
-			dirs = append(dirs, filepath.Join(base, e.Name()))
+			dirs = append(dirs, e.Name())
 		}
 	}
 	return dirs
@@ -182,22 +190,45 @@ type transcriptFile struct {
 	path  string
 	id    string
 	mtime int64 // ms
+	root  *os.Root
 }
 
 func claudeTranscripts(cwd string) []transcriptFile {
+	return claudeTranscriptsFrom(claudeProjectsDir(), cwd, nil)
+}
+
+func claudeTranscriptsFrom(base, cwd string, root *os.Root) []transcriptFile {
+	projectFS := os.DirFS(base)
+	if root != nil {
+		projectFS = root.FS()
+	}
 	var files []transcriptFile
-	for _, dir := range claudeSlugDirs(cwd) {
-		entries, _ := os.ReadDir(dir)
+	for _, dir := range claudeSlugDirs(projectFS, cwd) {
+		if root != nil {
+			st, err := root.Lstat(dir)
+			if err != nil || !st.IsDir() || !ownedBy(st, os.Getuid()) || st.Mode().Perm()&0o022 != 0 {
+				continue
+			}
+		}
+		entries, _ := fs.ReadDir(projectFS, dir)
 		for _, e := range entries {
 			id := strings.TrimSuffix(e.Name(), ".jsonl")
 			if e.IsDir() || id == e.Name() || !sessionIDRE.MatchString(id) {
 				continue
 			}
-			st, err := os.Stat(filepath.Join(dir, e.Name()))
+			path := filepath.Join(dir, e.Name())
+			var st fs.FileInfo
+			var err error
+			if root == nil {
+				path = filepath.Join(base, path)
+				st, err = os.Stat(path)
+			} else {
+				st, err = root.Lstat(path)
+			}
 			if err != nil || !st.Mode().IsRegular() {
 				continue
 			}
-			files = append(files, transcriptFile{filepath.Join(dir, e.Name()), id, st.ModTime().UnixMilli()})
+			files = append(files, transcriptFile{path: path, id: id, mtime: st.ModTime().UnixMilli(), root: root})
 		}
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mtime > files[j].mtime })
@@ -205,8 +236,11 @@ func claudeTranscripts(cwd string) []transcriptFile {
 }
 
 func claudeThreads(cwd string) ([]threadInfo, error) {
+	return claudeThreadsFrom(claudeTranscripts(cwd)), nil
+}
+
+func claudeThreadsFrom(files []transcriptFile) []threadInfo {
 	var list []threadInfo
-	files := claudeTranscripts(cwd)
 	if len(files) > maxThreadScan {
 		files = files[:maxThreadScan]
 	}
@@ -218,13 +252,31 @@ func claudeThreads(cwd string) ([]threadInfo, error) {
 			list = append(list, info)
 		}
 	}
-	return list, nil
+	return list
+}
+
+// Scoped files must stay inside the opened profile root and cannot alias files
+// through symlinks at the transcript leaf or through hard links.
+func (t transcriptFile) open(flags int) (*os.File, error) {
+	if t.root == nil {
+		return os.OpenFile(t.path, flags, 0)
+	}
+	f, err := t.root.OpenFile(t.path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || !ownedBy(st, os.Getuid()) || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+		_ = f.Close()
+		return nil, fmt.Errorf("unsafe transcript in profile home")
+	}
+	return f, nil
 }
 
 // readEdges is a transcript's first and last threadEdge bytes (all of it when it is small),
 // split into complete lines (a partial line at a cut is dropped).
-func readEdges(path string) (head, tail [][]byte, err error) {
-	f, err := os.Open(path)
+func readEdges(transcript transcriptFile) (head, tail [][]byte, err error) {
+	f, err := transcript.open(os.O_RDONLY)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -322,7 +374,7 @@ var machineTextRE = regexp.MustCompile(`^<(local-command|system-reminder|task-no
 // sidechain, or that has nothing to title it with, is not a session; the title is the custom
 // title, else the AI title, else the last prompt, else the summary, else the first prompt.
 func claudeThreadOf(f transcriptFile) (threadInfo, bool) {
-	hl, tl, err := readEdges(f.path)
+	hl, tl, err := readEdges(f)
 	if err != nil {
 		return threadInfo{}, false
 	}

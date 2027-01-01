@@ -153,6 +153,13 @@ class FakeSftp extends EventEmitter {
     });
   }
 
+  realpath(path: string, cb: (err: Error | undefined, resolved?: string) => void): void {
+    queueMicrotask(() => {
+      if (this.missing) cb(new Error(`no such file: ${path}`));
+      else cb(undefined, path.replace('/srv/link', '/srv/checkout'));
+    });
+  }
+
   createReadStream(_path: string, opts?: { start?: number; end?: number }): FakeSftpReadStream {
     this.lastReadStreamOpts = opts;
     const start = opts?.start ?? 0;
@@ -398,7 +405,7 @@ class SharedTestTransport extends SharedHostTransport {
   }
 }
 
-type Subject = RemoteTransport & { readonly fake: FakeClient };
+type Subject = RemoteTransport & { readonly fake: FakeClient; realpath(path: string): Promise<string> };
 
 const SUBJECTS: Array<[string, () => Subject]> = [
   ['Ssh2Transport', () => new TestTransport()],
@@ -1012,6 +1019,13 @@ describe.each(SUBJECTS)('%s', (_name, make) => {
       t.fake.nextSftpMissing = true;
       const st = await t.stat('/srv/repo/nope.bin');
       expect(st).toEqual({ exists: false, size: 0, isDir: false, mtime: null });
+    });
+
+    it('resolves the canonical path through SFTP and closes the channel on success and failure', async () => {
+      await expect(t.realpath('/srv/link/image.png')).resolves.toBe('/srv/checkout/image.png');
+      t.fake.nextSftpMissing = true;
+      await expect(t.realpath('/srv/link/missing.png')).rejects.toThrow('no such file');
+      expect(t.fake.sftpInstances.map((sftp) => sftp.endCallCount)).toEqual([1, 1]);
     });
 
     it('stat and createReadStream both reject with RemoteTransportError when the SFTP channel cannot be opened', async () => {

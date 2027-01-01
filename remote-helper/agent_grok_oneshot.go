@@ -70,8 +70,12 @@ func checkGrokInit(raw json.RawMessage, need string) error {
 // grokThreads is the directory's grok sessions through session/list: only those whose own `cwd`
 // is the directory (as given, or resolved), with an id grok makes (a lowercase UUID).
 func grokThreads(root string, dirs []string) ([]threadInfo, error) {
+	return grokThreadsWithHarness(grokOneShotHarness, root, dirs)
+}
+
+func grokThreadsWithHarness(h acpOneShotHarness, root string, dirs []string) ([]threadInfo, error) {
 	var list []threadInfo
-	err := acpOneShot(grokOneShotHarness, root, "list", func(call agyCaller) error {
+	err := acpOneShot(h, root, "list", func(call agyCaller) error {
 		cursor := ""
 		for page := 0; page < agyListPages && len(list) < maxThreads; page++ {
 			params := map[string]any{"cwd": root}

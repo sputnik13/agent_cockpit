@@ -61,7 +61,8 @@ export type RestoreStep = { agentId: string } & (
   | { kind: 'resume'; sessionId: string }
 );
 
-const sessionKey = (harness: HarnessId, sessionId: string): string => `${harness} ${sessionId}`;
+const sessionKey = (harness: HarnessId, sessionId: string, cwd: string, namespace?: string): string =>
+  JSON.stringify([namespace, harness, sessionId, namespace && harness === 'pi' ? cwd : null]);
 
 /**
  * What to do with each remembered tab of a project, given what its helper lists now. Pure.
@@ -74,12 +75,13 @@ export function planRestore(
   tabs: readonly RememberedSession[],
   listed: readonly ListedSession[],
   maxStarts: number = MAX_AUTO_STARTS,
+  namespaceOf: (agentId: string) => string | undefined = () => undefined,
 ): RestoreStep[] {
   const byId = new Map(listed.map((l) => [l.agentId, l] as const));
   /** Harness sessions a running broker holds, or an earlier step starts. */
   const claimed = new Set<string>();
   for (const l of listed) {
-    if (l.sessionId && l.live && !l.exited) claimed.add(sessionKey(l.harness, l.sessionId));
+    if (l.sessionId && l.live && !l.exited) claimed.add(sessionKey(l.harness, l.sessionId, l.root, namespaceOf(l.agentId)));
   }
   const steps: RestoreStep[] = [];
   for (const tab of tabs) {
@@ -92,13 +94,18 @@ export function planRestore(
     /** Without a start the entry goes, unless the helper still lists the id (its tab is the helper's to show). */
     const gone = (why: 'superseded' | 'nothing-to-resume'): RestoreStep => (own ? { agentId, kind: 'leave' } : { agentId, kind: 'forget', why });
     const resumable = tab.sessionId !== null && (resumesWithoutTurn(tab.harness) || tab.conversed === true);
-    if (tab.sessionId !== null && claimed.has(sessionKey(tab.harness, tab.sessionId))) steps.push(gone('superseded'));
-    else if (!resumable || tab.sessionId === null) steps.push(gone('nothing-to-resume'));
+    const namespace = namespaceOf(agentId);
+    const claim = tab.sessionId === null ? null : sessionKey(tab.harness, tab.sessionId, tab.cwd, namespace);
+    if (claim !== null && claimed.has(claim)) steps.push(gone('superseded'));
+    else if (!resumable && namespace !== undefined && !own) {
+      steps.push({ agentId, kind: 'halted', reason: tab.halted ?? 'No conversation is saved for this window. Restart it to open the same launch profile.' });
+    }
+    else if (!resumable || tab.sessionId === null || claim === null) steps.push(gone('nothing-to-resume'));
     else if (tab.halted) steps.push({ agentId, kind: 'halted', reason: tab.halted });
     else if (tab.tries >= maxStarts) {
       steps.push({ agentId, kind: 'halted', reason: `it was started again ${tab.tries} times without coming up; restart it from its tab` });
     } else {
-      claimed.add(sessionKey(tab.harness, tab.sessionId));
+      claimed.add(claim);
       steps.push({ agentId, kind: 'resume', sessionId: tab.sessionId });
     }
   }
@@ -115,6 +122,8 @@ export interface RestoreDeps {
    * or (none named) the host main's own window record of the agent names. Absent: every project has one host.
    */
   presenceHost?: (projectId: string, hostId: string | undefined, agentId?: string) => string | undefined;
+  /** The saved broker namespace of a named window. Ordinary windows return undefined. */
+  namespaceOf?: (ref: PaneRef) => string | undefined;
   /** What the project's helper lists now (`hostId`: the helper of its presence on another host). */
   sessions: (projectId: string, hostId?: string) => Promise<ListedSession[]>;
   /**
@@ -182,6 +191,25 @@ export class SessionRestorer implements SessionMemory {
     return hostId === undefined ? { projectId, agentId } : { projectId, agentId, hostId };
   }
 
+  private plan(projectId: string, hostId: string | undefined, tabs: readonly RememberedSession[], listed: readonly ListedSession[]): RestoreStep[] {
+    const scopes = new Map<string, string | undefined>();
+    const refused = new Map<string, string>();
+    for (const { agentId } of [...tabs, ...listed]) {
+      if (scopes.has(agentId) || refused.has(agentId)) continue;
+      try {
+        scopes.set(agentId, this.deps.namespaceOf?.(this.refOf(projectId, agentId, hostId)));
+      } catch (err) {
+        refused.set(agentId, errorText(err));
+      }
+    }
+    const steps = planRestore(tabs.filter(({ agentId }) => !refused.has(agentId)), listed.filter(({ agentId }) => !refused.has(agentId)),
+      this.deps.maxStarts, (agentId) => scopes.get(agentId));
+    return [...steps, ...tabs.flatMap(({ agentId }): RestoreStep[] => {
+      const reason = refused.get(agentId);
+      return reason === undefined ? [] : [{ agentId, kind: 'halted', reason }];
+    })];
+  }
+
   private refKey(ref: PaneRef): string {
     return `${presenceKey(ref.projectId, this.hostOfRef(ref))} ${ref.agentId}`;
   }
@@ -205,7 +233,7 @@ export class SessionRestorer implements SessionMemory {
     // Before the helper is asked, every remembered tab that could be started is held back (the plan with nothing
     // listed); the pass narrows this to what it does start once it knows what the helper runs.
     const marks = new Set(
-      planRestore(this.read(() => store.tabs(projectId), []), [], this.deps.maxStarts)
+      this.plan(projectId, host, this.read(() => store.tabs(projectId), []), [])
         .filter((step) => step.kind === 'resume')
         .map((step) => step.agentId),
     );
@@ -259,13 +287,15 @@ export class SessionRestorer implements SessionMemory {
   }
 
   /** Whether a session of the presence being started again resumes this harness session. */
-  restoringSession(projectId: string, harness: HarnessId, sessionId: string, hostId?: string): boolean {
+  restoringSession(projectId: string, harness: HarnessId, sessionId: string, hostId?: string, namespace?: string, cwd?: string): boolean {
     const host = this.hostOf(projectId, hostId);
     const marks = this.inFlight.get(presenceKey(projectId, host));
     if (!marks) return false;
     for (const agentId of marks) {
       const kept = this.read(() => this.storeOf(host).entry(projectId, agentId), null);
-      if (kept?.harness === harness && kept.sessionId === sessionId) return true;
+      if (kept?.harness === harness && kept.sessionId === sessionId &&
+        (!namespace || harness !== 'pi' || kept.cwd === cwd) &&
+        this.deps.namespaceOf?.(this.refOf(projectId, agentId, host)) === namespace) return true;
     }
     return false;
   }
@@ -277,10 +307,11 @@ export class SessionRestorer implements SessionMemory {
    */
   tabs(projectId: string, listed: readonly ListedSession[], hostId?: string): AgentHostInfo[] {
     const have = new Set(listed.map((h) => h.agentId));
-    const store = this.storeOf(this.hostOf(projectId, hostId));
+    const host = this.hostOf(projectId, hostId);
+    const store = this.storeOf(host);
     const remembered = this.read(() => store.tabs(projectId), []);
     const forgotten = new Set(
-      planRestore(remembered, listed, this.deps.maxStarts)
+      this.plan(projectId, host, remembered, listed)
         .filter((step) => step.kind === 'forget')
         .map((step) => step.agentId),
     );
@@ -324,7 +355,11 @@ export class SessionRestorer implements SessionMemory {
     this.reasons.delete(this.refKey(ref));
     const store = this.storeOf(this.hostOfRef(ref));
     // A resumed session has a conversation only when the session it resumes had one.
-    const conversed = facts.resumed && conversedBefore(store, ref.projectId, facts.harness, facts.sessionId);
+    const namespace = this.deps.namespaceOf?.(ref);
+    const conversed = facts.resumed && conversedBefore(store, ref.projectId, facts.harness, facts.sessionId, (agentId) => {
+      const sameHome = this.deps.namespaceOf?.(this.refOf(ref.projectId, agentId, this.hostOfRef(ref))) === namespace;
+      return sameHome && (!namespace || facts.harness !== 'pi' || store.get(ref.projectId, agentId)?.cwd === facts.root);
+    });
     store.openTab(
       ref.projectId,
       ref.agentId,
@@ -365,7 +400,7 @@ export class SessionRestorer implements SessionMemory {
       });
     }
     const here = new Set(listed.map((l) => l.agentId));
-    const steps = planRestore(this.read(() => store.tabs(projectId), []), listed, this.deps.maxStarts);
+    const steps = this.plan(projectId, host, this.read(() => store.tabs(projectId), []), listed);
     // Only what is started stays restoring; each is attached now, so its tab shows it restoring without being
     // mounted, and turns running or not running when its start settles.
     const resuming = new Set(steps.filter((step) => step.kind === 'resume').map((step) => step.agentId));

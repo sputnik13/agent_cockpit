@@ -1,13 +1,21 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { selectSubagents, type Subagent } from '@shared/agent/subagents';
-import { HARNESS_LABELS, isConsentRequired, THINKING_SETTING, type AgentQueuedMessage, type HarnessId } from '@shared/agent/types';
+import { HARNESS_LABELS, isConsentRequired, THINKING_SETTING, type AgentCommand, type AgentQueuedMessage, type HarnessId } from '@shared/agent/types';
 import { configuredLimits, configuredUsage, statusSectionFor, usageShownFor } from '@shared/agent/limitItems';
 import { claudeSdkStateOf, isClaudeSdkRequired, withoutSdkCode } from '@shared/agent/claudeSdk';
 import { ClaudeSdkAction } from './ClaudeSdkAction';
 import { agentCockpit, useProjectsStore } from '../providerClient';
 import { Button, cn } from '../ui';
 import { agentSlotKey, closeAgentSlot, openAgentSlot, useAgentStore, type AgentPaneSlice } from './agentStore';
+import { useAgentWindowsStore } from './agentWindowsStore';
+import { useHostName } from '../presence/PresenceHostChip';
 import { Composer, READING_WIDTH } from './Composer';
+import { useComposerKeys } from './composerKeys/useComposerKeys';
+import { usePromptHistoryStore } from './composerKeys/promptHistoryStore';
+import { CheatSheet } from './composerKeys/CheatSheet';
+import { SearchRow } from './composerKeys/SearchRow';
+import { chordLabel } from './composerKeys/bindings';
+import { useComposerKeySetStore } from './composerKeys/keySetStore';
 import { useHarnessStatusStore } from './harnessStatusStore';
 import { agentAwayHost } from './harnessStore';
 import { UsageLimits } from './UsageLimits';
@@ -50,6 +58,8 @@ import { AgentRenameRefused, renameAgentTab } from './renameAgentTab';
 import { ipcErrorText } from '../providerClient/ipcError';
 
 /** Why the pickers take no change while main stops and starts the session (main refuses one then too). */
+/** No `/` list while a search previews its match (the list would be built from the hidden draft). */
+const NO_COMMANDS: AgentCommand[] = [];
 const SETTINGS_LOCKED_TEXT = 'The agent is being restarted: change this once it has started again';
 
 /** The rail's width in a wide pane: about a third of it, within bounds. Also the conversation's inset. */
@@ -163,6 +173,10 @@ export function AgentPane({
   const activeRef = useRef(active);
   activeRef.current = active;
   const slice = useAgentStore((s) => s.bySlot[agentSlotKey(projectId, agentId)]);
+  const launchProfileKey = useAgentWindowsStore((s) => s.facts[projectId]?.[agentId]?.launchProfile);
+  const launchProfileHostId = useAgentWindowsStore((s) => s.facts[projectId]?.[agentId]?.hostId);
+  const launchProfileHost = useHostName(launchProfileKey ? launchProfileHostId ?? null : null);
+  const launchProfile = launchProfileKey ? { key: launchProfileKey, host: launchProfileHost } : undefined;
   // The branch of the session's directory: among the home's worktrees, else the shown location's.
   const homeWorktrees = useHomeWorktree(projectId);
   const shownWorktrees = useShownWorktree(projectId);
@@ -373,6 +387,11 @@ export function AgentPane({
   const restartable =
     link === 'not-running' || ended || (upgrade && view?.state === 'idle' && view.pending.length === 0);
   const busy = live && (view?.state === 'running' || view?.state === 'waiting');
+  /**
+   * A reverse search previews a match in the box (set below, from the line editor): the draft under it is hidden, so
+   * nothing may send it. Only the search's own primary+Enter sends, and it sends the match.
+   */
+  const previewingRef = useRef(false);
   const canSend = live && draft.trim().length > 0;
   /** The session takes a message into a running turn (Send now, primary+Enter). */
   const steers = view?.session?.capabilities.steer === true;
@@ -503,7 +522,7 @@ export function AgentPane({
    * runs itself are run as with a plain send.
    */
   const submit = (now: boolean): void => {
-    if (!canSend || moving !== null || restarting) return;
+    if (!canSend || moving !== null || restarting || previewingRef.current) return;
     const text = draft;
     // `!command` where the session runs one (Codex, Pi): asked first, never sent as a message. Elsewhere it is text.
     const shell = parseShellCommand(text, view?.session?.capabilities, name, busy);
@@ -534,6 +553,7 @@ export function AgentPane({
         return;
       }
       edit('');
+      usePromptHistoryStore.getState().record(projectId, text);
       setSendError(null);
       setNote(null);
       setCommandNote(null);
@@ -600,6 +620,8 @@ export function AgentPane({
       }
     }
     edit('');
+    // Sent (or run by the pane): recalled with Up and found by Ctrl+R from now on, in every tab of the project.
+    usePromptHistoryStore.getState().record(projectId, text);
     setSendError(null);
     setNote(null);
     setCommandNote(null);
@@ -742,6 +764,7 @@ export function AgentPane({
     const ask = shellAsk;
     if (!ask || !live || busy) return;
     edit('');
+    usePromptHistoryStore.getState().record(projectId, ask.text);
     promptRef.current?.focus();
     setSendError(null);
     setNote(null);
@@ -906,6 +929,7 @@ export function AgentPane({
   const maybeAlive = absent || (link === 'connecting' && !!slice?.linkDetail && !slice.restoring);
 
   const session = view?.session ?? null;
+  const hasSetup = session !== null || launchProfile !== undefined;
   const entries = view?.entries ?? [];
 
   // Leaving the end remembers what was on screen; coming back forgets it.
@@ -1077,6 +1101,29 @@ export function AgentPane({
     break;
   }
 
+  // The message box's command-line keys (docs/design/ui-pane-keybindings.md). Their state is the composer's only:
+  // nothing here reaches the transcript's props.
+  const composerKeys = useComposerKeys({
+    projectId,
+    agentId,
+    promptRef,
+    draft,
+    active,
+    onRecalled: () => setDismissed(true),
+    onLatest: toLatest,
+    onPage: (direction) => {
+      const el = transcriptRef.current;
+      if (el) el.scrollTop += direction * Math.max(40, el.clientHeight * 0.9);
+    },
+    onSend: send,
+    queued: queue.length > 0,
+  });
+  const previewing = composerKeys.preview !== null;
+  previewingRef.current = previewing;
+  const closeCheatSheet = useStableCallback(() => composerKeys.setCheatSheetOpen(false));
+  const keySet = useComposerKeySetStore((st) => st.keySet);
+  const macKeys = isMacPlatform();
+
   return (
     <div
       ref={paneRef}
@@ -1091,7 +1138,8 @@ export function AgentPane({
         branch={branch}
         slice={slice}
         session={session}
-        setupOpen={setupOpen && !!session}
+        setupOpen={setupOpen && hasSetup}
+        hasSetup={hasSetup}
         setupId={setupId}
         onToggleSetup={() => setSetupOpen((o) => !o)}
         {...(twoViews ? { twoViews } : {})}
@@ -1113,16 +1161,17 @@ export function AgentPane({
             }
           : {})}
       />
-      {setupOpen && session ? (
+      {setupOpen && hasSetup ? (
         <SetupPanel
           id={setupId}
           session={session}
+          {...(launchProfile ? { launchProfile } : {})}
           onMcp={
-            session.capabilities.mcpControl
+            session?.capabilities.mcpControl
               ? (server, action) => void agentCockpit.agent.mcpAction(ref, server, action).catch(failed)
               : undefined
           }
-          {...(session.capabilities.mcpSignIn === true
+          {...(session?.capabilities.mcpSignIn === true
             ? { onSignIn: (server: string) => void agentCockpit.agent.mcpAction(ref, server, 'sign-in').catch(failed) }
             : {})}
           onClose={() => {
@@ -1362,6 +1411,9 @@ export function AgentPane({
             draft={draft}
             onDraft={edit}
             onKeyDown={(e) => {
+              // While a search previews its match the box is read-only: no list, queue or send key acts on the hidden
+              // draft, and Enter belongs to the search field.
+              if (previewing) return;
               if (mentions.onKey(e)) return;
               if (listKey(e)) return;
               // Escape in the message box withdraws a confirm that is waiting, as in the confirm itself.
@@ -1373,16 +1425,18 @@ export function AgentPane({
                 return;
               }
               if (queueKey(e)) return;
+              // The line editor's keys (after every key above, so an open list and a queued message's Up win).
+              if (composerKeys.onBoxKey(e)) return;
               if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 send();
               }
             }}
-            matches={matches}
+            matches={previewing ? NO_COMMANDS : matches}
             selected={selected}
             pickedRef={pickedRef}
             onPick={complete}
-            canSend={canSend}
+            canSend={canSend && !previewing}
             busy={busy}
             onSend={send}
             onInterrupt={() => void agentCockpit.agent.interrupt(ref).catch(failed)}
@@ -1405,7 +1459,7 @@ export function AgentPane({
             }}
             usage={view?.usage ?? null}
             usageShown={usageShown}
-            {...(view?.session?.capabilities.fileMentions === true && live
+            {...(view?.session?.capabilities.fileMentions === true && live && !previewing
               ? { mentions: <MentionList mentions={mentions} />, mentionHint: true }
               : {})}
             limits={limits}
@@ -1434,6 +1488,26 @@ export function AgentPane({
               </>
             }
             {...(steers && busy ? { sendNowHint: nowKeyLabel } : {})}
+            keys={{
+              keySet,
+              onOpenSheet: () => composerKeys.setCheatSheetOpen(true),
+              status: composerKeys.status,
+              preview: composerKeys.preview,
+              ...(composerKeys.search
+                ? {
+                    searchRow: (
+                      <SearchRow
+                        search={composerKeys.search.search}
+                        entries={composerKeys.search.entries}
+                        inputRef={composerKeys.searchRef}
+                        onQuery={composerKeys.onSearchQuery}
+                        onKey={composerKeys.onSearchKey}
+                      />
+                    ),
+                    searchHints: { older: chordLabel({ key: 'r', ctrl: true }, macKeys), newer: chordLabel({ key: 's', ctrl: true }, macKeys) },
+                  }
+                : {}),
+            }}
             shellHint={!!view?.session?.capabilities.shell && !view.session.capabilities.shell.refusal}
             {...(cdAsk && slice?.harness
               ? {
@@ -1503,6 +1577,7 @@ export function AgentPane({
       <div role="status" aria-live="polite" className="sr-only" data-agent-subagents-live>
         {announcement}
       </div>
+      <CheatSheet open={composerKeys.cheatSheetOpen} onClose={closeCheatSheet} promptRef={promptRef} />
     </div>
   );
 }

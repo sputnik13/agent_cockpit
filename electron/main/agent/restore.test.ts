@@ -35,6 +35,27 @@ const listed = (agentId: string, over: Partial<ListedSession> = {}): ListedSessi
 const kinds = (steps: ReturnType<typeof planRestore>): Record<string, string> => Object.fromEntries(steps.map((s) => [s.agentId, s.kind]));
 
 describe('planRestore', () => {
+  it('claims a named Pi session by working directory as well as profile and session ID', () => {
+    const id = 'pi-session-shared';
+    const tabs = [
+      tab('same-directory', { harness: 'pi', cwd: '/srv/open', sessionId: id, conversed: true }),
+      tab('other-directory', { harness: 'pi', cwd: '/srv/other', sessionId: id, conversed: true }),
+    ];
+    expect(kinds(planRestore(tabs, [listed('running', { harness: 'pi', root: '/srv/open', sessionId: id })], 3, () => 'content')))
+      .toEqual({ 'same-directory': 'forget', 'other-directory': 'resume' });
+  });
+
+  it('only claims matching session IDs inside the same launch profile', () => {
+    const namespaces = new Map([['agent-content-live', 'content'], ['agent-content', 'content'], ['agent-finance', 'finance']]);
+    const sessionId = 'thread-shared';
+    expect(kinds(planRestore(
+      [tab('agent-content', { sessionId }), tab('agent-finance', { sessionId }), tab('agent-ordinary', { sessionId })],
+      [listed('agent-content-live', { sessionId })],
+      MAX_AUTO_STARTS,
+      (agentId) => namespaces.get(agentId),
+    ))).toEqual({ 'agent-content': 'forget', 'agent-finance': 'resume', 'agent-ordinary': 'resume' });
+  });
+
   it('leaves a session the helper still runs alone, and resumes one it no longer has', () => {
     expect(planRestore([tab('agent-aa'), tab('agent-bb')], [listed('agent-aa')])).toEqual([
       { agentId: 'agent-aa', kind: 'held' },
@@ -113,7 +134,7 @@ describe('planRestore', () => {
 });
 
 /** A stand-in helper and manager: what is listed, and every start-again asked for. */
-function world(opts: { connected?: () => boolean; maxStarts?: number } = {}) {
+function world(opts: { connected?: () => boolean; maxStarts?: number; namespaceOf?: (ref: PaneRef) => string | undefined } = {}) {
   const store: ResumeFactsStore = memoryResumeFacts();
   const helper: ListedSession[] = [];
   const revived: Array<{ ref: PaneRef; kept: { harness: HarnessId; root: string; sessionId: string; title: string } }> = [];
@@ -134,6 +155,7 @@ function world(opts: { connected?: () => boolean; maxStarts?: number } = {}) {
   const startFailures: Array<{ agentId: string; reason: string }> = [];
   const restorer = new SessionRestorer({
     store,
+    ...(opts.namespaceOf ? { namespaceOf: opts.namespaceOf } : {}),
     sessions,
     revive: (ref, kept) => {
       revived.push({ ref, kept });
@@ -172,6 +194,21 @@ function world(opts: { connected?: () => boolean; maxStarts?: number } = {}) {
 }
 
 describe('SessionRestorer', () => {
+  it('limits restoring-session marks and conversation facts to the named home', async () => {
+    const w = world({ namespaceOf: ({ agentId }) => agentId.endsWith('content') ? 'content' : undefined });
+    const sessionId = 'thread-shared';
+    w.opened('agent-old-content', { harness: 'claude', sessionId, conversed: true });
+    w.restorer.started({ projectId: 'p1', agentId: 'agent-ordinary' }, {
+      harness: 'claude', root: '/srv/app', sessionId, title: 'Ordinary', resumed: true,
+    });
+    expect(w.store.get('p1', 'agent-ordinary')?.conversed).toBeUndefined();
+    const pass = w.restorer.restore('p1');
+    expect(w.restorer.restoringSession('p1', 'claude', sessionId, undefined, 'content')).toBe(true);
+    expect(w.restorer.restoringSession('p1', 'claude', sessionId)).toBe(false);
+    await pass;
+    expect(w.revived.map(({ ref }) => ref.agentId)).toEqual(['agent-old-content']);
+  });
+
   it('starts a remembered session again when the helper no longer has it, under its own agent id, and lists its tab', async () => {
     const w = world();
     w.opened('agent-aa', { title: 'Fix the build' });

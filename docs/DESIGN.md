@@ -997,7 +997,12 @@ The provider seam realizes the primary flows as follows:
   → `rehype-stringify` — so reference link definitions, footnotes, and reference images resolve
   across blocks, and bare/inline HTML written directly in Markdown prose
   renders (GitHub-style sanitized; a fenced ` ```html ` block still renders
-  as a plain code listing, matching GitHub). Top-level mdast nodes and the
+  as a plain code listing, matching GitHub). In the Content panel, relative images resolve
+  beside the selected Markdown file. The renderer shows text while it loads a bounded set
+  of inline image previews through the tab's local or SSH file reader. The provider checks
+  the canonical image and worktree paths before reading. Unavailable images keep their alt
+  text. Agent transcripts and Markdown outside a selected worktree keep their existing
+  image behavior. Top-level mdast nodes and the
   Mermaid/Graphviz placeholder nodes below are recorded, by source-offset
   range, into an `annotations` map built from the **original mdast tree**
   (never as `hProperties` on the hast tree); `applyTrustedAnnotations` — a
@@ -1987,6 +1992,43 @@ is started again (a restore after its broker went, a restart, a `/cd`); the rule
   ids are never reused. A Fork and a resume from the earlier-sessions list are new agent ids and
   start at the harness's own effort.
 
+### Sent-message history (persisted data)
+
+The messages a project's agent message boxes sent, recalled with Up/Down and `C-r`
+([design/ui-pane-keybindings.md](design/ui-pane-keybindings.md) "History", "Reverse search"). Main owns
+them (`electron/main/store/promptHistory.ts`, `electron/main/ipc/promptHistoryIpc.ts`); the renderer keeps
+a cache per project (`src/renderer/agent/composerKeys/promptHistoryStore.ts`).
+
+- **The table.** `agent_cockpit_prompt_history` (migration `0022`, listed in `STEP4_MIGRATIONS`):
+  `project_id`, `text`, `seq`, `sent_at`, primary key `(project_id, text)`. A repeated message takes a new
+  `seq` (it moves to newest, never a second row); at most 500 rows per project (`PROMPT_HISTORY_LIMIT`), the
+  oldest leaving first. Not recorded: a blank message, one that starts with a space (as a shell's
+  `ignorespace`, the way to keep a pasted secret out), one holding NUL, one over 32 KiB
+  (`isRecordablePrompt`, `src/shared/promptHistory.ts`). Typed `!` shell commands are recorded like
+  messages.
+- **Created only, no foreign key.** The migration only creates; no existing table changes. `project_id` is
+  an `agent_cockpit_projects` id or a name-only project's id. Its rows are deleted in code with the project
+  (`removeProjectOn`, `deleteHomelessProjectOn`), never by cascade. An older build ignores the table and does
+  not delete its rows when it removes a project, so the first history read of each run deletes rows whose
+  project no longer exists (`pruneOrphanPromptHistoryOn`).
+- **"Remember sent messages".** The `agent_cockpit_model_meta` row `composer.remember-sent-messages`,
+  `on` or `off`; absent reads as on (the shipped default), any other value as off (a privacy choice fails
+  toward not writing). Never in `config.json`, which an older build's save would drop. While off, nothing
+  new is written; new messages are kept in main's memory until the app quits, and what is already stored
+  stays until Clear history. Clear history deletes one project's rows or every row.
+- **The key set** (Preferences > Keyboard, Readline or System) is the `agent_cockpit_model_meta` row
+  `composer.key-set`, `readline` or `system`, served by `composer:key-set` and `composer:set-key-set`.
+  Absent reads as Readline (the shipped default); any other value as System, which claims no key. Not in
+  `config.json` for the same reason as the remember flag: an older build's settings save would drop it and
+  Readline would come back by itself.
+- **Not persisted.** The draft a recall or an accepted search match set aside is renderer memory beside the
+  draft (`src/renderer/agent/draftStore.ts`), per project and agent: it survives a project switch, not a
+  restart.
+- **Addressing and logs.** Every `prompt-history:*` call names its project and is refused for one that does
+  not exist. History text is never written to a log line, notice or error.
+- **Residuals.** A project removed by an older build keeps its rows until this build next reads history.
+  A message whose store call fails is recalled from this window's cache only and is not stored.
+
 ### Claude Agent SDK install and consent (persisted data)
 
 The packaged app downloads Anthropic's Claude Agent SDK into its own profile once the user agreed (rules:
@@ -2727,6 +2769,8 @@ src/shared/
 ```
 
 ## Linked Documents
+
+- [Native agent launch profiles](design/agent-launch-profiles.md) — selection, home provisioning, and sign-in.
 
 - [docs/REQUIREMENTS.md](REQUIREMENTS.md) — objective, scope, FR/NFR,
   acceptance criteria.

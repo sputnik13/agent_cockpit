@@ -167,6 +167,7 @@ export const SessionHeader = forwardRef<
     branch?: string | null;
     slice: AgentPaneSlice | undefined;
     session: Session | null;
+    hasSetup: boolean;
     setupOpen: boolean;
     setupId: string;
     onToggleSetup: () => void;
@@ -183,7 +184,7 @@ export const SessionHeader = forwardRef<
      */
     fork?: { onFork: () => void; busy: boolean; blocked: string | null };
   }
->(function SessionHeader({ name, cwd, branch, slice, session, setupOpen, setupId, onToggleSetup, twoViews, subagents, fork }, setupRef) {
+>(function SessionHeader({ name, cwd, branch, slice, session, hasSetup, setupOpen, setupId, onToggleSetup, twoViews, subagents, fork }, setupRef) {
   const status = statusOf(slice);
   const missing = session?.setup.notLoaded.length ?? 0;
   const badge = session ? permissionBadge(session.setup, session.harness) : null;
@@ -277,7 +278,7 @@ export const SessionHeader = forwardRef<
           <span className="@max-lg:hidden">Terminal view</span>
         </button>
       ) : null}
-      {session ? (
+      {hasSetup ? (
         <button
           ref={setupRef}
           type="button"
@@ -333,16 +334,18 @@ function McpButton({ label, text, onClick }: { label: string; text: string; onCl
   );
 }
 
-/** Everything the harness reported about how the session was set up. */
+/** The window's saved launch profile and what the harness reported about its setup. */
 export function SetupPanel({
   id,
   session,
+  launchProfile,
   onClose,
   onMcp,
   onSignIn,
 }: {
   id: string;
-  session: Session;
+  session: Session | null;
+  launchProfile?: { key: string; host: string };
   onClose: () => void;
   /** Given only when the harness can enable, disable and reconnect MCP servers. */
   onMcp?: (server: string, action: McpAction) => void;
@@ -352,7 +355,7 @@ export function SetupPanel({
    */
   onSignIn?: (server: string) => void;
 }): JSX.Element {
-  const s = session.setup;
+  const s = session?.setup;
   return (
     <section
       id={id}
@@ -377,7 +380,7 @@ export function SetupPanel({
           <CloseIcon size={12} />
         </button>
       </div>
-      {s.notLoaded.length ? (
+      {s?.notLoaded.length ? (
         <div className="mb-2 rounded border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-warn" role="note">
           <div className="flex items-center gap-1.5 font-medium">
             <AlertIcon />
@@ -393,50 +396,56 @@ export function SetupPanel({
         </div>
       ) : null}
       <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-3 gap-y-1 @max-xs:grid-cols-1 @max-xs:gap-y-0">
-        <Field label="Model">{session.model ?? s.model ?? 'not reported'}</Field>
-        <Field label={permissionField(s, session.harness).label}>{permissionField(s, session.harness).text}</Field>
-        {s.writableRoots ? <Field label="Writes">{s.writableRoots.join(', ') || 'nowhere'}</Field> : null}
-        {s.network === undefined ? null : <Field label="Network">{s.network ? 'on' : 'off'}</Field>}
-        <Field label="Settings">{s.settingSources.join(', ') || 'none'}</Field>
-        <Field label="Instructions">{list(s.instructionFiles, 'none')}</Field>
-        <Field label="Skills">{s.skills ?? 'not reported yet'}</Field>
-        <Field label="Hooks">{s.hooks ?? 'not reported'}</Field>
-        <Field label="Plugins">{list(s.plugins, 'none')}</Field>
-        <Field label="MCP servers">
-          {s.mcp.length ? (
-            <ul>
-              {s.mcp.map((m) => (
-                <li key={m.name} className="flex flex-wrap items-baseline gap-x-2 break-words">
-                  <span>
-                    {m.name} <span className="text-dim">({m.state})</span>
-                  </span>
-                  {onSignIn && m.state === 'needs sign-in' ? (
-                    <span className="flex gap-1.5" data-agent-mcp-sign-in={m.name}>
-                      <McpButton label={`Sign in to ${m.name} in your browser`} text="Sign in" onClick={() => onSignIn(m.name)} />
-                    </span>
-                  ) : null}
-                  {onMcp ? (
-                    <span className="flex gap-1.5" data-agent-mcp={m.name}>
-                      {m.state === 'disabled' ? (
-                        <McpButton label={`Enable ${m.name}`} text="Enable" onClick={() => onMcp(m.name, 'enable')} />
-                      ) : (
-                        <>
-                          <McpButton label={`Reconnect ${m.name}`} text="Reconnect" onClick={() => onMcp(m.name, 'reconnect')} />
-                          <McpButton label={`Disable ${m.name}`} text="Disable" onClick={() => onMcp(m.name, 'disable')} />
-                        </>
-                      )}
-                    </span>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            'none reported'
-          )}
-        </Field>
-        <Field label="Not supported here">{s.unsupported.join(', ') || 'nothing'}</Field>
-        <Field label="Resources">not resource-limited: local agents have no memory or process limit</Field>
+        {launchProfile ? <Field label="Launch profile"><span className="font-mono">{launchProfile.key}</span> on {launchProfile.host}</Field> : null}
+        {session && s ? (
+          <>
+            <Field label="Model">{session.model ?? s.model ?? 'not reported'}</Field>
+            <Field label={permissionField(s, session.harness).label}>{permissionField(s, session.harness).text}</Field>
+            {s.writableRoots ? <Field label="Writes">{s.writableRoots.join(', ') || 'nowhere'}</Field> : null}
+            {s.network === undefined ? null : <Field label="Network">{s.network ? 'on' : 'off'}</Field>}
+            <Field label="Settings">{s.settingSources.join(', ') || 'none'}</Field>
+            <Field label="Instructions">{list(s.instructionFiles, 'none')}</Field>
+            <Field label="Skills">{s.skills ?? 'not reported yet'}</Field>
+            <Field label="Hooks">{s.hooks ?? 'not reported'}</Field>
+            <Field label="Plugins">{list(s.plugins, 'none')}</Field>
+            <Field label="MCP servers">
+              {s.mcp.length ? (
+                <ul>
+                  {s.mcp.map((m) => (
+                    <li key={m.name} className="flex flex-wrap items-baseline gap-x-2 break-words">
+                      <span>
+                        {m.name} <span className="text-dim">({m.state})</span>
+                      </span>
+                      {onSignIn && m.state === 'needs sign-in' ? (
+                        <span className="flex gap-1.5" data-agent-mcp-sign-in={m.name}>
+                          <McpButton label={`Sign in to ${m.name} in your browser`} text="Sign in" onClick={() => onSignIn(m.name)} />
+                        </span>
+                      ) : null}
+                      {onMcp ? (
+                        <span className="flex gap-1.5" data-agent-mcp={m.name}>
+                          {m.state === 'disabled' ? (
+                            <McpButton label={`Enable ${m.name}`} text="Enable" onClick={() => onMcp(m.name, 'enable')} />
+                          ) : (
+                            <>
+                              <McpButton label={`Reconnect ${m.name}`} text="Reconnect" onClick={() => onMcp(m.name, 'reconnect')} />
+                              <McpButton label={`Disable ${m.name}`} text="Disable" onClick={() => onMcp(m.name, 'disable')} />
+                            </>
+                          )}
+                        </span>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                'none reported'
+              )}
+            </Field>
+            <Field label="Not supported here">{s.unsupported.join(', ') || 'nothing'}</Field>
+            <Field label="Resources">not resource-limited: local agents have no memory or process limit</Field>
+          </>
+        ) : null}
       </dl>
+      {!session ? <p className="mt-1 text-dim">Harness setup details appear after the agent connects.</p> : null}
     </section>
   );
 }

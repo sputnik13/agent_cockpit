@@ -16,7 +16,7 @@ import { homeLocationOfSpec } from './locations/hostIds';
 import { getProject } from './store/projects';
 import { windowLocationOf } from '@shared/hostProject/panelLocation';
 import { Channels } from '@shared/ipc/channels';
-import { agentManager, agentWindows, attentionLedger, setAgentHostAddresses, setAgentHostNames } from './agent';
+import { agentManager, agentWindows, attentionLedger, namedAgentWindowInfos, setAgentHostAddresses, setAgentHostNames } from './agent';
 import { registerWindowsIpc } from './agent/windowsIpc';
 import { createTerminalWindows, registerWindowsCreateIpc } from './windows';
 import { registerWindowMoveIpc } from './windows/moveIpc';
@@ -266,6 +266,7 @@ app.whenReady().then(() => {
   // Window records (agent windows): main's memory of each project's tabs; a change goes to the main window.
   registerWindowsIpc({
     registry: agentWindows,
+    namedWindows: namedAgentWindowInfos,
     // The location each agent window resolves to, so the panels can follow to exactly what main serves.
     locationOf: (record) => {
       const spec = getProject(record.projectId)?.connection;

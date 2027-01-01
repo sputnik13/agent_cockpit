@@ -110,6 +110,7 @@ import {
   useResumablePaneKey,
 } from './twoViews';
 import { ipcErrorText } from '../providerClient/ipcError';
+import { composerClaims } from '../agent/composerKeys/composerClaims';
 
 
 /** How long a created terminal tab may take to become the shown one before its focus request lapses. */
@@ -136,6 +137,7 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
   // Where a new tab opens when the launching tab has no directory of its own.
   const defaultDirectory = worktree ?? projectPath;
   const slice = useHarnessStore((s) => s.byProject[projectId]) ?? emptyHarnessSlice();
+  const agentFacts = useAgentWindowsStore((s) => s.facts[projectId]);
   const listFailed = useHarnessStore((s) => !!s.listFailed[projectId]);
   const bodiesRef = useRef<HTMLDivElement | null>(null);
   // The strip is this panel's header (docs/design/ui-ux-revamp.md, packages 6 and 14): in the panel host it
@@ -1182,6 +1184,8 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
       if (e.defaultPrevented || e.isComposing) return;
       const action = matchTabShortcut(e, isMac);
       if (!action) return;
+      // A key the agent message box takes (Ctrl+T is its transpose where that key is switched on).
+      if (composerClaims(e)) return;
       if (!rootRef.current || !windowOwnsCreateChord(e.target, rootRef.current)) return;
       if (action === 'new-terminal' && isTerminalKeyboardTarget(e.target)) return;
       e.preventDefault();
@@ -1467,7 +1471,7 @@ function ProjectTerminalWorkspace({ projectId }: { projectId: string }): JSX.Ele
                   active={active}
                   // The harness terminal view opens in the project folder's own terminal body: a session on another
                   // host, or of a remote project folder, has the native view only.
-                  {...(rootPath !== null && support.open && !tab.hostId && tab.harness && harnessSwitchesViews(tab.harness)
+                  {...(rootPath !== null && support.open && !agentFacts?.[tab.agentId]?.launchProfile && !tab.hostId && tab.harness && harnessSwitchesViews(tab.harness)
                     ? {
                         twoViews: {
                           onSwitch: () => requestSwitchToTui(tab.agentId),

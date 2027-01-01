@@ -4,6 +4,7 @@
  * are changed only through main's consent channel (useConsentStore).
  */
 import { AGENT_IDLE_OPTIONS } from '@shared/settings';
+import { useState } from 'react';
 import { HARNESS_LABELS } from '@shared/agent/types';
 import { Button } from '../../ui';
 import { useConsentStore } from '../../agent/consentStore';
@@ -11,6 +12,19 @@ import { AgentPermissionDefaults } from '../AgentPermissionDefaults';
 import { useSettingsStore } from '../settingsStore';
 import { SettingRow } from '../SettingRow';
 import { BoolRow, SelectRow, type RowComponents } from './rows';
+import { LaunchProfilesEditor } from '../LaunchProfilesEditor';
+import { agentCockpit } from '../../providerClient';
+
+function LaunchProfilesRow(): JSX.Element {
+  const [open, setOpen] = useState(false);
+  if (typeof agentCockpit.agent?.launchProfiles !== 'function') return <></>;
+  return <>
+    <SettingRow id="agentLaunchProfiles">{({ descriptionId }) => (
+      <Button aria-describedby={descriptionId} onClick={() => setOpen(true)}>Configure launch profiles…</Button>
+    )}</SettingRow>
+    <LaunchProfilesEditor open={open} onOpenChange={setOpen} />
+  </>;
+}
 
 function IdleRow(): JSX.Element {
   const minutes = useSettingsStore((s) => s.settings.agentIdleMinutes ?? 0);
@@ -88,5 +102,6 @@ export const AGENTS_ROWS: RowComponents = {
   agentNotify: () => <BoolRow id="agentNotify" />,
   agentIdleMinutes: IdleRow,
   agentPermissions: PermissionsRow,
+  agentLaunchProfiles: LaunchProfilesRow,
   agentConsent: ApprovedDirectoriesRow,
 };

@@ -40,6 +40,7 @@ import type { LogEntry, LogsFilter, LogsGoTo, LogsReadEarlierRequest, LogsReadEa
 import type { UserSchemesState } from '@shared/userSchemes';
 import type { AgentPermissions, PermissionDefaultsNotice } from '@shared/agent/permissions';
 import type { AgentStartChoices, AgentStartRequest, AgentStartResult } from '@shared/agent/startOptions';
+import type { LaunchProfileConfiguration, LaunchProfilePreview, LaunchProfileRegistry, LaunchProfileSelection, NamedProfileHarness, ProfileSignInStatus, ProfileTerminalInput } from '@shared/agent/launchProfiles';
 import type { FolderCheckRequest, FolderCheckResult, FolderListRequest, FolderListResult, TerminalFolders } from '@shared/folders';
 import type { AgentSnapshot } from '@shared/agent/fold';
 import type { AgentImage } from '@shared/agent/images';
@@ -188,6 +189,17 @@ export const Channels = {
   // project and pane explicitly.
   agentChooseDir: 'agent:choose-dir',
   agentStart: 'agent:start',
+  agentLaunchProfilesGet: 'agent:launch-profiles-get',
+  agentLaunchProfilePreview: 'agent:launch-profile-preview',
+  agentProfileSignInStart: 'agent:profile-sign-in-start',
+  agentProfileSignInStatus: 'agent:profile-sign-in-status',
+  agentProfileSignInOpen: 'agent:profile-sign-in-open',
+  agentProfileSignInCancel: 'agent:profile-sign-in-cancel',
+  agentProfileSignInSubmit: 'agent:profile-sign-in-submit',
+  agentProfileSignInTerminalInput: 'agent:profile-sign-in-terminal-input',
+  agentLaunchProfilesSet: 'agent:launch-profiles-set',
+  agentProjectProfileGet: 'agent:project-profile-get',
+  agentProjectProfileSet: 'agent:project-profile-set',
   /** The models and efforts a harness reported on the project's host in this run: what a start may name. */
   agentStartChoices: 'agent:start-choices',
   // Per-directory consent for starting a harness session (app-owned; see electron/main/agent/consent.ts).
@@ -280,6 +292,16 @@ export const Channels = {
   notesDelete: 'notes:delete',
   notesList: 'notes:list',
   notesExport: 'notes:export',
+
+  // Sent-message history of the agent message box (docs/design/ui-pane-keybindings.md "History"): per project, kept by
+  // main in the app's profile. Every call names its project; Clear history names all projects explicitly.
+  promptHistoryList: 'prompt-history:list',
+  promptHistoryAdd: 'prompt-history:add',
+  promptHistoryClear: 'prompt-history:clear',
+  promptHistoryRemember: 'prompt-history:remember',
+  promptHistorySetRemember: 'prompt-history:set-remember',
+  composerKeySet: 'composer:key-set',
+  composerSetKeySet: 'composer:set-key-set',
 
   settingsGet: 'settings:get',
   settingsSet: 'settings:set',
@@ -893,7 +915,21 @@ export interface IpcContract {
     request: AgentStartRequest;
     response: AgentStartResult;
   };
-  [Channels.agentStartChoices]: { request: { projectId: string; harness: HarnessId }; response: { choices: AgentStartChoices } };
+  [Channels.agentLaunchProfilesGet]: { request: void; response: LaunchProfileRegistry };
+  [Channels.agentLaunchProfilePreview]: {
+    request: { projectId: string; hostId?: string; override?: string };
+    response: LaunchProfilePreview | null;
+  };
+  [Channels.agentProfileSignInStart]: { request: { projectId: string; hostId?: string; selection: LaunchProfileSelection; harness?: NamedProfileHarness; mode?: 'terminal' }; response: { id: string } };
+  [Channels.agentProfileSignInStatus]: { request: { id: string }; response: ProfileSignInStatus };
+  [Channels.agentProfileSignInOpen]: { request: { id: string }; response: void };
+  [Channels.agentProfileSignInCancel]: { request: { id: string }; response: void };
+  [Channels.agentProfileSignInSubmit]: { request: { id: string; code: string }; response: void };
+  [Channels.agentProfileSignInTerminalInput]: { request: { id: string; input: ProfileTerminalInput }; response: void };
+  [Channels.agentLaunchProfilesSet]: { request: LaunchProfileConfiguration & { expected: LaunchProfileRegistry }; response: LaunchProfileRegistry };
+  [Channels.agentProjectProfileGet]: { request: { projectId: string }; response: { key: string | null } };
+  [Channels.agentProjectProfileSet]: { request: { projectId: string; key: string | null; expected: string | null; generation?: string }; response: { key: string | null } };
+  [Channels.agentStartChoices]: { request: { projectId: string; harness: HarnessId; hostId?: string; launchProfile?: LaunchProfileSelection }; response: { choices: AgentStartChoices } };
   [Channels.agentConsentCheck]: {
     request: { harness: HarnessId; dir: string };
     response: { consented: boolean; path: string | null };
@@ -911,7 +947,7 @@ export interface IpcContract {
   [Channels.agentAttach]: { request: AgentPaneRef; response: { ok: true } };
   [Channels.agentRestart]: { request: AgentPaneRef; response: { ok: true } };
   [Channels.agentReload]: { request: AgentPaneRef; response: { resumed: boolean } };
-  [Channels.agentClose]: { request: AgentPaneRef; response: { ok: true } };
+  [Channels.agentClose]: { request: AgentPaneRef & { switchToTerminal?: true }; response: { ok: true } };
   [Channels.agentSend]: { request: AgentPaneRef & { text: string; images?: AgentImage[] }; response: { note?: string } };
   [Channels.agentQueueCancel]: { request: AgentPaneRef & { queueId: string }; response: { text: string; images?: AgentImage[] } };
   [Channels.agentSetSetting]: {
@@ -953,7 +989,7 @@ export interface IpcContract {
   [Channels.agentClaudeSdkInstall]: { request: Record<string, never>; response: { state: ClaudeSdkState } };
   [Channels.agentListSessions]: {
     /** `archived`: only the archived sessions (an older main ignores it). */
-    request: { projectId: string; harness: HarnessId; cwd: string; archived?: boolean };
+    request: { projectId: string; harness: HarnessId; cwd: string; archived?: boolean; hostId?: string; launchProfile?: LaunchProfileSelection };
     response: { sessions: AgentSessionInfo[] };
   };
   [Channels.agentSessionAction]: {
@@ -965,6 +1001,8 @@ export interface IpcContract {
       sessionId: string;
       action: AgentSessionAction;
       archived: boolean;
+      hostId?: string;
+      launchProfile?: LaunchProfileSelection;
     };
     response: { ok: true; cancelled?: true };
   };
@@ -1030,6 +1068,22 @@ export interface IpcContract {
     response: { notes: NoteRecord[] };
   };
   [Channels.notesExport]: { request: { projectId: string }; response: { markdown: string } };
+
+  /** The project's sent messages, newest first. */
+  [Channels.promptHistoryList]: { request: { projectId: string }; response: { entries: string[] } };
+  /** Record a message just sent from the project's message box (ignored when it is not recordable). */
+  [Channels.promptHistoryAdd]: { request: { projectId: string; text: string }; response: { ok: true } };
+  /** Clear history: one project, or every project named explicitly. */
+  [Channels.promptHistoryClear]: { request: { projectId: string } | { all: true }; response: { ok: true } };
+  /** "Remember sent messages": whether new messages are kept across restarts. */
+  [Channels.promptHistoryRemember]: { request: void; response: { remember: boolean } };
+  [Channels.promptHistorySetRemember]: { request: { remember: boolean }; response: { remember: boolean } };
+  /** The agent message box's key set (Preferences > Keyboard), kept in the profile's database. */
+  [Channels.composerKeySet]: { request: void; response: { keySet: 'readline' | 'system' } };
+  [Channels.composerSetKeySet]: {
+    request: { keySet: 'readline' | 'system' };
+    response: { keySet: 'readline' | 'system' };
+  };
 
   [Channels.settingsGet]: { request: void; response: { settings: AppSettings } };
   [Channels.settingsSet]: {

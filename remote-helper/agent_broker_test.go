@@ -221,6 +221,21 @@ func TestAgentSpecIsTypedAndStrict(t *testing.T) {
 	}
 }
 
+func TestAgentSpecRequiresLaunchProfileBindingAndHostTrust(t *testing.T) {
+	base := `{"harness":"codex","projectRoot":"/p","dir":"/p","sessionId":"abcdefgh-1","projectId":"x","profileHash":"0123456789abcdef"`
+	binding := `,"launchProfile":{"home":"/profiles/content","identity":"1:2"}`
+	for _, suffix := range []string{"", binding} {
+		if _, err := parseAgentSpec([]byte(base + suffix + "}")); err != nil {
+			t.Fatalf("valid spec was refused: %v", err)
+		}
+	}
+	for _, suffix := range []string{`,"launchProfile":null`, binding + `,"trustKeys":["/p"],"trustLevel":"trusted"`} {
+		if _, err := parseAgentSpec([]byte(base + suffix + "}")); err == nil {
+			t.Errorf("invalid spec was accepted: %s", suffix)
+		}
+	}
+}
+
 func TestClaudeArgvAndEnvEqualTheSDKFixture(t *testing.T) {
 	var fx struct {
 		SessionID  string            `json:"sessionId"`

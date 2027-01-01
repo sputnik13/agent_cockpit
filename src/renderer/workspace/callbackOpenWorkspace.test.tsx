@@ -88,7 +88,7 @@ import {
 } from '../testing/dockviewHarness';
 import { readFocus, writeFocus } from './focusMemory';
 import { useOpenCueStore } from './openCueStore';
-import { layoutKey } from './layoutKeys';
+import { activeViewKey, layoutKey } from './layoutKeys';
 import { useHarnessStore } from '../agent/harnessStore';
 import { PanelIds } from './panelIds';
 import { __resetPanelFocusForTest, focusPanel, focusPanelForce } from './panelFocus';
@@ -751,5 +751,53 @@ describe('primary+T from outside a Terminal panel that is not on screen brings i
     expect(activeGroupPanels()).toEqual(before);
     expect(vi.mocked(focusPanel)).not.toHaveBeenCalled();
     expect(vi.mocked(focusPanelForce)).not.toHaveBeenCalled();
+  });
+});
+
+describe('the view switch stands down for a key an agent message box takes (composerClaims)', () => {
+  it('off macOS Ctrl+R in a message box is its search, and switches the view from anywhere else', async () => {
+    await startWorkspace(LAYOUTS.visible);
+    const box = document.createElement('textarea');
+    box.setAttribute('data-composer-input', '');
+    document.body.appendChild(box);
+    box.focus();
+    const fromBox = new KeyboardEvent('keydown', { key: 'r', ctrlKey: true, bubbles: true, cancelable: true });
+    act(() => void box.dispatchEvent(fromBox));
+    await flush();
+    expect(localStorage.getItem(activeViewKey('p1'))).not.toBe('review');
+    expect(fromBox.defaultPrevented).toBe(false);
+    const plain = document.createElement('textarea');
+    document.body.appendChild(plain);
+    plain.focus();
+    act(() => void plain.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', ctrlKey: true, bubbles: true, cancelable: true })));
+    await flush();
+    expect(localStorage.getItem(activeViewKey('p1'))).toBe('review');
+    box.remove();
+    plain.remove();
+  });
+
+  it('off macOS Ctrl+E and Ctrl+R in the message box search field stay there: no view switch', async () => {
+    await startWorkspace(LAYOUTS.visible);
+    localStorage.setItem(activeViewKey('p1'), 'edit');
+    const field = document.createElement('input');
+    field.setAttribute('data-composer-search', '');
+    document.body.appendChild(field);
+    field.focus();
+    const press = async (target: HTMLElement, key: string): Promise<void> => {
+      target.focus();
+      act(() => void target.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true })));
+      await flush();
+    };
+    await press(field, 'r');
+    expect(localStorage.getItem(activeViewKey('p1'))).toBe('edit');
+    // From a plain field the same Ctrl+R still switches (the claim is the search field's only).
+    const plain = document.createElement('input');
+    document.body.appendChild(plain);
+    await press(plain, 'r');
+    expect(localStorage.getItem(activeViewKey('p1'))).toBe('review');
+    await press(field, 'e');
+    expect(localStorage.getItem(activeViewKey('p1'))).toBe('review');
+    field.remove();
+    plain.remove();
   });
 });

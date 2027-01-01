@@ -74,6 +74,7 @@ type piFile struct {
 	path  string
 	id    string
 	mtime int64
+	root  *os.Root
 }
 
 // piThreads lists the Pi sessions whose header names one of dirs (the directory as given and as
@@ -81,7 +82,21 @@ type piFile struct {
 // directory of this user is refused.
 func piThreads(root string, dirs []string) ([]threadInfo, error) {
 	dir := piSessionDir(root)
-	st, err := os.Lstat(dir)
+	return piThreadsFrom(dir, dirs, nil)
+}
+
+func piThreadsFrom(dir string, dirs []string, root *os.Root) ([]threadInfo, error) {
+	var dirFS fs.FS = os.DirFS(dir)
+	if root != nil {
+		dirFS = root.FS()
+	}
+	var st fs.FileInfo
+	var err error
+	if root == nil {
+		st, err = os.Lstat(dir)
+	} else {
+		st, err = root.Stat(".")
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -94,7 +109,7 @@ func piThreads(root string, dirs []string) ([]threadInfo, error) {
 	if sys, ok := st.Sys().(*syscall.Stat_t); !ok || int(sys.Uid) != os.Getuid() {
 		return nil, errors.New("the Pi session directory belongs to another user")
 	}
-	entries, err := os.ReadDir(dir)
+	entries, err := fs.ReadDir(dirFS, ".")
 	if err != nil {
 		return nil, errors.New("the Pi session directory cannot be read")
 	}
@@ -109,7 +124,7 @@ func piThreads(root string, dirs []string) ([]threadInfo, error) {
 		if err != nil {
 			continue
 		}
-		files = append(files, piFile{filepath.Join(dir, e.Name()), m[1], info.ModTime().UnixMilli()})
+		files = append(files, piFile{path: filepath.Join(dir, e.Name()), id: m[1], mtime: info.ModTime().UnixMilli(), root: root})
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mtime > files[j].mtime })
 	if len(files) > maxThreadScan {
@@ -130,22 +145,48 @@ func piThreads(root string, dirs []string) ([]threadInfo, error) {
 // piThreadOf reads one session file after the checks piThreads names. The title is the
 // last session name the file records (a later empty one clears it), else the first user message.
 func piThreadOf(pf piFile, dirs []string) (threadInfo, bool) {
+	f, st, ok := openPiThread(pf)
+	if !ok {
+		return threadInfo{}, false
+	}
+	defer f.Close()
+	return piThreadFrom(f, st.Size(), pf, dirs)
+}
+
+func openPiThread(pf piFile) (*os.File, fs.FileInfo, bool) {
+	if pf.root != nil {
+		file := transcriptFile{path: pf.path, root: pf.root}
+		f, err := file.open(os.O_RDONLY)
+		if err != nil {
+			return nil, nil, false
+		}
+		st, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, nil, false
+		}
+		return f, st, true
+	}
 	lst, err := os.Lstat(pf.path)
 	if err != nil || ownRegularFile(lst) != nil {
-		return threadInfo{}, false
+		return nil, nil, false
 	}
 	// O_NONBLOCK: a FIFO swapped in after the check must not block the open (it is then refused below).
 	f, err := os.OpenFile(pf.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return threadInfo{}, false
+		return nil, nil, false
 	}
-	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || !st.Mode().IsRegular() || !os.SameFile(st, lst) {
-		return threadInfo{}, false
+		f.Close()
+		return nil, nil, false
 	}
+	return f, st, true
+}
+
+func piThreadFrom(f *os.File, size int64, pf piFile, dirs []string) (threadInfo, bool) {
 	// Only what the file held when it was checked: a session being written must not be chased.
-	r := bufio.NewReaderSize(io.LimitReader(f, st.Size()), piLineMax)
+	r := bufio.NewReaderSize(io.LimitReader(f, size), piLineMax)
 	var h struct {
 		Type string `json:"type"`
 		ID   string `json:"id"`

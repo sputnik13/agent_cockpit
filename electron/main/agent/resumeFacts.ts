@@ -280,11 +280,13 @@ export function storeOver(entries: Entries, persist: () => void): ResumeFactsSto
  * Whether an agent of the project that ran this harness session saw a turn: a resumed session has a conversation
  * only when the session it resumes had one (a resume id alone proves nothing).
  */
-export function conversedBefore(store: ResumeFactsStore, projectId: string, harness: HarnessId, sessionId: string | null): boolean {
+export function conversedBefore(
+  store: ResumeFactsStore, projectId: string, harness: HarnessId, sessionId: string | null, sameNamespace: (agentId: string) => boolean = () => true,
+): boolean {
   if (!sessionId) return false;
   return store.agents(projectId).some((agentId) => {
     const f = store.get(projectId, agentId);
-    return f?.conversed === true && f.harness === harness && f.sessionId === sessionId;
+    return f?.conversed === true && f.harness === harness && f.sessionId === sessionId && sameNamespace(agentId);
   });
 }
 

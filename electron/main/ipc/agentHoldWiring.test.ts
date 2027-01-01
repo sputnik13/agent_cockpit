@@ -107,6 +107,7 @@ vi.mock('../agent', async (importOriginal) => {
     ...real,
     agentManager,
     agentHeldSessions: h.held,
+    resolveAgentLaunch: async () => ({ revalidate: () => undefined }),
     listHarnessSessions: async () => [
       { id: 'sess-00000001', title: 'held by p3', updatedAt: 1, actions: ['archive', 'delete'] },
       { id: 'sess-00000002', title: 'free', updatedAt: 1, actions: ['archive', 'delete'] },

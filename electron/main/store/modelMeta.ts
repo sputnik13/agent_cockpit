@@ -34,6 +34,19 @@ export const MODEL_META_KEYS = {
    * of when. Here for the same reason: dropped from `config.json` by an older build, the notice would show again.
    */
   agentPermissionsAutoDefaultNotice: 'agent_permissions_auto_default_notice_v1',
+  /**
+   * "Remember sent messages" of the agent message box (store/promptHistory.ts): `off` once the user turned it off,
+   * `on` once turned on again; absent is on. Here, not in `config.json`: dropped by an older build's settings save, the
+   * choice would turn itself back on.
+   */
+  rememberSentMessages: 'composer.remember-sent-messages',
+  /**
+   * The message box's key set (Preferences > Keyboard): `readline` or `system`; absent is `readline`. Here, not in
+   * `config.json`, for the same reason: an older build's save would drop it and bring Readline back by itself.
+   */
+  composerKeySet: 'composer.key-set',
+  /** User-configured harness homes and entry generations, durable across older app preferences saves. */
+  agentLaunchProfiles: 'agent.launch-profiles.v1',
 } as const;
 
 /** The stored value of `key`, or null when there is none. */
@@ -50,6 +63,12 @@ export function setModelMetaOn(db: DB, key: string, value: string): void {
     `INSERT INTO agent_cockpit_model_meta (key, value, updated_at) VALUES (?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
   ).run(key, value, new Date().toISOString());
+}
+
+/** Also used during project cleanup against a store that predates model metadata. */
+export function deleteModelMetaOn(db: DB, key: string): void {
+  const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get('agent_cockpit_model_meta');
+  if (table) db.prepare('DELETE FROM agent_cockpit_model_meta WHERE key = ?').run(key);
 }
 
 /** The JSON value of `key`, or null when it is absent or not valid JSON. */

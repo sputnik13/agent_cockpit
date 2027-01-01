@@ -91,6 +91,7 @@ import type { SchemeId } from '@shared/schemes';
 import type { UserSchemesState } from '@shared/userSchemes';
 import type { AgentPermissions, PermissionDefaultsNotice } from '@shared/agent/permissions';
 import type { AgentStartChoices, AgentStartRequest, AgentStartResult } from '@shared/agent/startOptions';
+import type { LaunchProfileConfiguration, LaunchProfilePreview, LaunchProfileRegistry, LaunchProfileSelection, NamedProfileHarness, ProfileSignInStatus, ProfileTerminalInput } from '@shared/agent/launchProfiles';
 import type { FolderCheckRequest, FolderCheckResult, FolderListRequest, FolderListResult, TerminalFolders } from '@shared/folders';
 
 /**
@@ -376,6 +377,27 @@ export interface RendererApi {
     exportMarkdown(projectId: string): Promise<string>;
   };
 
+  /**
+   * Sent-message history of the agent message box (docs/design/ui-pane-keybindings.md "History"), kept by main per
+   * project. Every call names its project; `clear` names one project or all of them.
+   */
+  promptHistory: {
+    /** The project's sent messages, newest first. */
+    list(projectId: string): Promise<string[]>;
+    /** Record a message just sent (main ignores one that is not recordable). */
+    add(projectId: string, text: string): Promise<void>;
+    clear(target: { projectId: string } | { all: true }): Promise<void>;
+    /** "Remember sent messages" (kept in the profile's database, not in the settings file). */
+    remember(): Promise<boolean>;
+    setRemember(remember: boolean): Promise<boolean>;
+  };
+
+  /** The agent message box's key set (kept in the profile's database, not in the settings file). */
+  composer: {
+    keySet(): Promise<'readline' | 'system'>;
+    setKeySet(keySet: 'readline' | 'system'): Promise<'readline' | 'system'>;
+  };
+
   settings: {
     get(): Promise<AppSettings>;
     set(patch: Partial<AppSettings>): Promise<AppSettings>;
@@ -451,6 +473,17 @@ export interface RendererApi {
    * else another host the project is connected to now (main refuses any other).
    */
   agent: {
+    launchProfiles(): Promise<LaunchProfileRegistry>;
+    previewLaunchProfile(projectId: string, hostId?: string, override?: string): Promise<LaunchProfilePreview | null>;
+    startProfileSignIn(projectId: string, hostId: string | undefined, selection: LaunchProfileSelection, harness?: NamedProfileHarness, mode?: 'terminal'): Promise<string>;
+    sendProfileTerminalInput(id: string, input: ProfileTerminalInput): Promise<void>;
+    profileSignInStatus(id: string): Promise<ProfileSignInStatus>;
+    openProfileSignInPage(id: string): Promise<void>;
+    cancelProfileSignIn(id: string): Promise<void>;
+    submitProfileSignInCode(id: string, code: string): Promise<void>;
+    setLaunchProfiles(config: LaunchProfileConfiguration, expected: LaunchProfileRegistry): Promise<LaunchProfileRegistry>;
+    projectLaunchProfile(projectId: string): Promise<string | null>;
+    setProjectLaunchProfile(projectId: string, key: string | null, expected: string | null, generation?: string): Promise<string | null>;
     /** Native directory chooser; null when cancelled. */
     chooseDir(defaultPath?: string): Promise<string | null>;
     /** Which harnesses can be offered for a local project, with why not. */
@@ -470,7 +503,7 @@ export interface RendererApi {
       projectId: string,
       harness: HarnessId,
       cwd: string,
-      opts?: { archived?: boolean; hostId?: string },
+      opts?: { archived?: boolean; hostId?: string; launchProfile?: LaunchProfileSelection },
     ): Promise<AgentSessionInfo[]>;
     /**
      * Archive, unarchive or delete a prior session the list offered the action for. A delete is irreversible: main
@@ -486,6 +519,7 @@ export interface RendererApi {
       sessionId: string;
       action: AgentSessionAction;
       archived: boolean;
+      launchProfile?: LaunchProfileSelection;
     }): Promise<{ cancelled: boolean }>;
     /** The harness status config on the host (`config: null` when it has none or it is unusable). */
     harnessStatus(projectId: string, hostId?: string): Promise<ParsedHarnessStatus>;
@@ -502,7 +536,7 @@ export interface RendererApi {
      */
     startSession(req: AgentStartRequest): Promise<AgentStartResult>;
     /** The models and efforts `harness` reported on the host in this run: what a start there may name. */
-    startChoices(projectId: string, harness: HarnessId, hostId?: string): Promise<AgentStartChoices>;
+    startChoices(projectId: string, harness: HarnessId, hostId?: string, launchProfile?: LaunchProfileSelection): Promise<AgentStartChoices>;
     /**
      * Whether the user approved `dir` (resolved by main to its real path) for `harness`.
      * `path` is the resolved path, null when `dir` does not exist (never consented). With a
@@ -534,7 +568,7 @@ export interface RendererApi {
      */
     reload(ref: AgentPaneRef): Promise<{ resumed: boolean }>;
     /** The tab was closed: end the session for good (the only call that does), then detach. */
-    close(ref: AgentPaneRef): Promise<void>;
+    close(ref: AgentPaneRef & { switchToTerminal?: true }): Promise<void>;
     /**
      * Resolves with the host's note, if any; rejects with why it refused. `images` only where the session reports
      * `capabilities.images`; main checks them again and the bytes go to the session only.

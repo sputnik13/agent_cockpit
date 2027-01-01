@@ -5,6 +5,7 @@ import '@testing-library/jest-dom/vitest';
 import type { AgentSessionInfo } from '@shared/agent/types';
 import { AGY_CONSENT_TEXT } from '@shared/agent/agy';
 import { CURSOR_AGENT_NO_LIST, cursorAgentTerminalOnly } from '@shared/agent/grok';
+import { LAUNCH_PROFILE_CHANGED } from '@shared/agent/launchProfiles';
 import { AGY_LIST_CAVEAT, AGY_NO_SESSION_ACTIONS } from '@shared/agent/sessionActions';
 
 const api = vi.hoisted(() => {
@@ -420,6 +421,32 @@ describe('AgentLauncher: Antigravity (P3)', () => {
     expect(document.querySelector('[data-agy-list-notes]')).toBeNull();
   });
 
+  it('lists sessions in the manually selected Antigravity folder after explicit approval', async () => {
+    const chosenFolder = '/repo/checkout';
+    let approved = false;
+    api.agent.consentCheck.mockImplementation(async (_harness, path) => ({ consented: path === '/repo' || approved, path }));
+    api.agent.consentRecord.mockImplementation(async (_harness, path) => {
+      approved = path === chosenFolder;
+      return path;
+    });
+    open();
+    const folder = screen.getByRole('combobox', { name: 'Folder' });
+    fireEvent.change(folder, { target: { value: chosenFolder } });
+    fireEvent.blur(folder);
+    fireEvent.click(await screen.findByRole('radio', { name: 'Antigravity' }));
+
+    const approve = await screen.findByRole('button', { name: 'Approve folder and list sessions' });
+    await waitFor(() => expect(approve).toBeEnabled());
+    expect(approve).toHaveAccessibleDescription(AGY_CONSENT_TEXT);
+    expect(api.agent.listSessions).not.toHaveBeenCalledWith('p1', 'agy', chosenFolder);
+    fireEvent.click(approve);
+    await screen.findByRole('radio', { name: /Fix the parser/ });
+    expect(folder).toHaveValue(chosenFolder);
+    expect(api.agent.consentRecord).toHaveBeenCalledExactlyOnceWith('agy', chosenFolder, 'p1');
+    expect(api.agent.listSessions).toHaveBeenCalledWith('p1', 'agy', chosenFolder);
+    expect(api.agent.startSession).not.toHaveBeenCalled();
+  });
+
   it("shows why agy's list could not be read (an older helper), never an empty list", async () => {
     open();
     await screen.findByText('Fix the parser');
@@ -636,6 +663,129 @@ describe('New agent dialog: agent, options and keys', () => {
     api.agent.listSessions.mockResolvedValue([]);
     useSettingsStore.setState({ settings: DEFAULT_SETTINGS });
     useToastStore.setState({ toasts: [] });
+  });
+
+  it('uses the project profile for listing and clears the resume choice on a profile override', async () => {
+    const profiles = [
+      { key: 'CONTENT', label: 'Content', generation: '8dd97543-7204-4a55-a25f-04d6de1467aa' },
+      { key: 'FINANCE', label: 'Finance', generation: '8dd97543-7204-4a55-a25f-04d6de1467ab' },
+    ];
+    const expected = (key: string) => ({ hostId: 'local', key, generation: profiles.find((p) => p.key === key)?.generation, namespace: key, codexAccountReady: true });
+    const launchProfiles = vi.fn().mockResolvedValue({ profiles, defaultKey: 'CONTENT' });
+    const previewLaunchProfile = vi.fn(async (_id: string, _host: string | undefined, override?: string) => expected(override ?? 'CONTENT'));
+    Object.assign(api.agent, { launchProfiles, previewLaunchProfile });
+    api.agent.availability.mockResolvedValue({ ...ALL, codex: { available: false, reason: 'Ordinary account is signed out' } });
+    api.agent.listSessions.mockImplementation(async (_p, _h, _d, options) => options?.launchProfile?.expected.key === 'CONTENT' ? [OLD] : [MINE]);
+    try {
+      open();
+      await ready();
+      await waitFor(() => expect(screen.getByRole('radio', { name: 'Codex' })).toBeEnabled());
+      fireEvent.click(screen.getByRole('radio', { name: 'Codex' }));
+      fireEvent.click(await screen.findByRole('radio', { name: /Fix the parser/ }));
+      await pick('Launch profile', 'Finance');
+      await screen.findByRole('radio', { name: /Add resume/ });
+      expect(screen.getByRole('radio', { name: 'New session' })).toBeChecked();
+      await waitFor(() => expect(startButton()).toBeEnabled());
+      fireEvent.click(startButton());
+      await waitFor(() => expect(api.agent.startSession).toHaveBeenCalledWith(expect.objectContaining({
+        launchProfile: { override: 'FINANCE', expected: expected('FINANCE') },
+      })));
+      expect(api.agent.startSession.mock.lastCall?.[0]).not.toHaveProperty('resume');
+      expect(api.agent.listSessions).toHaveBeenCalledWith('p1', 'codex', '/repo', { launchProfile: { override: 'FINANCE', expected: expected('FINANCE') } });
+    } finally {
+      Reflect.deleteProperty(api.agent, 'launchProfiles');
+      Reflect.deleteProperty(api.agent, 'previewLaunchProfile');
+    }
+  });
+
+  it('offers Claude, Codex and Pi for the same project profile when the ordinary accounts are unavailable', async () => {
+    const entry = { key: 'CONTENT', label: 'Content', generation: '8dd97543-7204-4a55-a25f-04d6de1467aa' };
+    const expected = { ...entry, hostId: 'local', namespace: 'content', codexAccountReady: true, claudeAccountReady: true, piAccountReady: true };
+    Object.assign(api.agent, {
+      launchProfiles: vi.fn().mockResolvedValue({ profiles: [entry], defaultKey: 'CONTENT' }),
+      previewLaunchProfile: vi.fn().mockResolvedValue(expected),
+    });
+    api.agent.availability.mockResolvedValue({ ...ALL, claude: { available: false }, codex: { available: false }, pi: { available: false } });
+    api.agent.consentCheck.mockResolvedValue({ consented: true });
+    try {
+      open();
+      await ready();
+      fireEvent.click(await screen.findByRole('radio', { name: 'Codex' }));
+      await waitFor(() => expect(api.agent.listSessions).toHaveBeenCalledWith('p1', 'codex', '/repo', { launchProfile: { expected } }));
+      fireEvent.click(screen.getByRole('radio', { name: 'Claude' }));
+      await waitFor(() => expect(api.agent.listSessions).toHaveBeenCalledWith('p1', 'claude', '/repo', { launchProfile: { expected } }));
+      fireEvent.click(screen.getByRole('radio', { name: 'Pi' }));
+      await waitFor(() => expect(api.agent.listSessions).toHaveBeenCalledWith('p1', 'pi', '/repo', { launchProfile: { expected } }));
+      await waitFor(() => expect(startButton()).toBeEnabled());
+      fireEvent.click(startButton());
+      await waitFor(() => expect(api.agent.startSession).toHaveBeenCalledWith(expect.objectContaining({
+        harness: 'pi', launchProfile: { expected },
+      })));
+    } finally {
+      Reflect.deleteProperty(api.agent, 'launchProfiles');
+      Reflect.deleteProperty(api.agent, 'previewLaunchProfile');
+    }
+  });
+
+  it('refreshes an inherited profile after a stale resume and requires a fresh launch action', async () => {
+    const content = { key: 'CONTENT', label: 'Content', generation: '8dd97543-7204-4a55-a25f-04d6de1467aa' };
+    const engineering = { key: 'ENGINEERING', label: 'Engineering', generation: '8dd97543-7204-4a55-a25f-04d6de1467ab' };
+    const preview = (entry: typeof content) => ({
+      ...entry, hostId: 'local', namespace: entry.key, claudeAccountReady: true,
+    });
+    let inherited = content;
+    Object.assign(api.agent, {
+      launchProfiles: vi.fn().mockResolvedValue({ profiles: [content, engineering], defaultKey: engineering.key }),
+      previewLaunchProfile: vi.fn(async () => preview(inherited)),
+    });
+    api.agent.listSessions.mockImplementation(async (_project, _harness, _cwd, options) =>
+      options?.launchProfile?.expected.key === content.key ? [OLD] : [MINE]);
+    api.agent.startSession.mockRejectedValueOnce(new Error(LAUNCH_PROFILE_CHANGED));
+    try {
+      open();
+      await ready();
+      fireEvent.click(await screen.findByRole('radio', { name: /Fix the parser/ }));
+      inherited = engineering;
+      fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+      await screen.findByText(/Engineering on This computer/);
+      await screen.findByRole('radio', { name: /Add resume/ });
+      expect(screen.queryByRole('radio', { name: /Fix the parser/ })).toBeNull();
+      expect(screen.getByRole('radio', { name: 'New session' })).toBeChecked();
+      expect(api.agent.startSession).toHaveBeenCalledTimes(1);
+      expect(api.agent.startSession.mock.lastCall?.[0]).toMatchObject({
+        launchProfile: { expected: preview(content) },
+        resume: OLD.id,
+      });
+      await waitFor(() => expect(startButton()).toBeEnabled());
+      fireEvent.click(startButton());
+      await waitFor(() => expect(api.agent.startSession).toHaveBeenCalledTimes(2));
+      expect(api.agent.startSession.mock.lastCall?.[0]).toMatchObject({ launchProfile: { expected: preview(engineering) } });
+      expect(api.agent.startSession.mock.lastCall?.[0]).not.toHaveProperty('resume');
+    } finally {
+      Reflect.deleteProperty(api.agent, 'launchProfiles');
+      Reflect.deleteProperty(api.agent, 'previewLaunchProfile');
+    }
+  });
+
+  it('uses the ordinary harness when configured profiles have no inherited default', async () => {
+    const entry = { key: 'ENGINEERING', label: 'Engineering', generation: '8dd97543-7204-4a55-a25f-04d6de1467aa' };
+    Object.assign(api.agent, {
+      launchProfiles: vi.fn().mockResolvedValue({ profiles: [entry], defaultKey: null }),
+      previewLaunchProfile: vi.fn().mockResolvedValue(null),
+    });
+    try {
+      open();
+      await ready();
+      await screen.findByText(/usual configuration on This computer/);
+      await waitFor(() => expect(startButton()).toBeEnabled());
+      fireEvent.click(startButton());
+      await waitFor(() => expect(api.agent.startSession).toHaveBeenCalledWith(expect.objectContaining({
+        harness: 'claude', launchProfile: { expected: null },
+      })));
+    } finally {
+      Reflect.deleteProperty(api.agent, 'launchProfiles');
+      Reflect.deleteProperty(api.agent, 'previewLaunchProfile');
+    }
   });
 
   it('opens with every field defaulted, the keyboard in the folder field, and Enter starts', async () => {

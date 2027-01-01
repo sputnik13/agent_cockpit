@@ -4,10 +4,10 @@
 
 ## Summary
 
-**Status: proposed, not built.** This is the interaction design for the
-native-pane-readline proposal (kept outside the published tree). Nothing described
-here exists in the app yet; the proposal owns scope, architecture, tests and phasing, and this record
-owns what the user sees and presses.
+**Status: partly built.** This is the interaction design for the native-pane-readline proposal (kept
+outside the published tree); the proposal owns scope, architecture, tests and phasing, and this record
+owns what the user sees and presses. [What is built](#what-is-built) says which parts exist; everything
+else here is still a design.
 
 The message box of a native agent pane (Claude, Codex, and any later harness) gains the editing keys
 of a Unix command line: readline line editing with a kill ring, recall of sent messages with Up/Down,
@@ -23,6 +23,48 @@ every key against every place focus can be.
 
 Notation: `C-x` is Control+x. `M-x` is Meta+x: Alt on Linux, Option on macOS. "Primary" is
 Command on macOS and Control elsewhere.
+
+### What is built
+
+Built (phase 2, and the search and history controls of phase 3), the same for every native harness:
+
+- Every phase 2 key in the [key table](#key-table), with the platform defaults it gives, and the
+  differences below. Source: `src/renderer/agent/composerKeys/` (`bindings.ts` is the table).
+- Recall with Up/Down and `C-p`/`C-n`, kept per project across restarts; reverse search with `C-r` and
+  `C-s` ([Reverse search](#reverse-search)); the "Keys" label, the cheat sheet (F1, and Command+/ on
+  macOS); in Preferences > Keyboard, "Agent message box": the key set (Readline or System),
+  "Remember sent messages" and "Clear history" for this project or all projects.
+- The window-level chords (the view switch, the create chords, the app chords) stand down for a key the
+  message box takes.
+
+Differences from this design, where the app's existing behaviour won:
+
+- Off macOS `C-w` is off: Control+W already closes the agent tab there. The cheat sheet lists it as off,
+  with the reason.
+- Up in an empty box with queued messages takes back the newest queued message, as before; history is
+  recalled only when nothing is queued.
+- Off macOS, Control+E and Control+R pressed in a message box are the box's; there is no replacement
+  chord for the Edit and Review views from there yet (that is phase 1). Preferences says so on both rows.
+  There are no first-use notices.
+- On macOS `M-b`, `M-f` and `M-y` are not offered: Option+letter types a character until Option as Meta
+  exists (phase 4). Option+Left/Right, Option+Backspace and Option+Delete work.
+- The System key set claims nothing: no line keys, no recall, no search and no F1. The "Keys" label
+  stays, so the cheat sheet can still be opened.
+- With "Remember sent messages" off, what is already stored stays until Clear history, and new messages
+  are recalled only until the app quits.
+- The draft set aside by Up or by an accepted search match is kept beside the draft, so it survives a
+  project switch. Primary+Enter in the search sends the match and then puts the set-aside draft back in
+  the box. A hand-off that arrives while the box holds an unedited recalled message is added to the
+  user's own draft, not to the recalled message.
+- While the search previews a match, the box is read-only: the Send button is off, no key in the box
+  sends or picks from the `/` or `@` list, and that list is hidden. In the search field `C-e` (and on
+  macOS `C-a`) move to the end (start) of the search text, so the view chords stand down there too.
+- The cheat sheet is one column at every width.
+
+Not built: phase 1 (terminal pass-through; what a terminal pane receives is unchanged), the `C-c` rule
+and the [Interrupt](#interrupt) state, the first-use notices, the per-key table in Preferences, and
+phase 4 (Option as Meta, case commands, transcript pager keys, `C-n`/`C-p` in the command list). The
+diagram's Armed and Interrupted states are therefore not built.
 
 ## Diagram
 
@@ -592,12 +634,13 @@ step did a key meant for the message box reach a terminal.
 | State | Owner | Survives |
 | --- | --- | --- |
 | Draft | Shared, in memory, per project and agent (as today) | Tab switch, unmount; not a restart |
-| Set-aside draft and history position | Surface-local, per composer | Mode changes; cleared on send and when the pane unmounts (the draft itself is kept) |
+| Set-aside draft and history position | Shared, in memory, per project and agent, beside the draft (`draftStore`) | Tab and project switches, an unmount; not a restart. Kept only while the box holds the recalled or accepted message unedited: typing, a send, a tab close or the project's removal ends it, so it never comes back over newer text. Clear history leaves it (Down still restores the draft) |
 | Search query and current match | Surface-local, per composer | Nothing: closing the row discards them |
 | Armed interrupt | Surface-local, per composer | Two seconds |
 | Kill ring | Shared, in memory, per window | Tab and project switches; not a restart |
 | Sent-message history | Shared, persisted by the main process in the app profile, per project | Restart; removed with the project or by Clear history |
-| Key set, per-key switches, Option as Meta, remember-history | Shared, persisted app settings | Restart |
+| Key set, remember-history | Shared, persisted by the main process in the profile's database (not the settings file, which an older build's save would drop) | Restart |
+| Per-key switches, Option as Meta (not built) | Shared, persisted app settings | Restart |
 | Which notices have been shown | Shared, persisted app settings | Restart |
 
 ## Responsive Behavior
@@ -618,15 +661,19 @@ The thresholds follow the pane font, like the existing hint line.
 
 ## Verification
 
-Nothing is built. The proposal's test plan lists what is to be checked and marks every scenario
-not-executed. The only evidence so far is a headless engine probe recorded in the proposal ("Spike and
-probe results") and screenshot checks of the session-local mockups.
+The built parts are covered by unit and component tests under `src/renderer/agent/composerKeys/`
+(the conflict matrix among them, in `bindings.test.ts`), the history store and IPC tests
+(`electron/main/store/promptHistory.test.ts`, `electron/main/ipc/promptHistoryIpc.test.ts`) and a
+built-app check with real keys on macOS, `scripts/screenshots/verify-composer-keys.mjs` (isolated
+profile, faked agent IPC; it relaunches the app to check that history is kept). Not checked in a
+built app: Linux and Windows, and the menu accelerators there. The journeys for phase 1, interrupt and
+phase 4 cannot be walked yet.
 
 ## References
 
 - Proposal: native-pane-readline (kept outside the published tree).
-- The composer as built: `src/renderer/agent/Composer.tsx:98-289`; its key handling:
-  `src/renderer/agent/AgentPane.tsx:301-313`, `754-760`.
+- The composer as built: `src/renderer/agent/Composer.tsx`; its key handling: the composer's
+  `onKeyDown` in `src/renderer/agent/AgentPane.tsx` and `src/renderer/agent/composerKeys/useComposerKeys.ts`.
 - The app's existing shortcuts: `src/renderer/workspace/tabShortcuts.ts:1-22`,
   `src/renderer/workspace/CockpitWorkspace.tsx:150-205`, `electron/main/menu.ts:14-118`.
 

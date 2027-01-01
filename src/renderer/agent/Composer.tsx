@@ -33,6 +33,21 @@ const MAX_PROMPT_PX = 220;
  */
 export const READING_WIDTH = 'w-full';
 
+/** What the composer draws for the message box's command-line keys (see `useComposerKeys`). */
+export interface ComposerKeysUi {
+  /** The key set in force, for the button: "Keys: readline". */
+  keySet: 'readline' | 'system';
+  onOpenSheet: () => void;
+  /** "Draft set aside · Down to restore", "Kill 2 of 5", or null. */
+  status: string | null;
+  /** The search row, at the top of the card, while a search is open. */
+  searchRow?: ReactNode;
+  /** The match the box shows read-only while the search is open (null: the draft). */
+  preview: string | null;
+  /** The search's keys for the hint line, in this platform's notation. */
+  searchHints?: { older: string; newer: string };
+}
+
 /** A key name in the composer's hint line. */
 function Key({ children }: { children: ReactNode }): JSX.Element {
   return <kbd className="rounded-sm border border-edge-strong bg-panel-2 px-1 font-[inherit] text-fg">{children}</kbd>;
@@ -72,6 +87,7 @@ export function Composer({
   mentions,
   mentionHint,
   sendNowHint,
+  keys,
 }: {
   promptRef: MutableRefObject<HTMLTextAreaElement | null>;
   name: string;
@@ -138,6 +154,11 @@ export function Composer({
   mentionHint?: boolean;
   /** A turn runs in a session that steers: the key (⌘Enter, Ctrl+Enter) that sends the typed text into it now. */
   sendNowHint?: string;
+  /**
+   * The message box's command-line keys (composerKeys/): the open search row and the match the box previews read-only
+   * meanwhile, the quiet status line under the box, and the "Keys" button that opens the cheat sheet.
+   */
+  keys?: ComposerKeysUi;
 }): JSX.Element {
   const [dropping, setDropping] = useState(false);
   const hasFiles = (e: DragEvent): boolean => Array.from(e.dataTransfer?.types ?? []).includes('Files');
@@ -166,7 +187,9 @@ export function Composer({
     if (!el) return;
     el.style.height = 'auto';
     if (el.scrollHeight > 0) el.style.height = `${Math.min(el.scrollHeight, MAX_PROMPT_PX)}px`;
-  }, [draft, promptRef]);
+  }, [draft, promptRef, keys?.preview]);
+  const preview = keys?.preview ?? null;
+  const searching = !!keys?.searchRow;
 
   return (
     <div className="shrink-0 px-6 pb-3 pt-1">
@@ -237,15 +260,22 @@ export function Composer({
               : {})}
           >
             {goal}
+            {keys?.searchRow}
             {queued}
             {images?.attached}
             <textarea
               ref={promptRef}
-              value={draft}
+              value={preview ?? draft}
               rows={2}
               aria-label={`Message to ${name}`}
               placeholder={`Message ${name}…  / for commands`}
-              className="block w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[length:var(--mono-size)] leading-5 text-fg outline-none placeholder:text-dim"
+              data-composer-input=""
+              {...(preview !== null ? { readOnly: true, 'aria-readonly': true, 'data-composer-preview': '' } : {})}
+              className={cn(
+                'block w-full resize-none px-3 pb-1 pt-2.5 text-[length:var(--mono-size)] leading-5 text-fg outline-none placeholder:text-dim',
+                // A read-only preview of the search's match: drawn recessed, at normal text contrast.
+                preview !== null ? 'bg-bg' : 'bg-transparent',
+              )}
               style={{ maxHeight: MAX_PROMPT_PX }}
               onChange={(e) => onDraft(e.target.value)}
               onKeyDown={onKeyDown}
@@ -324,30 +354,55 @@ export function Composer({
         </div>
         {/*
           The keys, on a line of their own under the card: at the reading width the bar is already full with the
-          pickers, usage and buttons. A narrow pane drops it.
+          pickers, usage and buttons. A narrow pane drops the hint text; the status note and the Keys button stay.
         */}
-        <div
-          className="mt-1 px-1 text-right text-[length:calc(var(--mono-size)*0.77)] text-dim @max-lg:hidden"
-          aria-hidden
-          data-agent-send-hint
-        >
-          <Key>Enter</Key> send · {sendNowHint ? (
-            <>
-              <Key>{sendNowHint}</Key> send now ·{' '}
-            </>
-          ) : null}
-          <Key>Shift+Enter</Key> new line · <Key>/</Key> commands
-          {shellHint ? (
-            <>
-              {' '}
-              · <Key>!</Key> shell command
-            </>
-          ) : null}
-          {mentionHint ? (
-            <>
-              {' '}
-              · <Key>@</Key> files
-            </>
+        <div className="mt-1 flex min-w-0 items-baseline gap-2 px-1 text-[length:calc(var(--mono-size)*0.77)] text-dim">
+          <span role="status" className="min-w-0 truncate" data-composer-status>
+            {keys?.status ?? ''}
+          </span>
+          <span className="ml-auto text-right @max-lg:hidden" aria-hidden data-agent-send-hint>
+            {searching && keys?.searchHints ? (
+              <>
+                <Key>{keys.searchHints.older}</Key> older · <Key>{keys.searchHints.newer}</Key> newer · <Key>Enter</Key> to use ·{' '}
+                <Key>Esc</Key> to cancel
+              </>
+            ) : (
+              <>
+                <Key>Enter</Key> send · {sendNowHint ? (
+                  <>
+                    <Key>{sendNowHint}</Key> send now ·{' '}
+                  </>
+                ) : null}
+                <Key>Shift+Enter</Key> new line · <Key>/</Key> commands
+                {shellHint ? (
+                  <>
+                    {' '}
+                    · <Key>!</Key> shell command
+                  </>
+                ) : null}
+                {mentionHint ? (
+                  <>
+                    {' '}
+                    · <Key>@</Key> files
+                  </>
+                ) : null}
+              </>
+            )}
+          </span>
+          {keys ? (
+            <button
+              type="button"
+              className="shrink-0 rounded-sm px-1 text-dim underline-offset-2 hover:text-fg hover:underline focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent @max-lg:ml-auto"
+              aria-label={`Composer keys: ${keys.keySet}`}
+              title="The message box's keys (F1)"
+              onClick={keys.onOpenSheet}
+              data-composer-keys-button
+            >
+              <span className="@max-lg:hidden">Keys: {keys.keySet}</span>
+              <span aria-hidden className="hidden @max-lg:inline">
+                Keys
+              </span>
+            </button>
           ) : null}
         </div>
       </div>

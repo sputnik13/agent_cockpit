@@ -34,6 +34,8 @@ export interface CreateTerminalDeps {
     | undefined;
   /** Resolves once a local project's callback socket is bound (or failed to bind). */
   callbackReady: (projectId: string) => Promise<void>;
+  /** A New agent terminal is only offered when no named launch profile applies. */
+  assertOrdinaryHarnessLaunch?: (projectId: string) => void;
   recorder: {
     created(scopeId: string, paneKey: string, directory: string): void;
     listed(scopeId: string, snapshot: MuxTopologySnapshot): void;
@@ -64,6 +66,7 @@ export function terminalCreator(deps: CreateTerminalDeps) {
     const provider = deps.provider(scopeId);
     if (!scope || !provider) throw new Error('the project is no longer connected there');
     if (provider.kind === 'local') await deps.callbackReady(provider.projectId);
+    if (harness) deps.assertOrdinaryHarnessLaunch?.(scope.projectId);
     const { id } = await provider.createMuxWindow((deps.newKey ?? newTerminalKey)(), directory, ...(harness ? [harness] : []));
     deps.recorder.created(scopeId, id, directory);
     let window: TerminalWindowInfo | undefined;

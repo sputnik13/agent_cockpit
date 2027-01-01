@@ -55,6 +55,19 @@ export const agentApi = {
     harnessStatus: fn(),
     snapshot: fn(),
   },
+  /** Sent-message history: answers with what `add` recorded, per project (the composer-key tests set it up). */
+  promptHistory: {
+    list: vi.fn().mockResolvedValue([]),
+    add: vi.fn().mockResolvedValue(undefined),
+    clear: vi.fn().mockResolvedValue(undefined),
+    remember: vi.fn().mockResolvedValue(true),
+    setRemember: vi.fn().mockResolvedValue(true),
+  },
+  /** The message box's key set (main's store.db copy). */
+  composer: {
+    keySet: vi.fn().mockResolvedValue('readline'),
+    setKeySet: vi.fn().mockImplementation((k: string) => Promise.resolve(k)),
+  },
   events: {
     onAgent: (h: (e: unknown) => void) => {
       agentHandlers.add(h);

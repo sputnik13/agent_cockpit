@@ -219,6 +219,14 @@ describe('AgyAdapter start (AT6, AT8)', () => {
     expect(s.stop).toHaveBeenCalledWith('broker-1');
   });
 
+  it('sends a named Antigravity window back to the selected host and profile for sign-in', async () => {
+    const stop = vi.fn(async () => {});
+    const client = { stop, profileBound: true } as unknown as BrokerClient;
+    const s = startAgy({ newError: { code: -32000, message: 'Authentication required' } }, { client });
+    await expect(s.started).rejects.toThrow(/Open New agent, select this host and profile/u);
+    expect(stop).toHaveBeenCalledWith('broker-1');
+  });
+
   it('a recorded session: session/load, its replay, then the mode', async () => {
     const s = setup({ replay: fixture('load-replay.jsonl').map((l) => l.update!) }, { sessionId: FAKE_SESSION });
     await s.started;

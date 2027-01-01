@@ -46,11 +46,13 @@ import {
   type AgentStartRequest,
 } from '@shared/agent/startOptions';
 import { LOCAL_HOST_ID, LOCAL_HOST_NAME } from '@shared/hosts';
+import { LAUNCH_PROFILE_CHANGED, namedProfileAccountReady, supportsNamedLaunchProfile, type LaunchProfileRegistry, type LaunchProfileSelection } from '@shared/agent/launchProfiles';
 import { agentCockpit, usePresenceStore, useProjectsStore, useSessionStore } from '../providerClient';
 import { Button, Dialog, Select, cn, showToast } from '../ui';
 import { useShownWorktree } from '../worktree/worktreeStore';
 import { ConsentDisclosure } from './ConsentDisclosure';
 import { EarlierSessionActions } from './EarlierSessionActions';
+import { LaunchProfileSignIn } from './LaunchProfileSignIn';
 import { ipcErrorText } from '../providerClient/ipcError';
 import { useSettingsStore } from '../settings';
 import { useHostsStore } from '../hosts/hostsStore';
@@ -241,7 +243,7 @@ export function AgentLauncher({
   const [model, setModel] = useState<string | null>(null);
   const [effort, setEffort] = useState<string | null>(null);
   /** What the harness reported on this host in this run, stored WITH the harness it was asked about. */
-  const [reported, setReported] = useState<{ harness: HarnessId; choices: AgentStartChoices } | null>(null);
+  const [reported, setReported] = useState<{ harness: HarnessId; choices: AgentStartChoices; namespace?: string } | null>(null);
   /** A different harness starts from its own defaults: nothing chosen for the last one carries over. */
   const setHarness = (next: HarnessId | ((cur: HarnessId) => HarnessId)): void => {
     setHarnessState((cur) => {
@@ -301,12 +303,57 @@ export function AgentLauncher({
    * before main reported anything is being opened, not down.)
    */
   const waits = !!onWait && (away ? awayState !== 'connected' : homeState !== null && homeState !== 'connected');
-  const usable = waits || usableOnHost;
   /**
    * The host's only grok is the older Cursor agent (main's executable rule): it runs only in a terminal tab, so Start
    * is unavailable with this sentence, no earlier session is listed and no native option is offered.
    */
   const terminalOnly = waits ? null : (availability?.[harness]?.terminalOnly ?? null);
+
+  const profilesAvailable = typeof agentCockpit.agent.launchProfiles === 'function';
+  const [registry, setRegistry] = useState<LaunchProfileRegistry | null>(null);
+  const [profileOverride, setProfileOverride] = useState<string>();
+  const [profileCheck, setProfileCheck] = useState<{ host: string; override?: string; selection: LaunchProfileSelection } | null>(null);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [profileRefresh, setProfileRefresh] = useState(0);
+  useEffect(() => {
+    setProfileOverride(undefined);
+  }, [open, projectId]);
+  useEffect(() => {
+    if (!open || !profilesAvailable) return;
+    let current = true;
+    setRegistry(null);
+    setProfileCheck(null);
+    setProfileError(null);
+    agentCockpit.agent.launchProfiles().then(
+      (result) => { if (current) setRegistry(result); },
+      (err: unknown) => { if (current) setProfileError(ipcErrorText(err)); },
+    );
+    return () => { current = false; };
+  }, [open, projectId, profilesAvailable, profileRefresh]);
+  const hasProfiles = (registry?.profiles.length ?? 0) > 0;
+  useEffect(() => {
+    if (!open || !hasProfiles) return;
+    let current = true;
+    setProfileCheck(null);
+    setProfileError(null);
+    agentCockpit.agent.previewLaunchProfile(projectId, away, profileOverride).then(
+      (expected) => {
+        if (current) setProfileCheck({ host: hostKey, override: profileOverride, selection: { override: profileOverride, expected } });
+      },
+      (err: unknown) => { if (current && !waits) setProfileError(ipcErrorText(err)); },
+    );
+    return () => { current = false; };
+  }, [open, projectId, hasProfiles, waits, hostKey, away, profileOverride, profileRefresh]);
+  const selection = profileCheck?.host === hostKey && profileCheck.override === profileOverride ? profileCheck.selection : undefined;
+  const expectedProfile = selection?.expected;
+  const named = expectedProfile != null;
+  const profileHarness = supportsNamedLaunchProfile(harness) ? harness : null;
+  const profileAccountReady = expectedProfile ? namedProfileAccountReady(expectedProfile, harness) : undefined;
+  const usable = waits || (named ? profileAccountReady === true : usableOnHost);
+  const namespace = expectedProfile?.namespace;
+  const profileBlocked = profilesAvailable && (registry === null || (hasProfiles && (!selection || (named && !profileHarness))));
+  // The ordinary tab map can contain the same harness ID from another launch home.
+  const ordinaryTabs = named ? {} : shownSessions;
 
   useEffect(() => {
     if (!open) return;
@@ -316,18 +363,12 @@ export function AgentLauncher({
     (away ? agentCockpit.agent.availability(projectId, away) : agentCockpit.agent.availability(projectId)).then(
       (found) => {
         if (!live) return;
-        const choose = (all: AgentAvailability): void =>
-          setHarness((cur) =>
-            all[cur]?.available || all[cur]?.pending ? cur : (HARNESS_IDS.find((id) => all[id]?.available) ?? cur),
-          );
         setAvailability(found);
-        choose(found);
         if (!found.grok?.pending) return;
         // A remote host's grok is asked for on its own, so it never holds up the others.
         const answered = (grok: AgentAvailability['grok']): void => {
           if (!live) return;
           setAvailability({ ...found, grok });
-          choose({ ...found, grok });
         };
         agentCockpit.agent.availability(projectId, away, true).then(
           (full) => answered(full.grok),
@@ -343,8 +384,19 @@ export function AgentLauncher({
     };
   }, [open, projectId, away, waits, sdkInstalls]);
 
+  useEffect(() => {
+    if (!open || waits || !availability || (profilesAvailable && (registry === null || (hasProfiles && !selection)))) return;
+    setHarness((cur) => {
+      if (expectedProfile) {
+        return supportsNamedLaunchProfile(cur) ? cur : HARNESS_IDS.find((id) => namedProfileAccountReady(expectedProfile, id)) ?? 'claude';
+      }
+      return availability[cur]?.available || availability[cur]?.pending ? cur : (HARNESS_IDS.find((id) => availability[id]?.available) ?? cur);
+    });
+  }, [open, waits, availability, profilesAvailable, registry, hasProfiles, selection, expectedProfile]);
+
   const remote = away ? away !== LOCAL_HOST_ID : project?.connection.kind === 'remote';
-  const archivedView = showArchived && offersArchivedList(harness, remote);
+  const canListArchives = !(named && harness === 'claude') && offersArchivedList(harness, remote);
+  const archivedView = showArchived && canListArchives;
 
   /**
    * Main's answer, stored WITH the (harness, directory) it was asked about. `consented` is derived
@@ -352,6 +404,7 @@ export function AgentLauncher({
    * harness/directory is never read as the current one, not even for the frame before the next ask.
    */
   const [checked, setChecked] = useState<{ harness: HarnessId; dir: string; host: string; consented: boolean } | null>(null);
+  const [consentRevision, setConsentRevision] = useState(0);
   const consentFor = (h: HarnessId, d: string): boolean | null =>
     checked && checked.harness === h && checked.dir === d && checked.host === hostKey ? checked.consented : null;
   const consented = consentFor(harness, folder);
@@ -364,11 +417,11 @@ export function AgentLauncher({
     setSessions(null);
     setListError(null);
     const chosen = folder;
-    if (!open || waits || !usable || terminalOnly !== null || !chosen || !chosen.startsWith('/') || !offersSessionList(harness) || !listAllowed) return;
+    if (!open || waits || profileBlocked || !usable || terminalOnly !== null || !chosen || !chosen.startsWith('/') || !offersSessionList(harness) || !listAllowed) return;
     let live = true;
     const timer = setTimeout(() => {
-      (archivedView || away
-        ? agentCockpit.agent.listSessions(projectId, harness, chosen, { ...(archivedView ? { archived: true } : {}), ...(away ? { hostId: away } : {}) })
+      (archivedView || away || selection
+        ? agentCockpit.agent.listSessions(projectId, harness, chosen, { ...(archivedView ? { archived: true } : {}), ...(away ? { hostId: away } : {}), ...(selection ? { launchProfile: selection } : {}) })
         : agentCockpit.agent.listSessions(projectId, harness, chosen)
       ).then(
         (found) => {
@@ -379,7 +432,7 @@ export function AgentLauncher({
           setSessions([]);
           // An older host's helper cannot list the archived sessions (or agy's), and grok's list may be unreadable:
           // say so rather than show an empty list.
-          if (archivedView || harness === 'agy') setListError(ipcErrorText(err));
+          if (named || archivedView || harness === 'agy') setListError(ipcErrorText(err));
           else if (harness === 'grok') setListError(`Could not list grok's earlier sessions: ${ipcErrorText(err)}`);
         },
       );
@@ -388,7 +441,7 @@ export function AgentLauncher({
       live = false;
       clearTimeout(timer);
     };
-  }, [open, waits, usable, terminalOnly, projectId, away, harness, folder, listAllowed, archivedView, listVersion]);
+  }, [open, waits, usable, terminalOnly, projectId, away, harness, folder, listAllowed, archivedView, listVersion, profileBlocked, selection, named]);
 
   /** Why main offers no action on any row (what holds sessions could not be read); the same on every row. */
   const actionsUnavailable = (sessions ?? []).find((s) => s.actionsUnavailable)?.actionsUnavailable ?? null;
@@ -408,6 +461,7 @@ export function AgentLauncher({
         action,
         archived: session.archived === true,
         ...(away ? { hostId: away } : {}),
+        ...(selection ? { launchProfile: selection } : {}),
       })
       .then((r) => {
         if (!r.cancelled) setListVersion((n) => n + 1);
@@ -436,7 +490,7 @@ export function AgentLauncher({
       live = false;
       clearTimeout(timer);
     };
-  }, [open, harness, folder, projectId, away, hostKey, waits]);
+  }, [open, harness, folder, projectId, away, hostKey, waits, consentRevision]);
 
   // The directory the project is rooted at, on whichever host it runs.
   const rootPath = project ? (project.connection.kind === 'local' ? project.connection.rootPath : project.connection.remotePath) : null;
@@ -475,15 +529,16 @@ export function AgentLauncher({
   useEffect(() => {
     if (!open) return;
     let live = true;
-    if (waits) {
+    if (waits || profileBlocked) {
       setReported({ harness, choices: NO_START_CHOICES });
       return;
     }
     Promise.resolve()
-      .then(() => (away ? agentCockpit.agent.startChoices(projectId, harness, away) : agentCockpit.agent.startChoices(projectId, harness)))
+      .then(() => (selection ? agentCockpit.agent.startChoices(projectId, harness, away, selection)
+        : away ? agentCockpit.agent.startChoices(projectId, harness, away) : agentCockpit.agent.startChoices(projectId, harness)))
       .then(
         (choices) => {
-          if (live) setReported({ harness, choices });
+          if (live) setReported({ harness, choices, ...(namespace ? { namespace } : {}) });
         },
         () => {
           if (live) setReported({ harness, choices: NO_START_CHOICES });
@@ -492,8 +547,8 @@ export function AgentLauncher({
     return () => {
       live = false;
     };
-  }, [open, projectId, harness, away, waits]);
-  const choices = reported?.harness === harness ? reported.choices : NO_START_CHOICES;
+  }, [open, projectId, harness, away, waits, selection, namespace, profileBlocked]);
+  const choices = reported?.harness === harness && reported.namespace === namespace ? reported.choices : NO_START_CHOICES;
   const approvals = approvalChoicesFor(harness);
   const defaultApproval = defaultApprovalOf(harness, defaults);
   // An earlier Antigravity session resumes at Ask whatever was chosen; Pi has no approval step.
@@ -522,9 +577,9 @@ export function AgentLauncher({
 
   if (!rootPath) return null;
 
-  const blocked = waits
+  const blocked = profileBlocked || (waits
     ? busy || !folder || !folderOk
-    : busy || acting || !folder || !usable || terminalOnly !== null || !folderOk || needsConfirm || (resume !== null && !!shownSessions[resume]);
+    : busy || acting || !folder || !usable || terminalOnly !== null || !folderOk || needsConfirm || (resume !== null && !!ordinaryTabs[resume]));
 
   /** Record the approval of `chosen` for the harness on the chosen host (the disclosure was on screen). */
   const recordConsent = (chosen: string): Promise<void> =>
@@ -532,18 +587,28 @@ export function AgentLauncher({
       () => undefined,
     );
 
+  const approveForListing = (): void => {
+    if (acting || busy || !folderOk || consented !== false) return;
+    setActing(true);
+    setActionError(null);
+    void recordConsent(folder)
+      .then(() => setConsentRevision((revision) => revision + 1))
+      .catch((err: unknown) => setActionError(ipcErrorText(err)))
+      .finally(() => setActing(false));
+  };
+
   const grok = harness === 'grok';
   /** The harness terminal view opens in the project folder's own terminal body. */
   // The path of the chosen host: the project folder's terminal body, or a window main creates on another host.
   const openPath = away
     ? onOpenInTerminalOnHost && ((h: HarnessId, cwd: string, id: string | null, title: string) => onOpenInTerminalOnHost(h, away, cwd, id, title))
     : onOpenInTerminal;
-  const canOpenInTerminal = !!openPath && !waits && harnessHasTerminalView(harness);
+  const canOpenInTerminal = !!openPath && !waits && !named && !profileBlocked && harnessHasTerminalView(harness);
   /** A host that is down: the terminal tab waits for it, as Start's tab does; with no caller to wait, disabled with why. */
   const hostDown = waits && harnessHasTerminalView(harness);
-  const waitsInTerminal = hostDown && !!onWaitInTerminal;
+  const waitsInTerminal = hostDown && !!onWaitInTerminal && !named && !profileBlocked;
   const downReason = `${chosenHostName} is not connected: connect it first`;
-  const heldTab = resume !== null ? shownSessions[resume] : undefined;
+  const heldTab = resume !== null ? ordinaryTabs[resume] : undefined;
 
   /** The tab's name for an earlier session. A grok session with no title is listed by its id: its tab is named for the harness. */
   const titleOf = (earlier: AgentSessionInfo | undefined): string =>
@@ -575,6 +640,7 @@ export function AgentLauncher({
       ...(hostKey !== '' ? { hostId: hostKey } : {}),
       cwd: chosen,
       harness,
+      ...(selection ? { launchProfile: selection } : {}),
       ...(resume ? { resume } : {}),
       title,
       // Only what differs from the defaults is named: a start that names nothing is the start it always was. For an
@@ -612,7 +678,9 @@ export function AgentLauncher({
       })
       .catch((err: unknown) => {
         if (isConsentRequired(err)) setChecked({ harness, dir: chosen, host: hostKey, consented: false });
-        setError(ipcErrorText(err));
+        const message = ipcErrorText(err);
+        if (message.includes(LAUNCH_PROFILE_CHANGED)) setProfileRefresh((value) => value + 1);
+        setError(message);
       })
       .finally(() => setBusy(false));
   };
@@ -667,7 +735,7 @@ export function AgentLauncher({
   const effortOptions = [{ value: DEFAULT_CHOICE, label: 'Default' }, ...choices.efforts.map((e) => ({ value: e.id, label: e.label }))];
   /** Why "Open in terminal" cannot be offered for grok here, or null. */
   const grokBlocked =
-    !grok || canOpenInTerminal || waitsInTerminal
+    !grok || named || canOpenInTerminal || waitsInTerminal
       ? null
       : waits
         ? `${downReason}.`
@@ -688,7 +756,7 @@ export function AgentLauncher({
     if (picked && !(isTextEntry(e.target) && altDigitTypesPlainText(e.nativeEvent))) {
       // Otherwise ⌥ and a digit would type a symbol on macOS: the key is the dialog's.
       e.preventDefault();
-      if (waits || availability?.[picked]?.available) setHarness(picked);
+      if (waits || (named && supportsNamedLaunchProfile(picked)) || availability?.[picked]?.available) setHarness(picked);
       return;
     }
     // ↵ on a choice (a radio, a checkbox) starts, as in the folder field; a button or a list keeps its own ↵.
@@ -724,7 +792,7 @@ export function AgentLauncher({
           fieldRef.current?.focus();
         }}
         onEscapeKeyDown={(e) => {
-          // The folder field's open list takes Esc first.
+          // The folder picker's open list takes Escape first.
           if (listOpenRef.current) e.preventDefault();
         }}
         footer={
@@ -776,7 +844,11 @@ export function AgentLauncher({
             <legend className="mb-[4px] text-[12px] font-medium text-fg">Agent</legend>
             <div className="flex flex-wrap gap-[6px]">
               {HARNESS_IDS.map((id, index) => {
-                const found = availability?.[id];
+                const namedHarness = expectedProfile && supportsNamedLaunchProfile(id);
+                const readiness = expectedProfile ? namedProfileAccountReady(expectedProfile, id) : undefined;
+                const found = namedHarness
+                  ? { available: readiness === true, reason: readiness === false ? 'signed out in this launch profile' : 'profile account unavailable' }
+                  : availability?.[id];
                 const reasonId = `${optionGroup}-why-${id}`;
                 return (
                   <label
@@ -796,7 +868,7 @@ export function AgentLauncher({
                       aria-keyshortcuts={`Alt+${index + 1}`}
                       {...(found && !found.available ? { 'aria-describedby': reasonId } : {})}
                       checked={harness === id}
-                      disabled={!waits && !found?.available}
+                      disabled={!waits && !namedHarness && !found?.available}
                       onChange={() => setHarness(id)}
                     />
                     <span aria-hidden="true">{HARNESS_LABELS[id]}</span>
@@ -848,12 +920,61 @@ export function AgentLauncher({
             disabled={busy}
           />
 
+          {hasProfiles ? (
+            <div className="flex flex-col gap-[4px]" data-agent-launch-profile>
+              <span className="font-medium text-fg">Launch profile</span>
+              <Select
+                aria-label="Launch profile"
+                value={profileOverride ?? DEFAULT_CHOICE}
+                onValueChange={(value) => {
+                  setProfileOverride(value === DEFAULT_CHOICE ? undefined : value);
+                  setProfileError(null);
+                  setResume(null);
+                  setSessions(null);
+                  setQueued(false);
+                  setApproval(null);
+                  setApprovalConfirmed(false);
+                  setModel(null);
+                  setEffort(null);
+                }}
+                options={[{ value: DEFAULT_CHOICE, label: 'Project default' }, ...(registry?.profiles ?? []).map(({ key, label }) => ({ value: key, label }))]}
+              />
+              {selection?.expected ? (
+                <span className="text-dim">
+                  {registry?.profiles.find(({ key }) => key === selection.expected?.key)?.label ?? selection.expected.key} on {chosenHostName}.
+                </span>
+              ) : selection ? <span className="text-dim">Using the harness’s usual configuration on {chosenHostName}.</span>
+                : !profileError && !waits ? <span role="status" className="text-dim">Checking launch profile…</span> : null}
+              {open && profileHarness && selection?.expected && !waits &&
+              (profileHarness === 'codex' ? selection.expected.codexHasChatGPT !== true : profileAccountReady !== true) ? (
+                <LaunchProfileSignIn
+                  key={`${projectId}:${hostKey}:${selection.expected.namespace}:${selection.expected.generation}:${profileHarness}`}
+                  harness={profileHarness}
+                  projectId={projectId}
+                  hostId={away}
+                  hostName={chosenHostName}
+                  selection={selection}
+                  onSignedIn={() => setProfileRefresh((value) => value + 1)}
+                />
+              ) : null}
+              {open && named && profileHarness && !waits && profileAccountReady === undefined ? (
+                <Button size="sm" variant="ghost" onClick={() => setProfileRefresh((value) => value + 1)}>Retry account check</Button>
+              ) : null}
+            </div>
+          ) : null}
+          {profileError ? (
+            <div className="flex items-center gap-[8px]" role="alert">
+              <span className="text-removed">{profileError}</span>
+              <Button size="sm" variant="ghost" onClick={() => setProfileRefresh((value) => value + 1)}>Retry profile check</Button>
+            </div>
+          ) : null}
+
           {waits ? (
             <div className="text-dim" data-agent-host-waits>
-              {chosenHostName} is not connected, so its folders, earlier sessions, models and approvals cannot be read. The
+              {hasProfiles && !selection ? `Connect ${chosenHostName} to check and use the launch profile.` : <>{chosenHostName} is not connected, so its folders, earlier sessions, models and approvals cannot be read. The
               tab opens and waits: once {chosenHostName} is connected the folder is checked there, any approval is asked in
               the tab, and the session starts with {label}’s own model and effort
-              {waitsInTerminal ? ', in its own pane (Start) or in a terminal there (Open in terminal)' : ''}.
+              {waitsInTerminal ? ', in its own pane (Start) or in a terminal there (Open in terminal)' : ''}.</>}
             </div>
           ) : null}
           {terminalOnly !== null ? (
@@ -861,7 +982,7 @@ export function AgentLauncher({
               {CURSOR_AGENT_NO_LIST}
             </div>
           ) : null}
-          {!waits && terminalOnly === null && offersSessionList(harness) ? (
+          {!waits && !profileBlocked && terminalOnly === null && offersSessionList(harness) ? (
             <fieldset data-agent-sessions>
               <legend className="mb-[4px] text-[12px] font-medium text-fg">Session</legend>
               <div className="flex items-center gap-1">
@@ -869,15 +990,20 @@ export function AgentLauncher({
                   <input type="radio" name={`${optionGroup}-session`} checked={resume === null} onChange={() => setResume(null)} />
                   New session
                 </label>
-                {offersArchivedList(harness, remote) && listAllowed ? (
+                {canListArchives && listAllowed ? (
                   <Button size="sm" variant="ghost" aria-pressed={showArchived} onClick={() => setShowArchived((v) => !v)}>
                     {showArchived ? 'Show sessions' : 'Show archived'}
                   </Button>
                 ) : null}
               </div>
               {!listAllowed && consented === false && folder ? (
-                <div className="mt-1 text-dim">
-                  Earlier {label} sessions are listed once this directory is approved for {label}.
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-dim">
+                  <span>Earlier {label} sessions are listed once this directory is approved for {label}.</span>
+                  {harness === 'agy' && usable ? (
+                    <Button size="sm" disabled={!folderOk || busy || acting} aria-describedby={`${optionGroup}-folder-consent`} onClick={approveForListing}>
+                      Approve folder and list sessions
+                    </Button>
+                  ) : null}
                 </div>
               ) : null}
               {harness === 'agy' && listAllowed ? (
@@ -913,7 +1039,7 @@ export function AgentLauncher({
                       {s.title}
                     </span>
                     {s.fromCockpit ? <span className="rounded border border-edge px-1 text-dim">cockpit</span> : null}
-                    {shownSessions[s.id] && onShow ? (
+                    {ordinaryTabs[s.id] && onShow ? (
                       <Button
                         size="sm"
                         variant="ghost"
@@ -921,7 +1047,7 @@ export function AgentLauncher({
                         onClick={(e) => {
                           e.preventDefault();
                           setOpen(false);
-                          onShow(shownSessions[s.id]!);
+                          onShow(ordinaryTabs[s.id]!);
                         }}
                       >
                         Show
@@ -931,7 +1057,7 @@ export function AgentLauncher({
                     <span className="shrink-0 text-dim">{ago(s.updatedAt, Date.now())}</span>
                     <EarlierSessionActions
                       session={s}
-                      held={!!shownSessions[s.id]}
+                      held={!!ordinaryTabs[s.id]}
                       busy={acting || busy}
                       onAct={act}
                     />
@@ -1014,7 +1140,7 @@ export function AgentLauncher({
                   {terminalOnly}
                 </div>
               ) : null}
-              <div>{GROK_TERMINAL_LINE}</div>
+              {!named ? <div>{GROK_TERMINAL_LINE}</div> : null}
               {grokBlocked ? <div className="mt-[4px] text-warn">{grokBlocked}</div> : null}
             </div>
           ) : null}
@@ -1045,7 +1171,9 @@ export function AgentLauncher({
             </label>
           ) : null}
 
-          {!waits && consented !== true && folder ? <ConsentDisclosure harness={harness} /> : null}
+          {!waits && consented !== true && folder ? (
+            <div id={`${optionGroup}-folder-consent`}><ConsentDisclosure harness={harness} /></div>
+          ) : null}
           {error ? (
             <div role="alert" className="text-removed" data-agent-dialog-error>
               {withoutSdkCode(error)}
